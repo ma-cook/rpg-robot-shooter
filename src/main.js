@@ -1,7 +1,8 @@
 /**
  * main.js — game shell for FPS Robot Duel.
  *
- * startGame() builds every subsystem and starts the render loop:
+ * startGame() shows the MainMenu first; once New Game is clicked it builds
+ * every subsystem and starts the render loop:
  *
  *   WebGLRenderer (into #app) + Scene + PerspectiveCamera
  *     -> SharedState (SharedArrayBuffer + reader/writer)
@@ -34,6 +35,7 @@ import { LaserSystem } from './weapons/LaserSystem.js';
 import { AIRobot } from './ai/AIRobot.js';
 import { Reticle } from './ui/Reticle.js';
 import { HUD } from './ui/HUD.js';
+import { MainMenu } from './ui/MainMenu.js';
 
 /** Vertical field of view of the game camera (degrees). */
 const CAMERA_FOV = 70;
@@ -44,7 +46,18 @@ const CAMERA_FAR = 500;
 const MAX_FRAME_DELTA = 0.1;
 
 /**
+ * Entry point: show the MainMenu overlay in #app. The renderer, arena and
+ * robots are built only after the player clicks New Game (see buildGame()).
+ *
+ * @returns {MainMenu} the menu instance (it removes itself on New Game)
+ */
+export function startGame() {
+  return new MainMenu(() => buildGame());
+}
+
+/**
  * Build the scene, wire every subsystem together, and run the game loop.
+ * Invoked by startGame() once the player picks New Game.
  *
  * @returns {{
  *   scene: THREE.Scene,
@@ -63,10 +76,10 @@ const MAX_FRAME_DELTA = 0.1;
  *   stop: () => void,
  * }} handles to every subsystem (useful for tests/debugging)
  */
-export function startGame() {
+function buildGame() {
   // --- Renderer -----------------------------------------------------------
   const app = document.getElementById('app');
-  if (!app) throw new Error('startGame: #app element not found');
+  if (!app) throw new Error('buildGame: #app element not found');
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -217,5 +230,6 @@ export function startGame() {
   };
 }
 
-// Auto-start when this module is loaded by index.html.
+// Auto-start when this module is loaded by index.html — shows the main menu;
+// the game loop itself starts only after New Game is clicked.
 startGame();
