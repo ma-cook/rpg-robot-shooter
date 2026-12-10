@@ -9,6 +9,10 @@
  *     -> DamageSystem (entity registry, death events)
  *     -> InputManager (WASD, mouse deltas, pointer lock)
  *     -> Arena (ground/walls/obstacles + collision)
+ *     -> DebrisSystem (rubble chunks spawned when building pieces die)
+ *     -> 4 destructible buildings (BuildingFactory pieces registered with
+ *        DamageSystem so lasers destroy individual pieces; standing pieces
+ *        are pushed into arena.collide as AABB obstacles)
  *     -> PlayerRobot (registered with DamageSystem, publishes to the buffer)
  *     -> CameraController (FPS camera + center-screen aim raycast)
  *     -> LaserSystem (instant-hit beams, resolved against DamageSystem)
@@ -29,6 +33,8 @@ import { createSharedState } from './core/SharedState.js';
 import { DamageSystem } from './core/DamageSystem.js';
 import { InputManager } from './core/InputManager.js';
 import { createArena } from './world/Arena.js';
+import { createBuilding } from './world/BuildingFactory.js';
+import { DebrisSystem } from './world/DebrisSystem.js';
 import { PlayerRobot } from './player/PlayerRobot.js';
 import { CameraController } from './player/CameraController.js';
 import { LaserSystem } from './weapons/LaserSystem.js';
@@ -66,7 +72,9 @@ export function startGame() {
  *   sharedState: object,
  *   damageSystem: DamageSystem,
  *   input: InputManager,
- *   arena: { obstacles: THREE.Mesh[], collide: Function },
+ *   arena: { obstacles: THREE.Mesh[], addBuildingPieces: Function, collide: Function },
+ *   debrisSystem: DebrisSystem,
+ *   buildings: Array<{ group: THREE.Group, floors: number, pieces: object[] }>,
  *   player: PlayerRobot,
  *   cameraController: CameraController,
  *   laserSystem: LaserSystem,
@@ -111,6 +119,30 @@ function buildGame() {
   const damageSystem = new DamageSystem();
   const input = new InputManager();
   const arena = createArena(scene);
+  const debrisSystem = new DebrisSystem(scene, damageSystem);
+
+  // --- Buildings --------------------------------------------------------------
+  // Four buildings with 180° rotational symmetry (swap (x, z) signs), placed
+  // between the spawns and clear of every fixed obstacle box, of both robots'
+  // spawn points and of the fire line down the map center. Each piece
+  // registers itself as a DamageSystem entity, so laserSystem automatically
+  // hits, damages and destroys individual pieces (and rubble chunks); the
+  // ground-standing pieces double as AABB obstacles for arena.collide.
+  // DebrisSystem must be constructed BEFORE createBuilding: its death
+  // listener has to fire first so the dying piece's mesh is still attached
+  // when its rubble is measured.
+  const BUILDING_POSITIONS = [
+    { x: -32, z: -20 },
+    { x: 32, z: 20 },
+    { x: -14, z: 30 },
+    { x: 14, z: -30 },
+  ];
+  const buildings = BUILDING_POSITIONS.map((position) =>
+    createBuilding(scene, damageSystem, debrisSystem, position)
+  );
+  for (const building of buildings) {
+    arena.addBuildingPieces(building.pieces);
+  }
 
   // --- Robots ---------------------------------------------------------------
   const player = new PlayerRobot(scene, sharedState.writer, damageSystem, arena);
@@ -192,6 +224,9 @@ function buildGame() {
     cameraController.update(dt);
     player.update(dt, input, cameraController); // aim.yaw/pitch drive the rig
     aiRobot.update(dt); // polls the worker; may pulse onFire -> laserSystem.fire
+    // Rubble: tumble, bounce, despawn on robot contact. Runs before the
+    // render so newly spawned chunks (piece deaths this frame) start moving.
+    debrisSystem.update(dt, [player.position, aiRobot.mesh.position]);
     laserSystem.update(dt); // beam fade-out / disposal
 
     // Crosshair tint: red while the camera raycast is hitting the AI mesh.
@@ -213,6 +248,8 @@ function buildGame() {
     damageSystem,
     input,
     arena,
+    debrisSystem,
+    buildings,
     player,
     cameraController,
     laserSystem,
@@ -226,6 +263,7 @@ function buildGame() {
       input.releasePointerLock();
       input.detach();
       cameraController.dispose();
+      debrisSystem.dispose();
     },
   };
 }

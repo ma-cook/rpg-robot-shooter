@@ -4,9 +4,15 @@
  * fire({ muzzleLeft, muzzleRight, aimPoint, source }) spawns one glowing
  * additive beam per arm. Each beam starts at its muzzle's world position and
  * travels toward `aimPoint`. A THREE.Raycaster along that ray determines the
- * endpoint: the first intersection against the opposing robot's mesh or the
- * arena obstacles (walls + boxes). If the opposing robot is hit,
- * damageSystem.applyDamage(hitEntity, 10, point) is called per beam.
+ * endpoint: the first intersection against the opposing robot's mesh, the
+ * arena obstacles (walls + boxes), or any other registered damageable entity
+ * — BuildingFactory's building pieces and DebrisSystem's rubble chunks both
+ * register themselves, so lasers hit, damage and destroy individual pieces
+ * (and can shoot rubble out of the air). Dead entities stay registered after
+ * death, so the target list only ever includes entities that are still
+ * alive — a destroyed piece stops blocking beams the moment it dies. If the
+ * opposing robot is hit, damageSystem.applyDamage(hitEntity, 10, point) is
+ * called per beam.
  *
  * Beams fade out over BEAM_LIFETIME (0.12s) in update(dt), then their meshes
  * are removed from the scene and disposed.
@@ -43,6 +49,10 @@ export class LaserSystem {
    * @param {DamageSystem} damageSystem registry of damageable entities
    * @param {{ obstacles?: THREE.Mesh[] }|null} [arena] arena providing
    *        `obstacles` (walls + boxes) that beams must stop against
+   *
+   * Building pieces (BuildingFactory) and debris chunks (DebrisSystem)
+   * register themselves in the DamageSystem, so they are raycast targets
+   * automatically — no extra wiring is needed here.
    */
   constructor(scene, damageSystem, arena = null) {
     if (!scene) throw new Error('LaserSystem requires a THREE.Scene.');
@@ -137,7 +147,11 @@ export class LaserSystem {
   /**
    * Raycast target list: opposing entity meshes + arena obstacles. The
    * source's own meshes are excluded so a beam can never clip its own arm
-   * and self-damage, and beam meshes are never included.
+   * and self-damage, and beam meshes are never included. Dead entities
+   * (robots, destroyed building pieces, removed debris chunks) are skipped:
+   * DamageSystem keeps dead entries registered, and a destroyed piece's
+   * detached mesh would otherwise still intercept — and invisibly block —
+   * every beam fired through the gap it left.
    * @private
    * @returns {THREE.Object3D[]}
    */
@@ -145,6 +159,7 @@ export class LaserSystem {
     const targets = [];
     for (const entity of this.damageSystem.entities) {
       if (entity === source || !entity.mesh) continue;
+      if (!this.damageSystem.isAlive(entity)) continue;
       targets.push(entity.mesh);
     }
     if (this.arena && Array.isArray(this.arena.obstacles)) {
