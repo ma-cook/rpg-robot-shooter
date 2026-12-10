@@ -1,0 +1,16 @@
+{
+  "name": "robot-duel",
+  "version": "1.0.0",
+  "description": "FPS Robot Duel — Electron + Three.js desktop game",
+  "type": "module",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "three": "^0.169.0"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}
