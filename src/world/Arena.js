@@ -7,10 +7,13 @@
  *
  *   - obstacles: every solid mesh (walls + boxes) so raycasters (camera aim,
  *     laser beams) are stopped by the level, not just the robots.
+ *   - addBuildingPieces(pieces): registers building pieces (from
+ *     BuildingFactory.createBuilding) as dynamic AABB obstacles. Standing
+ *     pieces block robot movement; destroyed ones stop blocking immediately.
  *   - collide(position, radius): resolves a circle/AABB body against the
  *     level. Walls are handled by clamping to the inner edge; obstacle boxes
- *     by least-penetration-axis AABB push-out. Mutates and returns the
- *     passed position (x/z only — y is never touched).
+ *     and standing building pieces by least-penetration-axis AABB push-out.
+ *     Mutates and returns the passed position (x/z only — y is never touched).
  */
 
 import * as THREE from 'three';
@@ -122,10 +125,62 @@ export function createArena(scene) {
     });
   });
 
+  // --- Building pieces (destructible AABB obstacles) -----------------------
+  // BuildingFactory builds each building from hundreds of discrete meshes.
+  // Only pieces that stand on the ground can block a walking robot, so only
+  // those are cached here: the pillar AABBs plus the ground floor's ceiling
+  // panels, so a standing building blocks its whole 12x12 footprint until
+  // its ground floor is shot open. AABBs are captured once at registration
+  // — buildings never move — and a dead piece's entry is pruned from the
+  // list so it stops blocking immediately.
+  const GROUND_FLOOR = 0;
+  const MIN_OBSTACLE_FOOTPRINT = 0.5; // skip slivers; a robot is ~1.2 wide
+  /** @type {{ piece: object, minX: number, maxX: number, minZ: number, maxZ: number }[]} */
+  const buildingBoxes = [];
+  const _pieceBox = new THREE.Box3();
+  const _pieceSize = new THREE.Vector3();
+
   /**
-   * Resolve a body (AABB of half-extent `radius` on x/z) against walls and
-   * obstacle boxes. Walls clamp; boxes push out along the axis of least
-   * penetration. Mutates and returns `position`.
+   * Register building pieces as movement obstacles. Safe to call repeatedly
+   * (per building); each call appends that building's standing pieces.
+   *
+   * @param {Array<{ mesh: THREE.Mesh, type: string, floorIndex: number, health: number }>} pieces
+   *        the `pieces` array returned by createBuilding()
+   */
+  function addBuildingPieces(pieces) {
+    if (!Array.isArray(pieces)) return;
+
+    for (const piece of pieces) {
+      if (!piece || !piece.mesh) continue;
+      const standsOnGround =
+        piece.type === 'pillar' || (piece.type === 'panel' && piece.floorIndex === GROUND_FLOOR);
+      if (!standsOnGround) continue;
+
+      // Ensure the piece's world matrix is current: registration can run
+      // before the first render, when the building group's matrixWorld is
+      // still the identity — measuring then would place every AABB at the
+      // group's local coordinates instead of its real world position.
+      piece.mesh.updateWorldMatrix(true, false);
+      _pieceBox.setFromObject(piece.mesh);
+      if (_pieceBox.isEmpty()) continue;
+      _pieceBox.getSize(_pieceSize);
+      if (Math.min(_pieceSize.x, _pieceSize.z) < MIN_OBSTACLE_FOOTPRINT) continue;
+
+      buildingBoxes.push({
+        piece,
+        minX: _pieceBox.min.x,
+        maxX: _pieceBox.max.x,
+        minZ: _pieceBox.min.z,
+        maxZ: _pieceBox.max.z,
+      });
+    }
+  }
+
+  /**
+   * Resolve a body (AABB of half-extent `radius` on x/z) against walls,
+   * obstacle boxes and standing building pieces. Walls clamp; boxes and
+   * pieces push out along the axis of least penetration. Mutates and
+   * returns `position`.
    *
    * @param {THREE.Vector3} position current position (y is left untouched)
    * @param {number} radius body half-extent in the x/z plane
@@ -160,8 +215,36 @@ export function createArena(scene) {
       }
     }
 
+    // 3. Standing building pieces: same least-penetration push-out, but the
+    //    list prunes lazily — BuildingFactory flips piece.alive to false when
+    //    a piece dies, and a dead piece (or its rubble) no longer blocks.
+    for (let i = buildingBoxes.length - 1; i >= 0; i--) {
+      const entry = buildingBoxes[i];
+      if (entry.piece.alive === false || entry.piece.health <= 0) {
+        buildingBoxes.splice(i, 1);
+        continue;
+      }
+
+      const dx = entry.maxX + radius - position.x;
+      if (dx <= 0) continue;
+      const dxNeg = position.x - (entry.minX - radius);
+      if (dxNeg <= 0) continue;
+      const dz = entry.maxZ + radius - position.z;
+      if (dz <= 0) continue;
+      const dzNeg = position.z - (entry.minZ - radius);
+      if (dzNeg <= 0) continue;
+
+      const penX = Math.min(dx, dxNeg);
+      const penZ = Math.min(dz, dzNeg);
+      if (penX < penZ) {
+        position.x += position.x > (entry.minX + entry.maxX) / 2 ? penX : -penX;
+      } else {
+        position.z += position.z > (entry.minZ + entry.maxZ) / 2 ? penZ : -penZ;
+      }
+    }
+
     return position;
   }
 
-  return { obstacles, collide };
+  return { obstacles, addBuildingPieces, collide };
 }
