@@ -33,7 +33,7 @@
  * on `group.userData.materials` so damage-flash effects can tint them.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 
 /** Body radius used for arena collision: arena.collide(position, ROBOT_RADIUS). */
 export const ROBOT_RADIUS = 0.7;

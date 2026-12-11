@@ -21,7 +21,7 @@
  * `playerRobot.arena = arena`) and only used for collision when present.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 import { buildRobotMesh, ROBOT_RADIUS } from '../robot/RobotFactory.js';
 
 /** Movement speed in world units per second. */

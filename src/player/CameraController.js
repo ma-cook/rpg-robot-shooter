@@ -19,7 +19,7 @@
  * Exposed state: { yaw, pitch, aimPoint, aimDirection, firstPerson }.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 import { ROBOT_EYE_HEIGHT } from '../robot/RobotFactory.js';
 
 /** Mouse sensitivity: radians of look rotation per pixel of mouse movement. */
