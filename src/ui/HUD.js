@@ -93,6 +93,36 @@ export class HUD {
   }
 
   /**
+   * Show/hide the "CLICK TO PLAY" hint. Mouse look (and firing) only work
+   * while the canvas owns the pointer, so the player must never be left
+   * unlocked without an explanation (game start, Esc, focus loss).
+   * @param {boolean} locked true while the pointer is locked on the canvas
+   */
+  setPointerLocked(locked) {
+    if (!this.clickHint) {
+      this.clickHint = document.createElement('div');
+      this.clickHint.textContent = 'CLICK TO PLAY';
+      Object.assign(this.clickHint.style, {
+        position: 'absolute',
+        left: '50%',
+        top: '60%',
+        transform: 'translate(-50%, -50%)',
+        padding: '10px 22px',
+        backgroundColor: 'rgba(11, 14, 20, 0.7)',
+        border: '1px solid rgba(140, 235, 255, 0.4)',
+        borderRadius: '6px',
+        color: 'rgba(230, 237, 243, 0.9)',
+        fontSize: '15px',
+        fontWeight: 'bold',
+        letterSpacing: '2px',
+        pointerEvents: 'none',
+      });
+      document.getElementById('hud').appendChild(this.clickHint);
+    }
+    this.clickHint.style.display = locked ? 'none' : 'block';
+  }
+
+  /**
    * Displays a centered overlay announcing the winner.
    * @param {string} winnerText — e.g. "YOU WIN" or "AI WINS".
    */

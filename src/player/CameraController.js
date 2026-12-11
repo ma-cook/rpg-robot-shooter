@@ -116,12 +116,28 @@ export class CameraController {
     // 2. Place the camera.
     const robot = this.playerRobot;
     if (robot) {
+      // First person sits inside the rig's head, so the robot's own boxes
+      // (visor, chest plate, arms) would fill the view like a wall — hide the
+      // body while the camera is in the head. Raycasters ignore
+      // Object3D.visible (they gate on layers only), so enemy lasers still
+      // hit the player while the rig is hidden.
+      if (robot.mesh) robot.mesh.visible = !this.firstPerson;
+
       this._eyePosition.copy(robot.position);
       this._eyePosition.y += ROBOT_EYE_HEIGHT;
 
       if (this.firstPerson) {
         this.camera.position.copy(this._eyePosition);
-        this._cameraTarget.copy(this._eyePosition).add(this.aimDirection);
+        // Look along the FRESH yaw/pitch: building the target from
+        // this.aimDirection would feed the camera its own previous-frame
+        // ray direction (refreshed below by _updateAim), freezing the
+        // orientation so mouse look never turned the view.
+        const cosPitch = Math.cos(this.pitch);
+        this._cameraTarget.set(
+          this._eyePosition.x + Math.sin(this.yaw) * cosPitch,
+          this._eyePosition.y + Math.sin(this.pitch),
+          this._eyePosition.z + Math.cos(this.yaw) * cosPitch
+        );
         this.camera.lookAt(this._cameraTarget);
       } else {
         // Orbit behind and above the robot, looking at its head.

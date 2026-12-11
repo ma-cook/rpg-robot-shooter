@@ -1,4 +1,4 @@
-import { app, BrowserWindow, net, protocol, session } from 'electron';
+import { app, BrowserWindow, net, protocol } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -36,24 +36,16 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 /**
- * Inject cross-origin isolation response headers (COOP/COEP) on every
- * response so the renderer is treated as a cross-origin isolated context
- * and SharedArrayBuffer becomes available to the game code.
- */
-function enableSharedArrayBufferSupport() {
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = { ...details.responseHeaders };
-    responseHeaders['Cross-Origin-Opener-Policy'] = ['same-origin'];
-    responseHeaders['Cross-Origin-Embedder-Policy'] = ['require-corp'];
-    callback({ responseHeaders });
-  });
-}
-
-/**
  * Serve every file inside the app root from app:// (e.g. app://app/index.html)
- * and stamp responses with the isolation headers. Unlike file://, an app://
- * document is a genuine same-origin context: the AI's module worker can load,
- * and COOP/COEP still make SharedArrayBuffer available.
+ * and stamp responses with the cross-origin isolation headers. Unlike file://,
+ * an app:// document is a genuine same-origin context: the AI's module worker
+ * can load, and COOP/COEP still make SharedArrayBuffer available.
+ *
+ * This is the ONLY place the isolation headers are set. Do not also inject
+ * them via webRequest.onHeadersReceived: the app:// response already carries
+ * them (lowercased by the fetch layer), and a second, differently-cased copy
+ * makes Chromium see conflicting COOP/COEP values and silently drop
+ * cross-origin isolation — killing SharedArrayBuffer.
  */
 function registerAppProtocol() {
   const root = path.resolve(app.getAppPath());
@@ -119,10 +111,6 @@ async function hasWebGL2() {
 
 app.whenReady().then(async () => {
   registerAppProtocol();
-
-  // Register header injection before the window loads so the very first
-  // document response is already cross-origin isolated.
-  enableSharedArrayBufferSupport();
 
   // Hardware WebGL2 unavailable (old GPU/blocked driver)? Relaunch once with
   // software WebGL so the game still runs instead of dying in buildGame().

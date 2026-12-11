@@ -166,6 +166,12 @@ function buildGame() {
 
   input.attach(renderer.domElement);
 
+  // The New Game click itself is the user gesture pointer lock needs —
+  // request it right away so mouse look is live from the first frame. If
+  // the request is refused (gesture timing), the HUD's CLICK TO PLAY hint
+  // tells the player to click the canvas instead.
+  if (renderer.domElement.requestPointerLock) renderer.domElement.requestPointerLock();
+
   // --- Match state ----------------------------------------------------------
   let gameOver = false;
   let rafId = 0;
@@ -237,6 +243,9 @@ function buildGame() {
     // Crosshair tint: red while the camera raycast is hitting the AI mesh.
     reticle.update({ hitEnemy: cameraController.hitEnemy });
     reticle.setFirstPerson(cameraController.firstPerson);
+    // "CLICK TO PLAY" hint tracks pointer-lock state (mouse look only works
+    // while the canvas owns the pointer).
+    hud.setPointerLocked(input.pointerLocked);
 
     // Health bars read straight from the DamageSystem registry.
     hud.update(damageSystem.getHealth(player), damageSystem.getHealth(aiRobot));
@@ -244,6 +253,9 @@ function buildGame() {
     renderer.render(scene, camera);
   }
   animate();
+
+  // TEMP-PROBE: expose internals for the Electron probe; removed after verify.
+  window.__probe = { player, input, cameraController, laserSystem, aiRobot };
 
   return {
     scene,
