@@ -18,7 +18,7 @@
  * DebrisSystem (piece destruction -> debris chunks); it is unused here.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 import { ROBOT_EYE_HEIGHT } from '../robot/RobotFactory.js';
 
 // --- Building dimensions -----------------------------------------------------

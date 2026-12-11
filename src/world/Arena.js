@@ -16,7 +16,7 @@
  *     Mutates and returns the passed position (x/z only — y is never touched).
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 
 /** Full side length of the square arena (extends from -50 to +50 on x/z). */
 export const ARENA_SIZE = 100;

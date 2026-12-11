@@ -28,7 +28,7 @@
  * released, and the HUD shows the winner.
  */
 
-import * as THREE from 'three';
+import * as THREE from './lib/three.js';
 import { createSharedState } from './core/SharedState.js';
 import { DamageSystem } from './core/DamageSystem.js';
 import { InputManager } from './core/InputManager.js';

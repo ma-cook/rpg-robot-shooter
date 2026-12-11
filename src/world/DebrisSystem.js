@@ -25,7 +25,7 @@
  * themselves or their position vectors.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 import { ROBOT_RADIUS } from '../robot/RobotFactory.js';
 
 /** Vertical gravity acceleration (units/s^2) acting on debris. */

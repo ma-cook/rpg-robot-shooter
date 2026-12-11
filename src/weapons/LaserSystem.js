@@ -21,7 +21,7 @@
  * 'playerRobot') shoots blue beams, anything else (the AI robot) red.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 import { DamageSystem } from '../core/DamageSystem.js';
 
 /** Seconds a beam stays visible before being removed. */

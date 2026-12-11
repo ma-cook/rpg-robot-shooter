@@ -29,7 +29,7 @@
  *   - The walk cycle swings legLeft/legRight on X around the hip.
  */
 
-import * as THREE from 'three';
+import * as THREE from '../lib/three.js';
 import { buildRobotMesh } from '../robot/RobotFactory.js';
 import { AI_FIRING_ON } from '../core/SharedState.js';
 
