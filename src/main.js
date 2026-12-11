@@ -158,6 +158,9 @@ function buildGame() {
     aiRobot.mesh // the AI mesh is what the center-screen aim raycast hits
   );
   const laserSystem = new LaserSystem(scene, damageSystem, arena);
+  // The AI's firing pulses (from the worker) become real lasers aimed at
+  // the worker's target point — without this the AI can never shoot back.
+  aiRobot.onFire((shot) => laserSystem.fire(shot));
   const reticle = new Reticle();
   const hud = new HUD();
 
@@ -168,12 +171,14 @@ function buildGame() {
   let rafId = 0;
 
   /**
-   * End the match: freeze the loop, release the pointer, announce the winner.
-   * Registered as a DamageSystem death listener.
-   * @param {{ mesh: THREE.Object3D }} entity the robot that just died
+   * End the match when a ROBOT dies: freeze the loop, release the pointer,
+   * announce the winner. Registered as a DamageSystem death listener; deaths
+   * of building pieces and debris chunks are ignored.
+   * @param {{ mesh: THREE.Object3D }} entity the entity that just died
    */
   function handleDeath(entity) {
     if (gameOver) return;
+    if (entity !== player && entity !== aiRobot) return; // rubble/pieces die constantly
     gameOver = true;
 
     const playerWon = entity !== player;

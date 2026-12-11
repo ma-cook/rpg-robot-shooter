@@ -109,6 +109,10 @@ export class AIRobot {
     this._worker = new Worker(new URL('../workers/aiWorker.js', import.meta.url), {
       type: 'module',
     });
+    // A worker that fails to load otherwise dies without a trace; surface it.
+    this._worker.onerror = (event) => {
+      console.error('AIRobot worker failed:', event.message || 'unknown error', `(${event.filename}:${event.lineno})`);
+    };
     this._worker.postMessage({ type: 'init', buffer: sharedState.buffer });
 
     // Latest worker-published state (interpolation targets).
@@ -129,6 +133,11 @@ export class AIRobot {
     this._materials = this.mesh.userData.materials; // { body, accent }
     this._bodyEmissiveDefault = this._materials.body.emissive.getHex();
     this._accentEmissiveDefault = this._materials.accent.emissiveIntensity;
+
+    // Seed the buffer with the spawn health: the worker treats
+    // AI_HEALTH <= 0 as dead, and the zero-initialized buffer would
+    // otherwise make it skip hunting and firing from its very first tick.
+    if (this.writer) this.writer.setAiHealth(this.health);
     this._publishedHealth = this.health;
 
     /** @type {Array<Function>} callbacks fired when the worker raises AI_FIRING */
