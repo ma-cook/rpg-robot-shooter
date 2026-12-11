@@ -1,0 +1,122 @@
+/**
+ * DebrisSystem — tumbling rubble spawned when building pieces are destroyed.
+ *
+ * Port of src/world/DebrisSystem.js. Two spawn paths:
+ *
+ *   1. Automatic: a DamageSystem death listener watches for building pieces
+ *      and, when one dies, spawns 4-8 smaller debris chunks inside the
+ *      piece's world-space box (measured straight off the piece — no scene
+ *      graph needed in the port).
+ *
+ *   2. Manual: spawnBurst(center, size, count) — for bulk crumble effects.
+ *
+ * Every chunk is registered as a DamageSystem entity with health 10, so a
+ * single laser beam (BEAM_DAMAGE = 10) destroys it; its mesh is also a
+ * LaserSystem raycast target automatically. update() integrates tumble +
+ * gravity + ground bounces and despawns any chunk that a robot walks into.
+ *
+ * Rendering: one shared unit cube mesh drawn per chunk with a transform
+ * matrix (position * rotation * scale), one of four shared materials keyed by
+ * the piece type the rubble came from.
+ */
+
+#pragma once
+
+#include "common.hpp"
+#include "core/DamageSystem.hpp"
+#include "world/BuildingFactory.hpp"
+
+class DebrisSystem {
+public:
+    /** Vertical gravity acceleration (units/s^2) acting on debris. */
+    static constexpr float kGravity = 22.0f;
+    /** Seconds a chunk survives before it is cleaned up. */
+    static constexpr float kChunkLifetime = 14.0f;
+    /** Seconds of shrink-out before a chunk is removed at end of life. */
+    static constexpr float kShrinkTime = 1.2f;
+    /** Maximum live chunks — the oldest are evicted first to cap cost. */
+    static constexpr int kMaxChunks = 150;
+    /** Clamp for a single chunk's edge length. */
+    static constexpr float kMinChunkSize = 0.14f;
+    static constexpr float kMaxChunkSize = 0.85f;
+
+    explicit DebrisSystem(DamageSystem& damageSystem);
+    ~DebrisSystem();
+
+    DebrisSystem(const DebrisSystem&) = delete;
+    DebrisSystem& operator=(const DebrisSystem&) = delete;
+
+    /**
+     * Spawn the default 4-8 debris chunks inside a just-destroyed building
+     * piece. Called from the piece-death listener.
+     * @returns number of chunks spawned
+     */
+    int spawnFromPiece(const BuildingPiece& piece);
+
+    /**
+     * Manual burst at a world-space point — used for crumble effects where a
+     * whole chunk of building goes at once.
+     * @param center burst center
+     * @param size approximate edge length of the destroyed volume
+     * @param count chunk count (0 = pick the default random 4-8)
+     */
+    int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type = PieceType::Pane);
+
+    /**
+     * Advance debris physics and robot-contact despawning. Call once per
+     * frame with the robots' feet positions.
+     */
+    void update(float dt, const Vector3& playerPos, const Vector3& aiPos);
+
+    /** Draw every live chunk. */
+    void draw() const;
+
+    /** Remove every chunk. */
+    void clear();
+
+    /** Distance from a robot position (feet) at which a chunk despawns. */
+    void setDespawnRadius(float radius) { despawnRadius_ = radius; }
+
+private:
+    struct Chunk : Damageable {
+        Vector3 position{};
+        Vector3 velocity{};
+        Vector3 spin{};       // euler angle rates (rad/s)
+        Vector3 rotation{};   // current euler angles (rad)
+        Vector3 scale{};      // per-axis scale of the unit cube
+        float baseScale = 1.0f;
+        float half = 0.1f;
+        float age = 0.0f;
+        bool settled = false;
+        PieceType type = PieceType::Pane;
+
+        float rayHit(const Ray& ray, float maxDist) const override;
+    };
+
+    /**
+     * DamageSystem death callbacks: building piece deaths spawn rubble;
+     * chunk deaths (single laser shot) remove the chunk.
+     */
+    void onPieceDeath(Damageable& entity);
+    void onChunkDeath(Damageable& entity);
+
+    /** Random chunk count within [4, 8]. */
+    [[nodiscard]] int randomChunkCount() const;
+
+    /** Create one chunk entity at `position`. @returns true if spawned. */
+    bool spawnChunk(const Vector3& position, float baseSize, PieceType type);
+
+    /** Remove the chunk at `index` from the registry and the chunk list. */
+    void removeChunkAt(size_t index);
+
+    DamageSystem& damageSystem_;
+    std::vector<std::unique_ptr<Chunk>> chunks_;
+    float despawnRadius_ = 0.7f + 0.6f;  // ROBOT_RADIUS + 0.6
+    int chunksPerPieceMin_ = 4;
+    int chunksPerPieceMax_ = 8;
+
+    /** Shared unit cube drawn for every chunk. */
+    Mesh cubeMesh_{};
+    /** Shared materials keyed by piece type (indices 0..2), plus generic (3). */
+    Material materials_[4]{};
+};
