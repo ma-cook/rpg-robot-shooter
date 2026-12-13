@@ -64,11 +64,6 @@ void CameraController::update(float /*dt*/) {
 }
 
 void CameraController::updateAim() {
-    // Fallback direction from the look angles, used when the ray hits nothing.
-    const float cosPitch = std::cos(pitch);
-    aimDirection = Vector3Normalize(Vector3{std::sin(yaw) * cosPitch, std::sin(pitch),
-                                            std::cos(yaw) * cosPitch});
-
     // The center-screen ray runs along the camera's forward axis.
     const Vector3 cameraDir = Vector3Normalize(Vector3Subtract(camera_.target, camera_.position));
     const Ray ray{camera_.position, cameraDir};
@@ -77,7 +72,7 @@ void CameraController::updateAim() {
     // (The JS version also raycast the player's own rig and skipped those
     // hits; the port never tests the player rig, so no filter is needed.)
     float bestT = -1.0f;
-    bool hitEnemy = false;
+    hitEnemy = false;
     for (const BoundingBox& box : arena_.obstacles()) {
         const float t = geom::rayAabb(ray.position, ray.direction, box, 1000.0f);
         if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
@@ -95,11 +90,11 @@ void CameraController::updateAim() {
 
     if (bestT >= 0.0f) {
         aimPoint = Vector3Add(ray.position, Vector3Scale(ray.direction, bestT));
-        aimDirection = cameraDir;
-        hitEnemy = hitEnemy;
     } else {
-        // Nothing in reach: aim 60 units out along the look direction.
-        aimPoint = Vector3Add(camera_.position, Vector3Scale(aimDirection, 60.0f));
-        hitEnemy = false;
+        // Nothing in reach: aim 60 units out along the camera ray (not the raw
+        // look angles — in third person the camera sits behind the robot, so
+        // only cameraDir matches the crosshair).
+        aimPoint = Vector3Add(camera_.position, Vector3Scale(cameraDir, 60.0f));
     }
+    aimDirection = cameraDir;
 }

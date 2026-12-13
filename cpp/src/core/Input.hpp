@@ -5,10 +5,12 @@
  * become per-frame polls inside update():
  *
  *  - WASD movement (KeyW/S/A/D held)
+ *  - Shift raises the arms to shoulder aim (held)
  *  - left mouse button fire: mousedown while the pointer is locked sets
- *    `fire` (held) and `firePressed` (one-frame edge for the game shell);
- *    the very click that ACQUIRES the lock must not shoot, matching the JS
- *    ordering of "InputManager listener runs before the game's"
+ *    `fire` (held) and `firePressed` (one-frame edge); the game shell uses
+ *    the held state for hold-to-fire with a cooldown; the very click that
+ *    ACQUIRES the lock must not shoot, matching the JS ordering of
+ *    "InputManager listener runs before the game's"
  *  - pointer lock ≈ raylib's disabled cursor; Escape releases it, click
  *    re-acquires it
  *  - accumulated mouse deltas, drained once per frame via consumeMouseDelta()
@@ -38,6 +40,8 @@ public:
     [[nodiscard]] bool back() const { return back_; }
     [[nodiscard]] bool left() const { return left_; }
     [[nodiscard]] bool right() const { return right_; }
+    /** Shift held: raise the arms from hip-fire to shoulder aim. */
+    [[nodiscard]] bool raiseArms() const { return raiseArms_; }
 
 private:
     void reset();
@@ -46,6 +50,7 @@ private:
     bool back_ = false;
     bool left_ = false;
     bool right_ = false;
+    bool raiseArms_ = false;
     bool fire_ = false;
     bool firePressed_ = false;
     bool pointerLocked_ = false;

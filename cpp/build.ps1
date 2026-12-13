@@ -61,12 +61,21 @@ if ($sources.Count -eq 0) { Write-Error "no sources under src/" }
 $zigArgs = @("c++", "-std=c++20", "-O2", "-I$raylibInclude", "-I$(Join-Path $root 'src')")
 
 # --- Compile each changed source (mtime-based incremental) -------------------
+# Header dependencies are not parsed: any newer header rebuilds everything.
+# Conservative, but it makes layout/signature changes in headers safe.
+$headerTimes = Get-ChildItem (Join-Path $root "src") -Recurse -Include *.h,*.hpp |
+    ForEach-Object { $_.LastWriteTimeUtc }
+$newestHeader = ($headerTimes | Measure-Object -Maximum).Maximum
+
 $dirty = $false
+$expectedObjs = @{}
 foreach ($src in $sources) {
     $rel = $src.Substring((Join-Path $root "src").Length + 1) -replace "[\\/]", "__"
     $obj = Join-Path $objDir ($rel -replace "\.cpp$", ".obj")
+    $expectedObjs[$obj] = $true
     $needsBuild = -not (Test-Path $obj) -or
-        (Get-Item $src).LastWriteTimeUtc -gt (Get-Item $obj).LastWriteTimeUtc
+        (Get-Item $src).LastWriteTimeUtc -gt (Get-Item $obj).LastWriteTimeUtc -or
+        ($newestHeader -and (Get-Item $obj).LastWriteTimeUtc -lt $newestHeader)
     if ($needsBuild) {
         Write-Host "CC  $($src.Substring($root.Length + 1))"
         & zig @($zigArgs + @("-c", $src, "-o", $obj))
@@ -74,6 +83,10 @@ foreach ($src in $sources) {
         $dirty = $true
     }
 }
+
+# Drop objects whose source was deleted so they cannot be linked.
+Get-ChildItem $objDir -Filter *.obj | Where-Object { -not $expectedObjs.ContainsKey($_.FullName) } |
+    ForEach-Object { Write-Host "RM  $($_.Name)"; Remove-Item $_.FullName; $dirty = $true }
 
 if (-not $dirty) { Write-Host "nothing to compile" }
 

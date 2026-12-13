@@ -62,7 +62,7 @@ public:
     /** Visual hit response (flash); health is owned by DamageSystem. */
     void takeDamage(float amount, const Vector3& hitPoint) override;
 
-    /** Ray vs the rig's hit boxes (torso + head). */
+    /** Ray vs the rig's hit boxes (torso, head and articulated limbs). */
     [[nodiscard]] float rayHit(const Ray& ray, float maxDist) const override {
         return rig.rayHit(ray, maxDist);
     }

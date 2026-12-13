@@ -16,7 +16,9 @@
  *
  * Conventions (mirroring RobotFactory / PlayerRobot):
  *   - yaw = atan2(dx, dz): the robot faces local +Z, so yaw 0 looks toward +Z.
- *   - aimDirection = (sin(yaw)·cos(pitch), sin(pitch), cos(yaw)·cos(pitch)).
+ *   - aimDirection is the normalized camera-to-target ray; in third person it
+ *     differs from the look-angle direction because the camera sits behind
+ *     and above the robot.
  *
  * Exposed state: { yaw, pitch, aimPoint, aimDirection, firstPerson, hitEnemy }.
  */
@@ -60,7 +62,7 @@ public:
 
     /** World point the crosshair is over (last raycast). */
     Vector3 aimPoint{0.0f, kRobotEyeHeightDefault, 10.0f};
-    /** Unit vector from the eye toward the aim point. */
+    /** Unit direction of the current center-screen aim ray. */
     Vector3 aimDirection{0.0f, 0.0f, 1.0f};
     /** True when the current aim raycast hit the AI robot before anything else. */
     bool hitEnemy = false;

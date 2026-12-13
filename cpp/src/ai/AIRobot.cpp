@@ -8,17 +8,9 @@ constexpr float kYawInterpRate = 12.0f;
 
 /** Angular speed of the leg-swing sine wave while moving (rad/s). */
 constexpr float kWalkCycleSpeed = 10.0f;
-/** Peak leg swing angle while walking (radians). */
-constexpr float kWalkAmplitude = 0.55f;
-/** How quickly idle legs settle back to standing (higher = snappier). */
-constexpr float kWalkSettleRate = 10.0f;
 /** Per-frame rig movement below this counts as standing still. */
 constexpr float kWalkMoveEpsilon = 0.001f;
 
-/** Clamp for the arm aim pitch so the arms never fold into the torso. */
-constexpr float kMaxArmPitch = 1.25f;
-/** Height of the shoulder pivots above the group origin (RobotFactory). */
-constexpr float kShoulderHeight = 2.4f;
 /** How long the hit flash lasts (seconds). */
 constexpr float kDamageFlashTime = 0.12f;
 }  // namespace
@@ -66,27 +58,22 @@ void AIRobot::update(float dt) {
     position = rig.position;
     yaw = rig.yaw;
 
-    // 4. Aim: raise/lower the arms so the muzzles track the target point.
+    // 4. Aim: the AI always uses the hip-fire stance (no Shift key), with the
+    //    forearms tracking the target point.
     const float dx = aimTarget_.x - rig.position.x;
     const float dz = aimTarget_.z - rig.position.z;
-    const float dy = aimTarget_.y - kShoulderHeight;
-    const float pitch = std::max(-kMaxArmPitch, std::min(
-        kMaxArmPitch, std::atan2(dy, std::sqrt(dx * dx + dz * dz))));
-    rig.armPivotX = -pitch;
+    const float dy = aimTarget_.y - kRobotShoulderHeight;
+    const float pitch = std::atan2(dy, std::sqrt(dx * dx + dz * dz));
+    rig.aimArms(pitch, 0.0f);
 
     // 5. Animate: legs swing while the interpolation is actually moving.
     const float moved = std::sqrt((rig.position.x - prevX) * (rig.position.x - prevX) +
                                   (rig.position.z - prevZ) * (rig.position.z - prevZ));
     if (moved > kWalkMoveEpsilon) {
         walkPhase_ += dt * kWalkCycleSpeed;
-        const float swing = std::sin(walkPhase_) * kWalkAmplitude;
-        rig.legLeftX = swing;
-        rig.legRightX = -swing;
+        rig.poseWalk(walkPhase_);
     } else {
-        // Settle back to a standing pose, frame-rate independent.
-        const float settle = 1.0f - std::exp(-kWalkSettleRate * dt);
-        rig.legLeftX += -rig.legLeftX * settle;
-        rig.legRightX += -rig.legRightX * settle;
+        rig.settleWalk(dt);
     }
 
     // 6. Damage flash decay.

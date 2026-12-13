@@ -10,11 +10,12 @@ void InputManager::update() {
         return;
     }
 
-    // WASD movement.
+    // WASD movement + Shift arm raise.
     forward_ = IsKeyDown(KEY_W);
     back_ = IsKeyDown(KEY_S);
     left_ = IsKeyDown(KEY_A);
     right_ = IsKeyDown(KEY_D);
+    raiseArms_ = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
 
     // Pointer lock ≈ disabled cursor. Click acquires it; Escape releases it
     // (the browser exits pointer lock on Escape too).
@@ -68,6 +69,7 @@ void InputManager::reset() {
     back_ = false;
     left_ = false;
     right_ = false;
+    raiseArms_ = false;
     fire_ = false;
     firePressed_ = false;
     dx_ = 0.0f;

@@ -8,8 +8,10 @@
  *
  * Conventions (mirroring RobotFactory):
  *   - The robot faces local +Z; `yaw = atan2(dx, dz)` turns it toward (dx, dz).
- *   - Arms aim by rotating their shoulder pivots on X: pivotX = -pitch.
- *   - The walk cycle swings the legs on X around the hip.
+ *   - Arms aim at the camera's aim point; the shoulder/elbow bend keeps the
+ *     guns at hip level by default, and holding Shift raises them to a
+ *     straight shoulder-level aim.
+ *   - The walk cycle swings the thighs and flexes the knees.
  *
  * Movement is WASD relative to yaw:
  *   forward = (sin yaw, 0, cos yaw)
@@ -38,11 +40,11 @@ public:
     /**
      * Advance the player one frame: aim, move, collide, animate, publish.
      * @param dt seconds since the previous frame
-     * @param input WASD state
+     * @param input WASD + Shift state
      * @param aimYaw camera-controller yaw that turns the whole robot
-     * @param aimPitch camera-controller pitch that raises/lowers the arms
+     * @param aimPoint camera-controller target point the arms point at
      */
-    void update(float dt, const InputManager& input, float aimYaw, float aimPitch);
+    void update(float dt, const InputManager& input, float aimYaw, const Vector3& aimPoint);
 
     /** Draw the rig (skipped while hidden for the first-person camera). */
     void draw() const;
@@ -55,7 +57,7 @@ public:
      */
     void takeDamage(float amount, const Vector3& hitPoint) override;
 
-    /** Ray vs the rig's hit boxes (torso + head). */
+    /** Ray vs the rig's hit boxes (torso, head and articulated limbs). */
     [[nodiscard]] float rayHit(const Ray& ray, float maxDist) const override {
         return rig.rayHit(ray, maxDist);
     }
@@ -70,5 +72,5 @@ private:
 
     // Animation / damage state.
     float walkPhase_ = 0.0f;
-    float aimPitch_ = 0.0f;
+    float raiseBlend_ = 0.0f;
 };

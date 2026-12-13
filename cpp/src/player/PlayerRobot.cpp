@@ -6,12 +6,8 @@
 namespace {
 /** Angular speed of the leg-swing sine wave while walking (rad/s). */
 constexpr float kWalkCycleSpeed = 10.0f;
-/** Peak leg swing angle while walking (radians). */
-constexpr float kWalkAmplitude = 0.55f;
-/** How quickly idle legs settle back to standing (higher = snappier). */
-constexpr float kWalkSettleRate = 10.0f;
-/** Clamp for the arm aim pitch so the arms never fold into the torso. */
-constexpr float kMaxArmPitch = 1.25f;
+/** How quickly the arm stance blends between hip-fire and raised aim. */
+constexpr float kRaiseBlendRate = 12.0f;
 /** How long the hit flash lasts (seconds). */
 constexpr float kDamageFlashTime = 0.12f;
 }  // namespace
@@ -24,13 +20,13 @@ PlayerRobot::PlayerRobot(shared::Writer& writer, DamageSystem& damageSystem, con
     damageSystem.registerEntity(*this);
 }
 
-void PlayerRobot::update(float dt, const InputManager& input, float aimYaw, float aimPitch) {
+void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
+                         const Vector3& aimPoint) {
     if (dt <= 0.0f) return;
 
     // 1. Aiming: the camera controller owns the look angles; the body and
     //    arms follow them.
     yaw = aimYaw;
-    aimPitch_ = aimPitch;
 
     // 2. WASD movement relative to yaw (normalized so diagonals aren't faster).
     const float moveX = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
@@ -56,20 +52,27 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw, floa
     rig.position = position;
     rig.yaw = yaw;
 
-    // 5. Animate: arms track the aim pitch, legs swing while walking.
-    const float pitch = std::max(-kMaxArmPitch, std::min(kMaxArmPitch, aimPitch_));
-    rig.armPivotX = -pitch;
+    // 5. Animate: arms point at the aim point (hip level by default, raised
+    //    while Shift is held); legs swing while walking.
+    const float dx = aimPoint.x - position.x;
+    const float dz = aimPoint.z - position.z;
+    const float horiz = std::sqrt(dx * dx + dz * dz);
+    float pitch;
+    if (horiz > 0.05f) {
+        pitch = std::atan2(aimPoint.y - kRobotShoulderHeight, horiz);
+    } else {
+        pitch = aimPoint.y >= kRobotShoulderHeight ? RobotRig::kMaxArmPitch
+                                                   : -RobotRig::kMaxArmPitch;
+    }
+    const float targetRaise = input.raiseArms() ? 1.0f : 0.0f;
+    raiseBlend_ += (targetRaise - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
+    rig.aimArms(pitch, raiseBlend_);
 
     if (moving) {
         walkPhase_ += dt * kWalkCycleSpeed;
-        const float swing = std::sin(walkPhase_) * kWalkAmplitude;
-        rig.legLeftX = swing;
-        rig.legRightX = -swing;
+        rig.poseWalk(walkPhase_);
     } else {
-        // Settle back to a standing pose, frame-rate independent.
-        const float settle = 1.0f - std::exp(-kWalkSettleRate * dt);
-        rig.legLeftX += -rig.legLeftX * settle;
-        rig.legRightX += -rig.legRightX * settle;
+        rig.settleWalk(dt);
     }
 
     // 6. Damage flash decay.

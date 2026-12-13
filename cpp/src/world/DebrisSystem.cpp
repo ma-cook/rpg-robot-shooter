@@ -197,10 +197,12 @@ void DebrisSystem::draw() const {
         const Quaternion q = QuaternionFromEuler(chunk->rotation.x, chunk->rotation.y,
                                                  chunk->rotation.z);
         // World transform: v' = T * R * S * v (scale first, translation last).
+        // raymath composes left-to-right as b*a, so T*R*S is built as
+        // MatrixMultiply(MatrixMultiply(S, R), T).
         const Matrix transform = MatrixMultiply(
-            MatrixTranslate(chunk->position.x, chunk->position.y, chunk->position.z),
-            MatrixMultiply(QuaternionToMatrix(q),
-                           MatrixScale(chunk->scale.x, chunk->scale.y, chunk->scale.z)));
+            MatrixMultiply(MatrixScale(chunk->scale.x, chunk->scale.y, chunk->scale.z),
+                           QuaternionToMatrix(q)),
+            MatrixTranslate(chunk->position.x, chunk->position.y, chunk->position.z));
         DrawMesh(cubeMesh_,
                  materials_[chunk->type == PieceType::Count ? 3 : static_cast<int>(chunk->type)],
                  transform);

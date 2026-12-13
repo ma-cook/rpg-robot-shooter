@@ -11,9 +11,11 @@
  * air). If a live entity is hit, damageSystem.applyDamage(hit, 10, point) is
  * called per beam.
  *
- * Beams fade out over kBeamLifetime (0.12s) in update(dt). The JS beams faded
- * via material opacity; the port fades by shrinking the beam's radius, which
- * needs no per-beam materials and reads the same at 0.12s.
+ * Beams fade out over kBeamLifetime (0.22s) in update(dt). Each beam is two
+ * additive cylinders — a bright near-white core inside a wider coloured glow
+ * — and fades by shrinking to ~60% radius before disappearing, so it stays
+ * clearly visible for its whole life (the JS faded a single thin beam's
+ * opacity over 0.12s).
  *
  * Beam color is keyed off the source: the player robot shoots blue beams,
  * anything else (the AI robot) red.
@@ -29,13 +31,14 @@
 class LaserSystem {
 public:
     /** Seconds a beam stays visible before being removed. */
-    static constexpr float kBeamLifetime = 0.12f;
+    static constexpr float kBeamLifetime = 0.22f;
     /** Damage dealt per beam that hits the opposing robot. */
     static constexpr float kBeamDamage = 10.0f;
     /** Max raycast distance (arena is 100x100, so this always leaves the box). */
     static constexpr float kBeamRange = 200.0f;
-    /** Beam visuals. */
-    static constexpr float kBeamRadius = 0.035f;
+    /** Beam visuals: outer coloured glow and its bright inner core. */
+    static constexpr float kBeamGlowRadius = 0.060f;
+    static constexpr float kBeamCoreRadius = 0.020f;
 
     LaserSystem(DamageSystem& damageSystem, const Arena* arena);
     ~LaserSystem();
@@ -52,6 +55,9 @@ public:
 
     /** Advance beam fade-out. Call once per frame. */
     void update(float dt);
+
+    /** Live beam count (diagnostics/tests). */
+    [[nodiscard]] int beamCount() const { return static_cast<int>(beams_.size()); }
 
     /** Draw live beams (call inside BeginMode3D, after scene geometry). */
     void draw() const;
@@ -76,6 +82,8 @@ private:
 
     /** Shared +Y unit cylinder stretched per beam (radius scale x/z, length y). */
     Mesh cylinder_{};
-    Material playerBeamMaterial_{};
-    Material aiBeamMaterial_{};
+    Material playerGlowMaterial_{};
+    Material aiGlowMaterial_{};
+    Material playerCoreMaterial_{};
+    Material aiCoreMaterial_{};
 };

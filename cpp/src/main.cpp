@@ -21,8 +21,8 @@
  *
  * Per frame: update input camera, player (fed aim + input), AI, lasers,
  * reticle (red when the aim ray hits the AI), and the HUD (health straight
- * from DamageSystem). A locked left click fires the player's lasers at the
- * camera's aim point.
+ * from DamageSystem). Holding a locked left click fires the player's lasers
+ * at the camera's aim point on a fixed cooldown.
  *
  * When DamageSystem reports a robot death the simulation stops, the cursor
  * is released, and the HUD shows the winner.
@@ -31,6 +31,7 @@
  * seconds to verify the whole pipeline, then exits 0/1.
  */
 
+#include <algorithm>
 #include <cstring>
 #include <optional>
 
@@ -64,6 +65,15 @@ constexpr int kWindowHeight = 720;
  * wide in the orbit zone (~12s) — so a shorter run would report no damage.
  */
 constexpr int kSmokeFrames = 950;
+
+/** Minimum seconds between player volleys while the trigger is held. */
+constexpr float kPlayerFireCooldown = 0.2f;
+
+// Diagnostic screenshots (frames counted down from kSmokeFrames).
+constexpr int kShotFpFrame = 930;     // first-person viewmodel + beams capture
+constexpr int kShotFpFireFrame = kShotFpFrame + 2;  // fire once the FP camera is live
+constexpr int kShotEarlyFrame = 890;  // spawns, third person
+constexpr int kShotBeamFrame = 250;   // one frame after a forced player shot
 
 /** Scene background (JS: 0x0b0e14). */
 constexpr Color kSkyColor{0x0b, 0x0e, 0x14, 255};
@@ -105,6 +115,13 @@ struct Game {
     HUD hud;
 
     bool gameOver = false;
+    /** Test hook: smoke runs hide the pointer-lock hint for clean captures. */
+    bool smokeMode = false;
+    /** Countdown to the next held-fire volley (seconds). */
+    float playerFireCooldown_ = 0.0f;
+    /** Smoke only: frames to wait before capturing an AI beam (0 = idle). */
+    int smokeAiBeamFrames_ = 0;
+    bool smokeAiBeamDone_ = false;
 
     Game() {
         // Register each building's standing pieces as movement obstacles
@@ -122,7 +139,18 @@ struct Game {
 
         // The AI's firing pulses (from the worker) become real lasers aimed
         // at the worker's target point — without this the AI can never shoot back.
-        aiRobot.onFire([this](const LaserShot& shot) { laserSystem.fire(shot); });
+        aiRobot.onFire([this](const LaserShot& shot) {
+            const float healthBefore = damageSystem.getHealth(player);
+            laserSystem.fire(shot);
+            const bool hitPlayer = damageSystem.getHealth(player) < healthBefore;
+            if (smokeMode && hitPlayer && !smokeAiBeamDone_ && smokeAiBeamFrames_ == 0) {
+                // Capture on the next frame so the screenshot is not empty
+                // (TakeScreenshot reads the previous back buffer). Only capture
+                // a shot that actually reached the player; early shots can be
+                // blocked by buildings between the AI and the player.
+                smokeAiBeamFrames_ = 2;
+            }
+        });
 
         // End the match when a ROBOT dies (deaths of building pieces and
         // debris chunks are ignored).
@@ -139,22 +167,43 @@ struct Game {
         });
     }
 
+    /**
+     * Fire one volley (one beam per arm) at the current aim point. Uses the
+     * visible first-person viewmodel muzzles while in first person.
+     * @param aimOverride test hook: fire at a scripted point instead.
+     */
+    void firePlayerVolley(const Vector3* aimOverride = nullptr) {
+        const Vector3 muzzleLeft =
+            cameraController.firstPerson ? player.rig.viewMuzzleWorld(true, camera)
+                                         : player.rig.muzzleWorld(true);
+        const Vector3 muzzleRight =
+            cameraController.firstPerson ? player.rig.viewMuzzleWorld(false, camera)
+                                         : player.rig.muzzleWorld(false);
+        const Vector3 aim = aimOverride ? *aimOverride : cameraController.aimPoint;
+        const LaserShot shot{muzzleLeft, muzzleRight, aim, &player};
+        laserSystem.fire(shot);
+    }
+
     /** One simulated frame: input -> camera -> player -> AI -> debris -> lasers. */
     void frame(float dt) {
         input.update();
 
-        // A locked left click fires the player's lasers at the camera's aim
-        // point (the rig reports this frame's muzzle positions).
-        if (!gameOver && input.firePressed()) {
-            const LaserShot shot{player.rig.muzzleWorld(true), player.rig.muzzleWorld(false),
-                                 cameraController.aimPoint, &player};
-            laserSystem.fire(shot);
-        }
-
         // Camera first: integrates mouse look and refreshes aimPoint/hitEnemy,
         // which the player rig and the firing handler both consume.
         cameraController.update(dt);
-        player.update(dt, input, cameraController.yaw, cameraController.pitch);
+        player.update(dt, input, cameraController.yaw, cameraController.aimPoint);
+
+        // Hold the trigger to keep firing volleys at a fixed cooldown. Firing
+        // after the camera/player update means FP muzzles use this frame's
+        // camera and TP muzzles use this frame's arm pose. The click that
+        // acquires pointer lock only locks (InputManager handles that), so the
+        // first shot always comes from a locked click.
+        playerFireCooldown_ = std::max(0.0f, playerFireCooldown_ - dt);
+        if (!gameOver && input.fireHeld() && playerFireCooldown_ <= 0.0f) {
+            firePlayerVolley();
+            playerFireCooldown_ = kPlayerFireCooldown;
+        }
+
         aiRobot.update(dt);  // polls the worker; may pulse onFire -> laserSystem.fire
         // Rubble: tumble, bounce, despawn on robot contact. Runs before the
         // render so newly spawned chunks (piece deaths this frame) start moving.
@@ -166,7 +215,7 @@ struct Game {
         reticle.setFirstPerson(cameraController.firstPerson);
         // "CLICK TO PLAY" hint tracks cursor-lock state (mouse look only works
         // while the window owns the pointer).
-        hud.setPointerLocked(input.isPointerLocked());
+        hud.setPointerLocked(smokeMode || input.isPointerLocked());
 
         // Health bars read straight from the DamageSystem registry.
         hud.update(damageSystem.getHealth(player), damageSystem.getHealth(aiRobot));
@@ -184,6 +233,7 @@ struct Game {
         aiRobot.draw();
         debrisSystem.draw();
         laserSystem.draw();
+        if (cameraController.firstPerson) player.rig.drawFirstPerson(camera);
         EndMode3D();
 
         reticle.draw();
@@ -206,6 +256,7 @@ int main(int argc, char** argv) {
         if (!game) {
             if (smoke) {
                 game.emplace();  // smoke skips the menu and starts immediately
+                game->smokeMode = true;
                 continue;
             }
             if (menu.update()) game.emplace();  // New Game clicked
@@ -221,7 +272,41 @@ int main(int argc, char** argv) {
         }
         game->draw();  // after a robot death the scene freezes under the overlay
 
-        if (smoke && --smokeFrames <= 0) break;
+        if (smoke) {
+            // Third-person view so the player rig participates in screenshots.
+            // First person is armed three frames before the FP capture so the
+            // camera is already FP when the FP volley fires: TakeScreenshot can
+            // read the previous back buffer on some drivers, so both the
+            // capture frame and the two before it must be FP.
+            game->cameraController.firstPerson =
+                (smokeFrames == kShotFpFrame + 1 || smokeFrames == kShotFpFrame + 2 ||
+                 smokeFrames == kShotFpFrame + 3);
+            // Fire a volley once the FP camera is live; the beam is still bright
+            // in the lagged capture buffer two frames later.
+            if (smokeFrames == kShotFpFireFrame) game->firePlayerVolley();
+            // Force a scripted player shot so a beam is guaranteed on screen.
+            // Aim at the AI's torso (not the empty-space fallback, which points
+            // above the camera in third person). Fired a few frames early so
+            // the beam survives a one-frame screenshot lag.
+            if (smokeFrames == kShotBeamFrame + 4) {
+                const Vector3 aim = Vector3Add(game->aiRobot.rig.position,
+                                               Vector3{0.0f, 2.0f, 0.0f});
+                game->firePlayerVolley(&aim);
+                TraceLog(LOG_INFO, "smoke: forced shot, beams=%d aim=(%.1f,%.1f,%.1f)",
+                         static_cast<int>(game->laserSystem.beamCount()), aim.x, aim.y,
+                         aim.z);
+            }
+            // Capture an AI shot one frame after it lands (see above).
+            if (game->smokeAiBeamFrames_ > 0 && --game->smokeAiBeamFrames_ == 0) {
+                TakeScreenshot("smoke-ai-beam.png");
+                game->smokeAiBeamDone_ = true;
+            }
+            // raylib resolves screenshot names against the working directory.
+            if (smokeFrames == kShotFpFrame) TakeScreenshot("smoke-fp.png");
+            if (smokeFrames == kShotEarlyFrame) TakeScreenshot("smoke-early.png");
+            if (smokeFrames == kShotBeamFrame) TakeScreenshot("smoke-beam.png");
+            if (--smokeFrames <= 0) break;
+        }
     }
 
     // Smoke verification: the AI must have left its spawn and hurt the player.

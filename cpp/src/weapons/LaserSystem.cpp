@@ -6,25 +6,45 @@
 namespace {
 constexpr Color kPlayerBeamColor = ColorHex(0x4da3ff);
 constexpr Color kAiBeamColor = ColorHex(0xff4d4d);
-/** Beam material alpha (JS opacity 0.9). */
-constexpr unsigned char kBeamAlpha = static_cast<unsigned char>(0.9f * 255.0f);
+constexpr Color kPlayerCoreColor = ColorHex(0xd8ecff);
+constexpr Color kAiCoreColor = ColorHex(0xffd9d9);
+/** Glow/core material alphas (JS beam opacity was 0.9). */
+constexpr unsigned char kGlowAlpha = static_cast<unsigned char>(0.55f * 255.0f);
+constexpr unsigned char kCoreAlpha = static_cast<unsigned char>(0.90f * 255.0f);
+
+Material makeBeamMaterial(Color color, unsigned char alpha) {
+    Material material = LoadMaterialDefault();
+    color.a = alpha;
+    material.maps[MATERIAL_MAP_DIFFUSE].color = color;
+    return material;
+}
 }  // namespace
 
 LaserSystem::LaserSystem(DamageSystem& damageSystem, const Arena* arena)
     : damageSystem_(damageSystem), arena_(arena) {
     cylinder_ = GenMeshCylinder(1.0f, 1.0f, 6);
-    playerBeamMaterial_ = LoadMaterialDefault();
-    playerBeamMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
-        Color{kPlayerBeamColor.r, kPlayerBeamColor.g, kPlayerBeamColor.b, kBeamAlpha};
-    aiBeamMaterial_ = LoadMaterialDefault();
-    aiBeamMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
-        Color{kAiBeamColor.r, kAiBeamColor.g, kAiBeamColor.b, kBeamAlpha};
+    // raylib's GenMeshCylinder pivots at its base (y in [0,1]) and uploads the
+    // mesh immediately, so shift the vertices down by half a unit and refresh
+    // the GPU buffer; the draw transform scales/translates around the midpoint.
+    for (int i = 0; i < cylinder_.vertexCount; i++) {
+        cylinder_.vertices[i * 3 + 1] -= 0.5f;
+    }
+    if (cylinder_.vboId != nullptr) {
+        UpdateMeshBuffer(cylinder_, 0, cylinder_.vertices,
+                         cylinder_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
+    }
+    playerGlowMaterial_ = makeBeamMaterial(kPlayerBeamColor, kGlowAlpha);
+    aiGlowMaterial_ = makeBeamMaterial(kAiBeamColor, kGlowAlpha);
+    playerCoreMaterial_ = makeBeamMaterial(kPlayerCoreColor, kCoreAlpha);
+    aiCoreMaterial_ = makeBeamMaterial(kAiCoreColor, kCoreAlpha);
 }
 
 LaserSystem::~LaserSystem() {
     UnloadMesh(cylinder_);
-    UnloadMaterial(playerBeamMaterial_);
-    UnloadMaterial(aiBeamMaterial_);
+    UnloadMaterial(playerGlowMaterial_);
+    UnloadMaterial(aiGlowMaterial_);
+    UnloadMaterial(playerCoreMaterial_);
+    UnloadMaterial(aiCoreMaterial_);
 }
 
 float LaserSystem::fire(const LaserShot& shot) {
@@ -106,26 +126,42 @@ void LaserSystem::update(float dt) {
 void LaserSystem::draw() const {
     if (beams_.empty()) return;
 
-    // Additive blending + no depth write keeps beams a bright overlay that
-    // never occludes the scene (the JS used AdditiveBlending + depthWrite:false).
+    // Additive blending keeps beams a bright overlay that never dims the
+    // scene (the JS used AdditiveBlending + depthWrite:false). Each beam is a
+    // wide coloured glow with a brighter near-white core drawn first.
     BeginBlendMode(BLEND_ADDITIVE);
     for (const Beam& beam : beams_) {
         const float length = Vector3Distance(beam.origin, beam.end);
         if (length < 0.01f) continue;
 
-        // Fade by shrinking the beam's radius over its lifetime.
+        // Fade by shrinking toward 60% radius; keep the beam chunky until it
+        // is removed at the end of its lifetime.
         const float t = std::min(beam.age / kBeamLifetime, 1.0f);
-        const float radius = kBeamRadius * (1.0f - t) + 0.004f;
+        const float fade = 1.0f - 0.4f * t;
+        const float glowRadius = kBeamGlowRadius * fade;
+        const float coreRadius = kBeamCoreRadius * fade;
 
         // Orient the +Y cylinder along (end - origin), centered midway.
+        // raymath composes left-to-right as b*a, so T*R*S is built as
+        // MatrixMultiply(MatrixMultiply(S, R), T).
         const Vector3 axis = Vector3Normalize(Vector3Subtract(beam.end, beam.origin));
         const Quaternion q = QuaternionFromVector3ToVector3(Vector3{0.0f, 1.0f, 0.0f}, axis);
-        const Matrix transform = MatrixMultiply(
-            MatrixTranslate((beam.origin.x + beam.end.x) * 0.5f,
-                            (beam.origin.y + beam.end.y) * 0.5f,
-                            (beam.origin.z + beam.end.z) * 0.5f),
-            MatrixMultiply(QuaternionToMatrix(q), MatrixScale(radius, length, radius)));
-        DrawMesh(cylinder_, beam.fromPlayer ? playerBeamMaterial_ : aiBeamMaterial_, transform);
+        const Matrix rotation = QuaternionToMatrix(q);
+        const Vector3 mid{
+            (beam.origin.x + beam.end.x) * 0.5f,
+            (beam.origin.y + beam.end.y) * 0.5f,
+            (beam.origin.z + beam.end.z) * 0.5f,
+        };
+
+        auto drawLayer = [&](float radius, const Material& material) {
+            const Matrix transform = MatrixMultiply(
+                MatrixMultiply(MatrixScale(radius, length, radius), rotation),
+                MatrixTranslate(mid.x, mid.y, mid.z));
+            DrawMesh(cylinder_, material, transform);
+        };
+
+        drawLayer(coreRadius, beam.fromPlayer ? playerCoreMaterial_ : aiCoreMaterial_);
+        drawLayer(glowRadius, beam.fromPlayer ? playerGlowMaterial_ : aiGlowMaterial_);
     }
     EndBlendMode();
 }
