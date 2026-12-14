@@ -7,7 +7,7 @@
  *   raylib window + Camera3D
  *     -> shared::State (lock-free AI bridge) + DamageSystem
  *     -> InputManager (WASD, mouse deltas, cursor lock)
- *     -> Arena (ground/walls/obstacles + collision)
+ *     -> Arena (ground + boundary walls + collision)
  *     -> DebrisSystem (rubble chunks spawned when building pieces die)
  *     -> 4 destructible buildings (pieces registered with DamageSystem so
  *        lasers destroy individual pieces; standing pieces are pushed into
@@ -93,8 +93,8 @@ struct Game {
     DebrisSystem debrisSystem{damageSystem};
 
     // Four buildings with 180° rotational symmetry (swap (x, z) signs),
-    // placed between the spawns and clear of every fixed obstacle box, of
-    // both robots' spawn points and of the fire line down the map center.
+    // placed between the spawns, clear of both robots' spawn points and of
+    // the fire line down the map center.
     // DebrisSystem is constructed BEFORE the buildings (member order), so its
     // death listener fires before anything else observes a piece death.
     Building buildings[4] = {

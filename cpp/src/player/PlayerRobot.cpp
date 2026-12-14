@@ -44,7 +44,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         position.z += dirZ * kPlayerSpeed * dt;
     }
 
-    // 3. Resolve collisions against arena walls and obstacle boxes.
+    // 3. Resolve collisions against arena walls and building pieces.
     position.y = 0.0f;
     if (arena_) arena_->collide(position, kRobotRadius);
 

@@ -4,33 +4,6 @@
 #include "math/Geom.hpp"
 
 namespace {
-/** Fixed obstacle layout: center (x, z) plus box dimensions (w, h, d).
- *  All heights >= 2.5 so every box blocks movement and sight lines at robot
- *  height. Layout mirrors the JS original exactly. */
-struct ObstacleSpec {
-    float x, z, w, h, d;
-};
-constexpr ObstacleSpec kObstacles[] = {
-    // Paired cover blocks flanking the center.
-    {-18, -12, 8, 3, 4},
-    {18, 12, 8, 3, 4},
-    {-12, 18, 4, 5, 8},
-    {12, -18, 4, 5, 8},
-    // Long low walls across each spawn approach.
-    {0, -28, 14, 2.5f, 3},
-    {0, 28, 14, 2.5f, 3},
-    {-30, 0, 3, 6, 14},
-    {30, 0, 3, 6, 14},
-    // Central pillars.
-    {-6, -6, 4, 4, 4},
-    {6, 6, 4, 4, 4},
-    // Corner bunkers.
-    {-24, -30, 6, 3.5f, 6},
-    {24, 30, 6, 3.5f, 6},
-};
-
-constexpr Color kBoxColors[2] = {ColorHex(0x39435c), ColorHex(0x454f68)};
-
 /** Skip slivers; a robot is ~1.2 wide. */
 constexpr float kMinObstacleFootprint = 0.5f;
 }  // namespace
@@ -56,15 +29,6 @@ Arena::Arena() {
     obstacles_.push_back(BoundingBox{
         Vector3{wallOff - kWallThickness * 0.5f, 0.0f, -wallLen * 0.5f},
         Vector3{wallOff + kWallThickness * 0.5f, kWallHeight, wallLen * 0.5f}});
-
-    // --- Obstacle boxes ------------------------------------------------------
-    for (const ObstacleSpec& spec : kObstacles) {
-        const BoundingBox bounds{
-            Vector3{spec.x - spec.w * 0.5f, 0.0f, spec.z - spec.d * 0.5f},
-            Vector3{spec.x + spec.w * 0.5f, spec.h, spec.z + spec.d * 0.5f}};
-        boxes_.push_back({bounds, kBoxColors[boxes_.size() % 2]});
-        obstacles_.push_back(bounds);
-    }
 }
 
 void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>& pieces) {
@@ -91,13 +55,8 @@ void Arena::collide(Vector3& position, float radius) const {
     position.x = std::max(-limit, std::min(limit, position.x));
     position.z = std::max(-limit, std::min(limit, position.z));
 
-    // 2. Obstacle boxes: push out along whichever axis penetrates least.
-    for (const SolidBox& box : boxes_) {
-        geom::pushOutCircleXz(position, radius, box.bounds.min, box.bounds.max);
-    }
-
-    // 3. Standing building pieces: same least-penetration push-out, but the
-    //    list prunes lazily — a dead piece no longer blocks.
+    // 2. Standing building pieces: least-penetration push-out; the list prunes
+    //    lazily — a dead piece no longer blocks.
     for (size_t i = buildingBoxes_.size(); i-- > 0;) {
         const PieceBox& entry = buildingBoxes_[i];
         if (entry.piece->health <= 0.0f) {
@@ -131,11 +90,4 @@ void Arena::draw() const {
              wallColor);
     DrawCube(Vector3{wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen,
              wallColor);
-
-    // Obstacle boxes.
-    for (const SolidBox& box : boxes_) {
-        const Vector3 size = Vector3Subtract(box.bounds.max, box.bounds.min);
-        const Vector3 center = Vector3Scale(Vector3Add(box.bounds.min, box.bounds.max), 0.5f);
-        DrawCube(center, size.x, size.y, size.z, box.color);
-    }
 }

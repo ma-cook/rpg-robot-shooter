@@ -4,7 +4,7 @@
  * Port of src/weapons/LaserSystem.js. fire() spawns one glowing additive beam
  * per arm. Each beam starts at its muzzle's world position and travels toward
  * `aimPoint`. A ray test determines the endpoint: the first intersection
- * against the opposing robot's hit boxes, the arena obstacles (walls + boxes),
+ * against the opposing robot's hit boxes, the arena boundary walls,
  * or any other registered damageable entity — BuildingFactory's building
  * pieces and DebrisSystem's rubble chunks both register themselves, so lasers
  * hit, damage and destroy individual pieces (and can shoot rubble out of the

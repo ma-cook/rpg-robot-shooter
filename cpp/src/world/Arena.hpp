@@ -1,19 +1,18 @@
 /**
  * Arena — static level geometry for the robot duel.
  *
- * Port of src/world/Arena.js. Builds a 100x100 ground plane, four boundary
- * walls, and a fixed set of 12 obstacle boxes laid out with 180° rotational
- * symmetry so neither robot starts with better cover. Exposes:
+ * Port of src/world/Arena.js. Builds a 100x100 ground plane and four boundary
+ * walls. Exposes:
  *
- *   - obstacles(): every solid box (walls + boxes) so raycasters (camera aim,
- *     laser beams) are stopped by the level, not just the robots.
+ *   - obstacles(): the four boundary walls so raycasters (camera aim, laser
+ *     beams) are stopped by the arena edge, not just the robots.
  *   - addBuildingPieces(pieces): registers building pieces as dynamic AABB
  *     obstacles. Standing pieces block robot movement; destroyed ones stop
  *     blocking immediately (pruned lazily from collide()).
  *   - collide(position, radius): resolves a circle/AABB body against the
- *     level. Walls are handled by clamping to the inner edge; obstacle boxes
- *     and standing building pieces by least-penetration-axis AABB push-out.
- *     Mutates the passed position (x/z only — y is never touched).
+ *     level. Walls are handled by clamping to the inner edge; standing
+ *     building pieces by least-penetration-axis AABB push-out. Mutates the
+ *     passed position (x/z only — y is never touched).
  */
 
 #pragma once
@@ -42,16 +41,16 @@ public:
     void addBuildingPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces);
 
     /**
-     * Resolve a body (circle of `radius` on x/z) against walls, obstacle
-     * boxes and standing building pieces. Walls clamp; boxes and pieces push
-     * out along the axis of least penetration. Mutates position.
+     * Resolve a body (circle of `radius` on x/z) against walls and standing
+     * building pieces. Walls clamp; pieces push out along the axis of least
+     * penetration. Mutates position.
      */
     void collide(Vector3& position, float radius) const;
 
-    /** Solid boxes (walls + obstacle boxes) that block aim/laser raycasts. */
+    /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
 
-    /** Draw ground, grid, walls and obstacle boxes. */
+    /** Draw ground, grid and boundary walls. */
     void draw() const;
 
 private:
@@ -61,11 +60,6 @@ private:
         Vector3 max;
     };
 
-    std::vector<BoundingBox> obstacles_;  // walls + boxes, for raycasts
-    struct SolidBox {
-        BoundingBox bounds;
-        Color color;
-    };
-    std::vector<SolidBox> boxes_;          // obstacle boxes (visual + collision)
+    std::vector<BoundingBox> obstacles_;  // boundary walls, for raycasts
     mutable std::vector<PieceBox> buildingBoxes_;  // standing building pieces
 };

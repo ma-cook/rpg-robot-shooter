@@ -65,9 +65,9 @@ float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
 
     // --- Raycast: first obstacle or opposing entity along the ray -----------
     // Target list: every live registered entity except the source (so a beam
-    // can never clip its own arm and self-damage), plus the arena's walls and
-    // obstacle boxes. Dead entities are skipped — a destroyed piece stops
-    // blocking beams the moment it dies.
+    // can never clip its own arm and self-damage), plus the arena's boundary
+    // walls. Dead entities are skipped — a destroyed piece stops blocking
+    // beams the moment it dies.
     const Ray ray{muzzle, direction};
     float bestT = kBeamRange;
     Damageable* hitEntity = nullptr;
