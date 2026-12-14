@@ -1,5 +1,7 @@
 #include "ai/AIRobot.hpp"
 
+#include "world/DebrisSystem.hpp"
+
 namespace {
 /** How quickly the rig eases toward the worker's position (higher = tighter). */
 constexpr float kInterpRate = 10.0f;
@@ -13,19 +15,37 @@ constexpr float kWalkMoveEpsilon = 0.001f;
 
 /** How long the hit flash lasts (seconds). */
 constexpr float kDamageFlashTime = 0.12f;
+/** Chunks spawned when an arm shatters. */
+constexpr int kArmDebrisCount = 8;
+constexpr float kArmDebrisSize = 0.55f;
 }  // namespace
 
-AIRobot::AIRobot(shared::State& state, DamageSystem& damageSystem)
-    : reader_(state), writer_(state), worker_(state) {
+AIRobot::AIRobot(shared::State& state, DamageSystem& damageSystem, DebrisSystem* debris)
+    : reader_(state), writer_(state), worker_(state), debris_(debris) {
     rig.position = position;
     rig.yaw = yaw;
+    rig.pelvisYaw = yaw;
     health = kAiHealth;
+    shield = maxShield = kAiShield;
+
+    // Sectional health: torso keeps the AI's 80 HP; the rest matches the player.
+    parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
+    parts[static_cast<int>(RobotPart::Head)] = {robotVitals::kHeadHealth,
+                                                robotVitals::kHeadHealth, false};
+    for (const RobotPart part : {RobotPart::ArmL, RobotPart::ArmR}) {
+        parts[static_cast<int>(part)] = {robotVitals::kArmHealth, robotVitals::kArmHealth, false};
+    }
+    for (const RobotPart part : {RobotPart::LegL, RobotPart::LegR}) {
+        parts[static_cast<int>(part)] = {robotVitals::kLegHealth, robotVitals::kLegHealth, false};
+    }
 
     // Seed the shared state with the spawn health: the worker treats
     // AI health <= 0 as dead, and the zero-initialized state would otherwise
     // make it skip hunting and firing from its very first tick.
     writer_.setAiHealth(health);
     publishedHealth_ = health;
+    writer_.setAiSpeedScale(speedScale());
+    publishedSpeedScale_ = speedScale();
 
     damageSystem.registerEntity(*this);
     worker_.start();
@@ -57,6 +77,7 @@ void AIRobot::update(float dt) {
     rig.yaw += dyaw * (1.0f - std::exp(-kYawInterpRate * dt));
     position = rig.position;
     yaw = rig.yaw;
+    rig.pelvisYaw = rig.yaw;  // the AI's pelvis always stays in line with its body
 
     // 4. Aim: the AI always uses the hip-fire stance (no Shift key), with the
     //    forearms tracking the target point.
@@ -71,7 +92,7 @@ void AIRobot::update(float dt) {
                                   (rig.position.z - prevZ) * (rig.position.z - prevZ));
     if (moved > kWalkMoveEpsilon) {
         walkPhase_ += dt * kWalkCycleSpeed;
-        rig.poseWalk(walkPhase_);
+        rig.poseWalk(walkPhase_, dt);
     } else {
         rig.settleWalk(dt);
     }
@@ -86,14 +107,80 @@ void AIRobot::update(float dt) {
         publishedHealth_ = health;
         writer_.setAiHealth(health);
     }
+
+    // 8. Publish the leg-damage speed multiplier so the worker slows down.
+    const float scale = speedScale();
+    if (scale != publishedSpeedScale_) {
+        publishedSpeedScale_ = scale;
+        writer_.setAiSpeedScale(scale);
+    }
 }
 
 void AIRobot::draw() const { rig.draw(); }
 
-void AIRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
-    const float dmg = std::max(0.0f, amount);
-    if (dmg <= 0.0f || health <= 0.0f) return;
+void AIRobot::takeDamage(float /*amount*/, const Vector3& /*hitPoint*/) {
+    // Whole-body damage has already been applied by DamageSystem (torso-
+    // mirrored health). This hook also runs with amount 0 when a shield
+    // fully absorbed a hit, so it is purely flash/sync feedback.
+    if (health > 0.0f) rig.flashTimer = kDamageFlashTime;
+    parts[static_cast<int>(RobotPart::Torso)].health = health;
+    if (health <= 0.0f) parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
+}
+
+void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitPoint*/) {
+    // `amount` is the post-shield damage; the shield never removes section HP.
+    if (health <= 0.0f || amount <= 0.0f) return;
+    PartVitals& vital = parts[static_cast<int>(part)];
+    if (vital.destroyed) return;
+
+    vital.health = std::max(0.0f, vital.health - amount);
     rig.flashTimer = kDamageFlashTime;
+    if (vital.health > 0.0f) {
+        if (part == RobotPart::Torso) health = vital.health;  // torso mirrors overall health
+        return;
+    }
+
+    // The section just died — apply its destruction effect.
+    vital.destroyed = true;
+    switch (part) {
+        case RobotPart::Torso:
+        case RobotPart::Head:
+            // Destroying the torso or the head destroys the robot; Damageable
+            // health is torso-mirrored, and head death forces it to zero so
+            // the DamageSystem death listeners (game over) fire.
+            health = 0.0f;
+            break;
+        case RobotPart::ArmL:
+        case RobotPart::ArmR: {
+            const bool left = part == RobotPart::ArmL;
+            rig.armDestroyed[left ? 0 : 1] = true;
+            if (debris_ != nullptr) {
+                debris_->spawnBurst(rig.armBurstPoint(left), kArmDebrisSize, kArmDebrisCount,
+                                    PieceType::Count);
+            }
+            break;
+        }
+        case RobotPart::LegL:
+        case RobotPart::LegR:
+            rig.legDestroyed[part == RobotPart::LegL ? 0 : 1] = true;
+            break;
+        default:
+            break;
+    }
+}
+
+float AIRobot::speedScale() const {
+    const bool leftDead = parts[static_cast<int>(RobotPart::LegL)].destroyed;
+    const bool rightDead = parts[static_cast<int>(RobotPart::LegR)].destroyed;
+    if (leftDead && rightDead) return 0.0f;   // immobilized
+    if (leftDead || rightDead) return 0.5f;   // half speed on one dead leg
+    return 1.0f;
+}
+
+float AIRobot::totalPartsHealth() const {
+    float total = 0.0f;
+    for (const PartVitals& vital : parts) total += vital.health;
+    return total;
 }
 
 void AIRobot::pollWorkerState() {
@@ -120,6 +207,8 @@ void AIRobot::fire() {
         rig.muzzleWorld(false),
         aimTarget_,
         this,
+        !parts[static_cast<int>(RobotPart::ArmL)].destroyed,
+        !parts[static_cast<int>(RobotPart::ArmR)].destroyed,
     };
     for (const auto& callback : fireCallbacks_) {
         callback(shot);

@@ -12,7 +12,8 @@ RobotRig::RobotRig(const RobotColors& colors) {
     shin_ = GenMeshCube(kShinWidth, kShinLen, kShinWidth);
     foot_ = GenMeshCube(kFootWidth, kFootHeight, kFootLength);
     joint_ = GenMeshCube(0.34f, 0.28f, 0.34f);
-    torso_ = GenMeshCube(1.4f, 1.2f, 0.8f);
+    torsoBottom_ = GenMeshCube(1.4f, kTorsoBottomHeight, 0.8f);
+    torsoTop_ = GenMeshCube(1.4f, kTorsoTopHeight, 0.8f);
     head_ = GenMeshCube(0.6f, 0.6f, 0.6f);
     visor_ = GenMeshCube(0.44f, 0.16f, 0.06f);
     chest_ = GenMeshCube(0.9f, 0.6f, 0.06f);
@@ -39,7 +40,8 @@ void RobotRig::unload() {
     UnloadMesh(shin_);
     UnloadMesh(foot_);
     UnloadMesh(joint_);
-    UnloadMesh(torso_);
+    UnloadMesh(torsoBottom_);
+    UnloadMesh(torsoTop_);
     UnloadMesh(head_);
     UnloadMesh(visor_);
     UnloadMesh(chest_);
@@ -53,10 +55,17 @@ void RobotRig::unload() {
 }
 
 namespace {
-/** Group transform: translate to the feet, rotate yaw around Y. */
-Matrix groupMatrix(const RobotRig& rig) {
+/** Body group transform: translate to the feet, rotate yaw around Y. */
+Matrix bodyMatrix(const RobotRig& rig) {
     return MatrixMultiply(
         MatrixRotateY(rig.yaw),
+        MatrixTranslate(rig.position.x, rig.position.y, rig.position.z));
+}
+
+/** Pelvis group transform: same, but rotating by pelvisYaw (lower torso + legs). */
+Matrix pelvisMatrix(const RobotRig& rig) {
+    return MatrixMultiply(
+        MatrixRotateY(rig.pelvisYaw),
         MatrixTranslate(rig.position.x, rig.position.y, rig.position.z));
 }
 
@@ -71,8 +80,8 @@ Matrix partTransform(const Vector3& center, float rotationX) {
 
 /** part: local matrix relative to the group origin, drawn with a material. */
 void drawPart(const RobotRig& rig, const Mesh& mesh, const Material& material,
-              const Matrix& local) {
-    DrawMesh(mesh, material, MatrixMultiply(local, groupMatrix(rig)));
+              const Matrix& local, const Matrix& group) {
+    DrawMesh(mesh, material, MatrixMultiply(local, group));
 }
 
 /** Orthonormal camera basis used by the first-person viewmodel. */
@@ -127,6 +136,11 @@ void RobotRig::applyMaterialColors() const {
 
 Vector3 RobotRig::localToWorld(const Vector3& local) const {
     return Vector3Add(position, Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, yaw));
+}
+
+Vector3 RobotRig::localToWorldPelvis(const Vector3& local) const {
+    return Vector3Add(position,
+                      Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, pelvisYaw));
 }
 
 float RobotRig::shoulderElevation() const {
@@ -203,14 +217,30 @@ RobotRig::ArmPose RobotRig::fpArmPose(bool left) const {
     return pose;
 }
 
-void RobotRig::poseWalk(float phase) {
+void RobotRig::poseWalk(float phase, float dt) {
     const float swing = std::sin(phase) * kWalkHipAmplitude;
-    legLeftX = swing;
-    legRightX = -swing;
 
     // Knees bend during the forward swing (opposite legs, half a cycle apart).
-    kneeLeftX = std::max(0.0f, -std::cos(phase)) * kWalkKneeAmplitude;
-    kneeRightX = std::max(0.0f, std::cos(phase)) * kWalkKneeAmplitude;
+    const float kneeLeft = std::max(0.0f, -std::cos(phase)) * kWalkKneeAmplitude;
+    const float kneeRight = std::max(0.0f, std::cos(phase)) * kWalkKneeAmplitude;
+
+    // Destroyed legs never swing: they ease back to the neutral vertical pose
+    // (same settle curve as settleWalk) and stay there.
+    const float settle = 1.0f - std::exp(-kWalkSettleRate * dt);
+    if (legDestroyed[0]) {
+        legLeftX += -legLeftX * settle;
+        kneeLeftX += -kneeLeftX * settle;
+    } else {
+        legLeftX = swing;
+        kneeLeftX = kneeLeft;
+    }
+    if (legDestroyed[1]) {
+        legRightX += -legRightX * settle;
+        kneeRightX += -kneeRightX * settle;
+    } else {
+        legRightX = -swing;
+        kneeRightX = kneeRight;
+    }
 }
 
 void RobotRig::settleWalk(float dt) {
@@ -230,60 +260,71 @@ void RobotRig::draw() const {
     applyMaterialColors();
     if (!visible) return;
 
-    // --- Legs: hip -> thigh -> knee -> shin -> level foot ---------------------
+    const Matrix body = bodyMatrix(*this);
+    const Matrix pelvis = pelvisMatrix(*this);
+
+    // --- Legs (pelvis space): hip -> thigh -> knee -> shin -> level foot ------
+    // Destroyed legs stay visible, frozen at their eased neutral pose.
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
         const LegPose leg = legPose(left);
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, thigh_, bodyMaterial_, partTransform(thighCenter, leg.thighPitch));
+        drawPart(*this, thigh_, bodyMaterial_, partTransform(thighCenter, leg.thighPitch),
+                 pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        drawPart(*this, shin_, bodyMaterial_, partTransform(shinCenter, leg.shinPitch));
+        drawPart(*this, shin_, bodyMaterial_, partTransform(shinCenter, leg.shinPitch), pelvis);
 
-        drawPart(*this, joint_, accentMaterial_, partTransform(leg.knee, leg.shinPitch));
-        drawPart(*this, foot_, accentMaterial_,
-                 partTransform(leg.footCenter, leg.footPitch));
+        drawPart(*this, joint_, accentMaterial_, partTransform(leg.knee, leg.shinPitch), pelvis);
+        drawPart(*this, foot_, accentMaterial_, partTransform(leg.footCenter, leg.footPitch),
+                 pelvis);
     }
 
-    // --- Torso / chest / head / visor ----------------------------------------
-    drawPart(*this, torso_, bodyMaterial_, MatrixTranslate(0.0f, kLegHeight + 0.6f, 0.0f));
+    // --- Lower torso (pelvis space) -------------------------------------------
+    drawPart(*this, torsoBottom_, bodyMaterial_,
+             MatrixTranslate(0.0f, kTorsoBottomY, 0.0f), pelvis);
+
+    // --- Upper torso / chest / head / visor (body space) ----------------------
+    drawPart(*this, torsoTop_, bodyMaterial_, MatrixTranslate(0.0f, kTorsoTopY, 0.0f), body);
     drawPart(*this, chest_, accentMaterial_,
-             MatrixTranslate(0.0f, kLegHeight + 0.6f, 0.4f + 0.03f));
+             MatrixTranslate(0.0f, kLegHeight + kTorsoBottomHeight + 0.3f, 0.4f + 0.03f), body);
     const float headY = kLegHeight + 1.2f + 0.3f;  // == kRobotEyeHeight
-    drawPart(*this, head_, bodyMaterial_, MatrixTranslate(0.0f, headY, 0.0f));
-    drawPart(*this, visor_, accentMaterial_, MatrixTranslate(0.0f, headY + 0.02f, 0.33f));
+    drawPart(*this, head_, bodyMaterial_, MatrixTranslate(0.0f, headY, 0.0f), body);
+    drawPart(*this, visor_, accentMaterial_, MatrixTranslate(0.0f, headY + 0.02f, 0.33f), body);
 
     // --- Shoulder pads (above the pivots; they do not rotate with the arms) --
     for (const int side : {-1, 1}) {
         drawPart(*this, pad_, bodyMaterial_,
                  MatrixTranslate(static_cast<float>(side) * kShoulderX, kShoulderY + 0.18f,
-                                 kShoulderZ));
+                                 kShoulderZ), body);
     }
 
-    // --- Arms: shoulder -> upper arm -> elbow -> lower arm -> mount/barrel ----
+    // --- Arms (body space): shoulder -> upper arm -> elbow -> lower arm -------
+    // Destroyed arms are gone: they shattered into debris when they died.
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
+        if (armDestroyed[left ? 0 : 1]) continue;
         const ArmPose arm = armPose(left);
 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
         drawPart(*this, upperArm_, bodyMaterial_,
-                 partTransform(upperCenter, arm.upperPitch));
+                 partTransform(upperCenter, arm.upperPitch), body);
 
         drawPart(*this, joint_, accentMaterial_,
-                 partTransform(arm.elbow, arm.lowerPitch));
+                 partTransform(arm.elbow, arm.lowerPitch), body);
 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
         drawPart(*this, lowerArm_, bodyMaterial_,
-                 partTransform(lowerCenter, arm.lowerPitch));
+                 partTransform(lowerCenter, arm.lowerPitch), body);
 
         drawPart(*this, gunMount_, accentMaterial_,
-                 partTransform(arm.wrist, arm.lowerPitch));
+                 partTransform(arm.wrist, arm.lowerPitch), body);
 
         // Barrel: a +Y cylinder laid along the forearm direction.
         const Vector3 barrelCenter = Vector3Scale(Vector3Add(arm.wrist, arm.muzzle), 0.5f);
         drawPart(*this, barrel_, accentMaterial_,
-                 partTransform(barrelCenter, PI * 0.5f + arm.lowerPitch));
+                 partTransform(barrelCenter, PI * 0.5f + arm.lowerPitch), body);
     }
 }
 
@@ -314,9 +355,10 @@ void RobotRig::drawFirstPerson(const Camera3D& camera) const {
 
     // The viewmodel sits in front of the camera, so walls only clip it when
     // the robot hugs one; keep depth testing on (disabling it suppressed
-    // DrawMesh entirely on the current driver).
+    // DrawMesh entirely on the current driver). Destroyed arms are not drawn.
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
+        if (armDestroyed[left ? 0 : 1]) continue;
         const ArmPose arm = fpArmPose(left);
 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
@@ -337,6 +379,11 @@ Vector3 RobotRig::muzzleWorld(bool left) const {
     return localToWorld(armPose(left).muzzle);
 }
 
+Vector3 RobotRig::armBurstPoint(bool left) const {
+    const ArmPose arm = armPose(left);
+    return localToWorld(Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f));
+}
+
 Vector3 RobotRig::viewMuzzleWorld(bool left, const Camera3D& camera) const {
     const CameraBasis basis = cameraBasis(camera);
     const Vector3 anchorWorld = Vector3Add(
@@ -345,50 +392,65 @@ Vector3 RobotRig::viewMuzzleWorld(bool left, const Camera3D& camera) const {
     return Vector3Add(anchorWorld, basisPoint(basis, Vector3Scale(muzzle, kFpScale)));
 }
 
-float RobotRig::rayHit(const Ray& ray, float maxDist) const {
+float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const {
     float best = maxDist;
     bool hit = false;
+    RobotPart hitPart = RobotPart::None;
 
-    auto testObb = [&](const Vector3& centerLocal, const Vector3& half, float pitch) {
-        const float t = geom::rayObb(ray.position, ray.direction, localToWorld(centerLocal),
-                                     half, yaw, pitch, best);
+    auto testObb = [&](const Vector3& centerLocal, const Vector3& half, float pitch,
+                       RobotPart part, bool pelvisSpace) {
+        const Vector3 centerWorld =
+            pelvisSpace ? localToWorldPelvis(centerLocal) : localToWorld(centerLocal);
+        const float spaceYaw = pelvisSpace ? pelvisYaw : yaw;
+        const float t = geom::rayObb(ray.position, ray.direction, centerWorld, half, spaceYaw,
+                                     pitch, best);
         if (t >= 0.0f && t < best) {
             best = t;
             hit = true;
+            hitPart = part;
         }
     };
 
-    // Torso and head.
-    testObb(Vector3{0.0f, 2.0f, 0.0f}, Vector3{0.7f, 0.6f, 0.4f}, 0.0f);
-    testObb(Vector3{0.0f, 2.9f, 0.0f}, Vector3{0.3f, 0.3f, 0.3f}, 0.0f);
+    // Torso halves (one shared Torso section) and head. The lower half is in
+    // pelvis space so it tracks the pelvis twist.
+    testObb(Vector3{0.0f, kTorsoTopY, 0.0f}, Vector3{0.7f, kTorsoTopHeight * 0.5f, 0.4f}, 0.0f,
+            RobotPart::Torso, false);
+    testObb(Vector3{0.0f, kTorsoBottomY, 0.0f},
+            Vector3{0.7f, kTorsoBottomHeight * 0.5f, 0.4f}, 0.0f, RobotPart::Torso, true);
+    testObb(Vector3{0.0f, 2.9f, 0.0f}, Vector3{0.3f, 0.3f, 0.3f}, 0.0f, RobotPart::Head, false);
 
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
+        const RobotPart legPart = left ? RobotPart::LegL : RobotPart::LegR;
 
-        // Thigh / shin / foot.
+        // Thigh / shin / foot (pelvis space).
         const LegPose leg = legPose(left);
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
         testObb(thighCenter, Vector3{kThighWidth * 0.5f, kThighLen * 0.5f, kThighWidth * 0.5f},
-                leg.thighPitch);
+                leg.thighPitch, legPart, true);
         testObb(shinCenter, Vector3{kShinWidth * 0.5f, kShinLen * 0.5f, kShinWidth * 0.5f},
-                leg.shinPitch);
+                leg.shinPitch, legPart, true);
         testObb(leg.footCenter,
                 Vector3{kFootWidth * 0.5f, kFootHeight * 0.5f, kFootLength * 0.5f},
-                leg.footPitch);
+                leg.footPitch, legPart, true);
 
-        // Upper arm / lower arm / weapon mount.
+        // Upper arm / lower arm / weapon mount (body space). Destroyed arms
+        // shattered away: they no longer block beams.
+        if (armDestroyed[left ? 0 : 1]) continue;
+        const RobotPart armPart = left ? RobotPart::ArmL : RobotPart::ArmR;
         const ArmPose arm = armPose(left);
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
         testObb(upperCenter,
                 Vector3{kUpperArmWidth * 0.5f, kUpperArmWidth * 0.5f, kUpperArmLen * 0.5f},
-                arm.upperPitch);
+                arm.upperPitch, armPart, false);
         testObb(lowerCenter,
                 Vector3{kLowerArmWidth * 0.5f, kLowerArmWidth * 0.5f, kLowerArmLen * 0.5f},
-                arm.lowerPitch);
-        testObb(arm.wrist, Vector3{0.15f, 0.12f, 0.12f}, arm.lowerPitch);
+                arm.lowerPitch, armPart, false);
+        testObb(arm.wrist, Vector3{0.15f, 0.12f, 0.12f}, arm.lowerPitch, armPart, false);
     }
 
+    if (hit && partOut != nullptr) *partOut = hitPart;
     return hit ? best : -1.0f;
 }

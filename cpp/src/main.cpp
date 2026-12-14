@@ -20,9 +20,11 @@
  *     -> Reticle + HUD (2D overlays)
  *
  * Per frame: update input camera, player (fed aim + input), AI, lasers,
- * reticle (red when the aim ray hits the AI), and the HUD (health straight
- * from DamageSystem). Holding a locked left click fires the player's lasers
- * at the camera's aim point on a fixed cooldown.
+ * reticle (red when the aim ray hits the AI), and the HUD (sectional health
+ * and shields straight from DamageSystem). Shields absorb damage before body
+ * sections and recharge after 10s without taking damage. Holding a locked
+ * left click fires the player's lasers at the camera's aim point on a fixed
+ * cooldown.
  *
  * When DamageSystem reports a robot death the simulation stops, the cursor
  * is released, and the HUD shows the winner.
@@ -61,13 +63,16 @@ constexpr int kWindowWidth = 1280;
 constexpr int kWindowHeight = 720;
 /**
  * Smoke-run length in frames (~16s at 60fps). The AI hunts from 80 units out
- * at 6.5/s, and its beams stay blocked by the low z=-28 wall until it strafes
- * wide in the orbit zone (~12s) — so a shorter run would report no damage.
+ * at 9.75/s and must close to firing range before any player damage can land,
+ * so a shorter run would report no damage.
  */
 constexpr int kSmokeFrames = 950;
 
 /** Minimum seconds between player volleys while the trigger is held. */
 constexpr float kPlayerFireCooldown = 0.2f;
+
+/** Seconds the AI target panel lingers after the last player hit on it. */
+constexpr float kAiTargetLinger = 4.0f;
 
 // Diagnostic screenshots (frames counted down from kSmokeFrames).
 constexpr int kShotFpFrame = 930;     // first-person viewmodel + beams capture
@@ -103,8 +108,8 @@ struct Game {
         createBuilding({-14, 0, 30}, damageSystem),
         createBuilding({14, 0, -30}, damageSystem),
     };
-    PlayerRobot player{writer, damageSystem, &arena};
-    AIRobot aiRobot{shared, damageSystem};
+    PlayerRobot player{writer, damageSystem, &arena, &debrisSystem};
+    AIRobot aiRobot{shared, damageSystem, &debrisSystem};
 
     Camera3D camera{};
     CameraController cameraController{camera, player, input, arena, &aiRobot};
@@ -119,9 +124,13 @@ struct Game {
     bool smokeMode = false;
     /** Countdown to the next held-fire volley (seconds). */
     float playerFireCooldown_ = 0.0f;
+    /** Linger timer for the AI target panel (refreshed by player hits on it). */
+    float aiTargetTimer_ = 0.0f;
     /** Smoke only: frames to wait before capturing an AI beam (0 = idle). */
     int smokeAiBeamFrames_ = 0;
     bool smokeAiBeamDone_ = false;
+    /** Smoke only: the AI has damaged the player's shield or body. */
+    bool smokePlayerDamaged_ = false;
 
     Game() {
         // Register each building's standing pieces as movement obstacles
@@ -140,9 +149,15 @@ struct Game {
         // The AI's firing pulses (from the worker) become real lasers aimed
         // at the worker's target point — without this the AI can never shoot back.
         aiRobot.onFire([this](const LaserShot& shot) {
-            const float healthBefore = damageSystem.getHealth(player);
+            // Damage can land on the shield or any body section; compare the
+            // total effective health so a shield-only hit still registers.
+            const float effectiveBefore =
+                player.totalPartsHealth() + damageSystem.getShield(player);
             laserSystem.fire(shot);
-            const bool hitPlayer = damageSystem.getHealth(player) < healthBefore;
+            const float effectiveAfter =
+                player.totalPartsHealth() + damageSystem.getShield(player);
+            const bool hitPlayer = effectiveAfter < effectiveBefore - 1e-3f;
+            if (smokeMode && hitPlayer) smokePlayerDamaged_ = true;
             if (smokeMode && hitPlayer && !smokeAiBeamDone_ && smokeAiBeamFrames_ == 0) {
                 // Capture on the next frame so the screenshot is not empty
                 // (TakeScreenshot reads the previous back buffer). Only capture
@@ -168,8 +183,9 @@ struct Game {
     }
 
     /**
-     * Fire one volley (one beam per arm) at the current aim point. Uses the
-     * visible first-person viewmodel muzzles while in first person.
+     * Fire one volley (one beam per surviving arm) at the current aim point.
+     * Uses the visible first-person viewmodel muzzles while in first person.
+     * Damaging the AI marks it as targeted for the HUD's health panel.
      * @param aimOverride test hook: fire at a scripted point instead.
      */
     void firePlayerVolley(const Vector3* aimOverride = nullptr) {
@@ -180,13 +196,28 @@ struct Game {
             cameraController.firstPerson ? player.rig.viewMuzzleWorld(false, camera)
                                          : player.rig.muzzleWorld(false);
         const Vector3 aim = aimOverride ? *aimOverride : cameraController.aimPoint;
-        const LaserShot shot{muzzleLeft, muzzleRight, aim, &player};
+        LaserShot shot{muzzleLeft, muzzleRight, aim, &player,
+                       !player.parts[static_cast<int>(RobotPart::ArmL)].destroyed,
+                       !player.parts[static_cast<int>(RobotPart::ArmR)].destroyed};
+
+        // Target the AI when this volley actually damages its shield or any
+        // body section.
+        const float aiPartsBefore = aiRobot.totalPartsHealth();
+        const float aiShieldBefore = damageSystem.getShield(aiRobot);
         laserSystem.fire(shot);
+        if (aiRobot.totalPartsHealth() < aiPartsBefore - 1e-3f ||
+            damageSystem.getShield(aiRobot) < aiShieldBefore - 1e-3f) {
+            aiTargetTimer_ = kAiTargetLinger;
+        }
     }
 
-    /** One simulated frame: input -> camera -> player -> AI -> debris -> lasers. */
+    /** One simulated frame: shields -> input -> player -> AI -> debris -> lasers. */
     void frame(float dt) {
         input.update();
+
+        // Shield recharge runs once per simulated frame. A hit later this frame
+        // resets the no-damage timer, so the 10s delay starts from the hit.
+        damageSystem.update(dt);
 
         // Camera first: integrates mouse look and refreshes aimPoint/hitEnemy,
         // which the player rig and the firing handler both consume.
@@ -203,6 +234,8 @@ struct Game {
             firePlayerVolley();
             playerFireCooldown_ = kPlayerFireCooldown;
         }
+        // The AI target panel fades out when nothing hits the AI for a while.
+        aiTargetTimer_ = std::max(0.0f, aiTargetTimer_ - dt);
 
         aiRobot.update(dt);  // polls the worker; may pulse onFire -> laserSystem.fire
         // Rubble: tumble, bounce, despawn on robot contact. Runs before the
@@ -217,8 +250,11 @@ struct Game {
         // while the window owns the pointer).
         hud.setPointerLocked(smokeMode || input.isPointerLocked());
 
-        // Health bars read straight from the DamageSystem registry.
-        hud.update(damageSystem.getHealth(player), damageSystem.getHealth(aiRobot));
+        // Health diagrams read the robots' sectional vitals; the AI panel is
+        // visible while the AI stays targeted (recently damaged by the player).
+        hud.update(player.parts, damageSystem.getShield(player), player.maxShield,
+                   aiRobot.parts, damageSystem.getShield(aiRobot), aiRobot.maxShield,
+                   aiTargetTimer_ > 0.0f);
     }
 
     /** Draw one frame: 3D world, then 2D overlays. */
@@ -309,15 +345,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Smoke verification: the AI must have left its spawn and hurt the player.
+    // Smoke verification: the AI must have left its spawn and damaged the
+    // player's shield or body.
     if (smoke && game) {
         const bool aiMoved = Vector3Distance(game->aiRobot.rig.position, Vector3{0, 0, 40}) > 1.0f;
-        const bool playerHurt = game->damageSystem.getHealth(game->player) < 100.0f;
+        const bool playerHurt = game->smokePlayerDamaged_;
+        const float playerHealth = game->damageSystem.getHealth(game->player);
+        const float playerShield = game->damageSystem.getShield(game->player);
+        const float aiShield = game->damageSystem.getShield(game->aiRobot);
         const float dist = Vector3Distance(
             Vector3{game->aiRobot.rig.position.x, 0, game->aiRobot.rig.position.z},
             Vector3{0, 0, -40});
-        TraceLog(LOG_INFO, "smoke: aiMoved=%d playerHurt=%d playerHealth=%.0f aiDist=%.1f",
-                 aiMoved, playerHurt, game->damageSystem.getHealth(game->player), dist);
+        TraceLog(LOG_INFO,
+                 "smoke: aiMoved=%d playerHurt=%d playerHealth=%.0f playerShield=%.0f "
+                 "aiShield=%.0f aiDist=%.1f",
+                 aiMoved, playerHurt, playerHealth, playerShield, aiShield, dist);
         CloseWindow();
         return (aiMoved && playerHurt) ? 0 : 1;
     }

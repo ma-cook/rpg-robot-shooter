@@ -33,7 +33,7 @@ class AiWorker {
 public:
     // --- Tuning constants (identical to the JS worker) ------------------------
     static constexpr int kTickMs = 33;          // ~30Hz; the renderer interpolates
-    static constexpr float kAiSpeed = 6.5f;     // slightly slower than the player's 8
+    static constexpr float kAiSpeed = 9.75f;    // player speed (12) minus a hair
     static constexpr float kStandoffDist = 12.0f;  // hunt until here, then orbit
     static constexpr float kTooCloseDist = 7.0f;   // closer than this: back away
     static constexpr float kFireRange = 45.0f;     // only shoot within this range

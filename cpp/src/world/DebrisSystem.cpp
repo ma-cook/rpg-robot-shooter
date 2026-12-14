@@ -20,7 +20,7 @@ float randRange(float amplitude) {  // [-amplitude, +amplitude]
 
 // --- Chunk ---------------------------------------------------------------------
 
-float DebrisSystem::Chunk::rayHit(const Ray& ray, float maxDist) const {
+float DebrisSystem::Chunk::rayHit(const Ray& ray, float maxDist, RobotPart* /*partOut*/) const {
     if (health <= 0.0f) return -1.0f;
     // Inverse-rotate the ray into the chunk's local space, then slab-test the
     // unit box scaled to the chunk's full extents.

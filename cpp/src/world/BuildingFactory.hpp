@@ -46,7 +46,7 @@ struct BuildingPiece : Damageable {
     float scorch = 1.0f;
 
     void takeDamage(float amount, const Vector3& hitPoint) override;
-    float rayHit(const Ray& ray, float maxDist) const override;
+    float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
 };
 
 /** One destructible building: origin + its pieces. */

@@ -90,7 +90,7 @@ private:
         bool settled = false;
         PieceType type = PieceType::Pane;
 
-        float rayHit(const Ray& ray, float maxDist) const override;
+        float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
     };
 
     /**

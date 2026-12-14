@@ -7,7 +7,7 @@
  *
  *   [0..3]   atomic<int32> version — monotonic AI data revision
  *   [4..59]  atomic<float> x 14 — game fields (order below)
- *   [60..63] padding
+ *   [60..63] atomic<float> aiSpeedScale — AI movement multiplier (leg damage)
  *
  * The AI worker writes its own outputs (position, yaw, health, firing flag,
  * target point) and bumps the version counter with a release store; the game
@@ -55,12 +55,15 @@ struct State {
     std::atomic<float> aiTargetY{0.0f};
     std::atomic<float> aiTargetZ{0.0f};
 
-    std::atomic<int32_t> pad{0};
+    // Formerly JS-layout padding, repurposed as the AI's movement speed
+    // multiplier (1.0 healthy, 0.5 one leg destroyed, 0.0 immobilized).
+    std::atomic<float> aiSpeedScale{1.0f};
 };
 
 static_assert(sizeof(State) == kStateSize, "shared state must stay 64 bytes");
 static_assert(offsetof(State, playerPosX) == 4, "layout must match the JS SAB_LAYOUT");
 static_assert(offsetof(State, aiTargetZ) == 56, "layout must match the JS SAB_LAYOUT");
+static_assert(offsetof(State, aiSpeedScale) == 60, "speed scale must fill the pad slot");
 static_assert(std::atomic<float>::is_always_lock_free, "float atomics must be lock-free");
 
 /**
@@ -100,6 +103,11 @@ public:
         state_.aiTargetX.store(v.x, std::memory_order_relaxed);
         state_.aiTargetY.store(v.y, std::memory_order_relaxed);
         state_.aiTargetZ.store(v.z, std::memory_order_relaxed);
+    }
+
+    /** Movement multiplier the worker applies (0..1; see State::aiSpeedScale). */
+    void setAiSpeedScale(float value) {
+        state_.aiSpeedScale.store(value, std::memory_order_relaxed);
     }
 
 private:
@@ -142,6 +150,10 @@ public:
         return {state_.aiTargetX.load(std::memory_order_relaxed),
                 state_.aiTargetY.load(std::memory_order_relaxed),
                 state_.aiTargetZ.load(std::memory_order_relaxed)};
+    }
+
+    float getAiSpeedScale() const {
+        return state_.aiSpeedScale.load(std::memory_order_relaxed);
     }
 
 private:

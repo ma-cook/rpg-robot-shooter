@@ -27,3 +27,26 @@ constexpr Color ColorHex(unsigned int rgb, unsigned char alpha = 255) {
         alpha,
     };
 }
+
+/**
+ * Robot body sections used for sectional health. Both torso halves count as
+ * the single Torso section; destroying the torso or the head destroys the
+ * robot. `None` marks hits on non-robot entities (parts, debris, level).
+ */
+enum class RobotPart {
+    None = -1,
+    Torso = 0,
+    Head,
+    ArmL,
+    ArmR,
+    LegL,
+    LegR,
+    Count,
+};
+
+/** Per-section health record for a robot. */
+struct PartVitals {
+    float health = 0.0f;
+    float max = 0.0f;
+    bool destroyed = false;
+};

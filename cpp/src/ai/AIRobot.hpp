@@ -17,11 +17,15 @@
  *     main.cpp can simply do `aiRobot.onFire([&](const LaserShot& s) {
  *     laserSystem.fire(s); })`.
  *
- * takeDamage() is the visual hit response (red flash). The health decrement
- * itself is owned by DamageSystem::applyDamage, which calls this hook after
- * subtracting — so hits are never applied twice. The current health is
- * mirrored into the shared state on change so the worker sees its own death
- * on its next tick.
+ * takeDamage() is the visual hit response (red flash). Sectional laser damage
+ * goes through takePartDamage(): head, torso, both arms and both legs each
+ * carry their own pool (torso keeps the AI's 80 HP). Destroying the torso or
+ * the head destroys the robot — Damageable::health mirrors torso integrity
+ * and is mirrored into the shared state so the worker sees its own death on
+ * its next tick. Destroyed arms shatter into debris and stop firing; a
+ * destroyed leg freezes and the AI's movement speed halves (both legs =
+ * immobilized, published to the worker via aiSpeedScale). A robot-wide shield
+ * absorbs damage before any section and recharges after 10s without damage.
  */
 
 #pragma once
@@ -35,12 +39,16 @@
 #include "core/SharedState.hpp"
 #include "robot/RobotFactory.hpp"
 
+class DebrisSystem;
+
 class AIRobot : public Damageable {
 public:
-    /** AI starting health. */
+    /** AI torso (overall) starting health. */
     static constexpr float kAiHealth = 80.0f;
+    /** Starting shield capacity (mirrors the AI's 80 torso health). */
+    static constexpr float kAiShield = 80.0f;
 
-    explicit AIRobot(shared::State& state, DamageSystem& damageSystem);
+    AIRobot(shared::State& state, DamageSystem& damageSystem, DebrisSystem* debris);
     ~AIRobot() override;
 
     /**
@@ -59,17 +67,30 @@ public:
     /** Draw the rig. */
     void draw() const;
 
-    /** Visual hit response (flash); health is owned by DamageSystem. */
+    /** Hit-feedback hook for whole-body damage and fully absorbed shield hits. */
     void takeDamage(float amount, const Vector3& hitPoint) override;
 
-    /** Ray vs the rig's hit boxes (torso, head and articulated limbs). */
-    [[nodiscard]] float rayHit(const Ray& ray, float maxDist) const override {
-        return rig.rayHit(ray, maxDist);
+    /** Sectional damage hook: routes the post-shield hit into the section. */
+    void takePartDamage(RobotPart part, float amount, const Vector3& hitPoint) override;
+
+    /** Ray vs the rig's hit boxes (torso halves, head and articulated limbs). */
+    [[nodiscard]] float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override {
+        return rig.rayHit(ray, maxDist, partOut);
     }
+
+    /**
+     * Movement multiplier from leg damage: 1.0 healthy, 0.5 with one
+     * destroyed leg, 0.0 when both are destroyed (immobilized).
+     */
+    [[nodiscard]] float speedScale() const;
+
+    /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
+    [[nodiscard]] float totalPartsHealth() const;
 
     RobotRig rig;
     Vector3 position{0.0f, 0.0f, 40.0f};  // north spawn (JS: mesh.position)
     float yaw = PI;                       // facing -Z toward the player spawn
+    PartVitals parts[static_cast<int>(RobotPart::Count)]{};  // sectional health
 
 private:
     /** Consume any new snapshot from the worker (may trigger onFire). */
@@ -81,6 +102,7 @@ private:
     shared::Reader reader_;
     shared::Writer writer_;
     AiWorker worker_;
+    DebrisSystem* debris_;
 
     // Latest worker-published state (interpolation targets).
     Vector3 targetPos_{0.0f, 0.0f, 40.0f};
@@ -93,5 +115,6 @@ private:
     // Animation / damage / bookkeeping state.
     float walkPhase_ = 0.0f;
     float publishedHealth_ = kAiHealth;
+    float publishedSpeedScale_ = 1.0f;
     std::vector<std::function<void(const LaserShot&)>> fireCallbacks_;
 };

@@ -49,9 +49,13 @@ LaserSystem::~LaserSystem() {
 
 float LaserSystem::fire(const LaserShot& shot) {
     float totalDamage = 0.0f;
-    // One beam per arm; both run muzzle -> aimPoint.
-    totalDamage += fireBeam(shot.muzzleLeft, shot.aimPoint, shot.source);
-    totalDamage += fireBeam(shot.muzzleRight, shot.aimPoint, shot.source);
+    // One beam per surviving arm; each runs muzzle -> aimPoint.
+    if (shot.fireLeft) {
+        totalDamage += fireBeam(shot.muzzleLeft, shot.aimPoint, shot.source);
+    }
+    if (shot.fireRight) {
+        totalDamage += fireBeam(shot.muzzleRight, shot.aimPoint, shot.source);
+    }
     return totalDamage;
 }
 
@@ -67,17 +71,21 @@ float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
     // Target list: every live registered entity except the source (so a beam
     // can never clip its own arm and self-damage), plus the arena's boundary
     // walls. Dead entities are skipped — a destroyed piece stops blocking
-    // beams the moment it dies.
+    // beams the moment it dies. The ray also reports which robot body section
+    // (torso/head/arm/leg) it struck so damage can be routed there.
     const Ray ray{muzzle, direction};
     float bestT = kBeamRange;
     Damageable* hitEntity = nullptr;
+    RobotPart hitPart = RobotPart::None;
 
     for (Damageable* entity : damageSystem_.entities()) {
         if (entity == source || !damageSystem_.isAlive(*entity)) continue;
-        const float t = entity->rayHit(ray, bestT);
+        RobotPart part = RobotPart::None;
+        const float t = entity->rayHit(ray, bestT, &part);
         if (t >= 0.0f && t < bestT) {
             bestT = t;
             hitEntity = entity;
+            hitPart = part;
         }
     }
     if (arena_) {
@@ -95,10 +103,11 @@ float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
 
     // --- Damage --------------------------------------------------------------
     // Any entity hit here is by construction the opposing robot or a
-    // damageable world object (piece, debris chunk).
+    // damageable world object (piece, debris chunk). Robot hits carry the
+    // struck body section so the damage lands in that section's health pool.
     float damageDealt = 0.0f;
     if (hitEntity && damageSystem_.isAlive(*hitEntity)) {
-        damageSystem_.applyDamage(*hitEntity, kBeamDamage, end);
+        damageSystem_.applyDamage(*hitEntity, kBeamDamage, end, hitPart);
         damageDealt = kBeamDamage;
     }
 

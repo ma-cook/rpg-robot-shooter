@@ -6,16 +6,23 @@
  * is assembled from boxes drawn with computed transform matrices (there is no
  * scene graph):
  *
- *   - torso: 1.4 x 1.2 x 0.8 box standing on the hips
+ *   - torso: split into two stacked boxes — a smaller lower piece (1.4 x 0.5 x
+ *     0.8) carrying the legs and a larger upper piece (1.4 x 0.7 x 0.8) carrying
+ *     the chest, shoulders and head. The two halves share one Torso health
+ *     section but rotate independently: the lower piece and the legs pivot with
+ *     `pelvisYaw` (the player twists them toward the movement direction), while
+ *     the upper piece, head and arms stay on the body `yaw` (the aim direction).
  *   - head:  0.6 box with an accent visor on the front face
  *   - arms: shoulder joint -> upper arm -> elbow joint -> lower arm ->
  *     weapon mount + barrel. The shoulder and elbow pitch are driven by
  *     aimArms(): hip-fire keeps the upper arm low with a bent elbow while the
  *     forearm/weapon still points at the aim target; raising (Shift) straightens
- *     both segments into a shoulder-level aim.
+ *     both segments into a shoulder-level aim. Destroyed arms are neither
+ *     drawn nor hittable and cannot fire.
  *   - legs: hip joint -> thigh -> knee joint -> shin -> ankle -> foot. poseWalk()
  *     swings the thighs and flexes the knees; the feet counter-rotate to stay
- *     level with the ground.
+ *     level with the ground. Destroyed legs never swing: they ease back to a
+ *     neutral vertical pose and freeze.
  *
  * Conventions the rest of the game relies on:
  *
@@ -62,6 +69,13 @@ struct RobotColors {
     unsigned int accent = 0x4da3ff;
 };
 
+/** Sectional health values shared by both robots (torso differs per robot). */
+namespace robotVitals {
+constexpr float kHeadHealth = 30.0f;
+constexpr float kArmHealth = 40.0f;
+constexpr float kLegHealth = 50.0f;
+}  // namespace robotVitals
+
 class RobotRig {
 public:
     /** Clamp for the arm aim pitch (positive = up), so arms never fold in. */
@@ -76,6 +90,11 @@ public:
     // --- Simulated pose ------------------------------------------------------
     Vector3 position{0.0f, 0.0f, 0.0f};  // feet, world space
     float yaw = 0.0f;                    // facing: +Z at yaw 0
+    /**
+     * Facing of the lower torso + legs (the pelvis). The player twists it
+     * toward the movement direction; the upper body keeps tracking `yaw`.
+     */
+    float pelvisYaw = 0.0f;
 
     /** Forearm + weapon aim elevation (positive up), updated via aimArms(). */
     float armAimPitch = 0.0f;
@@ -87,6 +106,11 @@ public:
     float legRightX = 0.0f;
     float kneeLeftX = 0.0f;
     float kneeRightX = 0.0f;
+
+    // Destroyed limbs (index 0 = left, 1 = right). Destroyed arms vanish in a
+    // debris burst; destroyed legs stay visible, frozen in a neutral pose.
+    bool armDestroyed[2] = {false, false};
+    bool legDestroyed[2] = {false, false};
 
     bool visible = true;  // hidden while the FP camera sits in the head
 
@@ -104,7 +128,7 @@ public:
     void drawFirstPerson(const Camera3D& camera) const;
 
     /** Shared walk animation helpers (used by PlayerRobot and AIRobot). */
-    void poseWalk(float phase);
+    void poseWalk(float phase, float dt);
     void settleWalk(float dt);
 
     /** Set the arm aim elevation and raise blend (clamped). */
@@ -117,10 +141,19 @@ public:
     [[nodiscard]] Vector3 viewMuzzleWorld(bool left, const Camera3D& camera) const;
 
     /**
-     * Ray vs the rig's hit boxes (torso, head and articulated limb segments,
-     * yaw-oriented). Returns the distance along the ray or -1.0f.
+     * World-space point between a surviving arm's elbow and wrist — the burst
+     * center used when that arm shatters.
      */
-    [[nodiscard]] float rayHit(const Ray& ray, float maxDist) const;
+    [[nodiscard]] Vector3 armBurstPoint(bool left) const;
+
+    /**
+     * Ray vs the rig's hit boxes (torso halves, head and articulated limb
+     * segments, oriented by body yaw or pelvis yaw). Returns the distance
+     * along the ray or -1.0f; when it hits and `partOut` is non-null, the hit
+     * body section is stored there. Destroyed arms are skipped.
+     */
+    [[nodiscard]] float rayHit(const Ray& ray, float maxDist,
+                               RobotPart* partOut = nullptr) const;
 
 private:
     struct LegPose {
@@ -147,6 +180,8 @@ private:
     void unload();
 
     [[nodiscard]] Vector3 localToWorld(const Vector3& local) const;
+    /** Pelvis-space variant: rotates around Y by pelvisYaw instead of yaw. */
+    [[nodiscard]] Vector3 localToWorldPelvis(const Vector3& local) const;
     [[nodiscard]] float shoulderElevation() const;
     [[nodiscard]] LegPose legPose(bool left) const;
     [[nodiscard]] ArmPose armPose(bool left) const;
@@ -164,6 +199,15 @@ private:
     static constexpr float kFootHeight = 0.18f;
     static constexpr float kFootLength = 0.6f;
     static constexpr float kFootForward = 0.08f;
+
+    // Split torso: the smaller lower piece spans [kLegHeight, kLegHeight + 0.5]
+    // and carries the hips; the larger upper piece sits above it and carries
+    // chest, shoulders and head.
+    static constexpr float kTorsoBottomHeight = 0.5f;
+    static constexpr float kTorsoTopHeight = 0.7f;
+    static constexpr float kTorsoBottomY = kLegHeight + kTorsoBottomHeight * 0.5f;   // 1.65
+    static constexpr float kTorsoTopY = kLegHeight + kTorsoBottomHeight +
+                                        kTorsoTopHeight * 0.5f;                      // 2.25
 
     static constexpr float kShoulderX = 0.84f;  // (torsoW + armW) / 2
     static constexpr float kShoulderY = kRobotShoulderHeight;
@@ -202,6 +246,6 @@ private:
     Material accentMaterial_{};
 
     // Shared part meshes (sized at construction, transformed per frame).
-    Mesh thigh_{}, shin_{}, foot_{}, joint_{}, torso_{}, head_{}, visor_{}, chest_{}, pad_{},
-        upperArm_{}, lowerArm_{}, gunMount_{}, barrel_{};
+    Mesh thigh_{}, shin_{}, foot_{}, joint_{}, torsoBottom_{}, torsoTop_{}, head_{}, visor_{},
+        chest_{}, pad_{}, upperArm_{}, lowerArm_{}, gunMount_{}, barrel_{};
 };

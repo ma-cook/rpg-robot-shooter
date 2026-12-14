@@ -39,6 +39,8 @@ void AiWorker::tick() {
     const Vector3 playerPos = reader.getPlayerPosition();
     const float playerHealth = reader.getPlayerHealth();
     const float aiHealth = reader.getAiHealth();
+    // Leg damage slows the AI down (1.0 healthy, 0.5 one dead leg, 0 both).
+    const float speedScale = reader.getAiSpeedScale();
 
     const bool playerDead = playerHealth <= 0.0f;
     const bool aiDead = aiHealth <= 0.0f;
@@ -83,8 +85,8 @@ void AiWorker::tick() {
         if (pos_.z > kBoundSoft) moveZ = -1.0f;
         else if (pos_.z < -kBoundSoft) moveZ = 1.0f;
 
-        pos_.x = clampf(pos_.x + moveX * kAiSpeed * dt, -kBoundHard, kBoundHard);
-        pos_.z = clampf(pos_.z + moveZ * kAiSpeed * dt, -kBoundHard, kBoundHard);
+        pos_.x = clampf(pos_.x + moveX * kAiSpeed * speedScale * dt, -kBoundHard, kBoundHard);
+        pos_.z = clampf(pos_.z + moveZ * kAiSpeed * speedScale * dt, -kBoundHard, kBoundHard);
         pos_.y = 0.0f;  // ground robot
     }
 

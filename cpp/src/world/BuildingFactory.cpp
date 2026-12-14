@@ -54,7 +54,7 @@ void BuildingPiece::takeDamage(float /*amount*/, const Vector3& /*hitPoint*/) {
     scorch *= 0.985f;
 }
 
-float BuildingPiece::rayHit(const Ray& ray, float maxDist) const {
+float BuildingPiece::rayHit(const Ray& ray, float maxDist, RobotPart* /*partOut*/) const {
     if (health <= 0.0f) return -1.0f;
     return geom::rayObb(ray.position, ray.direction, center, half, yaw, 0.0f, maxDist);
 }
