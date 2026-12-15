@@ -43,11 +43,12 @@ class InputManager;
 class PlayerRobot : public Damageable {
 public:
     /** Movement speed in world units per second (healthy robot). */
-    static constexpr float kPlayerSpeed = 12.0f;
+    static constexpr float kPlayerSpeed = kRobotBaseSpeed;
     /** Pelvis twist rate toward the movement direction (rad/s blend). */
     static constexpr float kPelvisTurnRate = 10.0f;
-    /** Starting shield capacity (mirrors the 100 torso health). */
-    static constexpr float kPlayerShield = 100.0f;
+    /** Starting torso health and shield capacity (shared robot baseline). */
+    static constexpr float kPlayerHealth = kRobotTorsoHealth;
+    static constexpr float kPlayerShield = kRobotShield;
     /** Shield flash duration when hit (seconds). */
     static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
 

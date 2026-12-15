@@ -130,15 +130,13 @@ void DebrisSystem::removeChunkAt(size_t index) {
 
 // --- Simulation ----------------------------------------------------------------------
 
-void DebrisSystem::update(float dt, const Vector3& playerPos, const Vector3& aiPos) {
-    const Vector3 robots[2] = {playerPos, aiPos};
-
+void DebrisSystem::update(float dt, const std::vector<Vector3>& robotPositions) {
     for (size_t i = chunks_.size(); i-- > 0;) {
         Chunk& chunk = *chunks_[i];
 
         // --- Robot contact: despawn instantly --------------------------------
         bool touched = false;
-        for (const Vector3& robot : robots) {
+        for (const Vector3& robot : robotPositions) {
             Vector3 toChunk = Vector3Subtract(chunk.position, robot);
             // Feet-relative: full radius horizontally, relaxed vertically so a
             // chunk at knee height still counts.

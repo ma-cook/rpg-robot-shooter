@@ -1,5 +1,5 @@
 /**
- * LaserSystem — instant-hit laser weapons for both robots.
+ * LaserSystem — instant-hit laser weapons for robots and world targets.
  *
  * Port of src/weapons/LaserSystem.js. fire() spawns one glowing additive beam
  * per arm. Each beam starts at its muzzle's world position and travels toward
@@ -19,8 +19,8 @@
  * clearly visible for its whole life (the JS faded a single thin beam's
  * opacity over 0.12s).
  *
- * Beam color is keyed off the source: the player robot shoots blue beams,
- * anything else (the AI robot) red.
+ * Beam color is keyed off the source team: the player's team shoots blue
+ * beams, hostile teams shoot red.
  */
 
 #pragma once
@@ -48,6 +48,29 @@ public:
     LaserSystem(const LaserSystem&) = delete;
     LaserSystem& operator=(const LaserSystem&) = delete;
 
+    /** Result of the authoritative muzzle -> aim raycast used by fire(). */
+    struct BeamTrace {
+        Vector3 end{};
+        Damageable* entity = nullptr;
+        RobotPart part = RobotPart::None;
+        float distance = 0.0f;
+    };
+
+    /**
+     * Trace a single beam exactly as fire() resolves it: first live entity,
+     * arena boundary, or full range. Destroyed pieces are skipped, leaving
+     * their opening passable. Public so AI and smoke diagnostics can share the
+     * authoritative hit test.
+     */
+    [[nodiscard]] BeamTrace traceBeam(const Vector3& muzzle, const Vector3& aimPoint,
+                                      const Damageable* source) const;
+
+    /**
+     * True when either firing arm's authoritative trace would hit a live
+     * teammate. Used to suppress AI volleys; player friendly fire is untouched.
+     */
+    [[nodiscard]] bool wouldHitFriendly(const LaserShot& shot) const;
+
     /**
      * Fire one beam per arm. Each beam runs muzzle -> aimPoint, clipped to
      * the first obstacle or opposing-entity intersection.
@@ -68,7 +91,7 @@ private:
     struct Beam {
         Vector3 origin{};
         Vector3 end{};
-        bool fromPlayer = false;
+        bool friendly = false;
         float age = 0.0f;
     };
 

@@ -34,28 +34,30 @@ MainMenu::MainMenu() {
     float y = subtitleArea_.y + subtitleArea_.height + 14.0f;
     for (int i = 0; i < 3; i++) {
         buttons_[i] = Button{Rectangle{cx - kButtonWidth * 0.5f, y, kButtonWidth, kButtonHeight},
-                             i == 0 ? "New Game" : (i == 1 ? "Load Game" : "Options")};
+                             i == 0 ? "New Game" : (i == 1 ? "Skirmish" : "Options")};
         y += kButtonHeight + kGap;
     }
     (void)columnW;
 }
 
-bool MainMenu::update() {
-    if (removed_) return false;
+MainMenuAction MainMenu::update() {
+    if (removed_) return MainMenuAction::None;
 
     // Click = press + release on a button (the DOM 'click' event).
     if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
         if (hovered(buttons_[0])) {
             removed_ = true;  // New Game: the menu removes itself, then starts
-            return true;
+            return MainMenuAction::NewGame;
         }
         if (hovered(buttons_[1])) {
-            TraceLog(LOG_INFO, "Load Game — coming soon");
-        } else if (hovered(buttons_[2])) {
+            removed_ = true;
+            return MainMenuAction::Skirmish;
+        }
+        if (hovered(buttons_[2])) {
             TraceLog(LOG_INFO, "Options — coming soon");
         }
     }
-    return false;
+    return MainMenuAction::None;
 }
 
 void MainMenu::draw() const {

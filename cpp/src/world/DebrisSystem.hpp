@@ -64,9 +64,9 @@ int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type 
 
     /**
      * Advance debris physics and robot-contact despawning. Call once per
-     * frame with the robots' feet positions.
+     * frame with every robot's feet position.
      */
-    void update(float dt, const Vector3& playerPos, const Vector3& aiPos);
+    void update(float dt, const std::vector<Vector3>& robotPositions);
 
     /** Draw every live chunk. */
     void draw() const;

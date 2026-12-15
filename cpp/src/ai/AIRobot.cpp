@@ -30,7 +30,7 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris)
     health = kAiHealth;
     shield = maxShield = kAiShield;
 
-    // Sectional health: torso keeps the AI's 80 HP; the rest matches the player.
+    // Sectional health: torso matches the player; the rest is shared.
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
     parts[static_cast<int>(RobotPart::Head)] = {robotVitals::kHeadHealth,
                                                 robotVitals::kHeadHealth, false};
@@ -44,9 +44,9 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris)
     damageSystem.registerEntity(*this);
 }
 
-void AIRobot::setWorld(const Arena* arena, const std::vector<Building>* buildings) {
+void AIRobot::setWorld(const Arena* arena, TacticalMap* map) {
     arena_ = arena;
-    tactics_.setWorld(arena, buildings);
+    tactics_.setMap(map);
 }
 
 void AIRobot::setSearchAnchor(const Vector3& position) {
@@ -57,14 +57,15 @@ void AIRobot::onFire(std::function<void(const LaserShot&)> callback) {
     if (callback) fireCallbacks_.push_back(std::move(callback));
 }
 
-void AIRobot::notifyPlayerShot(const Vector3& shotPosition) {
+void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
     constexpr float kHearingRange = 120.0f;
+    if (sourceTeam == teamId) return;
     if (Vector3Distance(shotPosition, position) <= kHearingRange) {
-        tactics_.notePlayerShot(shotPosition);
+        tactics_.noteHostileShot(shotPosition);
     }
 }
 
-void AIRobot::update(float dt, const AiPlayerSnapshot& player) {
+void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     if (dt <= 0.0f) return;
 
     const AiSelfSnapshot self{
@@ -75,8 +76,10 @@ void AIRobot::update(float dt, const AiPlayerSnapshot& player) {
         shield,
         maxShield,
         speedScale(),
+        teamId,
+        this,
     };
-    const AiIntent intent = tactics_.update(dt, self, player);
+    const AiIntent intent = tactics_.update(dt, self, targets);
     applyIntent(intent, dt);
 }
 
@@ -143,6 +146,8 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
 
 void AIRobot::draw() const { rig.draw(); }
 
+void AIRobot::noteAllyBlockedShot() { tactics_.noteAllyBlockedShot(); }
+
 void AIRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     if (amount > 0.0f && health > 0.0f) rig.flashTimer = kDamageFlashTime;
     parts[static_cast<int>(RobotPart::Torso)].health = health;
@@ -195,8 +200,8 @@ void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitP
 float AIRobot::speedScale() const {
     const bool leftDead = parts[static_cast<int>(RobotPart::LegL)].destroyed;
     const bool rightDead = parts[static_cast<int>(RobotPart::LegR)].destroyed;
-    if (leftDead && rightDead) return 0.0f;   // immobilized
-    if (leftDead || rightDead) return 0.5f;   // half speed on one dead leg
+    if (leftDead && rightDead) return kRobotNoLegSpeedScale;
+    if (leftDead || rightDead) return kRobotOneLegSpeedScale;
     return 1.0f;
 }
 
@@ -262,7 +267,7 @@ void AIRobot::drawDebugHud() const {
     constexpr int kX = 16;
     constexpr int kY = 16;
     constexpr int kWidth = 330;
-    constexpr int kHeight = 210;
+    constexpr int kHeight = 250;
     DrawRectangle(kX, kY, kWidth, kHeight, Color{0, 0, 0, 175});
     DrawRectangleLines(kX, kY, kWidth, kHeight, ColorHex(0xffd23f));
 
@@ -272,12 +277,16 @@ void AIRobot::drawDebugHud() const {
         y += 18;
     };
 
-    line(TextFormat("AI: %s", aiStateName(info.state)), ColorHex(0xffd23f));
-    line(TextFormat("visible: %s   since seen: %.1fs", info.playerVisible ? "yes" : "no",
-                    info.timeSinceSeen));
-    line(TextFormat("distance: %.1f   path: %d%s", info.distanceToPlayer, info.pathNodes,
+    line(TextFormat("AI TEAM %d: %s", teamId, aiStateName(info.state)),
+         ColorHex(0xffd23f));
+    line(TextFormat("target: %s%s   visible: %s", info.hasTarget ? "yes" : "no",
+                    info.targetIsPlayer ? " (player)" : "", info.targetVisible ? "yes" : "no"));
+    line(TextFormat("since seen: %.1fs   team: %d", info.timeSinceSeen, info.targetTeam));
+    line(TextFormat("distance: %.1f   path: %d%s", info.distanceToTarget, info.pathNodes,
                     info.pathValid ? "" : " (direct)"));
-    line(TextFormat("evading: %s", info.evading ? "yes" : "no"));
+    line(TextFormat("evading: %s   shot: %s", info.evading ? "yes" : "no",
+                    info.shotBlocked ? "blocked" : "clear"),
+         info.shotBlocked ? ColorHex(0xffb05c) : RAYWHITE);
     if (info.hasLastKnown) {
         line(TextFormat("last known: %.1f, %.1f", info.lastKnown.x, info.lastKnown.z));
     }

@@ -21,7 +21,7 @@ PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisS
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
-    health = 100.0f;
+    health = kPlayerHealth;
     shield = maxShield = kPlayerShield;
 
     // Sectional health: torso (mirrors Damageable::health), head, arms, legs.
@@ -175,8 +175,8 @@ void PlayerRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*
 float PlayerRobot::speedScale() const {
     const bool leftDead = parts[static_cast<int>(RobotPart::LegL)].destroyed;
     const bool rightDead = parts[static_cast<int>(RobotPart::LegR)].destroyed;
-    if (leftDead && rightDead) return 0.0f;   // immobilized
-    if (leftDead || rightDead) return 0.5f;   // half speed on one dead leg
+    if (leftDead && rightDead) return kRobotNoLegSpeedScale;
+    if (leftDead || rightDead) return kRobotOneLegSpeedScale;
     return 1.0f;
 }
 

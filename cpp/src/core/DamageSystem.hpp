@@ -75,6 +75,9 @@ struct Damageable {
     float health = 0.0f;
     float maxHealth = 0.0f;
 
+    /** Team ownership for robots; -1 for neutral world entities. */
+    int teamId = -1;
+
     /** Shield points absorb damage before any body section; 0 max = unshielded. */
     float shield = 0.0f;
     float maxShield = 0.0f;

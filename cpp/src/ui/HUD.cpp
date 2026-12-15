@@ -3,34 +3,34 @@
 #include <algorithm>
 
 namespace {
-constexpr Color kLabelText{230, 237, 243, 230};     // rgba(230, 237, 243, 0.9)
-constexpr Color kPanelBg{0, 0, 0, 110};             // rgba(0, 0, 0, 0.43)
-constexpr Color kTrackBorder{230, 237, 243, 64};    // rgba(230, 237, 243, 0.25)
-constexpr Color kHintBg{11, 14, 20, 179};           // rgba(11, 14, 20, 0.7)
-constexpr Color kHintBorder{140, 235, 255, 102};    // rgba(140, 235, 255, 0.4)
-constexpr Color kOverlayBg{11, 14, 20, 217};        // rgba(11, 14, 20, 0.85)
-constexpr Color kOverlayBorder{230, 237, 243, 89};  // rgba(230, 237, 243, 0.35)
+constexpr Color kLabelText{230, 237, 243, 230};
+constexpr Color kPanelBg{0, 0, 0, 110};
+constexpr Color kTrackBorder{230, 237, 243, 64};
+constexpr Color kHintBg{11, 14, 20, 179};
+constexpr Color kHintBorder{140, 235, 255, 102};
+constexpr Color kOverlayBg{11, 14, 20, 217};
+constexpr Color kOverlayBorder{230, 237, 243, 89};
 
-// Sectional health tints: green -> orange -> red -> black when destroyed.
 constexpr Color kPartHealthy{70, 200, 100, 255};
 constexpr Color kPartHurt{255, 170, 40, 255};
 constexpr Color kPartCritical{255, 64, 64, 255};
 constexpr Color kPartDead{25, 25, 28, 255};
 
-// Shield readouts: cyan for the player, amber for the AI.
 constexpr Color kPlayerShield{120, 220, 255, 242};
-constexpr Color kAiShield{255, 190, 90, 242};
+constexpr Color kAllyShield{90, 205, 255, 242};
+constexpr Color kEnemyShield{255, 190, 90, 242};
 constexpr Color kShieldTrackBg{0, 0, 0, 140};
+constexpr Color kStatusBg{0, 0, 0, 150};
+constexpr Color kStatusBorder{140, 235, 255, 76};
 
 constexpr int kBarMargin = 16;
 constexpr int kPartFontSize = 10;
 constexpr int kLabelFontSize = 12;
 constexpr int kShieldFontSize = 10;
-// Diagram geometry: a ~100x76 blocky robot figure centered on a 100-wide box.
+constexpr int kStatusFontSize = 14;
+constexpr int kSpectatorFontSize = 14;
 constexpr float kDiagramWidth = 100.0f;
 constexpr float kDiagramHeight = 76.0f;
-// Header has two rows so long labels cannot collide with the shield value:
-// robot name on top, "SHIELD n" below it, then a thin bar and the diagram.
 constexpr float kShieldTextOffsetY = 14.0f;
 constexpr float kShieldBarOffsetY = 27.0f;
 constexpr float kPanelHeaderHeight = 34.0f;
@@ -44,7 +44,6 @@ Color partFillColor(const PartVitals& vital) {
     return kPartCritical;
 }
 
-/** "SHIELD n" right-aligned below the label; a thin bar sits under the text. */
 void drawShieldReadout(float x, float y, float shield, float maxShield, Color color) {
     if (maxShield <= 0.0f) return;
 
@@ -63,7 +62,6 @@ void drawShieldReadout(float x, float y, float shield, float maxShield, Color co
     }
 }
 
-/** HP number at (x, y); right-aligned into x when alignRight. */
 void drawHpNumber(const PartVitals& vital, float x, float y, bool alignRight,
                   bool centered = false) {
     const char* text = TextFormat("%d", static_cast<int>(vital.health + 0.5f));
@@ -73,20 +71,45 @@ void drawHpNumber(const PartVitals& vital, float x, float y, bool alignRight,
     if (centered) tx = x - static_cast<float>(width) * 0.5f;
     DrawText(text, static_cast<int>(tx), static_cast<int>(y), kPartFontSize, kLabelText);
 }
+
+void drawCenteredPanelText(const char* text, int y, int fontSize) {
+    const int width = MeasureText(text, fontSize);
+    const float boxWidth = static_cast<float>(width + 28);
+    const Rectangle box{static_cast<float>(GetScreenWidth()) * 0.5f - boxWidth * 0.5f,
+                        static_cast<float>(y), boxWidth, static_cast<float>(fontSize + 14)};
+    DrawRectangleRec(box, kStatusBg);
+    DrawRectangleLinesEx(box, 1.0f, kStatusBorder);
+    DrawText(text, static_cast<int>(box.x + 14.0f),
+             static_cast<int>(box.y + (box.height - static_cast<float>(fontSize)) * 0.5f),
+             fontSize, kLabelText);
+}
 }  // namespace
 
 void HUD::update(const PartVitals* playerParts, float playerShield, float playerMaxShield,
-                 const PartVitals* aiParts, float aiShield, float aiMaxShield,
-                 bool aiTargeted) {
+                 const HudTarget& target) {
     for (int i = 0; i < static_cast<int>(RobotPart::Count); i++) {
         playerParts_[i] = playerParts[i];
-        aiParts_[i] = aiParts[i];
     }
     playerShield_ = playerShield;
     playerMaxShield_ = playerMaxShield;
-    aiShield_ = aiShield;
-    aiMaxShield_ = aiMaxShield;
-    aiTargeted_ = aiTargeted;
+    target_ = target;
+}
+
+void HUD::setMatchStatus(bool visible, bool teamMode, int alliesAlive, int alliesTotal,
+                         int enemiesAlive, int enemiesTotal, int ffaAlive, int ffaTotal) {
+    matchStatusVisible_ = visible;
+    teamMode_ = teamMode;
+    alliesAlive_ = alliesAlive;
+    alliesTotal_ = alliesTotal;
+    enemiesAlive_ = enemiesAlive;
+    enemiesTotal_ = enemiesTotal;
+    ffaAlive_ = ffaAlive;
+    ffaTotal_ = ffaTotal;
+}
+
+void HUD::setSpectator(bool active, int allyNumber) {
+    spectating_ = active;
+    spectatorNumber_ = allyNumber;
 }
 
 void HUD::setPointerLocked(bool locked) { pointerLocked_ = locked; }
@@ -95,6 +118,7 @@ void HUD::showGameOver(const char* winnerText) {
     if (gameOver_) return;
     gameOver_ = true;
     winnerText_ = winnerText;
+    gameOverAction_ = HudGameOverAction::None;
 }
 
 void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
@@ -105,7 +129,6 @@ void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
     const int iLegL = static_cast<int>(RobotPart::LegL);
     const int iLegR = static_cast<int>(RobotPart::LegR);
 
-    // Translucent backing panel so the diagram reads over the 3D scene.
     const Rectangle backing{x, y, kDiagramWidth, kDiagramHeight};
     DrawRectangleRec(backing, kPanelBg);
     DrawRectangleLinesEx(backing, 1.0f, kTrackBorder);
@@ -119,6 +142,7 @@ void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
     const Rectangle legR{cx + 2.0f, y + 48.0f, 14.0f, 26.0f};
 
     auto drawBox = [&backing](const Rectangle& rect, const PartVitals& vital) {
+        (void)backing;
         DrawRectangleRec(rect, partFillColor(vital));
         DrawRectangleLinesEx(rect, 1.0f, kTrackBorder);
     };
@@ -139,8 +163,7 @@ void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
     drawHpNumber(parts[iLegR], legR.x + legR.width + 4.0f, legR.y + 8.0f, false);
 }
 
-void HUD::draw() const {
-    // ---- Player robot diagram (bottom-right, always visible) ----
+void HUD::draw() {
     {
         const float panelWidth = kDiagramWidth + 24.0f;
         const float panelHeight = kPanelHeaderHeight + kDiagramHeight;
@@ -154,25 +177,42 @@ void HUD::draw() const {
         drawRobotDiagram(x + 12.0f, y + kPanelHeaderHeight, playerParts_);
     }
 
-    // ---- AI robot diagram (top-right, only while targeted) ----
-    if (aiTargeted_) {
+    if (target_.visible) {
         const float panelWidth = kDiagramWidth + 24.0f;
         const float x = static_cast<float>(GetScreenWidth()) - panelWidth -
                         static_cast<float>(kBarMargin);
         const float y = static_cast<float>(kBarMargin);
-        DrawText("AI Enemy", static_cast<int>(x) + 12, static_cast<int>(y), kLabelFontSize,
+        const char* label = target_.ally ? TextFormat("ALLY %d", target_.number)
+                                         : TextFormat("ENEMY %d", target_.number);
+        const Color shieldColor = target_.ally ? kAllyShield : kEnemyShield;
+        DrawText(label, static_cast<int>(x) + 12, static_cast<int>(y), kLabelFontSize,
                  kLabelText);
-        drawShieldReadout(x + 12.0f, y, aiShield_, aiMaxShield_, kAiShield);
-        drawRobotDiagram(x + 12.0f, y + kPanelHeaderHeight, aiParts_);
+        drawShieldReadout(x + 12.0f, y, target_.shield, target_.maxShield, shieldColor);
+        drawRobotDiagram(x + 12.0f, y + kPanelHeaderHeight, target_.parts);
     }
 
-    // ---- "CLICK TO PLAY" hint (while the cursor is not locked) ----
+    if (matchStatusVisible_ && !gameOver_) {
+        if (teamMode_) {
+            drawCenteredPanelText(
+                TextFormat("YOUR TEAM %d/%d    ENEMY %d/%d", alliesAlive_, alliesTotal_,
+                           enemiesAlive_, enemiesTotal_),
+                14, kStatusFontSize);
+        } else {
+            drawCenteredPanelText(TextFormat("ALIVE %d/%d", ffaAlive_, ffaTotal_), 14,
+                                  kStatusFontSize);
+        }
+        if (spectating_) {
+            drawCenteredPanelText(TextFormat("SPECTATING ALLY %d", spectatorNumber_), 48,
+                                  kSpectatorFontSize);
+        }
+    }
+
     if (!pointerLocked_ && !gameOver_) {
         const char* text = "CLICK TO PLAY";
         const int fontSize = 15;
         const int textWidth = MeasureText(text, fontSize);
         const float w = static_cast<float>(textWidth + 44);
-        const float h = 41.0f;  // 15px text + 10px padding top/bottom + border
+        const float h = 41.0f;
         const float x = static_cast<float>(GetScreenWidth()) * 0.5f - w * 0.5f;
         const float y = static_cast<float>(GetScreenHeight()) * 0.6f - h * 0.5f;
         const Rectangle box{x, y, w, h};
@@ -182,18 +222,54 @@ void HUD::draw() const {
                  static_cast<int>(y + (h - fontSize) * 0.5f), fontSize, kLabelText);
     }
 
-    // ---- Game-over overlay (winner announcement) ----
     if (gameOver_) {
         const int fontSize = 36;
         const int textWidth = MeasureText(winnerText_, fontSize);
-        const float w = static_cast<float>(textWidth + 96);
-        const float h = 100.0f;  // 36px text + 24px padding top/bottom + border
+        const int btnFontSize = 18;
+        const float btnW = 170.0f;
+        const float btnH = 44.0f;
+        const float gap = 14.0f;
+        const float totalW = btnW * 2.0f + gap;
+        const float w = std::max(static_cast<float>(textWidth + 96), totalW + 32.0f);
+        const float h = 178.0f;
         const float x = static_cast<float>(GetScreenWidth()) * 0.5f - w * 0.5f;
         const float y = static_cast<float>(GetScreenHeight()) * 0.5f - h * 0.5f;
         const Rectangle box{x, y, w, h};
         DrawRectangleRec(box, kOverlayBg);
         DrawRectangleLinesEx(box, 2.0f, kOverlayBorder);
         DrawText(winnerText_, static_cast<int>(x + (w - textWidth) * 0.5f),
-                 static_cast<int>(y + (h - fontSize) * 0.5f), fontSize, kLabelText);
+                 static_cast<int>(y + 24.0f), fontSize, kLabelText);
+
+        const float btnY = y + h - btnH - 18.0f;
+        const Rectangle restartRect{x + (w - totalW) * 0.5f, btnY, btnW, btnH};
+        const Rectangle menuRect{restartRect.x + btnW + gap, btnY, btnW, btnH};
+        const Vector2 mouse = GetMousePosition();
+        const bool restartHot = CheckCollisionPointRec(mouse, restartRect);
+        const bool menuHot = CheckCollisionPointRec(mouse, menuRect);
+
+        DrawRectangleRec(restartRect, restartHot ? Color{80, 180, 80, 230}
+                                                  : Color{60, 160, 60, 230});
+        DrawRectangleLinesEx(restartRect, 2.0f, kLabelText);
+        DrawRectangleRec(menuRect, menuHot ? Color{70, 100, 150, 230}
+                                            : Color{45, 65, 95, 230});
+        DrawRectangleLinesEx(menuRect, 2.0f, kLabelText);
+
+        const char* restartText = "RESTART";
+        const char* menuText = "MAIN MENU";
+        const int restartW = MeasureText(restartText, btnFontSize);
+        const int menuW = MeasureText(menuText, btnFontSize);
+        DrawText(restartText,
+                 static_cast<int>(restartRect.x + (btnW - restartW) * 0.5f),
+                 static_cast<int>(btnY + (btnH - btnFontSize) * 0.5f), btnFontSize,
+                 kLabelText);
+        DrawText(menuText,
+                 static_cast<int>(menuRect.x + (btnW - menuW) * 0.5f),
+                 static_cast<int>(btnY + (btnH - btnFontSize) * 0.5f), btnFontSize,
+                 kLabelText);
+
+        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+            if (restartHot) gameOverAction_ = HudGameOverAction::Restart;
+            else if (menuHot) gameOverAction_ = HudGameOverAction::MainMenu;
+        }
     }
 }

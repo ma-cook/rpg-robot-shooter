@@ -12,7 +12,7 @@
  *      is hidden in first person so its own boxes don't fill the view
  *      (enemy lasers still hit — the rig is just not drawn),
  *   3. raycasts from the camera through the screen center against the arena
- *      obstacles and the AI robot's hit boxes to compute the aim point.
+ *      obstacles and all AI hit boxes to compute the aim point.
  *
  * Conventions (mirroring RobotFactory / PlayerRobot):
  *   - yaw = atan2(dx, dz): the robot faces local +Z, so yaw 0 looks toward +Z.
@@ -20,7 +20,8 @@
  *     differs from the look-angle direction because the camera sits behind
  *     and above the robot.
  *
- * Exposed state: { yaw, pitch, aimPoint, aimDirection, firstPerson, hitEnemy }.
+ * Exposed state: { yaw, pitch, aimPoint, aimDirection, firstPerson, hitEnemy,
+ * hitAlly }. In spectator mode the camera follows a living allied AI.
  */
 
 #pragma once
@@ -51,8 +52,12 @@ public:
     static constexpr float kThirdPersonLookHeight = 2.4f;
 
     CameraController(Camera3D& camera, PlayerRobot& player, const InputManager& input,
-                     const Arena& arena, const AIRobot* target,
+                     const Arena& arena, const std::vector<AIRobot*>* targets,
                      const std::vector<Building>* buildings);
+
+    void setSpectatorTarget(const AIRobot* target);
+    [[nodiscard]] const AIRobot* spectatorTarget() const { return spectatorTarget_; }
+    [[nodiscard]] bool spectating() const { return spectatorTarget_ != nullptr; }
 
     /**
      * Advance the camera one frame: read input, integrate look angles, place
@@ -68,17 +73,22 @@ public:
     Vector3 aimPoint{0.0f, kRobotEyeHeightDefault, 10.0f};
     /** Unit direction of the current center-screen aim ray. */
     Vector3 aimDirection{0.0f, 0.0f, 1.0f};
-    /** True when the current aim raycast hit the AI robot before anything else. */
+    /** True when the current aim raycast hit a hostile robot before anything else. */
     bool hitEnemy = false;
+    /** True when the current aim raycast hit a same-team robot. */
+    bool hitAlly = false;
+    [[nodiscard]] const AIRobot* hitRobot() const { return hitRobot_; }
 
 private:
-    /** Refresh aimPoint/aimDirection/hitEnemy via a center-screen raycast. */
+    /** Refresh aimPoint/aimDirection/hitEnemy/hitAlly via a center-screen raycast. */
     void updateAim();
 
     Camera3D& camera_;
     PlayerRobot& player_;
     const InputManager& input_;
     const Arena& arena_;
-    const AIRobot* target_;  // AI robot hit boxes the aim raycast should hit
-    const std::vector<Building>* buildings_;  // standing pieces block the crosshair
+    const std::vector<AIRobot*>* targets_;
+    const AIRobot* hitRobot_ = nullptr;
+    const AIRobot* spectatorTarget_ = nullptr;
+    const std::vector<Building>* buildings_;
 };

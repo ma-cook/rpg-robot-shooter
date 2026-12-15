@@ -7,6 +7,10 @@
 
 // --- Building dimensions ------------------------------------------------------
 namespace {
+float rand01() {
+    return static_cast<float>(GetRandomValue(0, 10000)) / 10000.0f;
+}
+
 constexpr float kHalfWidth = 6.0f;           // 12x12 footprint
 constexpr float kFoundationHeight = 0.6f;    // Foundation slab height
 constexpr float kFoundationExtra = 1.0f;     // Extends beyond footprint
@@ -103,9 +107,10 @@ void Building::draw(const LightingSystem* lighting) const {
                      static_cast<unsigned char>(tint.g * piece->scorch),
                      static_cast<unsigned char>(tint.b * piece->scorch), tint.a};
 
-        // Panes/frames sit at 0 or 90° yaw — swap the footprint for the rotated case.
-        const float w = (piece->yaw == 0.0f) ? piece->half.x * 2.0f : piece->half.z * 2.0f;
-        const float d = (piece->yaw == 0.0f) ? piece->half.z * 2.0f : piece->half.x * 2.0f;
+        // Quarter-turn pieces: only 90/270 swap x/z; 0/180 keep the footprint.
+        const bool swapsFootprint = std::fabs(std::sin(piece->yaw)) > 0.5f;
+        const float w = (swapsFootprint ? piece->half.z : piece->half.x) * 2.0f;
+        const float d = (swapsFootprint ? piece->half.x : piece->half.z) * 2.0f;
 
         // With default shader, just draw with tint color directly
         DrawCube(piece->center, w, piece->half.y * 2.0f, d, tint);
@@ -130,9 +135,12 @@ static void addPiece(Building& building, DamageSystem& damageSystem, LightingSys
     damageSystem.registerEntity(*piece);
     building.pieces.push_back(std::move(piece));
 
-    // Register light fixtures with the lighting system
+    // Register light fixtures with the lighting system - fewer, dimmer
     if (lighting && type == PieceType::LightFixture) {
-        lighting->registerPointLight(center, {1.0f, 0.91f, 0.63f}, 0.8f, 8.0f);
+        // Only 30% chance to actually create a light fixture light
+        if (rand01() < 0.3f) {
+            lighting->registerPointLight(center, {1.0f, 0.8f, 0.4f}, 0.4f, 5.0f);
+        }
     }
 }
 

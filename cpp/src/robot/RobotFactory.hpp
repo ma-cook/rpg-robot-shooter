@@ -1,6 +1,6 @@
 /**
  * RobotFactory — builds the blocky humanoid robot rig shared by the player
- * robot and the AI opponent.
+ * robot and all AI robots.
  *
  * Port of src/robot/RobotFactory.js, extended with articulated limbs. The rig
  * is assembled from boxes drawn with computed transform matrices (there is no
@@ -62,6 +62,13 @@ constexpr float kRobotMuzzleReach = 1.18f;
 
 /** Height of the shoulder pivots above the group origin. */
 constexpr float kRobotShoulderHeight = 2.4f;
+
+/** Shared baseline stats for player and AI robots. */
+constexpr float kRobotBaseSpeed = 12.0f;
+constexpr float kRobotOneLegSpeedScale = 0.5f;
+constexpr float kRobotNoLegSpeedScale = 0.0f;
+constexpr float kRobotTorsoHealth = 100.0f;
+constexpr float kRobotShield = 100.0f;
 
 /** Rig colors passed to buildRobot (JS: { color, accentColor }). */
 struct RobotColors {
@@ -223,32 +230,36 @@ private:
 
     // Skeleton dimensions.
     static constexpr float kLegHeight = 1.4f;  // hip pivot height
-    static constexpr float kLegOffsetX = 0.35f;
-    static constexpr float kThighLen = 0.65f;
-    static constexpr float kThighWidth = 0.36f;
-    static constexpr float kShinLen = 0.55f;
-    static constexpr float kShinWidth = 0.30f;
-    static constexpr float kFootWidth = 0.34f;
-    static constexpr float kFootHeight = 0.18f;
-    static constexpr float kFootLength = 0.6f;
-    static constexpr float kFootForward = 0.08f;
+    static constexpr float kLegOffsetX = 0.40f;  // wider stance
+    static constexpr float kThighLen = 0.75f;
+    static constexpr float kThighWidth = 0.44f;
+    static constexpr float kShinLen = 0.65f;
+    static constexpr float kShinWidth = 0.36f;
+    static constexpr float kFootWidth = 0.40f;
+    static constexpr float kFootHeight = 0.22f;
+    static constexpr float kFootLength = 0.70f;
+    static constexpr float kFootForward = 0.10f;
 
-    // Split torso: the smaller lower piece spans [kLegHeight, kLegHeight + 0.5]
-    // and carries the hips; the larger upper piece sits above it and carries
-    // chest, shoulders and head.
+    // Split torso: thinner torso - smaller lower piece, larger upper piece
     static constexpr float kTorsoBottomHeight = 0.5f;
     static constexpr float kTorsoTopHeight = 0.7f;
+    static constexpr float kTorsoWidth = 1.0f;   // thinner torso (was 1.4)
+    static constexpr float kTorsoDepth = 0.6f;   // thinner torso (was 0.8)
     static constexpr float kTorsoBottomY = kLegHeight + kTorsoBottomHeight * 0.5f;   // 1.65
     static constexpr float kTorsoTopY = kLegHeight + kTorsoBottomHeight +
                                         kTorsoTopHeight * 0.5f;                      // 2.25
 
-    static constexpr float kShoulderX = 0.84f;  // (torsoW + armW) / 2
+    // Torso top is narrower than bottom
+    static constexpr float kTorsoTopWidth = 0.9f;
+    static constexpr float kTorsoTopDepth = 0.55f;
+
+    static constexpr float kShoulderX = 0.65f;  // narrower shoulders
     static constexpr float kShoulderY = kRobotShoulderHeight;
-    static constexpr float kShoulderZ = 0.2f;
-    static constexpr float kUpperArmLen = 0.55f;
-    static constexpr float kUpperArmWidth = 0.26f;
-    static constexpr float kLowerArmLen = 0.45f;
-    static constexpr float kLowerArmWidth = 0.22f;
+    static constexpr float kShoulderZ = 0.15f;
+    static constexpr float kUpperArmLen = 0.65f;
+    static constexpr float kUpperArmWidth = 0.32f;
+    static constexpr float kLowerArmLen = 0.55f;
+    static constexpr float kLowerArmWidth = 0.28f;
     static constexpr float kBarrelLength = 0.18f;
 
     // Hip-fire bend applied to the shoulder (the forearm still aims exactly).
@@ -266,12 +277,12 @@ private:
     // arms with Shift lifts the elbows into view.
     static constexpr float kFpScale = 0.55f;
     static constexpr float kFpForwardOffset = 0.55f;
-    static constexpr float kFpShoulderDrop = 0.45f;
-    static constexpr float kFpShoulderX = 1.05f;
-    static constexpr float kFpHipDroop = 0.45f;
+    static constexpr float kFpShoulderDrop = 0.50f;  // slightly more drop for bigger arms
+    static constexpr float kFpShoulderX = 1.15f;    // wider for bigger arms
+    static constexpr float kFpHipDroop = 0.50f;
     // Inward yaw and fixed upward tilt so the foreshortened forearms read as guns.
-    static constexpr float kFpConverge = 0.22f;
-    static constexpr float kFpForearmPitch = 0.10f;
+    static constexpr float kFpConverge = 0.25f;     // more convergence for longer arms
+    static constexpr float kFpForearmPitch = 0.12f; // slightly more pitch
 
     Color baseBody_{};
     Color baseAccent_{};
@@ -281,4 +292,23 @@ private:
     // Shared part meshes (sized at construction, transformed per frame).
     Mesh thigh_{}, shin_{}, foot_{}, joint_{}, torsoBottom_{}, torsoTop_{}, head_{}, visor_{},
         chest_{}, pad_{}, upperArm_{}, lowerArm_{}, gunMount_{}, barrel_{};
+
+    // Detail meshes for industrial/mech aesthetic
+    Mesh torsoPanel1_{}, torsoPanel2_{}, torsoPanel3_{}, torsoPanel4_{}, torsoPanel5_{}, torsoPanel6_{};
+    Mesh vent1_{}, vent2_{}, vent3_{}, vent4_{}, vent5_{}, vent6_{};
+    Mesh shoulderPlateL_{}, shoulderPlateR_{};
+    Mesh elbowPiston1_{}, elbowPiston2_{}, elbowJoint_{};
+    Mesh kneePiston1_{}, kneePiston2_{}, kneeArmor_{};
+    Mesh ankleActuator_{};
+    Mesh hipServo_{};
+    Mesh cableThigh_{}, cableShin_{}, cableUpperArm_{}, cableLowerArm_{};
+    Mesh chestDisplay_{};
+    Mesh backpack_{};
+    Mesh helmetVentL_{}, helmetVentR_{};
+    Mesh visorStrip1_{}, visorStrip2_{}, visorStrip3_{};
+    Mesh torsoSeam_{};
+    Mesh barrelVent1_{}, barrelVent2_{};
+    Mesh torsoSidePanel1_{}, torsoSidePanel2_{};
+    Mesh torsoHPanel1_{}, torsoHPanel2_{};
+    Mesh torsoBottomVent1_{}, torsoBottomVent2_{}, torsoBottomVent3_{}, torsoBottomVent4_{};
 };

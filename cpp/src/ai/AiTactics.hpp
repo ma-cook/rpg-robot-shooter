@@ -2,20 +2,22 @@
  * AiTactics — the game-thread tactical brain.
  *
  * Replaces the old AiWorker shared-state loop. Each update receives read-only
- * snapshots of the AI and player, refreshes perception through TacticalMap,
- * picks a tactical state, and returns an AiIntent:
+ * snapshots of all robots, filters out teammates, refreshes perception through
+ * TacticalMap, picks a tactical state, and returns an AiIntent:
  *
- *   Search    -> investigate the player's last-known position / sweep
+ *   Search    -> investigate the target's last-known position / sweep
  *   Advance   -> target visible but far: close the distance
  *   Engage    -> orbit at fighting distance and fire in bursts
  *   TakeCover -> low shield/health: path to a concealed cover point
  *   Peek      -> alternate exposure/fire with hiding at cover
- *   Flank     -> approach from 60-120 degrees off the player's aim direction
+ *   Flank     -> approach from 60-120 degrees off the target's aim direction
+ *   Reposition-> an ally blocks the firing line: move until it is clear
  *   Recharge  -> retreat while the shield recharges, if no usable cover
  *
- * It deliberately does not read the player through walls: exact player data
- * is used only while TacticalMap reports line of sight; otherwise the AI
- * navigates to the last-known position.
+ * It deliberately does not read hostiles through walls: exact target data is
+ * used only while TacticalMap reports line of sight; otherwise the AI
+ * navigates to the last-known position. Teammates are ignored for targeting
+ * but tracked for firing-line safety: an AI never fires through an ally.
  */
 
 #pragma once
@@ -30,24 +32,41 @@ struct Building;
 
 class AiTactics {
 public:
-    void setWorld(const Arena* arena, const std::vector<Building>* buildings);
+    void setMap(TacticalMap* map);
 
     /** Gunfire is audible: use the shot origin as a last-known threat position. */
-    void notePlayerShot(const Vector3& position);
+    void noteHostileShot(const Vector3& position);
 
-    /** Fallback destination for Search before the player has been seen or heard. */
+    /** Fallback destination for Search before a hostile has been seen or heard. */
     void setSearchAnchor(const Vector3& position);
 
-    AiIntent update(float dt, const AiSelfSnapshot& self, const AiPlayerSnapshot& player);
+    /**
+     * The authoritative muzzle raycast found an ally in the firing line even
+     * though the coarse tactical test missed it. Force a short reposition so
+     * the AI does not stand still repeatedly attempting a blocked volley.
+     */
+    void noteAllyBlockedShot();
+
+    AiIntent update(float dt, const AiSelfSnapshot& self,
+                    const std::vector<AiTargetSnapshot>& targets);
 
     [[nodiscard]] const AiDebugInfo& debug() const { return debug_; }
     [[nodiscard]] const std::vector<Vector3>& path() const { return path_; }
 
 private:
-    void enterState(AiState state, const AiSelfSnapshot& self, const AiPlayerSnapshot& player);
-    [[nodiscard]] bool findCover(const AiSelfSnapshot& self, const AiPlayerSnapshot& player);
-    [[nodiscard]] bool findFlank(const AiSelfSnapshot& self, const AiPlayerSnapshot& player);
-    [[nodiscard]] bool refreshPeek(const AiPlayerSnapshot& player);
+    void enterState(AiState state, const AiSelfSnapshot& self, const AiTargetSnapshot& target);
+    [[nodiscard]] bool findCover(const AiSelfSnapshot& self, const AiTargetSnapshot& target);
+    [[nodiscard]] bool findFlank(const AiSelfSnapshot& self, const AiTargetSnapshot& target);
+    [[nodiscard]] bool refreshPeek(const AiTargetSnapshot& target);
+
+    [[nodiscard]] bool allyBlocksShot(
+        const AiSelfSnapshot& self, const Vector3& from, const Vector3& targetPosition,
+        const std::vector<AiTargetSnapshot>& targets,
+        const AiTargetSnapshot** blockerOut = nullptr) const;
+    [[nodiscard]] std::optional<Vector3> findClearShotPoint(
+        const AiSelfSnapshot& self, const Vector3& targetPosition,
+        const std::vector<AiTargetSnapshot>& targets,
+        const AiTargetSnapshot* blocker) const;
 
     [[nodiscard]] Vector3 navigateTo(const Vector3& destination, const AiSelfSnapshot& self);
     [[nodiscard]] Vector3 followPath(const AiSelfSnapshot& self) const;
@@ -57,10 +76,11 @@ private:
     [[nodiscard]] static Vector3 normalizeXz(const Vector3& v);
     [[nodiscard]] static Vector3 flatten(const Vector3& v);
 
-    TacticalMap map_;
+    TacticalMap* map_ = nullptr;
     AiState state_ = AiState::Search;
     AiIntent intent_{};
     AiDebugInfo debug_{};
+    const Damageable* targetEntity_ = nullptr;
 
     Vector3 lastKnown_{};
     Vector3 searchAnchor_{};
@@ -96,6 +116,11 @@ private:
     bool hasSearchSweepTarget_ = false;
     float searchSweepTimer_ = 0.0f;
     float searchSweepAngle_ = 0.0f;
+
+    Vector3 repositionTarget_{};
+    bool hasRepositionTarget_ = false;
+    float repositionSearchTimer_ = 0.0f;
+    float allyBlockedTimer_ = 0.0f;
 
     float fireCooldown_ = 0.7f;
     int burstRemaining_ = 0;

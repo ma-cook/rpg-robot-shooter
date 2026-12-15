@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cmath>
 
+#include "robot/RobotFactory.hpp"
 #include "world/Arena.hpp"
 
 namespace {
 constexpr float kCoverChestHeight = 1.9f;
+constexpr float kAllyShotPadding = 0.45f;
+constexpr float kClearShotSearchInterval = 0.7f;
+constexpr float kBlockedShotMemory = 0.5f;
 constexpr float kCoverLowThreshold = 0.30f;
 constexpr float kCoverRecoveredThreshold = 0.55f;
 constexpr float kAdvanceExitDistance = 18.0f;
@@ -23,18 +27,24 @@ Vector3 horizontalForward(float yaw) {
 }
 }  // namespace
 
-void AiTactics::setWorld(const Arena* arena, const std::vector<Building>* buildings) {
-    map_.configure(arena, buildings);
+void AiTactics::setMap(TacticalMap* map) {
+    map_ = map;
     clearPath();
 }
 
-void AiTactics::notePlayerShot(const Vector3& position) {
+void AiTactics::noteHostileShot(const Vector3& position) {
     lastKnown_ = position;
     hasLastKnown_ = true;
 }
 
 void AiTactics::setSearchAnchor(const Vector3& position) {
     searchAnchor_ = flatten(position);
+}
+
+void AiTactics::noteAllyBlockedShot() {
+    allyBlockedTimer_ = kBlockedShotMemory;
+    hasRepositionTarget_ = false;
+    repositionSearchTimer_ = 0.0f;
 }
 
 float AiTactics::distanceXz(const Vector3& a, const Vector3& b) {
@@ -62,7 +72,7 @@ void AiTactics::clearPath() {
 }
 
 void AiTactics::enterState(AiState state, const AiSelfSnapshot& self,
-                           const AiPlayerSnapshot& player) {
+                           const AiTargetSnapshot& player) {
     state_ = state;
     stateTimer_ = 0.0f;
     peekCycle_ = 0.0f;
@@ -98,6 +108,10 @@ void AiTactics::enterState(AiState state, const AiSelfSnapshot& self,
         case AiState::Recharge:
             burstRemaining_ = 0;
             break;
+        case AiState::Reposition:
+            hasRepositionTarget_ = false;
+            repositionSearchTimer_ = 0.0f;
+            break;
         case AiState::Search:
             hasSearchSweepTarget_ = false;
             break;
@@ -110,8 +124,8 @@ void AiTactics::enterState(AiState state, const AiSelfSnapshot& self,
     }
 }
 
-bool AiTactics::findCover(const AiSelfSnapshot& self, const AiPlayerSnapshot& player) {
-    if (!map_.ready() || !map_.isWalkable(self.position)) return false;
+bool AiTactics::findCover(const AiSelfSnapshot& self, const AiTargetSnapshot& player) {
+    if (!map_->ready() || !map_->isWalkable(self.position)) return false;
 
     const Vector3 playerChest =
         Vector3Add(player.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
@@ -120,16 +134,16 @@ bool AiTactics::findCover(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
         float score;
     };
     std::vector<Candidate> candidates;
-    candidates.reserve(map_.coverPoints().size());
+    candidates.reserve(map_->coverPoints().size());
 
-    for (const TacticalMap::CoverPoint& cover : map_.coverPoints()) {
+    for (const TacticalMap::CoverPoint& cover : map_->coverPoints()) {
         const float distancePlayer = distanceXz(cover.position, player.position);
         if (distancePlayer < 6.0f || distancePlayer > 55.0f) continue;
-        if (!map_.isWalkable(cover.position)) continue;
+        if (!map_->isWalkable(cover.position)) continue;
 
         const Vector3 coverChest =
             Vector3Add(cover.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
-        if (map_.lineOfSight(coverChest, playerChest)) continue;
+        if (map_->lineOfSight(coverChest, playerChest)) continue;
 
         const float distanceSelf = distanceXz(cover.position, self.position);
         if (distanceSelf > 65.0f) continue;
@@ -144,7 +158,7 @@ bool AiTactics::findCover(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
     std::vector<Vector3> testPath;
     const int attempts = std::min<int>(static_cast<int>(candidates.size()), 10);
     for (int i = 0; i < attempts; ++i) {
-        if (map_.findPath(self.position, candidates[static_cast<size_t>(i)].point, testPath)) {
+        if (map_->findPath(self.position, candidates[static_cast<size_t>(i)].point, testPath)) {
             cover_ = candidates[static_cast<size_t>(i)].point;
             hasCover_ = true;
             return true;
@@ -153,8 +167,8 @@ bool AiTactics::findCover(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
     return false;
 }
 
-bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiPlayerSnapshot& player) {
-    if (!map_.ready()) return false;
+bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiTargetSnapshot& player) {
+    if (!map_->ready()) return false;
 
     Vector3 playerForward = normalizeXz(player.aimDirection);
     if (Vector3LengthSqr(playerForward) < 1e-5f) playerForward = horizontalForward(player.yaw);
@@ -166,22 +180,22 @@ bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
         float score;
     };
     std::vector<Candidate> candidates;
-    candidates.reserve(map_.coverPoints().size());
+    candidates.reserve(map_->coverPoints().size());
 
-    for (const TacticalMap::CoverPoint& cover : map_.coverPoints()) {
+    for (const TacticalMap::CoverPoint& cover : map_->coverPoints()) {
         const Vector3 toCandidate = normalizeXz(Vector3Subtract(cover.position, player.position));
         if (Vector3LengthSqr(toCandidate) < 1e-5f) continue;
         const float angleDot = Vector3DotProduct(playerForward, toCandidate);
-        // 60-120 degrees off the player's aim direction: |cos| < 0.5.
+        // 60-120 degrees off the target's aim direction: |cos| < 0.5.
         if (std::fabs(angleDot) >= 0.5f) continue;
 
         const float distancePlayer = distanceXz(cover.position, player.position);
         if (distancePlayer < 8.0f || distancePlayer > 30.0f) continue;
-        if (!map_.isWalkable(cover.position)) continue;
+        if (!map_->isWalkable(cover.position)) continue;
 
         const Vector3 coverChest =
             Vector3Add(cover.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
-        if (!map_.lineOfSight(coverChest, playerChest)) continue;
+        if (!map_->lineOfSight(coverChest, playerChest)) continue;
 
         const float distanceSelf = distanceXz(cover.position, self.position);
         if (distanceSelf > 50.0f) continue;
@@ -196,7 +210,7 @@ bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
     std::vector<Vector3> testPath;
     const int attempts = std::min<int>(static_cast<int>(candidates.size()), 12);
     for (int i = 0; i < attempts; ++i) {
-        if (map_.findPath(self.position, candidates[static_cast<size_t>(i)].point, testPath)) {
+        if (map_->findPath(self.position, candidates[static_cast<size_t>(i)].point, testPath)) {
             flank_ = candidates[static_cast<size_t>(i)].point;
             hasFlank_ = true;
             return true;
@@ -208,8 +222,8 @@ bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
     for (const int side : {-1, 1}) {
         const Vector3 point =
             Vector3Add(player.position, Vector3Scale(right, static_cast<float>(side) * 15.0f));
-        if (!map_.isWalkable(point)) continue;
-        if (!map_.findPath(self.position, point, testPath)) continue;
+        if (!map_->isWalkable(point)) continue;
+        if (!map_->findPath(self.position, point, testPath)) continue;
         flank_ = point;
         hasFlank_ = true;
         return true;
@@ -217,12 +231,12 @@ bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiPlayerSnapshot& pl
     return false;
 }
 
-bool AiTactics::refreshPeek(const AiPlayerSnapshot& player) {
+bool AiTactics::refreshPeek(const AiTargetSnapshot& player) {
     if (!hasCover_) {
         hasPeek_ = false;
         return false;
     }
-    const auto peek = map_.findPeekPoint(cover_, player.position);
+    const auto peek = map_->findPeekPoint(cover_, player.position);
     if (!peek) {
         hasPeek_ = false;
         return false;
@@ -232,10 +246,87 @@ bool AiTactics::refreshPeek(const AiPlayerSnapshot& player) {
     return true;
 }
 
+bool AiTactics::allyBlocksShot(const AiSelfSnapshot& self, const Vector3& from,
+                               const Vector3& targetPosition,
+                               const std::vector<AiTargetSnapshot>& targets,
+                               const AiTargetSnapshot** blockerOut) const {
+    if (blockerOut != nullptr) *blockerOut = nullptr;
+
+    const float segmentLength = distanceXz(from, targetPosition);
+    if (segmentLength < 1e-3f) return false;
+    const Vector3 direction = normalizeXz(Vector3Subtract(targetPosition, from));
+    const float padding = kRobotRadius + kAllyShotPadding;
+
+    for (const AiTargetSnapshot& ally : targets) {
+        if (ally.entity == nullptr || ally.dead || ally.teamId != self.teamId) continue;
+        if (ally.entity == self.entity) continue;
+
+        const Vector3 offset = flatten(Vector3Subtract(ally.position, from));
+        const float along = offset.x * direction.x + offset.z * direction.z;
+        if (along <= 0.05f || along >= segmentLength) continue;
+        const float lateral = std::fabs(offset.x * direction.z - offset.z * direction.x);
+        if (lateral > padding) continue;
+
+        if (blockerOut != nullptr) *blockerOut = &ally;
+        return true;
+    }
+    return false;
+}
+
+std::optional<Vector3> AiTactics::findClearShotPoint(
+    const AiSelfSnapshot& self, const Vector3& targetPosition,
+    const std::vector<AiTargetSnapshot>& targets,
+    const AiTargetSnapshot* blocker) const {
+    if (map_ == nullptr || !map_->ready()) return std::nullopt;
+
+    const Vector3 toTarget = normalizeXz(Vector3Subtract(targetPosition, self.position));
+    if (Vector3LengthSqr(toTarget) < 1e-5f) return std::nullopt;
+    const Vector3 right{toTarget.z, 0.0f, -toTarget.x};
+
+    int preferredSide = 1;
+    if (blocker != nullptr) {
+        const Vector3 blockerOffset = flatten(Vector3Subtract(blocker->position, self.position));
+        if (blockerOffset.x * right.x + blockerOffset.z * right.z > 0.0f) preferredSide = -1;
+    }
+
+    const Vector3 targetChest =
+        Vector3Add(targetPosition, Vector3{0.0f, kCoverChestHeight, 0.0f});
+    std::vector<Vector3> testPath;
+    const float sideDistances[] = {2.5f, 4.0f, 5.5f, 7.0f};
+    for (int pass = 0; pass < 2; ++pass) {
+        const int side = pass == 0 ? preferredSide : -preferredSide;
+        for (const float distance : sideDistances) {
+            const Vector3 candidate = Vector3Add(
+                self.position, Vector3Scale(right, static_cast<float>(side) * distance));
+            if (!map_->isWalkable(candidate)) continue;
+            const Vector3 candidateChest =
+                Vector3Add(candidate, Vector3{0.0f, kCoverChestHeight, 0.0f});
+            if (!map_->lineOfSight(candidateChest, targetChest)) continue;
+            if (allyBlocksShot(self, candidate, targetPosition, targets)) continue;
+            if (!map_->findPath(self.position, candidate, testPath)) continue;
+            return candidate;
+        }
+    }
+
+    for (const float distance : {3.0f, 5.0f}) {
+        const Vector3 candidate =
+            Vector3Subtract(self.position, Vector3Scale(toTarget, distance));
+        if (!map_->isWalkable(candidate)) continue;
+        const Vector3 candidateChest =
+            Vector3Add(candidate, Vector3{0.0f, kCoverChestHeight, 0.0f});
+        if (!map_->lineOfSight(candidateChest, targetChest)) continue;
+        if (allyBlocksShot(self, candidate, targetPosition, targets)) continue;
+        if (!map_->findPath(self.position, candidate, testPath)) continue;
+        return candidate;
+    }
+
+    return std::nullopt;
+}
+
 Vector3 AiTactics::navigateTo(const Vector3& destination, const AiSelfSnapshot& self) {
     Vector3 target = destination;
-    if (!map_.isWalkable(target)) {
-        const auto snapped = map_.snapToWalkable(target);
+    if (!map_->isWalkable(target)) {
+        const auto snapped = map_->snapToWalkable(target);
         if (!snapped) return Vector3{};
         target = *snapped;
     }
@@ -248,7 +339,7 @@ Vector3 AiTactics::navigateTo(const Vector3& destination, const AiSelfSnapshot& 
         hasPathDestination_ = true;
         repathTimer_ = kPathRepathInterval;
         pathIndex_ = 0;
-        pathValid_ = map_.ready() && map_.findPath(self.position, target, path_);
+        pathValid_ = map_->ready() && map_->findPath(self.position, target, path_);
         if (!pathValid_) path_.clear();
     }
     return followPath(self);
@@ -267,13 +358,15 @@ Vector3 AiTactics::followPath(const AiSelfSnapshot& self) const {
 }
 
 AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
-                           const AiPlayerSnapshot& player) {
+                           const std::vector<AiTargetSnapshot>& targets) {
     intent_ = AiIntent{};
     intent_.state = state_;
     debug_ = AiDebugInfo{};
     if (dt < 0.0f) dt = 0.0f;
-
-    map_.refreshIfNeeded();
+    if (map_ == nullptr) {
+        debug_.state = state_;
+        return intent_;
+    }
 
     stateTimer_ += dt;
     aimTime_ += dt;
@@ -282,38 +375,73 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     evadeCooldown_ = std::max(0.0f, evadeCooldown_ - dt);
     evadeTimer_ = std::max(0.0f, evadeTimer_ - dt);
     repathTimer_ = std::max(0.0f, repathTimer_ - dt);
+    repositionSearchTimer_ = std::max(0.0f, repositionSearchTimer_ - dt);
+    allyBlockedTimer_ = std::max(0.0f, allyBlockedTimer_ - dt);
 
     const Vector3 selfChest =
         Vector3Add(self.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
-    const Vector3 playerChest =
-        Vector3Add(player.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
 
-    bool playerVisible = map_.lineOfSight(selfChest, playerChest);
-    if (playerVisible && !player.dead) {
-        lastKnown_ = player.position;
+    const AiTargetSnapshot* current = nullptr;
+    const AiTargetSnapshot* bestVisible = nullptr;
+    bool currentVisible = false;
+    float bestVisibleScore = 1e30f;
+
+    for (const AiTargetSnapshot& candidate : targets) {
+        if (candidate.entity == nullptr || candidate.teamId == self.teamId) continue;
+        if (candidate.dead) continue;
+
+        const bool isCurrent = candidate.entity == targetEntity_;
+        if (isCurrent) current = &candidate;
+
+        const Vector3 targetChest =
+            Vector3Add(candidate.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
+        if (!map_->lineOfSight(selfChest, targetChest)) continue;
+
+        if (isCurrent) currentVisible = true;
+        const float score = distanceXz(self.position, candidate.position) -
+                            (candidate.isPlayer ? 2.0f : 0.0f);
+        if (bestVisible == nullptr || score < bestVisibleScore) {
+            bestVisible = &candidate;
+            bestVisibleScore = score;
+        }
+    }
+
+    if (currentVisible) bestVisible = current;
+    const bool playerVisible = bestVisible != nullptr;
+    if (bestVisible != nullptr) {
+        targetEntity_ = bestVisible->entity;
+        lastKnown_ = bestVisible->position;
         hasLastKnown_ = true;
         timeSinceSeen_ = 0.0f;
     } else {
-        playerVisible = false;
         timeSinceSeen_ += dt;
+        if (current == nullptr) targetEntity_ = nullptr;
     }
 
-    if (self.health <= 0.0f || player.dead) {
+    if (self.health <= 0.0f) {
         debug_.state = state_;
-        debug_.playerVisible = playerVisible;
+        debug_.targetVisible = playerVisible;
+        debug_.hasTarget = targetEntity_ != nullptr;
         return intent_;
     }
 
-    // Tactics only receive information the AI could plausibly know: when the
-    // player is not visible, use the last-known position instead of tracking
-    // them through walls.
-    AiPlayerSnapshot threat = player;
-    if (!playerVisible) {
-        threat.position = hasLastKnown_ ? lastKnown_ : Vector3{0.0f, 0.0f, 0.0f};
+    AiTargetSnapshot threat{};
+    if (bestVisible != nullptr) {
+        threat = *bestVisible;
+    } else if (current != nullptr) {
+        threat = *current;
+        threat.position = hasLastKnown_ ? lastKnown_ : current->position;
+        threat.aimDirection = Vector3{};
+        threat.yaw = 0.0f;
+    } else {
+        threat.position = hasLastKnown_ ? lastKnown_ : searchAnchor_;
         threat.aimDirection = Vector3{};
         threat.yaw = 0.0f;
     }
 
+    const AiTargetSnapshot& player = threat;
+    const Vector3 playerChest =
+        Vector3Add(player.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
     const float distancePlayer = distanceXz(self.position, player.position);
     const float threatDistance = distanceXz(self.position, threat.position);
     const float healthRatio =
@@ -323,6 +451,13 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     const bool low = shieldRatio < kCoverLowThreshold || healthRatio < 0.35f;
     const bool recovered =
         shieldRatio >= kCoverRecoveredThreshold || self.maxShield <= 0.0f;
+
+    const AiTargetSnapshot* blockingAlly = nullptr;
+    if (playerVisible) {
+        (void)allyBlocksShot(self, self.position, player.position, targets, &blockingAlly);
+    }
+    const bool shotBlocked =
+        playerVisible && (blockingAlly != nullptr || allyBlockedTimer_ > 0.0f);
 
     AiState desired = state_;
     if (low) {
@@ -369,6 +504,11 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         }
     }
 
+    if (shotBlocked && (desired == AiState::Advance || desired == AiState::Engage ||
+                        desired == AiState::Peek || desired == AiState::Flank)) {
+        desired = AiState::Reposition;
+    }
+
     if (desired != state_) enterState(desired, self, threat);
 
     Vector3 move{};
@@ -395,7 +535,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                     const Vector3 next =
                         Vector3Add(anchor, Vector3{std::sin(searchSweepAngle_) * 9.0f, 0.0f,
                                                    std::cos(searchSweepAngle_) * 9.0f});
-                    if (const auto snapped = map_.snapToWalkable(next)) {
+                    if (const auto snapped = map_->snapToWalkable(next)) {
                         searchSweepTarget_ = *snapped;
                     }
                 }
@@ -478,6 +618,50 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             }
             break;
         }
+        case AiState::Reposition: {
+            if (!hasRepositionTarget_ || repositionSearchTimer_ <= 0.0f) {
+                const auto clearPoint =
+                    findClearShotPoint(self, player.position, targets, blockingAlly);
+                hasRepositionTarget_ = clearPoint.has_value();
+                if (hasRepositionTarget_) {
+                    repositionTarget_ = *clearPoint;
+                    repositionSearchTimer_ = kClearShotSearchInterval;
+                } else {
+                    repositionSearchTimer_ = kClearShotSearchInterval * 0.5f;
+                }
+            }
+            if (hasRepositionTarget_) {
+                move = navigateTo(repositionTarget_, self);
+            }
+
+            if (Vector3LengthSqr(move) < 1e-6f) {
+                const Vector3 toPlayer =
+                    normalizeXz(Vector3Subtract(player.position, self.position));
+                if (Vector3LengthSqr(toPlayer) > 1e-5f) {
+                    const Vector3 right{toPlayer.z, 0.0f, -toPlayer.x};
+                    int side = strafeSide_;
+                    if (blockingAlly != nullptr) {
+                        const Vector3 offset =
+                            flatten(Vector3Subtract(blockingAlly->position, self.position));
+                        side = offset.x * right.x + offset.z * right.z > 0.0f ? -1 : 1;
+                        strafeSide_ = side;
+                    }
+                    Vector3 step = Vector3Scale(right, static_cast<float>(side));
+                    const Vector3 probe =
+                        Vector3Add(self.position, Vector3Scale(step, 2.0f));
+                    if (!map_->isWalkable(probe)) {
+                        step = Vector3Negate(step);
+                        strafeSide_ = -side;
+                    }
+                    if (map_->isWalkable(
+                            Vector3Add(self.position, Vector3Scale(step, 2.0f)))) {
+                        move = step;
+                    }
+                }
+            }
+            fireAllowed = false;
+            break;
+        }
         case AiState::Recharge: {
             Vector3 away = normalizeXz(Vector3Subtract(self.position, threat.position));
             if (Vector3LengthSqr(away) < 1e-5f) away = Vector3{0.0f, 0.0f, 1.0f};
@@ -488,7 +672,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         }
     }
 
-    // Anticipatory strafe: if the player's aim ray is already on the AI, step
+    // Anticipatory strafe: if the target's aim ray is already on the AI, step
     // sideways before the next hitscan volley lands. This is deliberately not
     // a post-hit dodge.
     if (playerVisible && evadeCooldown_ <= 0.0f && (state_ == AiState::Engage ||
@@ -501,10 +685,10 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             evadeSide_ = -evadeSide_;
             const Vector3 right{toSelf.z, 0.0f, -toSelf.x};
             evadeDirection_ = Vector3Scale(right, static_cast<float>(evadeSide_));
-            if (!map_.isWalkable(Vector3Add(self.position, Vector3Scale(evadeDirection_, 2.0f)))) {
+            if (!map_->isWalkable(Vector3Add(self.position, Vector3Scale(evadeDirection_, 2.0f)))) {
                 evadeDirection_ = Vector3Negate(evadeDirection_);
             }
-            if (map_.isWalkable(Vector3Add(self.position, Vector3Scale(evadeDirection_, 2.0f)))) {
+            if (map_->isWalkable(Vector3Add(self.position, Vector3Scale(evadeDirection_, 2.0f)))) {
                 evadeTimer_ = 0.45f;
                 evadeCooldown_ = 2.2f;
             }
@@ -515,9 +699,10 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         intent_.evading = true;
     }
 
-    const bool canFire = playerVisible && fireAllowed && distancePlayer <= kFireRange &&
-                         state_ != AiState::TakeCover && state_ != AiState::Recharge &&
-                         state_ != AiState::Search;
+    const bool canFire = playerVisible && fireAllowed && !shotBlocked &&
+                         distancePlayer <= kFireRange &&
+                         state_ != AiState::TakeCover && state_ != AiState::Reposition &&
+                         state_ != AiState::Recharge && state_ != AiState::Search;
     if (canFire && fireCooldown_ <= 0.0f) {
         intent_.fire = true;
         if (burstRemaining_ > 0) {
@@ -545,20 +730,24 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     intent_.state = state_;
 
     debug_.state = state_;
-    debug_.playerVisible = playerVisible;
+    debug_.targetVisible = playerVisible;
+    debug_.hasTarget = targetEntity_ != nullptr;
+    debug_.targetIsPlayer = player.isPlayer;
+    debug_.targetTeam = player.teamId;
     debug_.hasLastKnown = hasLastKnown_;
     debug_.hasCover = hasCover_;
     debug_.hasPeek = hasPeek_;
     debug_.hasFlank = hasFlank_;
     debug_.pathValid = pathValid_;
     debug_.evading = intent_.evading;
+    debug_.shotBlocked = shotBlocked;
     debug_.lastKnown = lastKnown_;
     debug_.cover = cover_;
     debug_.peek = peek_;
     debug_.flank = flank_;
     debug_.destination = pathDestination_;
     debug_.pathNodes = static_cast<int>(path_.size());
-    debug_.distanceToPlayer = distancePlayer;
+    debug_.distanceToTarget = distancePlayer;
     debug_.timeSinceSeen = timeSinceSeen_;
     return intent_;
 }

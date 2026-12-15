@@ -61,11 +61,12 @@ void Arena::init(LightingSystem* /*lighting*/) {
 }
 
 void Arena::generateRoadNetwork() {
-    // City layout: 4 rows (z = -100, -60, -20, +20), each with 2 buildings
+    // City layout: 5 rows (z = -100, -60, -20, +20, +60), each with 2 buildings
     // Road spacing: 40 units between rows, 8 units between building pairs
     // Roads form a grid pattern
 
-    const float rowZ[4] = {-100.0f, -60.0f, -20.0f, 20.0f};
+    constexpr int kRowCount = 5;
+    const float rowZ[kRowCount] = {-100.0f, -60.0f, -20.0f, 20.0f, 60.0f};
     const float pairGap = 8.0f;  // distance between the two buildings in a row
     const float buildingWidth = 12.0f + 2.0f;  // 12 building + foundation extra
     const float rowStartX = -(pairGap + buildingWidth * 2.0f) * 0.5f;  // center the pair
@@ -78,7 +79,7 @@ void Arena::generateRoadNetwork() {
     float roadY = 0.02f;  // slightly above ground to avoid z-fighting
 
     // Road at each row center (between the building pairs)
-    for (int r = 0; r < 4; r++) {
+    for (int r = 0; r < kRowCount; r++) {
         RoadSegment road;
         road.center = {0.0f, roadY, rowZ[r]};
         road.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
@@ -101,7 +102,7 @@ void Arena::generateRoadNetwork() {
 
     // Vertical roads (between building pairs and at sides)
     // Between the two buildings in each row
-    for (int r = 0; r < 4; r++) {
+    for (int r = 0; r < kRowCount; r++) {
         RoadSegment vroad;
         vroad.center = {0.0f, roadY, rowZ[r]};
         vroad.half = {roadWidth * 0.5f, 0.01f, roadWidth * 0.5f + 2.0f};  // cross intersection
@@ -143,14 +144,15 @@ void Arena::generateGrassPatches() {
     const float roadWidth = 8.0f;
 
     // Building positions (same as in main.cpp)
-    const float rowZ[4] = {-100.0f, -60.0f, -20.0f, 20.0f};
+    constexpr int kRowCount = 5;
+    const float rowZ[kRowCount] = {-100.0f, -60.0f, -20.0f, 20.0f, 60.0f};
     const float pairGap = 8.0f;
     const float buildingWidth = 14.0f;  // 12 + foundation
     const float rowStartX = -(pairGap + buildingWidth * 2.0f) * 0.5f;
     const float buildingX[2] = {rowStartX, rowStartX + pairGap + buildingWidth};
 
     std::vector<Vector3> buildingCenters;
-    for (int r = 0; r < 4; r++) {
+    for (int r = 0; r < kRowCount; r++) {
         for (int b = 0; b < 2; b++) {
             buildingCenters.push_back({buildingX[b], 0.0f, rowZ[r]});
         }

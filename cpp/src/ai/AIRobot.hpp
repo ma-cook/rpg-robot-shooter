@@ -1,9 +1,9 @@
 /**
- * AIRobot — the AI opponent's physical body and game-thread controller.
+ * AIRobot — an AI robot's physical body and game-thread controller.
  *
  * The tactical brain now lives in AiTactics on the game thread. AIRobot owns
  * the rig, sectional health, shield, collision, animation and fire callbacks;
- * each update it feeds a read-only self/player snapshot into AiTactics, gets
+ * each update it feeds a read-only self/all-robot snapshot into AiTactics, gets
  * back an AiIntent, and applies it:
  *
  *   - move with arena/wall/building collision and leg-damage speed scaling,
@@ -36,36 +36,39 @@ struct Building;
 
 class AIRobot : public Damageable {
 public:
-    /** AI torso (overall) starting health. */
-    static constexpr float kAiHealth = 80.0f;
-    /** Starting shield capacity (mirrors the AI's 80 torso health). */
-    static constexpr float kAiShield = 80.0f;
-    /** Movement speed in world units per second (healthy robot). */
-    static constexpr float kAiSpeed = 9.75f;
+    /** AI torso (overall) starting health, matching the player. */
+    static constexpr float kAiHealth = kRobotTorsoHealth;
+    /** Starting shield capacity, matching the player. */
+    static constexpr float kAiShield = kRobotShield;
+    /** Movement speed in world units per second, matching the player. */
+    static constexpr float kAiSpeed = kRobotBaseSpeed;
     /** Shield flash duration when hit (seconds). */
     static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
 
     AIRobot(DamageSystem& damageSystem, DebrisSystem* debris);
     ~AIRobot() override = default;
 
-    /** Supply the static world used by navigation and line-of-sight tests. */
-    void setWorld(const Arena* arena, const std::vector<Building>* buildings);
+    /** Supply the static world and shared tactical map. */
+    void setWorld(const Arena* arena, TacticalMap* map);
 
-    /** Set the area searched before the player has been seen or heard. */
+    /** Set the area searched before a hostile has been seen or heard. */
     void setSearchAnchor(const Vector3& position);
 
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
 
-    /** Report an audible player volley; nearby shots update the last-known threat. */
-    void notifyPlayerShot(const Vector3& shotPosition);
+    /** Report an audible hostile volley; nearby shots update the last-known threat. */
+    void notifyHostileShot(const Vector3& shotPosition, int sourceTeam);
+
+    /** Tell the tactics layer its last volley was stopped by a teammate. */
+    void noteAllyBlockedShot();
 
     /**
      * Advance the AI one frame: ask AiTactics for an intent, then apply it.
      * @param dt seconds since the previous frame
-     * @param player read-only player state for perception and targeting
+     * @param targets read-only robot states for perception and targeting
      */
-    void update(float dt, const AiPlayerSnapshot& player);
+    void update(float dt, const std::vector<AiTargetSnapshot>& targets);
 
     /** Draw the rig. */
     void draw() const;

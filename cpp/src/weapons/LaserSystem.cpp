@@ -1,7 +1,7 @@
 #include "weapons/LaserSystem.hpp"
 
+#include "core/MatchConfig.hpp"
 #include "math/Geom.hpp"
-#include "player/PlayerRobot.hpp"
 
 namespace {
 constexpr Color kPlayerBeamColor = ColorHex(0x4da3ff);
@@ -59,12 +59,16 @@ float LaserSystem::fire(const LaserShot& shot) {
     return totalDamage;
 }
 
-float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
-                            const Damageable* source) {
+LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
+                                              const Vector3& aimPoint,
+                                              const Damageable* source) const {
+    BeamTrace trace{};
+    trace.end = muzzle;
+
     // Direction: from the muzzle toward the aim point (a full 3D aim, so
     // raised/lowered arms and camera pitch are respected).
     Vector3 direction = Vector3Subtract(aimPoint, muzzle);
-    if (Vector3LengthSqr(direction) < 1e-8f) return 0.0f;
+    if (Vector3LengthSqr(direction) < 1e-8f) return trace;
     direction = Vector3Normalize(direction);
 
     // --- Raycast: first obstacle or opposing entity along the ray -----------
@@ -75,17 +79,14 @@ float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
     // (torso/head/arm/leg) it struck so damage can be routed there.
     const Ray ray{muzzle, direction};
     float bestT = kBeamRange;
-    Damageable* hitEntity = nullptr;
-    RobotPart hitPart = RobotPart::None;
-
     for (Damageable* entity : damageSystem_.entities()) {
         if (entity == source || !damageSystem_.isAlive(*entity)) continue;
         RobotPart part = RobotPart::None;
         const float t = entity->rayHit(ray, bestT, &part);
         if (t >= 0.0f && t < bestT) {
             bestT = t;
-            hitEntity = entity;
-            hitPart = part;
+            trace.entity = entity;
+            trace.part = part;
         }
     }
     if (arena_) {
@@ -93,30 +94,50 @@ float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
             const float t = geom::rayAabb(muzzle, direction, box, bestT);
             if (t >= 0.0f && t < bestT) {
                 bestT = t;
-                hitEntity = nullptr;  // level geometry blocks the beam
+                trace.entity = nullptr;  // level geometry blocks the beam
+                trace.part = RobotPart::None;
             }
         }
     }
 
-    // Beam endpoint: the hit point, or full range into the void.
-    const Vector3 end = Vector3Add(muzzle, Vector3Scale(direction, bestT));
+    trace.end = Vector3Add(muzzle, Vector3Scale(direction, bestT));
+    trace.distance = bestT;
+    return trace;
+}
+
+bool LaserSystem::wouldHitFriendly(const LaserShot& shot) const {
+    if (shot.source == nullptr) return false;
+
+    const auto hitsAlly = [&](const Vector3& muzzle) {
+        const BeamTrace trace = traceBeam(muzzle, shot.aimPoint, shot.source);
+        return trace.entity != nullptr && trace.entity != shot.source &&
+               trace.entity->teamId == shot.source->teamId &&
+               damageSystem_.isAlive(*trace.entity);
+    };
+    return (shot.fireLeft && hitsAlly(shot.muzzleLeft)) ||
+           (shot.fireRight && hitsAlly(shot.muzzleRight));
+}
+
+float LaserSystem::fireBeam(const Vector3& muzzle, const Vector3& aimPoint,
+                            const Damageable* source) {
+    const BeamTrace trace = traceBeam(muzzle, aimPoint, source);
+    const Vector3& end = trace.end;
 
     // --- Damage --------------------------------------------------------------
     // Any entity hit here is by construction the opposing robot or a
     // damageable world object (piece, debris chunk). Robot hits carry the
     // struck body section so the damage lands in that section's health pool.
     float damageDealt = 0.0f;
-    if (hitEntity && damageSystem_.isAlive(*hitEntity)) {
-        damageSystem_.applyDamage(*hitEntity, kBeamDamage, end, hitPart);
+    if (trace.entity != nullptr && damageSystem_.isAlive(*trace.entity)) {
+        damageSystem_.applyDamage(*trace.entity, kBeamDamage, end, trace.part);
         damageDealt = kBeamDamage;
     }
 
     // --- Beam -----------------------------------------------------------------
     if (Vector3Distance(muzzle, end) >= 0.01f) {
-        // Beam color is keyed off the source: the player robot shoots blue
-        // beams, anything else (the AI robot) red.
-        const bool fromPlayer = dynamic_cast<const PlayerRobot*>(source) != nullptr;
-        beams_.push_back(Beam{muzzle, end, fromPlayer, 0.0f});
+        // Friendly beams (player's team) are blue; hostile beams are red.
+        const bool friendly = source != nullptr && source->teamId == kPlayerTeam;
+        beams_.push_back(Beam{muzzle, end, friendly, 0.0f});
     }
 
     return damageDealt;
@@ -169,8 +190,8 @@ void LaserSystem::draw() const {
             DrawMesh(cylinder_, material, transform);
         };
 
-        drawLayer(coreRadius, beam.fromPlayer ? playerCoreMaterial_ : aiCoreMaterial_);
-        drawLayer(glowRadius, beam.fromPlayer ? playerGlowMaterial_ : aiGlowMaterial_);
+        drawLayer(coreRadius, beam.friendly ? playerCoreMaterial_ : aiCoreMaterial_);
+        drawLayer(glowRadius, beam.friendly ? playerGlowMaterial_ : aiGlowMaterial_);
     }
     EndBlendMode();
 }

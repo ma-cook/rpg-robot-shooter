@@ -1,19 +1,23 @@
 #include "ui/Reticle.hpp"
 
 namespace {
-/** Color scheme (default cyan, red on enemy hit) — JS rgba values. */
-constexpr Color kDefaultColor{140, 235, 255, 229};  // rgba(140, 235, 255, 0.9)
-constexpr Color kHitColor{255, 64, 64, 242};        // rgba(255, 64, 64, 0.95)
+/** Color scheme (default cyan, red on enemy hit, amber on ally). */
+constexpr Color kDefaultColor{140, 235, 255, 229};
+constexpr Color kHitColor{255, 64, 64, 242};
+constexpr Color kAllyColor{255, 190, 70, 242};
 }  // namespace
 
-void Reticle::update(bool hitEnemy) { hitEnemy_ = hitEnemy; }
+void Reticle::update(bool hitEnemy, bool hitAlly) {
+    hitEnemy_ = hitEnemy;
+    hitAlly_ = hitAlly;
+}
 
 void Reticle::setFirstPerson(bool isFirstPerson) { firstPerson_ = isFirstPerson; }
 
 void Reticle::draw() const {
     if (!firstPerson_) return;
 
-    const Color color = hitEnemy_ ? kHitColor : kDefaultColor;
+    const Color color = hitEnemy_ ? kHitColor : (hitAlly_ ? kAllyColor : kDefaultColor);
     const Vector2 center{static_cast<float>(GetScreenWidth()) * 0.5f,
                          static_cast<float>(GetScreenHeight()) * 0.5f};
 

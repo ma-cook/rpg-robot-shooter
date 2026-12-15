@@ -13,8 +13,8 @@
 
 class Reticle {
 public:
-    /** Tint the crosshair when the aim raycast hits the AI robot. */
-    void update(bool hitEnemy);
+    /** Tint the crosshair red for enemies and amber for allies. */
+    void update(bool hitEnemy, bool hitAlly);
 
     /** false (third person) hides the crosshair. */
     void setFirstPerson(bool isFirstPerson);
@@ -24,5 +24,6 @@ public:
 
 private:
     bool hitEnemy_ = false;
+    bool hitAlly_ = false;
     bool firstPerson_ = true;
 };

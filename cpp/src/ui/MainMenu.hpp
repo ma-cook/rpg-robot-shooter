@@ -2,10 +2,9 @@
  * MainMenu — title-screen overlay.
  *
  * Port of src/ui/MainMenu.js. Shows the game title and three buttons:
- *   - New Game:  update() reports true once and the caller starts the match
- *                (the JS menu removed itself and fired its onStart callback).
- *   - Load Game: placeholder — logs "coming soon".
- *   - Options:   placeholder — logs "coming soon".
+ *   - New Game: starts the 1v1 duel.
+ *   - Skirmish: opens the FFA/team setup screen.
+ *   - Options:  placeholder — logs "coming soon".
  *
  * Buttons are hit-tested against the mouse position (the DOM menu used real
  * buttons with hover/click styling; the port reproduces the same look and
@@ -16,15 +15,17 @@
 
 #include "common.hpp"
 
+enum class MainMenuAction {
+    None,
+    NewGame,
+    Skirmish,
+};
+
 class MainMenu {
 public:
     MainMenu();
 
-    /**
-     * Poll the mouse. Call once per frame while the menu is up.
-     * @returns true exactly once, when New Game is clicked
-     */
-    bool update();
+    MainMenuAction update();
 
     /** Draw the menu overlay (call inside BeginDrawing/EndDrawing). */
     void draw() const;
