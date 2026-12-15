@@ -1,18 +1,13 @@
 /**
- * Arena — static level geometry for the robot duel.
- *
- * Port of src/world/Arena.js. Builds a 100x100 ground plane and four boundary
- * walls. Exposes:
- *
- *   - obstacles(): the four boundary walls so raycasters (camera aim, laser
- *     beams) are stopped by the arena edge, not just the robots.
- *   - addBuildingPieces(pieces): registers building pieces as dynamic AABB
- *     obstacles. Standing pieces block robot movement; destroyed ones stop
- *     blocking immediately (pruned lazily from collide()).
- *   - collide(position, radius): resolves a circle/AABB body against the
- *     level. Walls are handled by clamping to the inner edge; standing
- *     building pieces by least-penetration-axis AABB push-out. Mutates the
- *     passed position (x/z only — y is never touched).
+ * Arena — city level geometry with roads, grass patches, and boundary walls.
+ * 
+ * Features:
+ *   - Dark grey roads (8-unit wide) between building rows/pairs
+ *   - Green grass patches in non-building, non-road areas
+ *   - Black sky with starfield (rendered via LightingSystem)
+ *   - Exponential fog for atmosphere
+ *   - Four boundary walls
+ *   - Building piece collision registration
  */
 
 #pragma once
@@ -21,21 +16,29 @@
 #include "core/DamageSystem.hpp"
 
 class BuildingPiece;
+class LightingSystem;
 
 class Arena {
 public:
-    /** Full side length of the square arena (extends from -50 to +50 on x/z). */
-    static constexpr float kArenaSize = 100.0f;
+    /** Full side length of the square arena (extends from -150 to +150 on x/z). */
+    static constexpr float kArenaSize = 300.0f;
     /** Height of the four boundary walls. */
-    static constexpr float kWallHeight = 6.0f;
+    static constexpr float kWallHeight = 8.0f;
     /** Thickness of the four boundary walls. */
-    static constexpr float kWallThickness = 1.0f;
+    static constexpr float kWallThickness = 1.5f;
 
     Arena();
+    ~Arena();
+
+    /**
+     * Initialize arena geometry (roads, grass patches) and register with LightingSystem.
+     * Must be called after OpenGL context is available.
+     */
+    void init(LightingSystem* lighting);
 
     /**
      * Register building pieces as movement obstacles. Only pieces that stand
-     * on the ground (pillars + ground-floor panels) block a walking robot.
+     * on the ground (foundation, pillars, ground-floor panels) block a walking robot.
      * AABBs are captured once at registration — buildings never move.
      */
     void addBuildingPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces);
@@ -47,11 +50,32 @@ public:
      */
     void collide(Vector3& position, float radius) const;
 
+    /**
+     * True when a circle at `position` would overlap a boundary wall or a
+     * standing building piece. Pure query (does not mutate position).
+     */
+    [[nodiscard]] bool isBlockedXZ(const Vector3& position, float radius) const;
+
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
 
-    /** Draw ground, grid and boundary walls. */
-    void draw() const;
+    /** Draw ground, roads, grass, boundary walls. */
+    void draw(const LightingSystem* lighting = nullptr) const;
+
+    /** Road network bounds for rendering. */
+    struct RoadSegment {
+        Vector3 center;
+        Vector3 half;  // x/z half-extents, y ignored
+        float yaw = 0.0f;
+    };
+    [[nodiscard]] const std::vector<RoadSegment>& roads() const { return roads_; }
+
+    /** Grass patch bounds for rendering. */
+    struct GrassPatch {
+        Vector3 center;
+        Vector3 half;
+    };
+    [[nodiscard]] const std::vector<GrassPatch>& grassPatches() const { return grassPatches_; }
 
 private:
     struct PieceBox {
@@ -62,4 +86,15 @@ private:
 
     std::vector<BoundingBox> obstacles_;  // boundary walls, for raycasts
     mutable std::vector<PieceBox> buildingBoxes_;  // standing building pieces
+
+    std::vector<RoadSegment> roads_;
+    std::vector<GrassPatch> grassPatches_;
+
+    // Road network generation
+    void generateRoadNetwork();
+    void generateGrassPatches();
+
+    // Fog parameters
+    float fogDensity_ = 0.0015f;
+    Color fogColor_ = ColorHex(0x0a0a0a);
 };

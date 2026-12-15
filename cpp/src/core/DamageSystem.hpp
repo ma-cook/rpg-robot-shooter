@@ -28,12 +28,23 @@ struct Damageable {
 
     /**
      * Hit-feedback hook called by DamageSystem for whole-body hits and for
-     * hits fully absorbed by a shield (so the target can flash). `amount` is
-     * the post-shield damage that reached health (0 when fully absorbed);
-     * health/shield bookkeeping has already been done. Section hits that deal
-     * damage go through takePartDamage() instead.
+     * section hits fully absorbed by a shield (so the target can flash).
+     * `amount` is the post-shield damage that reached health (0 when fully
+     * absorbed); health/shield bookkeeping has already been done. Section
+     * hits that deal damage go through takePartDamage() instead.
      */
     virtual void takeDamage(float amount, const Vector3& hitPoint) { (void)amount; (void)hitPoint; }
+
+    /**
+     * Shield-feedback hook called whenever a shield absorbed any damage,
+     * including the final points before it breaks or when overflow also
+     * reaches a body section. `absorbed` is the amount removed from the
+     * shield. Robots override this to flash their shield overlay.
+     */
+    virtual void takeShieldDamage(float absorbed, const Vector3& hitPoint) {
+        (void)absorbed;
+        (void)hitPoint;
+    }
 
     /**
      * Part-aware hit hook, invoked by applyDamage() instead of takeDamage()
@@ -95,10 +106,10 @@ public:
      * part == None the remaining damage is subtracted from health and the hit
      * is forwarded to takeDamage(); with a real RobotPart, takePartDamage()
      * receives the remaining damage and owns the section bookkeeping (robots
-     * set health = 0 on a killing blow). A hit fully absorbed by the shield
-     * still calls takeDamage(0) for hit feedback and resets the recharge
-     * delay. Death listeners fire on the alive -> dead (health <= 0)
-     * transition.
+     * set health = 0 on a killing blow). Any absorbed damage triggers
+     * takeShieldDamage() for shield feedback; a hit fully absorbed by the
+     * shield also calls takeDamage(0) so the target can flash. Death
+     * listeners fire on the alive -> dead (health <= 0) transition.
      * @returns true if damage was applied
      */
     bool applyDamage(Damageable& entity, float amount, const Vector3& hitPoint = Vector3{},

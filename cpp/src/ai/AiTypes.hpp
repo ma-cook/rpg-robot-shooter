@@ -1,0 +1,90 @@
+/**
+ * AiTypes — shared data shapes for the game-thread tactical AI.
+ *
+ * The old worker bridge published a tiny fixed snapshot of the AI's pose and
+ * fire pulse. The game-thread AI instead receives a full-but-read-only view of
+ * both robots and returns an intent: where to move, what to aim at, whether to
+ * pull the trigger, and which tactical state produced it.
+ */
+
+#pragma once
+
+#include "common.hpp"
+
+/** Tactical states shown by the debug overlay and used for transitions. */
+enum class AiState {
+    Search,     // no recent sighting: move to the last-known position / sweep
+    Advance,    // target visible but far away: close the distance
+    Engage,     // target visible at fighting distance: orbit, strafe, fire
+    TakeCover,  // low shield/health: move to a cover point
+    Peek,       // at cover: alternate exposure and hiding to trade shots
+    Flank,      // move to a position off the player's aim direction
+    Recharge,   // low and no usable cover: retreat while the shield recovers
+};
+
+/** Human-readable state name for diagnostics and the debug overlay. */
+inline const char* aiStateName(AiState state) {
+    switch (state) {
+        case AiState::Search: return "Search";
+        case AiState::Advance: return "Advance";
+        case AiState::Engage: return "Engage";
+        case AiState::TakeCover: return "TakeCover";
+        case AiState::Peek: return "Peek";
+        case AiState::Flank: return "Flank";
+        case AiState::Recharge: return "Recharge";
+    }
+    return "Unknown";
+}
+
+/** Read-only AI self-state supplied by AIRobot each update. */
+struct AiSelfSnapshot {
+    Vector3 position{};
+    float yaw = 0.0f;
+    float health = 0.0f;
+    float maxHealth = 0.0f;
+    float shield = 0.0f;
+    float maxShield = 0.0f;
+    float speedScale = 1.0f;
+};
+
+/** Read-only player state supplied by the game shell each update. */
+struct AiPlayerSnapshot {
+    Vector3 position{};
+    float yaw = 0.0f;
+    /** Normalized camera aim direction (third-person center-screen ray). */
+    Vector3 aimDirection{0.0f, 0.0f, 1.0f};
+    float health = 0.0f;
+    float maxHealth = 0.0f;
+    float shield = 0.0f;
+    float maxShield = 0.0f;
+    bool dead = false;
+};
+
+/** What the AI wants the physical robot to do this frame. */
+struct AiIntent {
+    Vector3 moveDir{};  // normalized x/z direction, or zero to stand still
+    Vector3 aimPoint{}; // world-space point the arms track
+    bool fire = false;
+    bool evading = false;
+    AiState state = AiState::Search;
+};
+
+/** Snapshot used by the F3 debug overlay. */
+struct AiDebugInfo {
+    AiState state = AiState::Search;
+    bool playerVisible = false;
+    bool hasLastKnown = false;
+    bool hasCover = false;
+    bool hasPeek = false;
+    bool hasFlank = false;
+    bool pathValid = false;
+    bool evading = false;
+    Vector3 lastKnown{};
+    Vector3 cover{};
+    Vector3 peek{};
+    Vector3 flank{};
+    Vector3 destination{};
+    int pathNodes = 0;
+    float distanceToPlayer = 0.0f;
+    float timeSinceSeen = 0.0f;
+};

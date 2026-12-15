@@ -5,21 +5,18 @@
  * subsystem and starts the render loop:
  *
  *   raylib window + Camera3D
- *     -> shared::State (lock-free AI bridge) + DamageSystem
- *     -> InputManager (WASD, mouse deltas, cursor lock)
- *     -> Arena (ground + boundary walls + collision)
+ *     -> DamageSystem + InputManager (WASD, mouse deltas, cursor lock)
+ *     -> Arena (ground + roads + grass + boundary walls + collision)
+ *     -> LightingSystem (PBR + VSM shadows + point lights + starfield sky)
  *     -> DebrisSystem (rubble chunks spawned when building pieces die)
- *     -> 4 destructible buildings (pieces registered with DamageSystem so
- *        lasers destroy individual pieces; standing pieces are pushed into
- *        the arena's AABB obstacle list)
- *     -> PlayerRobot (registered with DamageSystem, publishes to the buffer)
+ *     -> 8 buildings in 4 rows of 2 (variable height, detailed, destructible)
+ *     -> PlayerRobot (registered with DamageSystem, sectional health)
  *     -> CameraController (FPS camera + center-screen aim raycast)
  *     -> LaserSystem (instant-hit beams, resolved against DamageSystem)
- *     -> AIRobot (spawns the AI worker thread; its fire pulses call
- *        laserSystem.fire)
+ *     -> AIRobot (tactical AI with cover, flanking; fire pulses call laserSystem)
  *     -> Reticle + HUD (2D overlays)
  *
- * Per frame: update input camera, player (fed aim + input), AI, lasers,
+ * Per frame: update shields, input, camera, player (fed aim + input), AI, lasers,
  * reticle (red when the aim ray hits the AI), and the HUD (sectional health
  * and shields straight from DamageSystem). Shields absorb damage before body
  * sections and recharge after 10s without taking damage. Holding a locked
@@ -30,7 +27,8 @@
  * is released, and the HUD shows the winner.
  *
  * `--smoke` runs a scripted headless match (no menu, no input) for a few
- * seconds to verify the whole pipeline, then exits 0/1.
+ * seconds to verify the whole pipeline, then exits 0/1. `--ai-debug` starts
+ * with the AI diagnostics overlay enabled (F3 toggles it at any time).
  */
 
 #include <algorithm>
@@ -41,7 +39,6 @@
 #include "core/DamageSystem.hpp"
 #include "core/Input.hpp"
 #include "core/LaserShot.hpp"
-#include "core/SharedState.hpp"
 #include "player/CameraController.hpp"
 #include "player/PlayerRobot.hpp"
 #include "raylib.h"
@@ -52,36 +49,40 @@
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
+#include "world/LightingSystem.hpp"
 
 namespace {
-/** Vertical field of view of the game camera (degrees). */
-constexpr float kCameraFov = 70.0f;
-/** Clamp for the frame delta so a paused/minimized window can't teleport robots. */
-constexpr float kMaxFrameDelta = 0.1f;
-/** Window size. */
-constexpr int kWindowWidth = 1280;
-constexpr int kWindowHeight = 720;
-/**
- * Smoke-run length in frames (~16s at 60fps). The AI hunts from 80 units out
- * at 9.75/s and must close to firing range before any player damage can land,
- * so a shorter run would report no damage.
- */
-constexpr int kSmokeFrames = 950;
+    /** Vertical field of view of the game camera (degrees). */
+    constexpr float kCameraFov = 70.0f;
+    /** Clamp for the frame delta so a paused/minimized window can't teleport robots. */
+    constexpr float kMaxFrameDelta = 0.1f;
+    /** Deterministic step used by smoke runs (identical result at any frame rate). */
+    constexpr float kSmokeDelta = 1.0f / 60.0f;
+    /**
+     * Smoke-run length in frames (28s at the fixed 60 Hz smoke step). The AI must
+     * path around the city block, reach laser range and land a burst before any
+     * player damage can register; a shorter run can end before it fires.
+     */
+    constexpr int kSmokeFrames = 1680;
 
-/** Minimum seconds between player volleys while the trigger is held. */
-constexpr float kPlayerFireCooldown = 0.2f;
+    /** Window size. */
+    constexpr int kWindowWidth = 1280;
+    constexpr int kWindowHeight = 720;
 
-/** Seconds the AI target panel lingers after the last player hit on it. */
-constexpr float kAiTargetLinger = 4.0f;
+    /** Minimum seconds between player volleys while the trigger is held. */
+    constexpr float kPlayerFireCooldown = 0.2f;
 
-// Diagnostic screenshots (frames counted down from kSmokeFrames).
-constexpr int kShotFpFrame = 930;     // first-person viewmodel + beams capture
-constexpr int kShotFpFireFrame = kShotFpFrame + 2;  // fire once the FP camera is live
-constexpr int kShotEarlyFrame = 890;  // spawns, third person
-constexpr int kShotBeamFrame = 250;   // one frame after a forced player shot
+    /** Seconds the AI target panel lingers after the last player hit on it. */
+    constexpr float kAiTargetLinger = 4.0f;
 
-/** Scene background (JS: 0x0b0e14). */
-constexpr Color kSkyColor{0x0b, 0x0e, 0x14, 255};
+    // Diagnostic screenshots (frames counted down from kSmokeFrames).
+    constexpr int kShotFpFrame = kSmokeFrames - 20;      // first-person viewmodel capture
+    constexpr int kShotFpFireFrame = kShotFpFrame + 2;   // fire once the FP camera is live
+    constexpr int kShotEarlyFrame = kSmokeFrames - 60;   // third-person spawn view
+    constexpr int kShotBeamFrame = kSmokeFrames - 1080;  // forced shot at +18s
+
+    /** Scene background (pure black night sky). */
+    constexpr Color kSkyColor{0x00, 0x00, 0x00, 255};
 }  // namespace
 
 /**
@@ -90,38 +91,37 @@ constexpr Color kSkyColor{0x0b, 0x0e, 0x14, 255};
  * = construction order = JS wiring order).
  */
 struct Game {
-    shared::State shared;
-    shared::Writer writer{shared};
     DamageSystem damageSystem;
     InputManager input;
     Arena arena;
+    mutable LightingSystem lighting;
     DebrisSystem debrisSystem{damageSystem};
 
-    // Four buildings with 180° rotational symmetry (swap (x, z) signs),
-    // placed between the spawns, clear of both robots' spawn points and of
-    // the fire line down the map center.
+    // City block: 4 rows × 2 buildings per row.
+    // Row spacing: 40 units. Pair spacing: 8 units.
+    // Building footprint: ~14×14 (with foundation).
     // DebrisSystem is constructed BEFORE the buildings (member order), so its
     // death listener fires before anything else observes a piece death.
-    Building buildings[4] = {
-        createBuilding({-32, 0, -20}, damageSystem),
-        createBuilding({32, 0, 20}, damageSystem),
-        createBuilding({-14, 0, 30}, damageSystem),
-        createBuilding({14, 0, -30}, damageSystem),
-    };
-    PlayerRobot player{writer, damageSystem, &arena, &debrisSystem};
-    AIRobot aiRobot{shared, damageSystem, &debrisSystem};
+    std::vector<Building> buildings;
+    PlayerRobot player{damageSystem, &arena, &debrisSystem};
+    AIRobot aiRobot{damageSystem, &debrisSystem};
 
     Camera3D camera{};
-    CameraController cameraController{camera, player, input, arena, &aiRobot};
+    CameraController cameraController{camera, player, input, arena, &aiRobot, &buildings};
     LaserSystem laserSystem{damageSystem, &arena};
 
     // UI overlays (2D).
     Reticle reticle;
     HUD hud;
 
+    Vector3 playerSpawn{};
+    Vector3 aiSpawn{};
+
     bool gameOver = false;
     /** Test hook: smoke runs hide the pointer-lock hint for clean captures. */
     bool smokeMode = false;
+    /** F3 / --ai-debug: draw the tactical AI's state, path and cover points. */
+    bool aiDebug = false;
     /** Countdown to the next held-fire volley (seconds). */
     float playerFireCooldown_ = 0.0f;
     /** Linger timer for the AI target panel (refreshed by player hits on it). */
@@ -133,21 +133,71 @@ struct Game {
     bool smokePlayerDamaged_ = false;
 
     Game() {
+        // Initialize arena (generates roads, grass patches, boundary walls)
+        arena.init(&lighting);
+
+        // Initialize lighting system (loads shaders, creates shadow FBO, sky dome)
+        lighting.init();
+
+        // Configure lighting for night city atmosphere
+        lighting.setDirLight({-0.3f, -1.0f, -0.2f}, {0.25f, 0.3f, 0.4f}, 0.12f);
+        lighting.setAmbient({0.04f, 0.04f, 0.06f}, 1.0f);
+
+        // --- Generate 4 rows × 2 buildings city block ---
+        // Row Z positions: -100, -60, -20, +20 (40 unit spacing)
+        // Pair X positions: offset by ±(pairGap/2 + buildingWidth/2) from center
+        constexpr float kRowSpacing = 40.0f;
+        constexpr float kPairGap = 8.0f;      // distance between the two buildings in a row
+        constexpr float kBuildingWidth = 14.0f;  // 12 building + ~2 foundation extra
+        constexpr float kRowStartZ = -100.0f;
+        constexpr float kPairOffsetX = (kPairGap + kBuildingWidth) * 0.5f;  // ~11.0
+
+        int buildingIndex = 0;
+        for (int row = 0; row < 4; ++row) {
+            const float z = kRowStartZ + row * kRowSpacing;
+            for (int pair = 0; pair < 2; ++pair) {
+                const float x = (pair == 0) ? -kPairOffsetX : kPairOffsetX;
+                buildings.push_back(createBuilding(
+                    {x, 0.0f, z}, damageSystem, &lighting, buildingIndex));
+                ++buildingIndex;
+            }
+        }
+
         // Register each building's standing pieces as movement obstacles
-        // (JS: arena.addBuildingPieces right after the buildings are built).
         for (Building& building : buildings) {
             arena.addBuildingPieces(building.pieces);
         }
 
-        // Camera: 70° fov (near/far planes use raylib's defaults).
-        camera.position = Vector3{0.0f, kRobotEyeHeight, -40.0f};
-        camera.target = Vector3{0.0f, kRobotEyeHeight, 0.0f};
+        // --- Spawn positions (SW and NE corners of the city) ---
+        // Player at SW: near row 0, left building
+        playerSpawn = {-kPairOffsetX - 6.0f, 0.0f, kRowStartZ - 20.0f};
+        player.position = playerSpawn;
+        player.rig.position = player.position;
+        player.rig.pelvisYaw = player.yaw;
+
+        // AI at NE: near row 3, right building
+        aiSpawn = {kPairOffsetX + 6.0f, 0.0f, kRowStartZ + 3 * kRowSpacing + 20.0f};
+        aiRobot.position = aiSpawn;
+        aiRobot.yaw = std::atan2(player.position.x - aiRobot.position.x,
+                                 player.position.z - aiRobot.position.z);
+        aiRobot.rig.position = aiRobot.position;
+        aiRobot.rig.yaw = aiRobot.yaw;
+        aiRobot.rig.pelvisYaw = aiRobot.yaw;
+
+        // Navigation/LOS need the finished building list. TacticalMap rebuilds
+        // its grid once and then again whenever a ground blocker is destroyed.
+        aiRobot.setWorld(&arena, &buildings);
+        aiRobot.setSearchAnchor(playerSpawn);
+
+        // Camera: 70° fov, positioned behind the player at their spawn.
+        camera.position = Vector3{player.position.x, kRobotEyeHeight, player.position.z - 8.0f};
+        camera.target = Vector3{player.position.x, kRobotEyeHeight, player.position.z + 10.0f};
         camera.up = Vector3{0.0f, 1.0f, 0.0f};
         camera.fovy = kCameraFov;
         camera.projection = CAMERA_PERSPECTIVE;
 
-        // The AI's firing pulses (from the worker) become real lasers aimed
-        // at the worker's target point — without this the AI can never shoot back.
+        // The AI's tactical fire intents become real lasers aimed at the
+        // current target point — without this the AI can never shoot back.
         aiRobot.onFire([this](const LaserShot& shot) {
             // Damage can land on the shield or any body section; compare the
             // total effective health so a shield-only hit still registers.
@@ -196,9 +246,12 @@ struct Game {
             cameraController.firstPerson ? player.rig.viewMuzzleWorld(false, camera)
                                          : player.rig.muzzleWorld(false);
         const Vector3 aim = aimOverride ? *aimOverride : cameraController.aimPoint;
-        LaserShot shot{muzzleLeft, muzzleRight, aim, &player,
-                       !player.parts[static_cast<int>(RobotPart::ArmL)].destroyed,
-                       !player.parts[static_cast<int>(RobotPart::ArmR)].destroyed};
+        const bool leftArmAlive =
+            !player.parts[static_cast<int>(RobotPart::ArmL)].destroyed;
+        const bool rightArmAlive =
+            !player.parts[static_cast<int>(RobotPart::ArmR)].destroyed;
+        LaserShot shot{muzzleLeft, muzzleRight, aim, &player, leftArmAlive, rightArmAlive};
+        if (leftArmAlive || rightArmAlive) aiRobot.notifyPlayerShot(player.position);
 
         // Target the AI when this volley actually damages its shield or any
         // body section.
@@ -213,7 +266,9 @@ struct Game {
 
     /** One simulated frame: shields -> input -> player -> AI -> debris -> lasers. */
     void frame(float dt) {
-        input.update();
+        // Smoke runs must be reproducible: ignore live keyboard/mouse state so
+        // a stray click cannot lock the pointer or change the player's aim.
+        if (!smokeMode) input.update();
 
         // Shield recharge runs once per simulated frame. A hit later this frame
         // resets the no-damage timer, so the 10s delay starts from the hit.
@@ -237,7 +292,19 @@ struct Game {
         // The AI target panel fades out when nothing hits the AI for a while.
         aiTargetTimer_ = std::max(0.0f, aiTargetTimer_ - dt);
 
-        aiRobot.update(dt);  // polls the worker; may pulse onFire -> laserSystem.fire
+        // The tactical brain runs on the game thread and receives read-only
+        // snapshots. It may pulse onFire, which resolves lasers immediately.
+        const AiPlayerSnapshot playerState{
+            player.position,
+            cameraController.yaw,
+            cameraController.aimDirection,
+            player.health,
+            player.maxHealth,
+            damageSystem.getShield(player),
+            player.maxShield,
+            !damageSystem.isAlive(player),
+        };
+        aiRobot.update(dt, playerState);
         // Rubble: tumble, bounce, despawn on robot contact. Runs before the
         // render so newly spawned chunks (piece deaths this frame) start moving.
         debrisSystem.update(dt, player.position, aiRobot.rig.position);
@@ -255,31 +322,60 @@ struct Game {
         hud.update(player.parts, damageSystem.getShield(player), player.maxShield,
                    aiRobot.parts, damageSystem.getShield(aiRobot), aiRobot.maxShield,
                    aiTargetTimer_ > 0.0f);
+
+        // Update lighting (point light flicker)
+        lighting.update(dt);
     }
 
-    /** Draw one frame: 3D world, then 2D overlays. */
+    /** Draw one frame: 3D world with lighting, then 2D overlays. */
     void draw() const {
         BeginDrawing();
         ClearBackground(kSkyColor);
 
+        // Render sky (simple black background)
+        lighting.drawSky();
+
+        // Begin lighting pass
+        lighting.beginLighting(camera);
+
         BeginMode3D(camera);
-        arena.draw();
-        for (const Building& building : buildings) building.draw();
+
+        // Draw arena (ground, roads, grass, boundary walls) with lighting
+        arena.draw(&lighting);
+
+        // Draw buildings with lighting
+        for (const Building& building : buildings) building.draw(&lighting);
+
+        // Draw robots (using their own materials with default shader)
         player.draw();
         aiRobot.draw();
+
+        // Draw debris (unlit for now)
         debrisSystem.draw();
+
+        // Draw laser beams (emissive)
         laserSystem.draw();
+
         if (cameraController.firstPerson) player.rig.drawFirstPerson(camera);
+        if (aiDebug) aiRobot.drawDebug3D();
+
         EndMode3D();
+        lighting.endLighting();
 
         reticle.draw();
         hud.draw();
+        if (aiDebug) aiRobot.drawDebugHud();
         EndDrawing();
     }
 };
 
 int main(int argc, char** argv) {
-    const bool smoke = argc > 1 && std::strcmp(argv[1], "--smoke") == 0;
+    bool smoke = false;
+    bool aiDebugArg = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--smoke") == 0) smoke = true;
+        else if (std::strcmp(argv[i], "--ai-debug") == 0) aiDebugArg = true;
+    }
 
     InitWindow(kWindowWidth, kWindowHeight, "FPS Robot Duel");
     SetTargetFPS(60);
@@ -293,9 +389,13 @@ int main(int argc, char** argv) {
             if (smoke) {
                 game.emplace();  // smoke skips the menu and starts immediately
                 game->smokeMode = true;
+                game->aiDebug = aiDebugArg;
                 continue;
             }
-            if (menu.update()) game.emplace();  // New Game clicked
+            if (menu.update()) {
+                game.emplace();  // New Game clicked
+                game->aiDebug = aiDebugArg;
+            }
             BeginDrawing();
             ClearBackground(kSkyColor);
             menu.draw();
@@ -303,8 +403,10 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (IsKeyPressed(KEY_F3)) game->aiDebug = !game->aiDebug;
+
         if (!game->gameOver) {
-            game->frame(std::min(GetFrameTime(), kMaxFrameDelta));
+            game->frame(smoke ? kSmokeDelta : std::min(GetFrameTime(), kMaxFrameDelta));
         }
         game->draw();  // after a robot death the scene freezes under the overlay
 
@@ -331,6 +433,11 @@ int main(int argc, char** argv) {
                 TraceLog(LOG_INFO, "smoke: forced shot, beams=%d aim=(%.1f,%.1f,%.1f)",
                          static_cast<int>(game->laserSystem.beamCount()), aim.x, aim.y,
                          aim.z);
+                TraceLog(LOG_INFO, "smoke: camera pos=(%.1f,%.1f,%.1f) yaw=%.2f pitch=%.2f fp=%d",
+                         game->camera.position.x, game->camera.position.y,
+                         game->camera.position.z, game->cameraController.yaw,
+                         game->cameraController.pitch,
+                         static_cast<int>(game->cameraController.firstPerson));
             }
             // Capture an AI shot one frame after it lands (see above).
             if (game->smokeAiBeamFrames_ > 0 && --game->smokeAiBeamFrames_ == 0) {
@@ -348,18 +455,20 @@ int main(int argc, char** argv) {
     // Smoke verification: the AI must have left its spawn and damaged the
     // player's shield or body.
     if (smoke && game) {
-        const bool aiMoved = Vector3Distance(game->aiRobot.rig.position, Vector3{0, 0, 40}) > 1.0f;
+        const bool aiMoved =
+            Vector3Distance(game->aiRobot.rig.position, game->aiSpawn) > 1.0f;
         const bool playerHurt = game->smokePlayerDamaged_;
         const float playerHealth = game->damageSystem.getHealth(game->player);
         const float playerShield = game->damageSystem.getShield(game->player);
         const float aiShield = game->damageSystem.getShield(game->aiRobot);
         const float dist = Vector3Distance(
             Vector3{game->aiRobot.rig.position.x, 0, game->aiRobot.rig.position.z},
-            Vector3{0, 0, -40});
+            Vector3{game->player.position.x, 0, game->player.position.z});
         TraceLog(LOG_INFO,
                  "smoke: aiMoved=%d playerHurt=%d playerHealth=%.0f playerShield=%.0f "
-                 "aiShield=%.0f aiDist=%.1f",
-                 aiMoved, playerHurt, playerHealth, playerShield, aiShield, dist);
+                 "aiShield=%.0f aiDist=%.1f aiState=%s",
+                 aiMoved, playerHurt, playerHealth, playerShield, aiShield, dist,
+                 aiStateName(game->aiRobot.debugInfo().state));
         CloseWindow();
         return (aiMoved && playerHurt) ? 0 : 1;
     }

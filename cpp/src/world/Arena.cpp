@@ -1,20 +1,42 @@
 #include "world/Arena.hpp"
 
 #include "world/BuildingFactory.hpp"
+#include "world/LightingSystem.hpp"
 #include "math/Geom.hpp"
 
+#include <algorithm>
+#include <random>
+
 namespace {
-/** Skip slivers; a robot is ~1.2 wide. */
 constexpr float kMinObstacleFootprint = 0.5f;
+
+// Colors
+constexpr unsigned int kColRoad      = 0x2a2a2a;  // dark grey
+constexpr unsigned int kColWall      = 0x1a1a2e;  // very dark blue-grey
+constexpr unsigned int kColGrass     = 0x2d5a2d;  // muted green
+
+// Deterministic hash
+uint32_t hash32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352d;
+    x ^= x >> 15;
+    x *= 0x846ca68b;
+    x ^= x >> 16;
+    return x;
+}
+
+float randFromSeed(uint32_t seed, float min, float max) {
+    return min + (static_cast<float>(hash32(seed) & 0xFFFFFF) / 0xFFFFFF) * (max - min);
+}
 }  // namespace
 
 Arena::Arena() {
+    generateRoadNetwork();
+    generateGrassPatches();
+
     const float half = kArenaSize * 0.5f;
 
     // --- Boundary walls ------------------------------------------------------
-    // Included in `obstacles` (so rays hit them) but NOT in the AABB push-out
-    // list — collide() clamps against the wall inner faces instead, which is
-    // cheaper and can never let a body slip through a corner.
     const float wallLen = kArenaSize + kWallThickness * 2.0f;
     const float wallOff = half + kWallThickness * 0.5f;
     obstacles_.push_back(BoundingBox{
@@ -31,14 +53,162 @@ Arena::Arena() {
         Vector3{wallOff + kWallThickness * 0.5f, kWallHeight, wallLen * 0.5f}});
 }
 
+Arena::~Arena() = default;
+
+void Arena::init(LightingSystem* /*lighting*/) {
+    // Fog is handled by the lighting shader
+    // Could register ground/road materials here if needed
+}
+
+void Arena::generateRoadNetwork() {
+    // City layout: 4 rows (z = -100, -60, -20, +20), each with 2 buildings
+    // Road spacing: 40 units between rows, 8 units between building pairs
+    // Roads form a grid pattern
+
+    const float rowZ[4] = {-100.0f, -60.0f, -20.0f, 20.0f};
+    const float pairGap = 8.0f;  // distance between the two buildings in a row
+    const float buildingWidth = 12.0f + 2.0f;  // 12 building + foundation extra
+    const float rowStartX = -(pairGap + buildingWidth * 2.0f) * 0.5f;  // center the pair
+
+    // Horizontal roads (between rows and at edges)
+    const float roadWidth = 8.0f;
+    const float arenaHalf = kArenaSize * 0.5f;
+
+    // Main horizontal roads at row centers and edges
+    float roadY = 0.02f;  // slightly above ground to avoid z-fighting
+
+    // Road at each row center (between the building pairs)
+    for (int r = 0; r < 4; r++) {
+        RoadSegment road;
+        road.center = {0.0f, roadY, rowZ[r]};
+        road.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
+        road.yaw = 0.0f;
+        roads_.push_back(road);
+    }
+
+    // Horizontal roads at top/bottom of arena
+    RoadSegment topRoad;
+    topRoad.center = {0.0f, roadY, arenaHalf - roadWidth * 0.5f};
+    topRoad.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
+    topRoad.yaw = 0.0f;
+    roads_.push_back(topRoad);
+
+    RoadSegment bottomRoad;
+    bottomRoad.center = {0.0f, roadY, -arenaHalf + roadWidth * 0.5f};
+    bottomRoad.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
+    bottomRoad.yaw = 0.0f;
+    roads_.push_back(bottomRoad);
+
+    // Vertical roads (between building pairs and at sides)
+    // Between the two buildings in each row
+    for (int r = 0; r < 4; r++) {
+        RoadSegment vroad;
+        vroad.center = {0.0f, roadY, rowZ[r]};
+        vroad.half = {roadWidth * 0.5f, 0.01f, roadWidth * 0.5f + 2.0f};  // cross intersection
+        vroad.yaw = 0.0f;
+        roads_.push_back(vroad);
+    }
+
+    // Vertical roads connecting rows (along building edges)
+    const float buildingEdgeX[2] = {rowStartX - pairGap * 0.5f, rowStartX + pairGap * 0.5f + buildingWidth};
+    for (int b = 0; b < 2; b++) {
+        RoadSegment vroad;
+        vroad.center = {buildingEdgeX[b], roadY, 0.0f};
+        vroad.half = {roadWidth * 0.5f, 0.01f, arenaHalf};
+        vroad.yaw = 0.0f;
+        roads_.push_back(vroad);
+    }
+
+    // Perimeter roads
+    RoadSegment leftRoad;
+    leftRoad.center = {-arenaHalf + roadWidth * 0.5f, roadY, 0.0f};
+    leftRoad.half = {roadWidth * 0.5f, 0.01f, arenaHalf};
+    leftRoad.yaw = 0.0f;
+    roads_.push_back(leftRoad);
+
+    RoadSegment rightRoad;
+    rightRoad.center = {arenaHalf - roadWidth * 0.5f, roadY, 0.0f};
+    rightRoad.half = {roadWidth * 0.5f, 0.01f, arenaHalf};
+    rightRoad.yaw = 0.0f;
+    roads_.push_back(rightRoad);
+}
+
+void Arena::generateGrassPatches() {
+    // Generate grass patches in areas not covered by roads or buildings
+    // Use a grid-based approach with noise for organic shapes
+
+    const float cellSize = 20.0f;
+    const int gridSize = static_cast<int>(kArenaSize / cellSize);
+    const float arenaHalf = kArenaSize * 0.5f;
+    const float roadWidth = 8.0f;
+
+    // Building positions (same as in main.cpp)
+    const float rowZ[4] = {-100.0f, -60.0f, -20.0f, 20.0f};
+    const float pairGap = 8.0f;
+    const float buildingWidth = 14.0f;  // 12 + foundation
+    const float rowStartX = -(pairGap + buildingWidth * 2.0f) * 0.5f;
+    const float buildingX[2] = {rowStartX, rowStartX + pairGap + buildingWidth};
+
+    std::vector<Vector3> buildingCenters;
+    for (int r = 0; r < 4; r++) {
+        for (int b = 0; b < 2; b++) {
+            buildingCenters.push_back({buildingX[b], 0.0f, rowZ[r]});
+        }
+    }
+
+    // Check each grid cell
+    for (int gx = 0; gx < gridSize; gx++) {
+        for (int gz = 0; gz < gridSize; gz++) {
+            float cx = -arenaHalf + (gx + 0.5f) * cellSize;
+            float cz = -arenaHalf + (gz + 0.5f) * cellSize;
+
+            // Check if in road
+            bool inRoad = false;
+            for (const auto& road : roads_) {
+                if (cx > road.center.x - road.half.x - roadWidth * 0.5f &&
+                    cx < road.center.x + road.half.x + roadWidth * 0.5f &&
+                    cz > road.center.z - road.half.z - roadWidth * 0.5f &&
+                    cz < road.center.z + road.half.z + roadWidth * 0.5f) {
+                    inRoad = true;
+                    break;
+                }
+            }
+            if (inRoad) continue;
+
+            // Check if in building footprint
+            bool inBuilding = false;
+            for (const auto& bc : buildingCenters) {
+                if (std::abs(cx - bc.x) < buildingWidth * 0.6f &&
+                    std::abs(cz - bc.z) < buildingWidth * 0.6f) {
+                    inBuilding = true;
+                    break;
+                }
+            }
+            if (inBuilding) continue;
+
+            // Add grass patch with some randomness
+            uint32_t seed = hash32(static_cast<uint32_t>((cx + arenaHalf) * 1000 + (cz + arenaHalf)));
+            if (randFromSeed(seed, 0.0f, 1.0f) < 0.7f) {  // 70% chance
+                GrassPatch patch;
+                patch.center = {cx + randFromSeed(seed ^ 0x1, -4.0f, 4.0f), 0.01f,
+                                cz + randFromSeed(seed ^ 0x2, -4.0f, 4.0f)};
+                float size = randFromSeed(seed ^ 0x3, 8.0f, 18.0f);
+                patch.half = {size * 0.5f, 0.01f, size * 0.5f};
+                grassPatches_.push_back(patch);
+            }
+        }
+    }
+}
+
 void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>& pieces) {
     for (const auto& piece : pieces) {
         if (!piece) continue;
-        const bool standsOnGround = piece->type == PieceType::Pillar ||
-                                    (piece->type == PieceType::Panel && piece->floorIndex == 0);
+        const bool standsOnGround = piece->type == PieceType::Foundation ||
+                                    piece->type == PieceType::FoundationStep ||
+                                    piece->type == PieceType::Pillar ||
+                                    (piece->type == PieceType::FloorPanel && piece->floorIndex == 0);
         if (!standsOnGround) continue;
 
-        // Skip slivers; a robot is ~1.2 wide.
         if (std::min(piece->half.x, piece->half.z) * 2.0f < kMinObstacleFootprint) continue;
 
         buildingBoxes_.push_back(
@@ -67,27 +237,55 @@ void Arena::collide(Vector3& position, float radius) const {
     }
 }
 
-void Arena::draw() const {
+bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
+    const float half = kArenaSize * 0.5f;
+    const float limit = half - kWallThickness * 0.5f - radius;
+    if (position.x < -limit || position.x > limit || position.z < -limit ||
+        position.z > limit) {
+        return true;
+    }
+
+    for (const PieceBox& entry : buildingBoxes_) {
+        if (entry.piece->health <= 0.0f) continue;
+        if (position.x > entry.min.x - radius && position.x < entry.max.x + radius &&
+            position.z > entry.min.z - radius && position.z < entry.max.z + radius) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Arena::draw(const LightingSystem* lighting) const {
     const float half = kArenaSize * 0.5f;
 
-    // Ground + decorative floor grid (slightly above the ground plane to
-    // avoid z-fighting).
-    DrawPlane(Vector3{0.0f, 0.0f, 0.0f}, Vector2{kArenaSize, kArenaSize}, ColorHex(0x1b2130));
-    rlPushMatrix();
-    rlTranslatef(0.0f, 0.02f, 0.0f);
-    DrawGrid(static_cast<int>(kArenaSize / 2.0f), 2.0f);
-    rlPopMatrix();
+    (void)lighting;  // Unused with default shader
 
-    // Boundary walls (the +Z/-Z walls are long on x; the +X/-X walls long on z).
+    // Draw ground base (dark)
+    DrawPlane(Vector3{0.0f, 0.0f, 0.0f}, Vector2{kArenaSize, kArenaSize}, ColorHex(0x08080a));
+
+    // Draw roads
+    const Color roadColor = ColorHex(kColRoad);
+    for (const auto& road : roads_) {
+        const float w = road.half.x * 2.0f;
+        const float d = road.half.z * 2.0f;
+        DrawCube(road.center, w, 0.02f, d, roadColor);
+    }
+
+    // Draw grass patches
+    const Color grassColor = ColorHex(kColGrass);
+    for (const auto& patch : grassPatches_) {
+        const float w = patch.half.x * 2.0f;
+        const float d = patch.half.z * 2.0f;
+        DrawCube(patch.center, w, 0.02f, d, grassColor);
+    }
+
+    // Boundary walls
     const float wallLen = kArenaSize + kWallThickness * 2.0f;
     const float wallOff = half + kWallThickness * 0.5f;
-    const Color wallColor = ColorHex(0x2a3348);
-    DrawCube(Vector3{0.0f, kWallHeight * 0.5f, -wallOff}, wallLen, kWallHeight, kWallThickness,
-             wallColor);
-    DrawCube(Vector3{0.0f, kWallHeight * 0.5f, wallOff}, wallLen, kWallHeight, kWallThickness,
-             wallColor);
-    DrawCube(Vector3{-wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen,
-             wallColor);
-    DrawCube(Vector3{wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen,
-             wallColor);
+    const Color wallColor = ColorHex(kColWall);
+
+    DrawCube(Vector3{0.0f, kWallHeight * 0.5f, -wallOff}, wallLen, kWallHeight, kWallThickness, wallColor);
+    DrawCube(Vector3{0.0f, kWallHeight * 0.5f, wallOff}, wallLen, kWallHeight, kWallThickness, wallColor);
+    DrawCube(Vector3{-wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen, wallColor);
+    DrawCube(Vector3{wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen, wallColor);
 }

@@ -8,6 +8,11 @@ RobotRig::RobotRig(const RobotColors& colors) {
     bodyMaterial_ = LoadMaterialDefault();
     accentMaterial_ = LoadMaterialDefault();
 
+    // Initialize cached shield material for hit overlay
+    shieldMaterial_ = LoadMaterialDefault();
+    shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = Color{0, 255, 100, 180};
+    shieldMaterialLoaded_ = true;
+
     thigh_ = GenMeshCube(kThighWidth, kThighLen, kThighWidth);
     shin_ = GenMeshCube(kShinWidth, kShinLen, kShinWidth);
     foot_ = GenMeshCube(kFootWidth, kFootHeight, kFootLength);
@@ -52,6 +57,10 @@ void RobotRig::unload() {
     UnloadMesh(barrel_);
     UnloadMaterial(bodyMaterial_);
     UnloadMaterial(accentMaterial_);
+    if (shieldMaterialLoaded_) {
+        UnloadMaterial(shieldMaterial_);
+        shieldMaterialLoaded_ = false;
+    }
 }
 
 namespace {
@@ -139,8 +148,7 @@ Vector3 RobotRig::localToWorld(const Vector3& local) const {
 }
 
 Vector3 RobotRig::localToWorldPelvis(const Vector3& local) const {
-    return Vector3Add(position,
-                      Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, pelvisYaw));
+    return Vector3Add(position, Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, pelvisYaw));
 }
 
 float RobotRig::shoulderElevation() const {
@@ -256,12 +264,19 @@ void RobotRig::aimArms(float aimPitch, float raiseBlend) {
     armRaise = std::max(0.0f, std::min(1.0f, raiseBlend));
 }
 
-void RobotRig::draw() const {
-    applyMaterialColors();
-    if (!visible) return;
+void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
+                         const Material* overrideMaterial, float scale) const {
+    const Material& bodyMat = overrideMaterial != nullptr ? *overrideMaterial : bodyMaterial_;
+    const Material& accentMat =
+        overrideMaterial != nullptr ? *overrideMaterial : accentMaterial_;
+    const Matrix partScale = MatrixScale(scale, scale, scale);
 
-    const Matrix body = bodyMatrix(*this);
-    const Matrix pelvis = pelvisMatrix(*this);
+    auto part = [&](const Vector3& center, float rotationX) {
+        return MatrixMultiply(partScale, partTransform(center, rotationX));
+    };
+    auto placed = [&](const Vector3& center) {
+        return MatrixMultiply(partScale, MatrixTranslate(center.x, center.y, center.z));
+    };
 
     // --- Legs (pelvis space): hip -> thigh -> knee -> shin -> level foot ------
     // Destroyed legs stay visible, frozen at their eased neutral pose.
@@ -270,34 +285,32 @@ void RobotRig::draw() const {
         const LegPose leg = legPose(left);
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, thigh_, bodyMaterial_, partTransform(thighCenter, leg.thighPitch),
-                 pelvis);
+        drawPart(*this, thigh_, bodyMat, part(thighCenter, leg.thighPitch), pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        drawPart(*this, shin_, bodyMaterial_, partTransform(shinCenter, leg.shinPitch), pelvis);
+        drawPart(*this, shin_, bodyMat, part(shinCenter, leg.shinPitch), pelvis);
 
-        drawPart(*this, joint_, accentMaterial_, partTransform(leg.knee, leg.shinPitch), pelvis);
-        drawPart(*this, foot_, accentMaterial_, partTransform(leg.footCenter, leg.footPitch),
-                 pelvis);
+        drawPart(*this, joint_, accentMat, part(leg.knee, leg.shinPitch), pelvis);
+        drawPart(*this, foot_, accentMat, part(leg.footCenter, leg.footPitch), pelvis);
     }
 
     // --- Lower torso (pelvis space) -------------------------------------------
-    drawPart(*this, torsoBottom_, bodyMaterial_,
-             MatrixTranslate(0.0f, kTorsoBottomY, 0.0f), pelvis);
+    drawPart(*this, torsoBottom_, bodyMat, placed(Vector3{0.0f, kTorsoBottomY, 0.0f}), pelvis);
 
     // --- Upper torso / chest / head / visor (body space) ----------------------
-    drawPart(*this, torsoTop_, bodyMaterial_, MatrixTranslate(0.0f, kTorsoTopY, 0.0f), body);
-    drawPart(*this, chest_, accentMaterial_,
-             MatrixTranslate(0.0f, kLegHeight + kTorsoBottomHeight + 0.3f, 0.4f + 0.03f), body);
+    drawPart(*this, torsoTop_, bodyMat, placed(Vector3{0.0f, kTorsoTopY, 0.0f}), body);
+    drawPart(*this, chest_, accentMat,
+             placed(Vector3{0.0f, kLegHeight + kTorsoBottomHeight + 0.3f, 0.4f + 0.03f}), body);
     const float headY = kLegHeight + 1.2f + 0.3f;  // == kRobotEyeHeight
-    drawPart(*this, head_, bodyMaterial_, MatrixTranslate(0.0f, headY, 0.0f), body);
-    drawPart(*this, visor_, accentMaterial_, MatrixTranslate(0.0f, headY + 0.02f, 0.33f), body);
+    drawPart(*this, head_, bodyMat, placed(Vector3{0.0f, headY, 0.0f}), body);
+    drawPart(*this, visor_, accentMat, placed(Vector3{0.0f, headY + 0.02f, 0.33f}), body);
 
     // --- Shoulder pads (above the pivots; they do not rotate with the arms) --
     for (const int side : {-1, 1}) {
-        drawPart(*this, pad_, bodyMaterial_,
-                 MatrixTranslate(static_cast<float>(side) * kShoulderX, kShoulderY + 0.18f,
-                                 kShoulderZ), body);
+        drawPart(*this, pad_, bodyMat,
+                 placed(Vector3{static_cast<float>(side) * kShoulderX, kShoulderY + 0.18f,
+                                kShoulderZ}),
+                 body);
     }
 
     // --- Arms (body space): shoulder -> upper arm -> elbow -> lower arm -------
@@ -308,24 +321,47 @@ void RobotRig::draw() const {
         const ArmPose arm = armPose(left);
 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
-        drawPart(*this, upperArm_, bodyMaterial_,
-                 partTransform(upperCenter, arm.upperPitch), body);
+        drawPart(*this, upperArm_, bodyMat, part(upperCenter, arm.upperPitch), body);
 
-        drawPart(*this, joint_, accentMaterial_,
-                 partTransform(arm.elbow, arm.lowerPitch), body);
+        drawPart(*this, joint_, accentMat, part(arm.elbow, arm.lowerPitch), body);
 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
-        drawPart(*this, lowerArm_, bodyMaterial_,
-                 partTransform(lowerCenter, arm.lowerPitch), body);
+        drawPart(*this, lowerArm_, bodyMat, part(lowerCenter, arm.lowerPitch), body);
 
-        drawPart(*this, gunMount_, accentMaterial_,
-                 partTransform(arm.wrist, arm.lowerPitch), body);
+        drawPart(*this, gunMount_, accentMat, part(arm.wrist, arm.lowerPitch), body);
 
         // Barrel: a +Y cylinder laid along the forearm direction.
         const Vector3 barrelCenter = Vector3Scale(Vector3Add(arm.wrist, arm.muzzle), 0.5f);
-        drawPart(*this, barrel_, accentMaterial_,
-                 partTransform(barrelCenter, PI * 0.5f + arm.lowerPitch), body);
+        drawPart(*this, barrel_, accentMat, part(barrelCenter, PI * 0.5f + arm.lowerPitch),
+                 body);
     }
+}
+
+void RobotRig::drawRobotPieces(const Matrix& body, const Matrix& pelvis) const {
+    drawParts(body, pelvis, nullptr, 1.0f);
+}
+
+void RobotRig::draw() const {
+    applyMaterialColors();
+    if (!visible) return;
+
+    const Matrix body = bodyMatrix(*this);
+    const Matrix pelvis = pelvisMatrix(*this);
+
+    drawRobotPieces(body, pelvis);
+
+    if (shieldFlashTimer > 0.0f) {
+        drawShieldOverlay(body, pelvis);
+    }
+}
+
+void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const {
+    const float intensity = std::max(
+        0.0f, std::min(1.0f, shieldFlashTimer / kShieldFlashDuration));
+    shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
+        Color{70, 255, 130, static_cast<unsigned char>(180.0f * intensity)};
+
+    drawParts(body, pelvis, &shieldMaterial_, kShieldOverlayScale);
 }
 
 void RobotRig::drawFirstPerson(const Camera3D& camera) const {

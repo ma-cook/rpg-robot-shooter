@@ -26,13 +26,17 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
     // Shields absorb damage before it reaches any body section. The leftover
     // (if any) carries into the struck part/health.
     float remaining = dmg;
+    float shieldAbsorbed = 0.0f;
     if (entity.shield > 0.0f) {
-        const float absorbed = std::min(entity.shield, remaining);
-        entity.shield -= absorbed;
-        remaining -= absorbed;
+        shieldAbsorbed = std::min(entity.shield, remaining);
+        entity.shield -= shieldAbsorbed;
+        remaining -= shieldAbsorbed;
     }
     // Any damage to a robot's shield or body cancels the recharge delay.
     entity.shieldRechargeTimer = 0.0f;
+    if (shieldAbsorbed > 0.0f) {
+        entity.takeShieldDamage(shieldAbsorbed, hitPoint);
+    }
 
     if (part == RobotPart::None) {
         entity.health = std::max(0.0f, entity.health - remaining);

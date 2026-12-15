@@ -25,12 +25,15 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common.hpp"
 
 class PlayerRobot;
 class InputManager;
 class Arena;
 class AIRobot;
+struct Building;
 
 /** Default aim height used before the first raycast (JS: ROBOT_EYE_HEIGHT). */
 constexpr float kRobotEyeHeightDefault = 2.9f;
@@ -48,7 +51,8 @@ public:
     static constexpr float kThirdPersonLookHeight = 2.4f;
 
     CameraController(Camera3D& camera, PlayerRobot& player, const InputManager& input,
-                     const Arena& arena, const AIRobot* target);
+                     const Arena& arena, const AIRobot* target,
+                     const std::vector<Building>* buildings);
 
     /**
      * Advance the camera one frame: read input, integrate look angles, place
@@ -76,4 +80,5 @@ private:
     const InputManager& input_;
     const Arena& arena_;
     const AIRobot* target_;  // AI robot hit boxes the aim raycast should hit
+    const std::vector<Building>* buildings_;  // standing pieces block the crosshair
 };

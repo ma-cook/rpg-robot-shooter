@@ -1,45 +1,38 @@
 /**
- * AIRobot — the AI opponent, game-thread half.
+ * AIRobot — the AI opponent's physical body and game-thread controller.
  *
- * Port of src/ai/AIRobot.js. Pairs with AiWorker (the std::thread port of
- * aiWorker.js): the worker owns the AI's simulated state (hunt steering, fire
- * control) and publishes position/yaw/target/firing into the shared state
- * with a monotonic version counter. This class:
+ * The tactical brain now lives in AiTactics on the game thread. AIRobot owns
+ * the rig, sectional health, shield, collision, animation and fire callbacks;
+ * each update it feeds a read-only self/player snapshot into AiTactics, gets
+ * back an AiIntent, and applies it:
  *
- *   - spawns the worker,
- *   - update(dt) polls the version counter, and when new data has landed
- *     interpolates the rig toward the worker-written position/yaw, aims the
- *     arms at the worker-written target point, and animates the walk cycle
- *     from the observed movement,
- *   - when the worker raises the AI_FIRING flag (a one-tick pulse per shot),
- *     invokes every callback registered via onFire(). Callbacks receive a
- *     LaserShot — exactly the argument shape of LaserSystem::fire — so
- *     main.cpp can simply do `aiRobot.onFire([&](const LaserShot& s) {
- *     laserSystem.fire(s); })`.
+ *   - move with arena/wall/building collision and leg-damage speed scaling,
+ *   - turn the upper body toward the aim point while the pelvis follows the
+ *     movement direction,
+ *   - animate the walk cycle and damage flash,
+ *   - fire on intent.fire, using the current arm muzzles so a shot always
+ *     matches the visible pose.
  *
- * takeDamage() is the visual hit response (red flash). Sectional laser damage
- * goes through takePartDamage(): head, torso, both arms and both legs each
- * carry their own pool (torso keeps the AI's 80 HP). Destroying the torso or
- * the head destroys the robot — Damageable::health mirrors torso integrity
- * and is mirrored into the shared state so the worker sees its own death on
- * its next tick. Destroyed arms shatter into debris and stop firing; a
- * destroyed leg freezes and the AI's movement speed halves (both legs =
- * immobilized, published to the worker via aiSpeedScale). A robot-wide shield
- * absorbs damage before any section and recharges after 10s without damage.
+ * Sectional damage and shield behavior are unchanged from the original port:
+ * head/torso death kills the robot, destroyed arms stop firing, destroyed legs
+ * slow movement, and the robot-wide shield absorbs damage before any section.
  */
 
 #pragma once
 
 #include <functional>
+#include <vector>
 
-#include "ai/AiWorker.hpp"
+#include "ai/AiTactics.hpp"
+#include "ai/AiTypes.hpp"
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
 #include "core/LaserShot.hpp"
-#include "core/SharedState.hpp"
 #include "robot/RobotFactory.hpp"
 
+class Arena;
 class DebrisSystem;
+struct Building;
 
 class AIRobot : public Damageable {
 public:
@@ -47,28 +40,41 @@ public:
     static constexpr float kAiHealth = 80.0f;
     /** Starting shield capacity (mirrors the AI's 80 torso health). */
     static constexpr float kAiShield = 80.0f;
+    /** Movement speed in world units per second (healthy robot). */
+    static constexpr float kAiSpeed = 9.75f;
+    /** Shield flash duration when hit (seconds). */
+    static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
 
-    AIRobot(shared::State& state, DamageSystem& damageSystem, DebrisSystem* debris);
-    ~AIRobot() override;
+    AIRobot(DamageSystem& damageSystem, DebrisSystem* debris);
+    ~AIRobot() override = default;
 
-    /**
-     * Register a callback fired whenever the worker pulses the AI_FIRING
-     * flag. Returns the robot for chaining (JS: onFire(cb) returns this).
-     */
+    /** Supply the static world used by navigation and line-of-sight tests. */
+    void setWorld(const Arena* arena, const std::vector<Building>* buildings);
+
+    /** Set the area searched before the player has been seen or heard. */
+    void setSearchAnchor(const Vector3& position);
+
+    /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
 
+    /** Report an audible player volley; nearby shots update the last-known threat. */
+    void notifyPlayerShot(const Vector3& shotPosition);
+
     /**
-     * Advance the AI one frame: poll the worker's snapshot, interpolate the
-     * rig toward it, aim the arms at the target point, animate the legs, and
-     * fire the onFire callbacks when the worker raised its firing flag.
+     * Advance the AI one frame: ask AiTactics for an intent, then apply it.
+     * @param dt seconds since the previous frame
+     * @param player read-only player state for perception and targeting
      */
-    void update(float dt);
+    void update(float dt, const AiPlayerSnapshot& player);
 
     /** Draw the rig. */
     void draw() const;
 
     /** Hit-feedback hook for whole-body damage and fully absorbed shield hits. */
     void takeDamage(float amount, const Vector3& hitPoint) override;
+
+    /** Trigger the green shield overlay whenever the shield absorbs damage. */
+    void takeShieldDamage(float absorbed, const Vector3& hitPoint) override;
 
     /** Sectional damage hook: routes the post-shield hit into the section. */
     void takePartDamage(RobotPart part, float amount, const Vector3& hitPoint) override;
@@ -87,34 +93,32 @@ public:
     /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
     [[nodiscard]] float totalPartsHealth() const;
 
+    [[nodiscard]] const AiDebugInfo& debugInfo() const { return tactics_.debug(); }
+    [[nodiscard]] const std::vector<Vector3>& debugPath() const { return tactics_.path(); }
+
+    /** World-space debug helpers (call inside BeginMode3D when F3 is on). */
+    void drawDebug3D() const;
+    /** Top-left diagnostic panel (call inside BeginDrawing when F3 is on). */
+    void drawDebugHud() const;
+
     RobotRig rig;
-    Vector3 position{0.0f, 0.0f, 40.0f};  // north spawn (JS: mesh.position)
-    float yaw = PI;                       // facing -Z toward the player spawn
+    Vector3 position{60.0f, 0.0f, 80.0f};  // northeast spawn (main.cpp overrides)
+    float yaw = -2.498f;                    // facing the southwest player spawn
     PartVitals parts[static_cast<int>(RobotPart::Count)]{};  // sectional health
 
 private:
-    /** Consume any new snapshot from the worker (may trigger onFire). */
-    void pollWorkerState();
+    /** Apply a movement/aim/fire intent produced by AiTactics. */
+    void applyIntent(const AiIntent& intent, float dt);
 
     /** Invoke the registered onFire callbacks with a LaserShot. */
     void fire();
 
-    shared::Reader reader_;
-    shared::Writer writer_;
-    AiWorker worker_;
-    DebrisSystem* debris_;
+    const Arena* arena_ = nullptr;
+    DebrisSystem* debris_ = nullptr;
+    AiTactics tactics_;
 
-    // Latest worker-published state (interpolation targets).
-    Vector3 targetPos_{0.0f, 0.0f, 40.0f};
-    float targetYaw_ = PI;
-    // The worker's first publish stores version 1; only trust versions > 0
-    // so the zeroed pre-init state is never read as a snapshot.
-    int32_t lastVersion_ = 0;
-    Vector3 aimTarget_{0.0f, 2.0f, 0.0f};  // default chest aim height
-
-    // Animation / damage / bookkeeping state.
+    Vector3 aimTarget_{0.0f, 2.0f, 0.0f};
+    float pelvisYaw_ = -2.498f;
     float walkPhase_ = 0.0f;
-    float publishedHealth_ = kAiHealth;
-    float publishedSpeedScale_ = 1.0f;
     std::vector<std::function<void(const LaserShot&)>> fireCallbacks_;
 };

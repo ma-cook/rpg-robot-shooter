@@ -2,9 +2,9 @@
  * PlayerRobot — the human-controlled mech.
  *
  * Port of src/player/PlayerRobot.js. Owns the player's kinematic state
- * (position, yaw, health), animates the blocky rig built by RobotRig, and
- * publishes its state into the shared state every frame so the AI worker can
- * hunt it.
+ * (position, yaw, health) and animates the blocky rig built by RobotRig. The
+ * AI now reads the player state directly on the game thread through
+ * AiTactics, so no cross-thread publishing happens here.
  *
  * Conventions (mirroring RobotFactory):
  *   - The robot faces local +Z; `yaw = atan2(dx, dz)` turns it toward (dx, dz).
@@ -34,7 +34,6 @@
 
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
-#include "core/SharedState.hpp"
 #include "robot/RobotFactory.hpp"
 
 class Arena;
@@ -49,12 +48,13 @@ public:
     static constexpr float kPelvisTurnRate = 10.0f;
     /** Starting shield capacity (mirrors the 100 torso health). */
     static constexpr float kPlayerShield = 100.0f;
+    /** Shield flash duration when hit (seconds). */
+    static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
 
-    PlayerRobot(shared::Writer& writer, DamageSystem& damageSystem, const Arena* arena,
-                DebrisSystem* debris);
+    PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris);
 
     /**
-     * Advance the player one frame: aim, move, collide, animate, publish.
+     * Advance the player one frame: aim, move, collide, animate.
      * @param dt seconds since the previous frame
      * @param input WASD + Shift state
      * @param aimYaw camera-controller yaw that turns the whole robot
@@ -67,10 +67,12 @@ public:
 
     /**
      * Hit-feedback hook for whole-body damage and for hits fully absorbed by
-     * the shield (flash + publish only; section damage goes through
-     * takePartDamage).
+     * the shield (flash only; section damage goes through takePartDamage).
      */
     void takeDamage(float amount, const Vector3& hitPoint) override;
+
+    /** Trigger the green shield overlay whenever the shield absorbs damage. */
+    void takeShieldDamage(float absorbed, const Vector3& hitPoint) override;
 
     /** Sectional damage hook: routes the post-shield hit into the section. */
     void takePartDamage(RobotPart part, float amount, const Vector3& hitPoint) override;
@@ -95,7 +97,6 @@ public:
     PartVitals parts[static_cast<int>(RobotPart::Count)]{};  // sectional health
 
 private:
-    shared::Writer& writer_;
     const Arena* arena_;
     DebrisSystem* debris_;
 

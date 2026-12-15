@@ -115,7 +115,15 @@ public:
     bool visible = true;  // hidden while the FP camera sits in the head
 
     // --- Damage flash -------------------------------------------------------
+    /** Seconds a shield-hit overlay stays visible after the last shield hit. */
+    static constexpr float kShieldFlashDuration = 0.15f;
     float flashTimer = 0.0f;
+    /** Shield hit flash timer (seconds). When > 0, render green shield overlay on pieces. */
+    float shieldFlashTimer = 0.0f;
+
+    // Cached shield material for overlay rendering (created once, reused)
+    mutable Material shieldMaterial_;
+    mutable bool shieldMaterialLoaded_ = false;
 
     /** Draw the full rig at the current pose (third person / AI). */
     void draw() const;
@@ -126,6 +134,19 @@ public:
      * front of the camera and draws with depth testing enabled.
      */
     void drawFirstPerson(const Camera3D& camera) const;
+
+    /**
+     * Draw the robot pieces (body, legs, torso, arms, etc.) using the given
+     * body and pelvis matrices. Extracted from draw() for reuse.
+     */
+    void drawRobotPieces(const Matrix& body, const Matrix& pelvis) const;
+
+    /**
+     * Draw a translucent green shield overlay on all robot pieces. The
+     * overlay is the piece geometry slightly inflated, so it stays see-through
+     * while clearly tinting every surviving part.
+     */
+    void drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const;
 
     /** Shared walk animation helpers (used by PlayerRobot and AIRobot). */
     void poseWalk(float phase, float dt);
@@ -177,6 +198,15 @@ private:
         float lowerYaw = 0.0f;    // Y rotation of the lower arm (FP converge)
     };
 
+    /**
+     * Shared piece renderer. Uses `overrideMaterial` for every piece when
+     * non-null (shield overlay), otherwise the body/accent pair. `scale`
+     * enlarges each piece about its own center so overlay shells pass the
+     * depth test against the base geometry.
+     */
+    void drawParts(const Matrix& body, const Matrix& pelvis, const Material* overrideMaterial,
+                   float scale) const;
+
     void unload();
 
     [[nodiscard]] Vector3 localToWorld(const Vector3& local) const;
@@ -187,6 +217,9 @@ private:
     [[nodiscard]] ArmPose armPose(bool left) const;
     [[nodiscard]] ArmPose fpArmPose(bool left) const;
     void applyMaterialColors() const;
+
+    /** Overlay shell scale: slightly larger than the body so it is not z-fighting. */
+    static constexpr float kShieldOverlayScale = 1.05f;
 
     // Skeleton dimensions.
     static constexpr float kLegHeight = 1.4f;  // hip pivot height

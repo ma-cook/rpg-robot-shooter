@@ -16,9 +16,8 @@ constexpr int kArmDebrisCount = 8;
 constexpr float kArmDebrisSize = 0.55f;
 }  // namespace
 
-PlayerRobot::PlayerRobot(shared::Writer& writer, DamageSystem& damageSystem, const Arena* arena,
-                         DebrisSystem* debris)
-    : writer_(writer), arena_(arena), debris_(debris) {
+PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris)
+    : arena_(arena), debris_(debris), rig({}) {
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
@@ -35,13 +34,6 @@ PlayerRobot::PlayerRobot(shared::Writer& writer, DamageSystem& damageSystem, con
     for (const RobotPart part : {RobotPart::LegL, RobotPart::LegR}) {
         parts[static_cast<int>(part)] = {robotVitals::kLegHealth, robotVitals::kLegHealth, false};
     }
-
-    // Seed the shared state before AIRobot starts its worker. The worker may
-    // tick immediately, and a zeroed player position would look like a target
-    // at the arena center, giving the AI a free opening shot at the spawn.
-    writer_.setPlayerPosition(position);
-    writer_.setPlayerYaw(yaw);
-    writer_.setPlayerHealth(health);
 
     damageSystem.registerEntity(*this);
 }
@@ -113,26 +105,29 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
 
     // 6. Damage flash decay.
     if (rig.flashTimer > 0.0f) {
-        rig.flashTimer -= dt;
+        rig.flashTimer = std::max(0.0f, rig.flashTimer - dt);
     }
-
-    // 7. Publish state to the shared state for the AI worker.
-    writer_.setPlayerPosition(position);
-    writer_.setPlayerYaw(yaw);
-    writer_.setPlayerHealth(health);
+    // Shield hit flash decay.
+    if (rig.shieldFlashTimer > 0.0f) {
+        rig.shieldFlashTimer = std::max(0.0f, rig.shieldFlashTimer - dt);
+    }
 }
 
 void PlayerRobot::draw() const { rig.draw(); }
 
-void PlayerRobot::takeDamage(float /*amount*/, const Vector3& /*hitPoint*/) {
+void PlayerRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     // Whole-body damage has already been applied by DamageSystem (torso-
     // mirrored health). This hook also runs with amount 0 when a shield
-    // fully absorbed a hit, so it is purely flash/sync feedback.
-    if (health > 0.0f) rig.flashTimer = kDamageFlashTime;
+    // fully absorbed a section hit: only real body damage flashes red.
+    if (amount > 0.0f && health > 0.0f) rig.flashTimer = kDamageFlashTime;
     parts[static_cast<int>(RobotPart::Torso)].health = health;
     if (health <= 0.0f) parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
-    // Publish immediately so the AI worker sees it on its next tick.
-    writer_.setPlayerHealth(health);
+}
+
+void PlayerRobot::takeShieldDamage(float /*absorbed*/, const Vector3& /*hitPoint*/) {
+    // Any shield absorption (full or overflow) flashes the green overlay,
+    // even when the last shield points are spent by this hit.
+    if (health > 0.0f) rig.shieldFlashTimer = kShieldFlashTime;
 }
 
 void PlayerRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitPoint*/) {
@@ -145,7 +140,6 @@ void PlayerRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*
     rig.flashTimer = kDamageFlashTime;
     if (vital.health > 0.0f) {
         if (part == RobotPart::Torso) health = vital.health;  // torso mirrors overall health
-        writer_.setPlayerHealth(health);
         return;
     }
 
@@ -176,7 +170,6 @@ void PlayerRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*
         default:
             break;
     }
-    writer_.setPlayerHealth(health);
 }
 
 float PlayerRobot::speedScale() const {

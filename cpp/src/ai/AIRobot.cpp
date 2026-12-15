@@ -1,16 +1,16 @@
 #include "ai/AIRobot.hpp"
 
+#include "world/Arena.hpp"
 #include "world/DebrisSystem.hpp"
 
 namespace {
-/** How quickly the rig eases toward the worker's position (higher = tighter). */
-constexpr float kInterpRate = 10.0f;
-/** How quickly the rig eases toward the worker's yaw. */
-constexpr float kYawInterpRate = 12.0f;
-
+/** How quickly the upper body turns toward its aim point (rad/s blend). */
+constexpr float kAimTurnRate = 12.0f;
+/** How quickly the pelvis turns toward the movement direction. */
+constexpr float kPelvisTurnRate = 10.0f;
 /** Angular speed of the leg-swing sine wave while moving (rad/s). */
 constexpr float kWalkCycleSpeed = 10.0f;
-/** Per-frame rig movement below this counts as standing still. */
+/** Per-frame movement below this counts as standing still. */
 constexpr float kWalkMoveEpsilon = 0.001f;
 
 /** How long the hit flash lasts (seconds). */
@@ -18,10 +18,12 @@ constexpr float kDamageFlashTime = 0.12f;
 /** Chunks spawned when an arm shatters. */
 constexpr int kArmDebrisCount = 8;
 constexpr float kArmDebrisSize = 0.55f;
+
+float wrapAngle(float angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 }  // namespace
 
-AIRobot::AIRobot(shared::State& state, DamageSystem& damageSystem, DebrisSystem* debris)
-    : reader_(state), writer_(state), worker_(state), debris_(debris) {
+AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris)
+    : debris_(debris), rig({}) {
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
@@ -39,57 +41,89 @@ AIRobot::AIRobot(shared::State& state, DamageSystem& damageSystem, DebrisSystem*
         parts[static_cast<int>(part)] = {robotVitals::kLegHealth, robotVitals::kLegHealth, false};
     }
 
-    // Seed the shared state with the spawn health: the worker treats
-    // AI health <= 0 as dead, and the zero-initialized state would otherwise
-    // make it skip hunting and firing from its very first tick.
-    writer_.setAiHealth(health);
-    publishedHealth_ = health;
-    writer_.setAiSpeedScale(speedScale());
-    publishedSpeedScale_ = speedScale();
-
     damageSystem.registerEntity(*this);
-    worker_.start();
 }
 
-AIRobot::~AIRobot() { worker_.stop(); }
+void AIRobot::setWorld(const Arena* arena, const std::vector<Building>* buildings) {
+    arena_ = arena;
+    tactics_.setWorld(arena, buildings);
+}
+
+void AIRobot::setSearchAnchor(const Vector3& position) {
+    tactics_.setSearchAnchor(position);
+}
 
 void AIRobot::onFire(std::function<void(const LaserShot&)> callback) {
     if (callback) fireCallbacks_.push_back(std::move(callback));
 }
 
-void AIRobot::update(float dt) {
+void AIRobot::notifyPlayerShot(const Vector3& shotPosition) {
+    constexpr float kHearingRange = 120.0f;
+    if (Vector3Distance(shotPosition, position) <= kHearingRange) {
+        tactics_.notePlayerShot(shotPosition);
+    }
+}
+
+void AIRobot::update(float dt, const AiPlayerSnapshot& player) {
     if (dt <= 0.0f) return;
 
-    // 1. Consume any new snapshot from the worker (may trigger onFire).
-    pollWorkerState();
+    const AiSelfSnapshot self{
+        position,
+        yaw,
+        health,
+        maxHealth,
+        shield,
+        maxShield,
+        speedScale(),
+    };
+    const AiIntent intent = tactics_.update(dt, self, player);
+    applyIntent(intent, dt);
+}
 
-    // 2. Interpolate position toward the worker-written position.
-    const float alpha = 1.0f - std::exp(-kInterpRate * dt);
-    const float prevX = rig.position.x;
-    const float prevZ = rig.position.z;
-    rig.position.x += (targetPos_.x - rig.position.x) * alpha;
-    rig.position.y += (targetPos_.y - rig.position.y) * alpha;
-    rig.position.z += (targetPos_.z - rig.position.z) * alpha;
+void AIRobot::applyIntent(const AiIntent& intent, float dt) {
+    Vector3 move = Vector3{intent.moveDir.x, 0.0f, intent.moveDir.z};
+    const float moveLength = Vector3Length(move);
+    if (moveLength > 1e-5f) move = Vector3Scale(move, 1.0f / moveLength);
+    else move = Vector3{};
 
-    // 3. Interpolate yaw along the shortest arc (worker yaw wraps at ±PI).
-    float dyaw = targetYaw_ - rig.yaw;
-    dyaw = std::atan2(std::sin(dyaw), std::cos(dyaw));
-    rig.yaw += dyaw * (1.0f - std::exp(-kYawInterpRate * dt));
-    position = rig.position;
-    yaw = rig.yaw;
-    rig.pelvisYaw = rig.yaw;  // the AI's pelvis always stays in line with its body
+    const Vector3 previous = position;
+    if (speedScale() > 0.0f && Vector3LengthSqr(move) > 1e-6f) {
+        position.x += move.x * kAiSpeed * speedScale() * dt;
+        position.z += move.z * kAiSpeed * speedScale() * dt;
+    }
+    position.y = 0.0f;
+    if (arena_) arena_->collide(position, kRobotRadius);
 
-    // 4. Aim: the AI always uses the hip-fire stance (no Shift key), with the
-    //    forearms tracking the target point.
-    const float dx = aimTarget_.x - rig.position.x;
-    const float dz = aimTarget_.z - rig.position.z;
-    const float dy = aimTarget_.y - kRobotShoulderHeight;
-    const float pitch = std::atan2(dy, std::sqrt(dx * dx + dz * dz));
-    rig.aimArms(pitch, 0.0f);
+    aimTarget_ = intent.aimPoint;
+    const Vector3 aimFlat = Vector3{aimTarget_.x - position.x, 0.0f, aimTarget_.z - position.z};
+    if (Vector3LengthSqr(aimFlat) > 1e-6f) {
+        const float desiredYaw = std::atan2(aimFlat.x, aimFlat.z);
+        yaw += wrapAngle(desiredYaw - yaw) * (1.0f - std::exp(-kAimTurnRate * dt));
+        yaw = wrapAngle(yaw);
+    }
 
-    // 5. Animate: legs swing while the interpolation is actually moving.
-    const float moved = std::sqrt((rig.position.x - prevX) * (rig.position.x - prevX) +
-                                  (rig.position.z - prevZ) * (rig.position.z - prevZ));
+    float pelvisTarget = yaw;
+    if (Vector3LengthSqr(move) > 1e-6f) {
+        pelvisTarget = std::atan2(move.x, move.z);
+    }
+    pelvisYaw_ += wrapAngle(pelvisTarget - pelvisYaw_) * (1.0f - std::exp(-kPelvisTurnRate * dt));
+    pelvisYaw_ = wrapAngle(pelvisYaw_);
+
+    rig.position = position;
+    rig.yaw = yaw;
+    rig.pelvisYaw = pelvisYaw_;
+
+    const float horiz = std::sqrt(aimFlat.x * aimFlat.x + aimFlat.z * aimFlat.z);
+    float pitch;
+    if (horiz > 0.05f) {
+        pitch = std::atan2(aimTarget_.y - kRobotShoulderHeight, horiz);
+    } else {
+        pitch = aimTarget_.y >= kRobotShoulderHeight ? RobotRig::kMaxArmPitch
+                                                     : -RobotRig::kMaxArmPitch;
+    }
+    rig.aimArms(pitch, 0.0f);  // AI always uses the hip-fire stance (no Shift)
+
+    const float moved = Vector3Distance(previous, position);
     if (moved > kWalkMoveEpsilon) {
         walkPhase_ += dt * kWalkCycleSpeed;
         rig.poseWalk(walkPhase_, dt);
@@ -97,34 +131,26 @@ void AIRobot::update(float dt) {
         rig.settleWalk(dt);
     }
 
-    // 6. Damage flash decay.
-    if (rig.flashTimer > 0.0f) {
-        rig.flashTimer -= dt;
+    if (rig.flashTimer > 0.0f) rig.flashTimer = std::max(0.0f, rig.flashTimer - dt);
+    if (rig.shieldFlashTimer > 0.0f) {
+        rig.shieldFlashTimer = std::max(0.0f, rig.shieldFlashTimer - dt);
     }
 
-    // 7. Mirror health into the shared state so the worker stops hunting once dead.
-    if (health != publishedHealth_) {
-        publishedHealth_ = health;
-        writer_.setAiHealth(health);
-    }
-
-    // 8. Publish the leg-damage speed multiplier so the worker slows down.
-    const float scale = speedScale();
-    if (scale != publishedSpeedScale_) {
-        publishedSpeedScale_ = scale;
-        writer_.setAiSpeedScale(scale);
+    if (intent.fire && health > 0.0f) {
+        fire();
     }
 }
 
 void AIRobot::draw() const { rig.draw(); }
 
-void AIRobot::takeDamage(float /*amount*/, const Vector3& /*hitPoint*/) {
-    // Whole-body damage has already been applied by DamageSystem (torso-
-    // mirrored health). This hook also runs with amount 0 when a shield
-    // fully absorbed a hit, so it is purely flash/sync feedback.
-    if (health > 0.0f) rig.flashTimer = kDamageFlashTime;
+void AIRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
+    if (amount > 0.0f && health > 0.0f) rig.flashTimer = kDamageFlashTime;
     parts[static_cast<int>(RobotPart::Torso)].health = health;
     if (health <= 0.0f) parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
+}
+
+void AIRobot::takeShieldDamage(float /*absorbed*/, const Vector3& /*hitPoint*/) {
+    if (health > 0.0f) rig.shieldFlashTimer = kShieldFlashTime;
 }
 
 void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitPoint*/) {
@@ -145,9 +171,6 @@ void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitP
     switch (part) {
         case RobotPart::Torso:
         case RobotPart::Head:
-            // Destroying the torso or the head destroys the robot; Damageable
-            // health is torso-mirrored, and head death forces it to zero so
-            // the DamageSystem death listeners (game over) fire.
             health = 0.0f;
             break;
         case RobotPart::ArmL:
@@ -183,22 +206,6 @@ float AIRobot::totalPartsHealth() const {
     return total;
 }
 
-void AIRobot::pollWorkerState() {
-    const int32_t version = reader_.getVersion();
-    if (version == lastVersion_ || version <= 0) return;
-    lastVersion_ = version;
-
-    targetPos_ = reader_.getAiPosition();
-    targetYaw_ = reader_.getAiYaw();
-    aimTarget_ = reader_.getAiTarget();
-
-    // The firing flag is a one-tick pulse, so it is acted on exactly once per
-    // shot, on the frame its snapshot arrives.
-    if (reader_.getAiFiring() == shared::kFiringOn && health > 0.0f) {
-        fire();
-    }
-}
-
 void AIRobot::fire() {
     if (fireCallbacks_.empty()) return;
 
@@ -213,4 +220,78 @@ void AIRobot::fire() {
     for (const auto& callback : fireCallbacks_) {
         callback(shot);
     }
+}
+
+void AIRobot::drawDebug3D() const {
+    const AiDebugInfo& info = debugInfo();
+
+    const std::vector<Vector3>& path = debugPath();
+    for (size_t i = 0; i + 1 < path.size(); ++i) {
+        DrawLine3D(Vector3Add(path[i], Vector3{0.0f, 0.12f, 0.0f}),
+                   Vector3Add(path[i + 1], Vector3{0.0f, 0.12f, 0.0f}),
+                   ColorHex(0xffd23f));
+    }
+    for (const Vector3& node : path) {
+        DrawSphere(Vector3Add(node, Vector3{0.0f, 0.12f, 0.0f}), 0.12f, ColorHex(0xffd23f));
+    }
+
+    if (info.hasLastKnown) {
+        DrawSphere(Vector3Add(info.lastKnown, Vector3{0.0f, 1.0f, 0.0f}), 0.35f,
+                   ColorHex(0xff4d4d));
+    }
+    if (info.hasCover) {
+        DrawSphere(Vector3Add(info.cover, Vector3{0.0f, 0.25f, 0.0f}), 0.32f,
+                   ColorHex(0x4da3ff));
+    }
+    if (info.hasPeek) {
+        DrawSphere(Vector3Add(info.peek, Vector3{0.0f, 0.25f, 0.0f}), 0.27f,
+                   ColorHex(0x50d890));
+    }
+    if (info.hasFlank) {
+        DrawSphere(Vector3Add(info.flank, Vector3{0.0f, 0.25f, 0.0f}), 0.30f,
+                   ColorHex(0xd75cff));
+    }
+    if (info.evading) {
+        DrawLine3D(Vector3Add(position, Vector3{0.0f, 0.2f, 0.0f}),
+                   Vector3Add(aimTarget_, Vector3{0.0f, 0.0f, 0.0f}), ColorHex(0xff9b3d));
+    }
+}
+
+void AIRobot::drawDebugHud() const {
+    const AiDebugInfo& info = debugInfo();
+    constexpr int kX = 16;
+    constexpr int kY = 16;
+    constexpr int kWidth = 330;
+    constexpr int kHeight = 210;
+    DrawRectangle(kX, kY, kWidth, kHeight, Color{0, 0, 0, 175});
+    DrawRectangleLines(kX, kY, kWidth, kHeight, ColorHex(0xffd23f));
+
+    int y = kY + 10;
+    auto line = [&](const char* text, Color color = RAYWHITE) {
+        DrawText(text, kX + 10, y, 14, color);
+        y += 18;
+    };
+
+    line(TextFormat("AI: %s", aiStateName(info.state)), ColorHex(0xffd23f));
+    line(TextFormat("visible: %s   since seen: %.1fs", info.playerVisible ? "yes" : "no",
+                    info.timeSinceSeen));
+    line(TextFormat("distance: %.1f   path: %d%s", info.distanceToPlayer, info.pathNodes,
+                    info.pathValid ? "" : " (direct)"));
+    line(TextFormat("evading: %s", info.evading ? "yes" : "no"));
+    if (info.hasLastKnown) {
+        line(TextFormat("last known: %.1f, %.1f", info.lastKnown.x, info.lastKnown.z));
+    }
+    if (info.hasCover) {
+        line(TextFormat("cover: %.1f, %.1f", info.cover.x, info.cover.z), ColorHex(0x8ad8ff));
+    }
+    if (info.hasPeek) {
+        line(TextFormat("peek: %.1f, %.1f", info.peek.x, info.peek.z), ColorHex(0x8affb0));
+    }
+    if (info.hasFlank) {
+        line(TextFormat("flank: %.1f, %.1f", info.flank.x, info.flank.z), ColorHex(0xe7a0ff));
+    }
+    if (info.destination.x != 0.0f || info.destination.z != 0.0f) {
+        line(TextFormat("dest: %.1f, %.1f", info.destination.x, info.destination.z));
+    }
+    line(TextFormat("shield: %.0f / %.0f", shield, maxShield));
 }

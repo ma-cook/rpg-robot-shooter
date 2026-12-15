@@ -8,7 +8,7 @@
  * or any other registered damageable entity — BuildingFactory's building
  * pieces and DebrisSystem's rubble chunks both register themselves, so lasers
  * hit, damage and destroy individual pieces (and can shoot rubble out of the
- * air). If a live entity is hit, damageSystem.applyDamage(hit, 10, point,
+ * air). If a live entity is hit, damageSystem.applyDamage(hit, 5, point,
  * part) is called per beam — robot hits carry the struck body section
  * (torso/head/arm/leg) so damage lands in that section's health pool.
  * Destroyed arms fire no beam (LaserShot's fireLeft/fireRight flags).
@@ -35,7 +35,7 @@ public:
     /** Seconds a beam stays visible before being removed. */
     static constexpr float kBeamLifetime = 0.22f;
     /** Damage dealt per beam that hits the opposing robot. */
-    static constexpr float kBeamDamage = 10.0f;
+    static constexpr float kBeamDamage = 5.0f;
     /** Max raycast distance (arena is 100x100, so this always leaves the box). */
     static constexpr float kBeamRange = 200.0f;
     /** Beam visuals: outer coloured glow and its bright inner core. */

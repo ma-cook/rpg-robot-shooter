@@ -5,11 +5,14 @@
 #include "math/Geom.hpp"
 #include "player/PlayerRobot.hpp"
 #include "world/Arena.hpp"
+#include "world/BuildingFactory.hpp"
 
 CameraController::CameraController(Camera3D& camera, PlayerRobot& player,
                                    const InputManager& input, const Arena& arena,
-                                   const AIRobot* target)
-    : camera_(camera), player_(player), input_(input), arena_(arena), target_(target) {
+                                   const AIRobot* target,
+                                   const std::vector<Building>* buildings)
+    : camera_(camera), player_(player), input_(input), arena_(arena), target_(target),
+      buildings_(buildings) {
     yaw = player.yaw;
 }
 
@@ -78,6 +81,23 @@ void CameraController::updateAim() {
         if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
             bestT = t;
             hitEnemy = false;
+        }
+    }
+    // Standing building pieces block the crosshair just like they block a
+    // laser. Without this, the reticle could turn red through cover even
+    // though the actual beam stops at the wall.
+    if (buildings_) {
+        for (const Building& building : *buildings_) {
+            for (const auto& piece : building.pieces) {
+                if (!piece || piece->health <= 0.0f) continue;
+                const float t =
+                    geom::rayObb(ray.position, ray.direction, piece->center, piece->half,
+                                 piece->yaw, 0.0f, bestT < 0.0f ? 1000.0f : bestT);
+                if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
+                    bestT = t;
+                    hitEnemy = false;
+                }
+            }
         }
     }
     if (target_) {

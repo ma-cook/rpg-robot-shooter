@@ -10,14 +10,14 @@
  *
  *   2. Manual: spawnBurst(center, size, count) — for bulk crumble effects.
  *
- * Every chunk is registered as a DamageSystem entity with health 10, so a
- * single laser beam (BEAM_DAMAGE = 10) destroys it; its mesh is also a
- * LaserSystem raycast target automatically. update() integrates tumble +
+ * Every chunk is registered as a DamageSystem entity with health 10, so two
+ * 5-damage laser beams destroy it; its mesh is also a LaserSystem raycast
+ * target automatically. update() integrates tumble +
  * gravity + ground bounces and despawns any chunk that a robot walks into.
  *
  * Rendering: one shared unit cube mesh drawn per chunk with a transform
- * matrix (position * rotation * scale), one of four shared materials keyed by
- * the piece type the rubble came from.
+ * matrix (position * rotation * scale), using one shared material per piece
+ * type so rubble keeps the colour of the piece it came from.
  */
 
 #pragma once
@@ -53,14 +53,14 @@ public:
      */
     int spawnFromPiece(const BuildingPiece& piece);
 
-    /**
-     * Manual burst at a world-space point — used for crumble effects where a
-     * whole chunk of building goes at once.
-     * @param center burst center
-     * @param size approximate edge length of the destroyed volume
-     * @param count chunk count (0 = pick the default random 4-8)
-     */
-    int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type = PieceType::Pane);
+/**
+ * Manual burst at a world-space point — used for crumble effects where a
+ * whole chunk of building goes at once.
+ * @param center burst center
+ * @param size approximate edge length of the destroyed volume
+ * @param count chunk count (0 = pick the default random 4-8)
+ */
+int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type = PieceType::WallPanel);
 
     /**
      * Advance debris physics and robot-contact despawning. Call once per
@@ -88,7 +88,7 @@ private:
         float half = 0.1f;
         float age = 0.0f;
         bool settled = false;
-        PieceType type = PieceType::Pane;
+        PieceType type = PieceType::WallPanel;
 
         float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
     };
@@ -117,6 +117,6 @@ private:
 
     /** Shared unit cube drawn for every chunk. */
     Mesh cubeMesh_{};
-    /** Shared materials keyed by piece type (indices 0..2), plus generic (3). */
-    Material materials_[4]{};
+    /** Shared materials indexed by PieceType. */
+    Material materials_[static_cast<int>(PieceType::Count)]{};
 };

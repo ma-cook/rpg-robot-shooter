@@ -37,10 +37,10 @@ float DebrisSystem::Chunk::rayHit(const Ray& ray, float maxDist, RobotPart* /*pa
 
 DebrisSystem::DebrisSystem(DamageSystem& damageSystem) : damageSystem_(damageSystem) {
     cubeMesh_ = GenMeshCube(1.0f, 1.0f, 1.0f);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < static_cast<int>(PieceType::Count); i++) {
         materials_[i] = LoadMaterialDefault();
         materials_[i].maps[MATERIAL_MAP_DIFFUSE].color =
-            pieceColor(i == 3 ? PieceType::Count : static_cast<PieceType>(i));
+            pieceColor(static_cast<PieceType>(i));
     }
     damageSystem_.addDeathListener([this](Damageable& e) { onPieceDeath(e); });
     damageSystem_.addDeathListener([this](Damageable& e) { onChunkDeath(e); });
@@ -113,7 +113,7 @@ bool DebrisSystem::spawnChunk(const Vector3& position, float baseSize, PieceType
     chunk->velocity = Vector3{randRange(3.5f), 2.0f + rand01() * 3.5f, randRange(3.5f)};
     chunk->spin = Vector3{randRange(8.0f), randRange(8.0f), randRange(8.0f)};
     chunk->type = type;
-    chunk->health = 10.0f;  // one BEAM_DAMAGE (10) laser shot destroys a chunk
+    chunk->health = 10.0f;  // two 5-damage laser beams destroy a chunk
     chunk->maxHealth = 10.0f;
     damageSystem_.registerEntity(*chunk);
     chunks_.push_back(std::move(chunk));
@@ -203,9 +203,10 @@ void DebrisSystem::draw() const {
             MatrixMultiply(MatrixScale(chunk->scale.x, chunk->scale.y, chunk->scale.z),
                            QuaternionToMatrix(q)),
             MatrixTranslate(chunk->position.x, chunk->position.y, chunk->position.z));
-        DrawMesh(cubeMesh_,
-                 materials_[chunk->type == PieceType::Count ? 3 : static_cast<int>(chunk->type)],
-                 transform);
+        const int materialIndex =
+            std::clamp(static_cast<int>(chunk->type), 0,
+                       static_cast<int>(PieceType::Count) - 1);
+        DrawMesh(cubeMesh_, materials_[materialIndex], transform);
     }
 }
 

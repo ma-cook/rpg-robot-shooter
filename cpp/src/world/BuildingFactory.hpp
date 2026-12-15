@@ -1,44 +1,63 @@
 /**
- * BuildingFactory — builds destructible buildings out of INDIVIDUAL pieces.
- *
- * Port of src/world/BuildingFactory.js. createBuilding() constructs one
- * building ~10x the robot's height, assembled from discrete pieces:
- *   - 4 corner pillars per floor        (health 60)
- *   - a 2x2 grid of floor panels/floor  (health 40)
- *   - window panes around the perimeter (health 10, translucent)
- *
- * Every piece registers as an entity in the DamageSystem, so LaserSystem can
- * damage/destroy them individually. Pieces are axis-aligned boxes except the
- * panes, which sit at 0 or 90° yaw.
- *
- * Differences from the JS original: there is no scene graph, so each piece
- * stores its world-space center/size directly (this also frees DebrisSystem
- * from measuring scene boxes), and drawing is immediate-mode via draw().
- * A piece "detaches" when it dies by simply being skipped at draw time.
+ * BuildingFactory — builds detailed destructible buildings for the city arena.
+ * 
+ * Each building is assembled from discrete pieces with tight geometry (no gaps):
+ *   - Foundation: ground-level base slab extending slightly beyond footprint
+ *   - FoundationStep: stairs/ramps up to door level
+ *   - Pillars: continuous corner columns (single piece per corner, full height)
+ *   - FloorPanels: 2x2 grid per floor, edges touch exactly
+ *   - WallPanels: solid wall sections between window frames
+ *   - WindowFrames: frames around window openings (cladding)
+ *   - WindowGlass: glass panes inset within frames
+ *   - DoorFrames/Doors: entryways on ground floor
+ *   - Cladding: vertical facade strips
+ *   - RoofEdge: parapet/cornice
+ *   - RoofFeatures: HVAC units, vents, antennae
+ *   - LightFixtures: wall-mounted emissive lights
+ * 
+ * Variable heights (4-12 floors), procedural details per building.
+ * All pieces register with DamageSystem for individual destruction.
  */
 
 #pragma once
 
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
+#include "world/LightingSystem.hpp"
 
-/** Height of one storey; a building has 10 floors (~10x the robot's height). */
+class LightingSystem;
+
+/** Height of one storey. */
 constexpr float kFloorHeight = 3.0f;
-/** Total floors: rounds to 10 for the current robot scale. */
-constexpr int kBuildingFloors = 10;
 
-/** Piece kinds, in registration order used for the shared debris materials. */
-enum class PieceType { Pillar, Panel, Pane, Count };
+/** Piece kinds — order matters for debris material mapping. */
+enum class PieceType {
+    // Structural
+    Foundation = 0,
+    FoundationStep,
+    Pillar,
+    FloorPanel,
+    WallPanel,
+    WindowFrame,
+    WindowGlass,
+    DoorFrame,
+    Door,
+    Cladding,
+    RoofEdge,
+    RoofFeature,
+    LightFixture,
+    Count
+};
 
-/** One damageable building piece (pillar, panel or pane). */
+/** One damageable building piece. */
 struct BuildingPiece : Damageable {
     PieceType type = PieceType::Pillar;
-    int floorIndex = 0;
+    int floorIndex = -1;  // -1 for foundation/roof pieces
 
     // World-space box (already includes the building's group position).
     Vector3 center{};
     Vector3 half{};
-    float yaw = 0.0f;  // panes: 0 or PI/2
+    float yaw = 0.0f;
 
     /** Base color before damage tinting. */
     Color baseColor{};
@@ -55,14 +74,16 @@ struct Building {
     int floors = 0;
     std::vector<std::unique_ptr<BuildingPiece>> pieces;
 
-    void draw() const;
+    void draw(const LightingSystem* lighting = nullptr) const;
 };
 
 /**
  * Create one building at `position` (world-space x/z of its center, y = 0)
  * and register every piece with the DamageSystem.
+ * @param lighting Optional LightingSystem to register point lights (fixtures).
  */
-Building createBuilding(const Vector3& position, DamageSystem& damageSystem);
+Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
+                        LightingSystem* lighting = nullptr, int seed = 0);
 
 /** Colors used for building pieces (also reused for debris of the same kind). */
 Color pieceColor(PieceType type);
