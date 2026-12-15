@@ -46,9 +46,24 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     //    arms follow them.
     yaw = aimYaw;
 
-    // 2. WASD movement relative to yaw (normalized so diagonals aren't faster).
+    // 2. Jump input: Space launches from the ground, then re-triggers the
+    //    jumpjets in the air. Holding sustains an active jumpjet.
+    if (input.jumpPressed()) {
+        if (grounded_) {
+            tryJump();
+        } else {
+            tryActivateJumpjet();
+        }
+    }
+    if (jumpjetActive_ &&
+        (!input.jumpHeld() || jumpjetFuel_ <= 0.0f || !canActivateJumpjet())) {
+        jumpjetActive_ = false;
+    }
+
+    // 3. WASD movement relative to yaw (normalized so diagonals aren't faster).
     //    Destroyed legs slow the robot: one leg halves the speed, both
-    //    immobilize it.
+    //    immobilize it. The same movement applies while airborne for air
+    //    control.
     const float moveX = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
     const float moveZ = (input.forward() ? 1.0f : 0.0f) - (input.back() ? 1.0f : 0.0f);
     const bool moving = moveX != 0.0f || moveZ != 0.0f;
@@ -72,16 +87,21 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         rig.pelvisYaw += dyaw * (1.0f - std::exp(-kPelvisTurnRate * dt));
     }
 
-    // 3. Resolve collisions against arena walls and building pieces.
-    position.y = 0.0f;
+    // 4. Fuel + vertical physics + horizontal collision.
+    updateJumpjetFuel(dt);
+    updateVerticalMotion(dt);
     if (arena_) arena_->collide(position, kRobotRadius);
 
-    // 4. Sync the rig to the simulated state.
+    // 5. Sync the rig to the simulated state and advance jump animation.
     rig.position = position;
     rig.yaw = yaw;
+    rig.setJumpAirborne(!grounded_);
+    rig.setJumpjetActive(jumpjetActive_);
+    rig.updateJumpAnimation(dt);
 
-    // 5. Animate: arms point at the aim point (hip level by default, raised
-    //    while Shift is held); legs swing while walking.
+    // 6. Animate: arms point at the aim point (hip level by default, raised
+    //    while Shift is held); legs swing while walking, then the active
+    //    jump/jet offsets layer on top.
     const float dx = aimPoint.x - position.x;
     const float dz = aimPoint.z - position.z;
     const float horiz = std::sqrt(dx * dx + dz * dz);
@@ -96,20 +116,87 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     raiseBlend_ += (targetRaise - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
     rig.aimArms(pitch, raiseBlend_);
 
-    if (moving) {
+    if (moving && grounded_) {
         walkPhase_ += dt * kWalkCycleSpeed;
         rig.poseWalk(walkPhase_, dt);
     } else {
         rig.settleWalk(dt);
     }
+    rig.poseJump();
 
-    // 6. Damage flash decay.
+    // 7. Damage flash decay.
     if (rig.flashTimer > 0.0f) {
         rig.flashTimer = std::max(0.0f, rig.flashTimer - dt);
     }
     // Shield hit flash decay.
     if (rig.shieldFlashTimer > 0.0f) {
         rig.shieldFlashTimer = std::max(0.0f, rig.shieldFlashTimer - dt);
+    }
+}
+
+bool PlayerRobot::tryJump() {
+    if (!canJump()) return false;
+
+    const float height = kJumpHeight * speedScale();
+    verticalVelocity_ = std::sqrt(2.0f * kJumpGravity * height);
+    grounded_ = false;
+    jumpjetActive_ = false;
+    rig.startJumpCrouch();
+    return true;
+}
+
+bool PlayerRobot::tryActivateJumpjet() {
+    if (grounded_ || jumpjetActive_ || !canActivateJumpjet()) return false;
+
+    jumpjetActive_ = true;
+    jumpjetRegenTimer_ = kJumpjetRegenDelay;
+    return true;
+}
+
+bool PlayerRobot::canJump() const { return speedScale() > 0.0f; }
+
+bool PlayerRobot::canActivateJumpjet() const {
+    return speedScale() >= 1.0f && jumpjetFuel_ > 0.0f;
+}
+
+void PlayerRobot::updateVerticalMotion(float dt) {
+    if (grounded_) {
+        position.y = 0.0f;
+        verticalVelocity_ = 0.0f;
+        return;
+    }
+
+    verticalVelocity_ -= kJumpGravity * dt;
+    if (jumpjetActive_) {
+        verticalVelocity_ += kJumpjetThrust * dt;
+        verticalVelocity_ = std::min(verticalVelocity_, kJumpjetMaxRise);
+    } else {
+        verticalVelocity_ = std::max(verticalVelocity_, -kJumpTerminalFall);
+    }
+
+    position.y += verticalVelocity_ * dt;
+    if (position.y > 0.0f) return;
+
+    position.y = 0.0f;
+    grounded_ = true;
+    jumpjetActive_ = false;
+    if (verticalVelocity_ < -3.0f) rig.triggerLanding();
+    verticalVelocity_ = 0.0f;
+}
+
+void PlayerRobot::updateJumpjetFuel(float dt) {
+    if (jumpjetActive_) {
+        jumpjetFuel_ = std::max(0.0f, jumpjetFuel_ - dt);
+        jumpjetRegenTimer_ = kJumpjetRegenDelay;
+        if (jumpjetFuel_ <= 0.0f) jumpjetActive_ = false;
+        return;
+    }
+
+    if (jumpjetRegenTimer_ > 0.0f) {
+        jumpjetRegenTimer_ = std::max(0.0f, jumpjetRegenTimer_ - dt);
+    }
+    if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < kJumpjetFuelMax) {
+        jumpjetFuel_ = std::min(kJumpjetFuelMax, jumpjetFuel_ + kJumpjetRegenRate * dt);
     }
 }
 

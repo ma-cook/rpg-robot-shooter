@@ -6,6 +6,7 @@
  *
  *  - WASD movement (KeyW/S/A/D held)
  *  - Shift raises the arms to shoulder aim (held)
+ *  - Space jumps (edge) and sustains jumpjet thrust (held)
  *  - left mouse button fire: mousedown while the pointer is locked sets
  *    `fire` (held) and `firePressed` (one-frame edge); the game shell uses
  *    the held state for hold-to-fire with a cooldown; the very click that
@@ -42,6 +43,16 @@ public:
     [[nodiscard]] bool right() const { return right_; }
     /** Shift held: raise the arms from hip-fire to shoulder aim. */
     [[nodiscard]] bool raiseArms() const { return raiseArms_; }
+    /** One-frame edge: Space was pressed this frame. */
+    [[nodiscard]] bool jumpPressed() const { return jumpPressed_; }
+    /** Space held: sustain an active jumpjet. */
+    [[nodiscard]] bool jumpHeld() const { return jumpHeld_; }
+
+    /** Smoke-test hook for scripted jump input. */
+    void setJumpState(bool pressed, bool held) {
+        jumpPressed_ = pressed;
+        jumpHeld_ = held;
+    }
 
 private:
     void reset();
@@ -51,6 +62,8 @@ private:
     bool left_ = false;
     bool right_ = false;
     bool raiseArms_ = false;
+    bool jumpPressed_ = false;
+    bool jumpHeld_ = false;
     bool fire_ = false;
     bool firePressed_ = false;
     bool pointerLocked_ = false;

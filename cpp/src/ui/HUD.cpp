@@ -19,6 +19,7 @@ constexpr Color kPartDead{25, 25, 28, 255};
 constexpr Color kPlayerShield{120, 220, 255, 242};
 constexpr Color kAllyShield{90, 205, 255, 242};
 constexpr Color kEnemyShield{255, 190, 90, 242};
+constexpr Color kJumpjetFuel{255, 170, 60, 242};
 constexpr Color kShieldTrackBg{0, 0, 0, 140};
 constexpr Color kStatusBg{0, 0, 0, 150};
 constexpr Color kStatusBorder{140, 235, 255, 76};
@@ -35,6 +36,9 @@ constexpr float kShieldTextOffsetY = 14.0f;
 constexpr float kShieldBarOffsetY = 27.0f;
 constexpr float kPanelHeaderHeight = 34.0f;
 constexpr float kShieldBarHeight = 4.0f;
+constexpr float kJumpjetRowHeight = 24.0f;
+constexpr float kJumpjetTextOffsetY = 3.0f;
+constexpr float kJumpjetBarOffsetY = 15.0f;
 
 Color partFillColor(const PartVitals& vital) {
     if (vital.destroyed || vital.health <= 0.0f) return kPartDead;
@@ -112,6 +116,12 @@ void HUD::setSpectator(bool active, int allyNumber) {
     spectatorNumber_ = allyNumber;
 }
 
+void HUD::setJumpjetFuel(float fuel, float maxFuel, bool regenerating) {
+    jumpjetFuel_ = fuel;
+    jumpjetMaxFuel_ = maxFuel;
+    jumpjetRegenerating_ = regenerating;
+}
+
 void HUD::setPointerLocked(bool locked) { pointerLocked_ = locked; }
 
 void HUD::showGameOver(const char* winnerText) {
@@ -166,7 +176,8 @@ void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
 void HUD::draw() {
     {
         const float panelWidth = kDiagramWidth + 24.0f;
-        const float panelHeight = kPanelHeaderHeight + kDiagramHeight;
+        const float panelHeight =
+            kPanelHeaderHeight + kDiagramHeight + kJumpjetRowHeight;
         const float x = static_cast<float>(GetScreenWidth()) - panelWidth -
                         static_cast<float>(kBarMargin);
         const float y = static_cast<float>(GetScreenHeight()) - panelHeight -
@@ -175,6 +186,31 @@ void HUD::draw() {
                  kLabelText);
         drawShieldReadout(x + 12.0f, y, playerShield_, playerMaxShield_, kPlayerShield);
         drawRobotDiagram(x + 12.0f, y + kPanelHeaderHeight, playerParts_);
+
+        if (jumpjetMaxFuel_ > 0.0f) {
+            const float rowY = y + kPanelHeaderHeight + kDiagramHeight;
+            const float current =
+                std::max(0.0f, std::min(jumpjetFuel_, jumpjetMaxFuel_));
+            const int percent =
+                static_cast<int>(current / jumpjetMaxFuel_ * 100.0f + 0.5f);
+            const Color jetColor =
+                jumpjetRegenerating_ ? Fade(kJumpjetFuel, 0.42f) : kJumpjetFuel;
+            const char* text = TextFormat("JET %d%%", percent);
+            const int textWidth = MeasureText(text, kShieldFontSize);
+            DrawText(text, static_cast<int>(x + kDiagramWidth + 12.0f -
+                                            static_cast<float>(textWidth)),
+                     static_cast<int>(rowY + kJumpjetTextOffsetY), kShieldFontSize,
+                     jetColor);
+            const Rectangle track{x + 12.0f, rowY + kJumpjetBarOffsetY, kDiagramWidth,
+                                  kShieldBarHeight};
+            DrawRectangleRec(track, kShieldTrackBg);
+            DrawRectangleLinesEx(track, 1.0f, kTrackBorder);
+            const float fill = track.width * (current / jumpjetMaxFuel_);
+            if (fill > 0.5f) {
+                DrawRectangleRec(Rectangle{track.x, track.y, fill, track.height},
+                                 jetColor);
+            }
+        }
     }
 
     if (target_.visible) {

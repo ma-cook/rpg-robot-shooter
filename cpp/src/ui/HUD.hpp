@@ -25,6 +25,7 @@ public:
     void setMatchStatus(bool visible, bool teamMode, int alliesAlive, int alliesTotal,
                         int enemiesAlive, int enemiesTotal, int ffaAlive, int ffaTotal);
     void setSpectator(bool active, int allyNumber);
+    void setJumpjetFuel(float fuel, float maxFuel, bool regenerating);
 
     void setPointerLocked(bool locked);
     void showGameOver(const char* winnerText);
@@ -44,6 +45,9 @@ private:
     HudTarget target_{};
     float playerShield_ = 0.0f;
     float playerMaxShield_ = 0.0f;
+    float jumpjetFuel_ = 0.0f;
+    float jumpjetMaxFuel_ = 0.0f;
+    bool jumpjetRegenerating_ = false;
     bool pointerLocked_ = false;
     bool gameOver_ = false;
     const char* winnerText_ = "";

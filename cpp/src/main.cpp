@@ -100,6 +100,7 @@ struct Game {
     bool smokeFriendlyFire_ = false;
     bool smokeSpectatorEntered_ = false;
     bool smokeAiAllyBlocked_ = false;
+    float jetFlamePhase_ = 0.0f;
 
     AIRobot* hudTargetAi_ = nullptr;
     AIRobot* spectatorAi_ = nullptr;
@@ -501,6 +502,8 @@ struct Game {
         }
 
         hud.update(player.parts, damageSystem.getShield(player), player.maxShield, target);
+        hud.setJumpjetFuel(player.jumpjetFuel(), PlayerRobot::kJumpjetFuelMax,
+                           player.jumpjetRegenerating());
 
         if (config.isTeamMode()) {
             const int alliesAlive =
@@ -572,8 +575,31 @@ struct Game {
         reticle.setFirstPerson(cameraController.firstPerson);
         hud.setPointerLocked(smokeMode || input.isPointerLocked());
         updateHud();
+        jetFlamePhase_ += player.jumpjetActive() ? dt : 0.0f;
         lighting.update(dt);
         streetLights.update(dt);
+    }
+
+    void drawPlayerJumpjet() const {
+        if (!player.jumpjetActive() || player.rig.jumpjetBlend <= 0.01f) return;
+
+        const float strength = player.rig.jumpjetBlend;
+        for (const bool left : {true, false}) {
+            const Vector3 nozzle = player.rig.footWorld(left);
+            const float flicker =
+                0.82f + 0.12f * std::sin(jetFlamePhase_ * 37.0f + (left ? 0.0f : 1.9f)) +
+                0.06f * std::sin(jetFlamePhase_ * 61.0f + (left ? 2.4f : 0.7f));
+            const float length = (0.55f + 0.45f * flicker) * (0.55f + 0.45f * strength);
+            const float width = 0.22f * (0.75f + 0.25f * strength);
+
+            lighting.drawCube(
+                Vector3{nozzle.x, nozzle.y - length * 0.5f + 0.10f, nozzle.z},
+                Vector3{width, length, width}, ColorHex(0xff6a12), 0.0f, true, 1.35f);
+            lighting.drawCube(
+                Vector3{nozzle.x, nozzle.y - length * 0.72f + 0.10f, nozzle.z},
+                Vector3{width * 0.56f, length * 0.52f, width * 0.56f}, ColorHex(0xffe08a),
+                0.0f, true, 1.8f);
+        }
     }
 
     void draw() {
@@ -586,6 +612,7 @@ struct Game {
         arena.draw(&lighting);
         for (const Building& building : buildings) building.draw(&lighting);
         streetLights.draw();
+        drawPlayerJumpjet();
         lighting.endWorldPass();
 
         player.draw();
@@ -658,6 +685,96 @@ bool runCombatSmokeTests() {
                              target.health == target.maxHealth - LaserSystem::kBeamDamage;
     }
 
+    bool jumpArc = false;
+    bool jumpjetThrust = false;
+    bool jumpjetFuelDelay = false;
+    bool oneLegJump = false;
+    bool oneLegNoJet = false;
+    bool noLegsNoJump = false;
+    {
+        const Vector3 aim{0.0f, kRobotShoulderHeight, 10.0f};
+
+        DamageSystem damage;
+        PlayerRobot player{damage, nullptr, nullptr};
+        InputManager input;
+        const auto step = [&](bool pressed, bool held, float dt) {
+            input.setJumpState(pressed, held);
+            player.update(dt, input, 0.0f, aim);
+        };
+
+        step(false, false, kSmokeDelta);
+        step(true, true, kSmokeDelta);
+        float peak = 0.0f;
+        for (int i = 0; i < 120; ++i) {
+            peak = std::max(peak, player.position.y);
+            step(false, true, kSmokeDelta);
+        }
+        jumpArc = player.grounded() && peak > 1.30f && peak < 1.60f;
+
+        DamageSystem jetDamage;
+        PlayerRobot jetPlayer{jetDamage, nullptr, nullptr};
+        InputManager jetInput;
+        const auto jetStep = [&](bool pressed, bool held, float dt) {
+            jetInput.setJumpState(pressed, held);
+            jetPlayer.update(dt, jetInput, 0.0f, aim);
+        };
+
+        jetStep(true, true, kSmokeDelta);
+        for (int i = 0; i < 12; ++i) jetStep(false, true, kSmokeDelta);
+        jetStep(true, true, kSmokeDelta);
+        const bool jetActivated = jetPlayer.jumpjetActive();
+        const float fuelStart = jetPlayer.jumpjetFuel();
+        float jetPeak = 0.0f;
+        for (int i = 0; i < 60; ++i) {
+            jetPeak = std::max(jetPeak, jetPlayer.position.y);
+            jetStep(false, true, kSmokeDelta);
+        }
+        jumpjetThrust = jetActivated && jetPlayer.jumpjetActive() &&
+                        fuelStart - jetPlayer.jumpjetFuel() > 0.75f && jetPeak > 3.0f;
+
+        jetStep(false, false, kSmokeDelta);
+        const float fuelReleased = jetPlayer.jumpjetFuel();
+        for (int i = 0; i < 190; ++i) jetStep(false, false, 0.1f);
+        const float fuelBeforeRegen = jetPlayer.jumpjetFuel();
+        for (int i = 0; i < 20; ++i) jetStep(false, false, 0.1f);
+        jumpjetFuelDelay = std::abs(fuelBeforeRegen - fuelReleased) < 0.02f &&
+                           jetPlayer.jumpjetFuel() > fuelBeforeRegen + 0.15f;
+
+        DamageSystem oneLegDamage;
+        PlayerRobot oneLegPlayer{oneLegDamage, nullptr, nullptr};
+        oneLegPlayer.takePartDamage(RobotPart::LegL, 1.0e6f, {});
+        InputManager oneLegInput;
+        const auto oneLegStep = [&](bool pressed, bool held, float dt) {
+            oneLegInput.setJumpState(pressed, held);
+            oneLegPlayer.update(dt, oneLegInput, 0.0f, aim);
+        };
+        oneLegStep(true, true, kSmokeDelta);
+        float oneLegPeak = 0.0f;
+        for (int i = 0; i < 90; ++i) {
+            oneLegPeak = std::max(oneLegPeak, oneLegPlayer.position.y);
+            oneLegStep(false, true, kSmokeDelta);
+        }
+        oneLegJump = oneLegPeak > 0.60f && oneLegPeak < 0.85f;
+
+        oneLegStep(true, true, kSmokeDelta);
+        oneLegNoJet = !oneLegPlayer.jumpjetActive();
+
+        DamageSystem noLegDamage;
+        PlayerRobot noLegPlayer{noLegDamage, nullptr, nullptr};
+        noLegPlayer.takePartDamage(RobotPart::LegL, 1.0e6f, {});
+        noLegPlayer.takePartDamage(RobotPart::LegR, 1.0e6f, {});
+        InputManager noLegInput;
+        noLegInput.setJumpState(true, true);
+        noLegPlayer.update(kSmokeDelta, noLegInput, 0.0f, aim);
+        float noLegPeak = 0.0f;
+        for (int i = 0; i < 60; ++i) {
+            noLegPeak = std::max(noLegPeak, noLegPlayer.position.y);
+            noLegInput.setJumpState(false, true);
+            noLegPlayer.update(kSmokeDelta, noLegInput, 0.0f, aim);
+        }
+        noLegsNoJump = noLegPeak < 0.01f;
+    }
+
     bool aiReposition = false;
     bool guardBlocked = false;
     bool allyUnharmed = false;
@@ -712,13 +829,19 @@ bool runCombatSmokeTests() {
     }
 
     passed = glassBlocked && destroyedGlassOpen && aiReposition && guardBlocked &&
-             allyUnharmed && allyCleared && enemyHit;
+             allyUnharmed && allyCleared && enemyHit && jumpArc && jumpjetThrust &&
+             jumpjetFuelDelay && oneLegJump && oneLegNoJet && noLegsNoJump;
 
     TraceLog(LOG_INFO,
              "combat-smoke: glassBlocked=%d destroyedGlassOpen=%d aiReposition=%d "
              "guardBlocked=%d allyUnharmed=%d allyCleared=%d enemyHit=%d",
              glassBlocked, destroyedGlassOpen, aiReposition, guardBlocked, allyUnharmed,
              allyCleared, enemyHit);
+    TraceLog(LOG_INFO,
+             "jump-smoke: arc=%d jumpjetThrust=%d fuelDelay=%d oneLegJump=%d "
+             "oneLegNoJet=%d noLegsNoJump=%d",
+             jumpArc, jumpjetThrust, jumpjetFuelDelay, oneLegJump, oneLegNoJet,
+             noLegsNoJump);
     return passed;
 }
 
@@ -728,6 +851,7 @@ int main(int argc, char** argv) {
     std::optional<MatchConfig> smokeConfig;
     bool aiDebugArg = false;
     bool combatSmokeArg = false;
+    bool jumpSmokeArg = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smokeConfig = MatchConfig::duel();
@@ -737,6 +861,9 @@ int main(int argc, char** argv) {
             smokeConfig = MatchConfig::ffa(kMaxAiRobots);
         } else if (std::strcmp(argv[i], "--smoke-combat") == 0) {
             combatSmokeArg = true;
+        } else if (std::strcmp(argv[i], "--smoke-jump") == 0) {
+            smokeConfig = MatchConfig::duel();
+            jumpSmokeArg = true;
         } else if (std::strcmp(argv[i], "--ai-debug") == 0) {
             aiDebugArg = true;
         }
@@ -766,6 +893,8 @@ int main(int argc, char** argv) {
     const int smokeStartFrames =
         smoke && !smokeConfig->isDuel() ? kSkirmishSmokeFrames : kSmokeFrames;
     int smokeFrames = smokeStartFrames;
+    float jumpSmokePeak = 0.0f;
+    float jumpjetSmokePeak = 0.0f;
 
     if (smoke) {
         activeConfig = *smokeConfig;
@@ -826,6 +955,17 @@ int main(int argc, char** argv) {
 
         if (IsKeyPressed(KEY_F3)) game->aiDebug = !game->aiDebug;
 
+        int smokeElapsed = 0;
+        if (smoke) {
+            smokeElapsed = smokeStartFrames - smokeFrames;
+            if (jumpSmokeArg) {
+                game->cameraController.firstPerson = false;
+                const bool jumpEdge = smokeElapsed == 60 || smokeElapsed == 82;
+                const bool jumpHeld = smokeElapsed >= 60 && smokeElapsed < 150;
+                game->input.setJumpState(jumpEdge, jumpHeld);
+            }
+        }
+
         if (!game->gameOver) {
             game->frame(smoke ? kSmokeDelta
                               : std::min(GetFrameTime(), kMaxFrameDelta));
@@ -833,6 +973,16 @@ int main(int argc, char** argv) {
         game->draw();
 
         if (smoke) {
+            if (jumpSmokeArg) {
+                if (smokeElapsed <= 82) {
+                    jumpSmokePeak = std::max(jumpSmokePeak, game->player.position.y);
+                }
+                if (smokeElapsed >= 82) {
+                    jumpjetSmokePeak = std::max(jumpjetSmokePeak, game->player.position.y);
+                }
+                if (smokeElapsed == 78) TakeScreenshot("smoke-jump.png");
+                if (smokeElapsed == 125) TakeScreenshot("smoke-jumpjet.png");
+            }
             if (smokeFrames == smokeStartFrames - kSmokeFriendlyFireDelay &&
                 game->config.isTeamMode() && !game->gameOver) {
                 if (AIRobot* ally = game->firstLivingAlly()) {
@@ -917,7 +1067,10 @@ int main(int argc, char** argv) {
                 : 0.0f;
 
         bool passed = false;
-        if (game->config.isDuel()) {
+        if (jumpSmokeArg) {
+            passed = jumpSmokePeak > 1.30f && jumpSmokePeak < 1.60f &&
+                     jumpjetSmokePeak > 3.0f;
+        } else if (game->config.isDuel()) {
             passed = primaryMoved && game->smokePlayerDamaged_;
         } else if (game->config.isTeamMode()) {
             passed = anyMoved && game->smokeFriendlyFire_ && game->smokeSpectatorEntered_;
@@ -937,6 +1090,10 @@ int main(int argc, char** argv) {
         if (primary != nullptr) {
             TraceLog(LOG_INFO, "smoke: primaryAiState=%s",
                      aiStateName(primary->debugInfo().state));
+        }
+        if (jumpSmokeArg) {
+            TraceLog(LOG_INFO, "jump-smoke-visual: jumpPeak=%.2f jumpjetPeak=%.2f",
+                     jumpSmokePeak, jumpjetSmokePeak);
         }
         game.reset();  // release GPU resources while the context is still live
         CloseWindow();

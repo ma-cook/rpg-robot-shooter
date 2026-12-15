@@ -25,9 +25,16 @@
  * each carry their own pool. Destroying the torso or the head destroys the
  * robot (Damageable::health mirrors torso integrity for that); a destroyed
  * arm shatters into debris and cannot fire; a destroyed leg freezes and
- * halves movement speed (both legs = immobilized). A robot-wide shield sits
- * in front of every section: it absorbs laser damage until depleted, then
- * overflows into the struck section. After 10s without damage it recharges.
+ * halves movement speed and jump height (both legs = immobilized). A
+ * robot-wide shield sits in front of every section: it absorbs laser damage
+ * until depleted, then overflows into the struck section. After 10s without
+ * damage it recharges.
+ *
+ * Jumping: Space launches a ballistic jump on the ground. Pressing Space
+ * again while airborne starts the jumpjets; holding sustains thrust, and
+ * releasing lets them be re-triggered for bursts. Fuel is 5s, starts
+ * recharging 20s after the last jet use, and jets are unavailable with a
+ * destroyed leg. Air control uses the normal WASD movement.
  */
 
 #pragma once
@@ -51,6 +58,17 @@ public:
     static constexpr float kPlayerShield = kRobotShield;
     /** Shield flash duration when hit (seconds). */
     static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
+
+    /** Healthy jump apex (world units) and the gravity used by the jump arc. */
+    static constexpr float kJumpHeight = 1.45f;
+    static constexpr float kJumpGravity = 22.0f;
+    static constexpr float kJumpTerminalFall = 30.0f;
+    /** Jumpjet fuel/acceleration tuning. */
+    static constexpr float kJumpjetFuelMax = 5.0f;
+    static constexpr float kJumpjetRegenDelay = 20.0f;
+    static constexpr float kJumpjetRegenRate = 0.25f;
+    static constexpr float kJumpjetThrust = 34.0f;
+    static constexpr float kJumpjetMaxRise = 8.0f;
 
     PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris);
 
@@ -92,16 +110,38 @@ public:
     /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
     [[nodiscard]] float totalPartsHealth() const;
 
+    [[nodiscard]] bool grounded() const { return grounded_; }
+    [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
+    [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
+    [[nodiscard]] bool jumpjetRegenerating() const {
+        return !jumpjetActive_ && jumpjetFuel_ < kJumpjetFuelMax &&
+               jumpjetRegenTimer_ > 0.0f;
+    }
+
     RobotRig rig;
     Vector3 position{0.0f, 0.0f, -40.0f};  // south spawn
     float yaw = 0.0f;                      // facing +Z (toward the arena center)
     PartVitals parts[static_cast<int>(RobotPart::Count)]{};  // sectional health
 
 private:
+    bool tryJump();
+    bool tryActivateJumpjet();
+    [[nodiscard]] bool canJump() const;
+    [[nodiscard]] bool canActivateJumpjet() const;
+    void updateVerticalMotion(float dt);
+    void updateJumpjetFuel(float dt);
+
     const Arena* arena_;
     DebrisSystem* debris_;
 
     // Animation / damage state.
     float walkPhase_ = 0.0f;
     float raiseBlend_ = 0.0f;
+
+    // Vertical jump/jet state.
+    bool grounded_ = true;
+    bool jumpjetActive_ = false;
+    float verticalVelocity_ = 0.0f;
+    float jumpjetFuel_ = kJumpjetFuelMax;
+    float jumpjetRegenTimer_ = 0.0f;
 };

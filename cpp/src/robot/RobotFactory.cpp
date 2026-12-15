@@ -238,14 +238,14 @@ namespace {
 Matrix bodyMatrix(const RobotRig& rig) {
     return MatrixMultiply(
         MatrixRotateY(rig.yaw),
-        MatrixTranslate(rig.position.x, rig.position.y, rig.position.z));
+        MatrixTranslate(rig.position.x, rig.position.y + rig.visualYOffset, rig.position.z));
 }
 
 /** Pelvis group transform: same, but rotating by pelvisYaw (lower torso + legs). */
 Matrix pelvisMatrix(const RobotRig& rig) {
     return MatrixMultiply(
         MatrixRotateY(rig.pelvisYaw),
-        MatrixTranslate(rig.position.x, rig.position.y, rig.position.z));
+        MatrixTranslate(rig.position.x, rig.position.y + rig.visualYOffset, rig.position.z));
 }
 
 /**
@@ -314,11 +314,13 @@ void RobotRig::applyMaterialColors() const {
 }
 
 Vector3 RobotRig::localToWorld(const Vector3& local) const {
-    return Vector3Add(position, Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, yaw));
+    return Vector3Add(Vector3{position.x, position.y + visualYOffset, position.z},
+                      Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, yaw));
 }
 
 Vector3 RobotRig::localToWorldPelvis(const Vector3& local) const {
-    return Vector3Add(position, Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, pelvisYaw));
+    return Vector3Add(Vector3{position.x, position.y + visualYOffset, position.z},
+                      Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, pelvisYaw));
 }
 
 float RobotRig::shoulderElevation() const {
@@ -427,6 +429,55 @@ void RobotRig::settleWalk(float dt) {
     legRightX += -legRightX * settle;
     kneeLeftX += -kneeLeftX * settle;
     kneeRightX += -kneeRightX * settle;
+}
+
+void RobotRig::startJumpCrouch() {
+    jumpCrouch = 1.0f;
+    visualYOffset = -kJumpCrouchDrop;
+}
+
+void RobotRig::setJumpAirborne(bool airborne) { airborneTarget_ = airborne; }
+
+void RobotRig::setJumpjetActive(bool active) { jumpjetTarget_ = active; }
+
+void RobotRig::triggerLanding() {
+    jumpCrouch = 1.0f;
+    jumpAirborne = 0.0f;
+    jumpjetBlend = 0.0f;
+    airborneTarget_ = false;
+    jumpjetTarget_ = false;
+    visualYOffset = -kJumpCrouchDrop;
+}
+
+void RobotRig::updateJumpAnimation(float dt) {
+    const float airTarget = airborneTarget_ ? 1.0f : 0.0f;
+    const float jetTarget = jumpjetTarget_ ? 1.0f : 0.0f;
+    jumpAirborne +=
+        (airTarget - jumpAirborne) * (1.0f - std::exp(-kJumpAirBlendRate * dt));
+    jumpjetBlend +=
+        (jetTarget - jumpjetBlend) * (1.0f - std::exp(-kJumpjetBlendRate * dt));
+    jumpCrouch = std::max(0.0f, jumpCrouch - kJumpCrouchDecay * dt);
+    visualYOffset = -kJumpCrouchDrop * jumpCrouch * (1.0f - jumpAirborne);
+}
+
+void RobotRig::poseJump() {
+    const float crouchAngle = kJumpCrouchBend * jumpCrouch;
+    legLeftX -= crouchAngle;
+    legRightX -= crouchAngle;
+    kneeLeftX += crouchAngle * 2.0f;
+    kneeRightX += crouchAngle * 2.0f;
+
+    const float air = jumpAirborne * (1.0f - 0.55f * jumpjetBlend);
+    legLeftX -= kJumpAirTuck * air;
+    legRightX -= kJumpAirTuck * air;
+    kneeLeftX += kJumpAirKnee * air;
+    kneeRightX += kJumpAirKnee * air;
+
+    const float jet = jumpjetBlend;
+    legLeftX += 0.12f * jet;
+    legRightX += 0.12f * jet;
+    kneeLeftX = std::max(0.0f, kneeLeftX - 0.24f * jet);
+    kneeRightX = std::max(0.0f, kneeRightX - 0.24f * jet);
 }
 
 void RobotRig::aimArms(float aimPitch, float raiseBlend) {
@@ -784,6 +835,12 @@ void RobotRig::drawFirstPerson(const Camera3D& camera) const {
 
 Vector3 RobotRig::muzzleWorld(bool left) const {
     return localToWorld(armPose(left).muzzle);
+}
+
+Vector3 RobotRig::footWorld(bool left) const {
+    const LegPose leg = legPose(left);
+    return localToWorldPelvis(
+        Vector3{leg.footCenter.x, leg.footCenter.y + kFootHeight * 0.5f, leg.footCenter.z});
 }
 
 Vector3 RobotRig::armBurstPoint(bool left) const {

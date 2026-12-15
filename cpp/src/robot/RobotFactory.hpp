@@ -111,6 +111,14 @@ public:
     /** 0 = hip-fire (bent elbows), 1 = raised straight shoulder aim. */
     float armRaise = 0.0f;
 
+    // Jump/jet pose blends. Physics lives in PlayerRobot; these drive the
+    // shared rig animation and can be reused by AI jumpers later.
+    float jumpCrouch = 0.0f;
+    float jumpAirborne = 0.0f;
+    float jumpjetBlend = 0.0f;
+    /** Render-only vertical offset (crouch lowers the torso while feet plant). */
+    float visualYOffset = 0.0f;
+
     // Walk pose: hip (thigh) X rotations and knee flex (>= 0).
     float legLeftX = 0.0f;
     float legRightX = 0.0f;
@@ -162,11 +170,23 @@ public:
     void poseWalk(float phase, float dt);
     void settleWalk(float dt);
 
+    /** Jump/jet animation state. */
+    void startJumpCrouch();
+    void setJumpAirborne(bool airborne);
+    void setJumpjetActive(bool active);
+    void triggerLanding();
+    void updateJumpAnimation(float dt);
+    /** Add the active crouch/air/jet offsets on top of the current walk pose. */
+    void poseJump();
+
     /** Set the arm aim elevation and raise blend (clamped). */
     void aimArms(float aimPitch, float raiseBlend);
 
     /** World-space muzzle tip for `left` (true) or right arm (body rig). */
     [[nodiscard]] Vector3 muzzleWorld(bool left) const;
+
+    /** World-space thruster nozzle above the sole of `left`/right foot. */
+    [[nodiscard]] Vector3 footWorld(bool left) const;
 
     /** World-space muzzle tip of the first-person viewmodel. */
     [[nodiscard]] Vector3 viewMuzzleWorld(bool left, const Camera3D& camera) const;
@@ -273,6 +293,18 @@ private:
     static constexpr float kWalkHipAmplitude = 0.55f;
     static constexpr float kWalkKneeAmplitude = 0.9f;
     static constexpr float kWalkSettleRate = 10.0f;
+
+    // Jump/jet pose tuning.
+    static constexpr float kJumpCrouchBend = 0.52f;
+    static constexpr float kJumpCrouchDrop = 0.18f;
+    static constexpr float kJumpAirTuck = 0.30f;
+    static constexpr float kJumpAirKnee = 0.62f;
+    static constexpr float kJumpCrouchDecay = 4.5f;
+    static constexpr float kJumpAirBlendRate = 10.0f;
+    static constexpr float kJumpjetBlendRate = 14.0f;
+
+    bool airborneTarget_ = false;
+    bool jumpjetTarget_ = false;
 
     // First-person viewmodel framing: forearms enter from the lower screen
     // corners, elbows just off-screen in hip-fire (so no shoulder/upper arm

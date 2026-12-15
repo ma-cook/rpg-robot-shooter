@@ -16,6 +16,8 @@ void InputManager::update() {
     left_ = IsKeyDown(KEY_A);
     right_ = IsKeyDown(KEY_D);
     raiseArms_ = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+    jumpPressed_ = IsKeyPressed(KEY_SPACE);
+    jumpHeld_ = IsKeyDown(KEY_SPACE);
 
     // Pointer lock ≈ disabled cursor. Click acquires it; Escape releases it
     // (the browser exits pointer lock on Escape too).
@@ -70,6 +72,8 @@ void InputManager::reset() {
     left_ = false;
     right_ = false;
     raiseArms_ = false;
+    jumpPressed_ = false;
+    jumpHeld_ = false;
     fire_ = false;
     firePressed_ = false;
     dx_ = 0.0f;
