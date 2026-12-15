@@ -1,23 +1,22 @@
 /**
  * LightingSystem — PBR lighting with point light support.
  * 
- * Manages point lights from:
- *   - Building light fixtures (registered via BuildingFactory)
- *   - Street lights along roads (StreetLightSystem)
- *   - Active laser beams (LaserSystem)
- * 
- * Uses custom PBR shader with point light array (max 128 lights).
- * No directional light, minimal ambient - all illumination from point sources.
+ * Manages point lights from street lamps along roads (StreetLightSystem).
+ * Building wall fixtures stay emissive geometry so their tiny light sources
+ * cannot blow out nearby facade panels.
+ *
+ * Uses a custom PBR shader with a fixed point-light array. There is no
+ * directional light and only a very dim ambient fill, so almost all
+ * illumination comes from the street lamps.
  */
 
 #pragma once
 
 #include "common.hpp"
-#include "world/StreetLightSystem.hpp"
 
 class LightingSystem {
 public:
-    static constexpr int kMaxPointLights = 512;
+    static constexpr int kMaxPointLights = 64;
 
     LightingSystem();
     ~LightingSystem();
@@ -32,12 +31,19 @@ public:
     void init();
 
     /**
-     * Begin lighting frame: bind PBR shader and set global uniforms.
+     * Begin lighting frame: bind PBR shader and set global uniforms. Lit world
+     * cubes submitted after this call are batched by rlgl.
      */
     void beginLighting(const Camera3D& camera) const;
 
     /**
-     * End lighting frame.
+     * Flush the batched world pass and switch the shader to material-color
+     * mode for robots, debris and beams.
+     */
+    void endWorldPass() const;
+
+    /**
+     * End lighting frame and restore raylib's default shader state.
      */
     void endLighting() const;
 
@@ -66,14 +72,17 @@ public:
     void update(float dt);
 
     /**
-     * Set material properties for the next draw call.
+     * Draw a lit box through the batched point-light path. Falls back to
+     * raylib's default unlit cube only if shader initialization failed.
      */
-    void setMaterial(const Vector3& albedo, float metallic = 0.0f, float roughness = 0.8f, float ao = 1.0f) const;
+    void drawCube(const Vector3& center, const Vector3& size, Color color,
+                  float yaw = 0.0f, bool emissive = false,
+                  float emissiveIntensity = 1.0f) const;
 
     /**
-     * Set emissive properties (for lasers, windows, etc).
+     * Set physical material properties for the next drawing pass.
      */
-    void setEmissive(bool enabled, const Vector3& color = {1.0f, 1.0f, 1.0f}, float intensity = 1.0f) const;
+    void setMaterial(float metallic = 0.0f, float roughness = 0.7f, float ao = 1.0f) const;
 
     /** Check if system is initialized. */
     bool isReady() const { return ready_; }
@@ -95,15 +104,13 @@ private:
         int id;
     };
 
-    void setupShaderUniforms(const Camera3D& camera) const;
-
     Shader shader_;
     int nextLightId_ = 1;
     std::vector<PointLight> pointLights_;
 
-    // Minimal ambient (no directional light)
-    Vector3 ambientColor_ = {0.02f, 0.02f, 0.03f};
-    float ambientIntensity_ = 0.5f;
+    // Near-black night fill; point lights provide almost all illumination.
+    Vector3 ambientColor_ = {0.012f, 0.015f, 0.025f};
+    float ambientIntensity_ = 1.0f;
 
     bool ready_ = false;
 };

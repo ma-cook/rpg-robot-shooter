@@ -7,10 +7,6 @@
 
 // --- Building dimensions ------------------------------------------------------
 namespace {
-float rand01() {
-    return static_cast<float>(GetRandomValue(0, 10000)) / 10000.0f;
-}
-
 constexpr float kHalfWidth = 6.0f;           // 12x12 footprint
 constexpr float kFoundationHeight = 0.6f;    // Foundation slab height
 constexpr float kFoundationExtra = 1.0f;     // Extends beyond footprint
@@ -107,19 +103,19 @@ void Building::draw(const LightingSystem* lighting) const {
                      static_cast<unsigned char>(tint.g * piece->scorch),
                      static_cast<unsigned char>(tint.b * piece->scorch), tint.a};
 
-        // Quarter-turn pieces: only 90/270 swap x/z; 0/180 keep the footprint.
-        const bool swapsFootprint = std::fabs(std::sin(piece->yaw)) > 0.5f;
-        const float w = (swapsFootprint ? piece->half.z : piece->half.x) * 2.0f;
-        const float d = (swapsFootprint ? piece->half.x : piece->half.z) * 2.0f;
-
-        // With default shader, just draw with tint color directly
-        DrawCube(piece->center, w, piece->half.y * 2.0f, d, tint);
+        const Vector3 size = Vector3Scale(piece->half, 2.0f);
+        const bool emissive = piece->type == PieceType::LightFixture;
+        if (lighting != nullptr) {
+            lighting->drawCube(piece->center, size, tint, piece->yaw, emissive, 3.0f);
+        } else {
+            DrawCube(piece->center, size.x, size.y, size.z, tint);
+        }
     }
 }
 
 // --- Helper: add a piece to the building --------------------------------------
 
-static void addPiece(Building& building, DamageSystem& damageSystem, LightingSystem* lighting,
+static void addPiece(Building& building, DamageSystem& damageSystem,
                      PieceType type, int floor, const Vector3& center, const Vector3& size,
                      float yaw, const Color& baseColor, uint32_t seed) {
     auto piece = std::make_unique<BuildingPiece>();
@@ -134,20 +130,11 @@ static void addPiece(Building& building, DamageSystem& damageSystem, LightingSys
     piece->scorch = 1.0f;
     damageSystem.registerEntity(*piece);
     building.pieces.push_back(std::move(piece));
-
-    // Register light fixtures with the lighting system - fewer, dimmer
-    if (lighting && type == PieceType::LightFixture) {
-        // Only 30% chance to actually create a light fixture light
-        if (rand01() < 0.3f) {
-            lighting->registerPointLight(center, {1.0f, 0.8f, 0.4f}, 0.4f, 5.0f);
-        }
-    }
 }
 
 // --- createBuilding -------------------------------------------------------------
 
-Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
-                        LightingSystem* lighting, int seed) {
+Building createBuilding(const Vector3& position, DamageSystem& damageSystem, int seed) {
     Building building;
     building.origin = position;
 
@@ -169,7 +156,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
 
     // Foundation slab (extends beyond footprint)
     const float foundSize = kHalfWidth * 2.0f + kFoundationExtra * 2.0f;
-    addPiece(building, damageSystem, lighting,
+    addPiece(building, damageSystem,
              PieceType::Foundation, -1,
              Vector3{position.x, kFoundationHeight * 0.5f, position.z},
              Vector3{foundSize, kFoundationHeight, foundSize},
@@ -186,7 +173,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
         case 2: stepCenter = {position.x, kFoundationHeight + kStepHeight * 0.5f, position.z - stepOffset}; stepYaw = 0.0f; break;
         case 3: stepCenter = {position.x - stepOffset, kFoundationHeight + kStepHeight * 0.5f, position.z}; stepYaw = PI / 2.0f; break;
     }
-    addPiece(building, damageSystem, lighting,
+    addPiece(building, damageSystem,
              PieceType::FoundationStep, -1,
              stepCenter, stepSize, stepYaw,
              ColorHex(kColFoundation), buildingSeed ^ 0x101);
@@ -198,7 +185,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
 
     for (const float sx : {-pillarX, pillarX}) {
         for (const float sz : {-pillarX, pillarX}) {
-            addPiece(building, damageSystem, lighting,
+            addPiece(building, damageSystem,
                      PieceType::Pillar, -1,
                      Vector3{position.x + sx, pillarCenterY, position.z + sz},
                      Vector3{kPillarSize, pillarHeight, kPillarSize},
@@ -222,7 +209,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
         const float panelHalf = kHalfWidth * 0.5f;
         for (const float cx : {-panelHalf, panelHalf}) {
             for (const float cz : {-panelHalf, panelHalf}) {
-                addPiece(building, damageSystem, lighting,
+                addPiece(building, damageSystem,
                          PieceType::FloorPanel, f,
                          Vector3{position.x + cx, floorY + kFloorHeight + kFloorThickness * 0.5f, position.z + cz},
                          Vector3{panelHalf * 2.0f, kFloorThickness, panelHalf * 2.0f},
@@ -270,7 +257,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                     else if (side == 2) center = {position.x - cx * cosY, floorY + kFloorHeight * 0.5f, position.z - wallOffset};
                     else center = {position.x - wallOffset, floorY + kFloorHeight * 0.5f, position.z - cx * sinY};
 
-                    addPiece(building, damageSystem, lighting,
+                    addPiece(building, damageSystem,
                              PieceType::WallPanel, f,
                              center,
                              Vector3{segWidth, kFloorHeight, kWallThickness},
@@ -288,7 +275,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                     else if (side == 2) fcenter = {position.x - cx * cosY, frameCenterY, position.z - wallOffset - kFrameDepth * 0.5f};
                     else fcenter = {position.x - wallOffset - kFrameDepth * 0.5f, frameCenterY, position.z - cx * sinY};
 
-                    addPiece(building, damageSystem, lighting,
+                    addPiece(building, damageSystem,
                              PieceType::WindowFrame, f,
                              fcenter,
                              Vector3{windowWidth, frameOuterHeight, kFrameDepth},
@@ -301,7 +288,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                     else if (side == 2) gcenter.z -= kGlassInset;
                     else gcenter.x -= kGlassInset;
 
-                    addPiece(building, damageSystem, lighting,
+                    addPiece(building, damageSystem,
                              PieceType::WindowGlass, f,
                              gcenter,
                              Vector3{glassWidth, windowHeight, kFrameDepth * 0.5f},
@@ -315,7 +302,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                         else if (side == 2) lcenter.y += frameOuterHeight * 0.5f + kLightSize;
                         else lcenter.y += frameOuterHeight * 0.5f + kLightSize;
 
-                        addPiece(building, damageSystem, lighting,
+                        addPiece(building, damageSystem,
                                  PieceType::LightFixture, f,
                                  lcenter,
                                  Vector3{kLightSize, kLightSize, kLightSize},
@@ -334,7 +321,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                         else dcenter = {position.x - wallOffset - kFrameDepth, floorY + doorHeight * 0.5f, position.z - doorCenterX * sinY};
 
                         // Door frame
-                        addPiece(building, damageSystem, lighting,
+                        addPiece(building, damageSystem,
                                  PieceType::DoorFrame, f,
                                  dcenter,
                                  Vector3{doorWidth + doorFrameWidth * 2.0f, doorHeight + doorFrameWidth, kFrameDepth * 1.5f},
@@ -347,7 +334,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                         else if (side == 2) doorCenter.z -= kFrameDepth * 0.75f;
                         else doorCenter.x -= kFrameDepth * 0.75f;
 
-                        addPiece(building, damageSystem, lighting,
+                        addPiece(building, damageSystem,
                                  PieceType::Door, f,
                                  doorCenter,
                                  Vector3{doorWidth, doorHeight, kFrameDepth},
@@ -373,7 +360,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                 else if (side == 2) ccenter = {position.x, claddingCenterY, position.z - wallOffset};
                 else ccenter = {position.x - wallOffset, claddingCenterY, position.z};
 
-                addPiece(building, damageSystem, lighting,
+                addPiece(building, damageSystem,
                          PieceType::Cladding, f,
                          ccenter,
                          Vector3{sideLength - 0.2f, claddingHeight, kCladdingDepth},
@@ -396,7 +383,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
         else if (side == 2) pcenter = {position.x, parapetY, position.z - parapetOffset};
         else pcenter = {position.x - parapetOffset, parapetY, position.z};
 
-        addPiece(building, damageSystem, lighting,
+        addPiece(building, damageSystem,
                  PieceType::RoofEdge, -1,
                  pcenter,
                  Vector3{sideLength + kRoofEdgeDepth * 2.0f, kRoofEdgeHeight, kRoofEdgeDepth},
@@ -411,7 +398,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
         const float featW = randFromSeed(buildingSeed ^ (0xC00 + i * 23), 1.5f, 2.5f);
         const float featD = randFromSeed(buildingSeed ^ (0xD00 + i * 29), 1.5f, 2.5f);
 
-        addPiece(building, damageSystem, lighting,
+        addPiece(building, damageSystem,
                  PieceType::RoofFeature, -1,
                  Vector3{position.x + rx, roofY + featHeight * 0.5f, position.z + rz},
                  Vector3{featW, featHeight, featD},
@@ -420,7 +407,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
 
         // Light on roof feature
         if (randBoolFromSeed(buildingSeed ^ (0x1000 + i), 0.3f)) {
-            addPiece(building, damageSystem, lighting,
+            addPiece(building, damageSystem,
                      PieceType::LightFixture, -1,
                      Vector3{position.x + rx, roofY + featHeight + kLightSize, position.z + rz},
                      Vector3{kLightSize, kLightSize, kLightSize},
@@ -443,7 +430,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
             else if (side == 2) lcenter = {position.x + lx, ly, position.z - wallOffset};
             else lcenter = {position.x - wallOffset, ly, position.z + lx};
 
-            addPiece(building, damageSystem, lighting,
+            addPiece(building, damageSystem,
                      PieceType::LightFixture, f,
                      lcenter,
                      Vector3{kLightSize, kLightSize, kLightSize},

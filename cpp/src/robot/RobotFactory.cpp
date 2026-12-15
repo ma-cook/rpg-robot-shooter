@@ -6,6 +6,7 @@ RobotRig::RobotRig(const RobotColors& colors) {
     baseBody_ = ColorHex(colors.body);
     baseAccent_ = ColorHex(colors.accent);
     bodyMaterial_ = LoadMaterialDefault();
+    defaultShader_ = bodyMaterial_.shader;
     accentMaterial_ = LoadMaterialDefault();
 
     // Initialize cached shield material for hit overlay
@@ -177,6 +178,12 @@ RobotRig::RobotRig(const RobotColors& colors) {
 
 RobotRig::~RobotRig() { unload(); }
 
+void RobotRig::setShader(const Shader& shader) {
+    bodyMaterial_.shader = shader;
+    accentMaterial_.shader = shader;
+    shieldMaterial_.shader = shader;
+}
+
 void RobotRig::unload() {
     UnloadMesh(thigh_);
     UnloadMesh(shin_);
@@ -212,9 +219,15 @@ void RobotRig::unload() {
     UnloadMesh(torsoBottomVent1_); UnloadMesh(torsoBottomVent2_);
     UnloadMesh(torsoBottomVent3_); UnloadMesh(torsoBottomVent4_);
 
+    // All rig materials may reference a shared external lighting shader.
+    // Restore raylib's default shader so UnloadMaterial does not unload the
+    // shared lighting shader several times.
+    bodyMaterial_.shader = defaultShader_;
+    accentMaterial_.shader = defaultShader_;
     UnloadMaterial(bodyMaterial_);
     UnloadMaterial(accentMaterial_);
     if (shieldMaterialLoaded_) {
+        shieldMaterial_.shader = defaultShader_;
         UnloadMaterial(shieldMaterial_);
         shieldMaterialLoaded_ = false;
     }

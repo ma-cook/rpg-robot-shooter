@@ -94,6 +94,9 @@ public:
     RobotRig(const RobotRig&) = delete;
     RobotRig& operator=(const RobotRig&) = delete;
 
+    /** Route all rig materials through the point-light shader. */
+    void setShader(const Shader& shader);
+
     // --- Simulated pose ------------------------------------------------------
     Vector3 position{0.0f, 0.0f, 0.0f};  // feet, world space
     float yaw = 0.0f;                    // facing: +Z at yaw 0
@@ -286,6 +289,7 @@ private:
 
     Color baseBody_{};
     Color baseAccent_{};
+    Shader defaultShader_{};
     Material bodyMaterial_{};
     Material accentMaterial_{};
 

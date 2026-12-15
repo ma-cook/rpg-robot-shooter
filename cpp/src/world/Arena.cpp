@@ -260,25 +260,28 @@ bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
 void Arena::draw(const LightingSystem* lighting) const {
     const float half = kArenaSize * 0.5f;
 
-    (void)lighting;  // Unused with default shader
+    const auto box = [&](const Vector3& center, const Vector3& size, Color color) {
+        if (lighting != nullptr) {
+            lighting->drawCube(center, size, color);
+        } else {
+            DrawCube(center, size.x, size.y, size.z, color);
+        }
+    };
 
-    // Draw ground base (dark)
-    DrawPlane(Vector3{0.0f, 0.0f, 0.0f}, Vector2{kArenaSize, kArenaSize}, ColorHex(0x08080a));
+    // Ground base is a thin box so it goes through the lit-cube path.
+    box(Vector3{0.0f, -0.01f, 0.0f},
+        Vector3{kArenaSize, 0.02f, kArenaSize}, ColorHex(0x08080a));
 
-    // Draw roads
     const Color roadColor = ColorHex(kColRoad);
     for (const auto& road : roads_) {
-        const float w = road.half.x * 2.0f;
-        const float d = road.half.z * 2.0f;
-        DrawCube(road.center, w, 0.02f, d, roadColor);
+        box(road.center, Vector3{road.half.x * 2.0f, 0.02f, road.half.z * 2.0f},
+            roadColor);
     }
 
-    // Draw grass patches
     const Color grassColor = ColorHex(kColGrass);
     for (const auto& patch : grassPatches_) {
-        const float w = patch.half.x * 2.0f;
-        const float d = patch.half.z * 2.0f;
-        DrawCube(patch.center, w, 0.02f, d, grassColor);
+        box(patch.center, Vector3{patch.half.x * 2.0f, 0.02f, patch.half.z * 2.0f},
+            grassColor);
     }
 
     // Boundary walls
@@ -286,8 +289,12 @@ void Arena::draw(const LightingSystem* lighting) const {
     const float wallOff = half + kWallThickness * 0.5f;
     const Color wallColor = ColorHex(kColWall);
 
-    DrawCube(Vector3{0.0f, kWallHeight * 0.5f, -wallOff}, wallLen, kWallHeight, kWallThickness, wallColor);
-    DrawCube(Vector3{0.0f, kWallHeight * 0.5f, wallOff}, wallLen, kWallHeight, kWallThickness, wallColor);
-    DrawCube(Vector3{-wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen, wallColor);
-    DrawCube(Vector3{wallOff, kWallHeight * 0.5f, 0.0f}, kWallThickness, kWallHeight, wallLen, wallColor);
+    box(Vector3{0.0f, kWallHeight * 0.5f, -wallOff},
+        Vector3{wallLen, kWallHeight, kWallThickness}, wallColor);
+    box(Vector3{0.0f, kWallHeight * 0.5f, wallOff},
+        Vector3{wallLen, kWallHeight, kWallThickness}, wallColor);
+    box(Vector3{-wallOff, kWallHeight * 0.5f, 0.0f},
+        Vector3{kWallThickness, kWallHeight, wallLen}, wallColor);
+    box(Vector3{wallOff, kWallHeight * 0.5f, 0.0f},
+        Vector3{kWallThickness, kWallHeight, wallLen}, wallColor);
 }

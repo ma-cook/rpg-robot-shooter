@@ -23,6 +23,7 @@
 #include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
 #include "world/LightingSystem.hpp"
+#include "world/StreetLightSystem.hpp"
 
 namespace {
 constexpr float kCameraFov = 70.0f;
@@ -69,6 +70,7 @@ struct Game {
     InputManager input;
     Arena arena;
     mutable LightingSystem lighting;
+    StreetLightSystem streetLights{&lighting};
     DebrisSystem debrisSystem{damageSystem};
 
     std::vector<Building> buildings;
@@ -107,6 +109,9 @@ struct Game {
         arena.init(&lighting);
         lighting.init();
 
+        player.rig.setShader(lighting.getShader());
+        debrisSystem.setShader(lighting.getShader());
+
         constexpr float kRowSpacing = 40.0f;
         constexpr float kPairGap = 8.0f;
         constexpr float kBuildingWidth = 14.0f;
@@ -120,7 +125,7 @@ struct Game {
             for (int pair = 0; pair < 2; ++pair) {
                 const float x = (pair == 0) ? -kPairOffsetX : kPairOffsetX;
                 buildings.push_back(createBuilding(
-                    {x, 0.0f, z}, damageSystem, &lighting, buildingIndex));
+                    {x, 0.0f, z}, damageSystem, buildingIndex));
                 ++buildingIndex;
             }
         }
@@ -128,6 +133,10 @@ struct Game {
         for (Building& building : buildings) {
             arena.addBuildingPieces(building.pieces);
         }
+
+        // Street-lamp placement needs the building footprints so poles are not
+        // generated inside facades.
+        streetLights.init(arena.roads(), &arena);
 
         player.teamId = kPlayerTeam;
         configureSpawns();
@@ -161,6 +170,7 @@ struct Game {
             robot->rig.position = spawn;
             robot->rig.yaw = robot->yaw;
             robot->rig.pelvisYaw = robot->yaw;
+            robot->rig.setShader(lighting.getShader());
 
             Vector3 nearest{};
             float nearestDistance = 1e30f;
@@ -563,6 +573,7 @@ struct Game {
         hud.setPointerLocked(smokeMode || input.isPointerLocked());
         updateHud();
         lighting.update(dt);
+        streetLights.update(dt);
     }
 
     void draw() {
@@ -574,6 +585,8 @@ struct Game {
 
         arena.draw(&lighting);
         for (const Building& building : buildings) building.draw(&lighting);
+        streetLights.draw();
+        lighting.endWorldPass();
 
         player.draw();
         for (const auto& robot : aiRobots) robot->draw();
@@ -925,10 +938,12 @@ int main(int argc, char** argv) {
             TraceLog(LOG_INFO, "smoke: primaryAiState=%s",
                      aiStateName(primary->debugInfo().state));
         }
+        game.reset();  // release GPU resources while the context is still live
         CloseWindow();
         return passed ? 0 : 1;
     }
 
+    game.reset();
     CloseWindow();
     return 0;
 }

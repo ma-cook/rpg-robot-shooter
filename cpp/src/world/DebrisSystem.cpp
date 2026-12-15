@@ -42,6 +42,7 @@ DebrisSystem::DebrisSystem(DamageSystem& damageSystem) : damageSystem_(damageSys
         materials_[i].maps[MATERIAL_MAP_DIFFUSE].color =
             pieceColor(static_cast<PieceType>(i));
     }
+    defaultShader_ = materials_[0].shader;
     damageSystem_.addDeathListener([this](Damageable& e) { onPieceDeath(e); });
     damageSystem_.addDeathListener([this](Damageable& e) { onChunkDeath(e); });
 }
@@ -49,7 +50,15 @@ DebrisSystem::DebrisSystem(DamageSystem& damageSystem) : damageSystem_(damageSys
 DebrisSystem::~DebrisSystem() {
     clear();
     UnloadMesh(cubeMesh_);
-    for (auto& material : materials_) UnloadMaterial(material);
+    for (auto& material : materials_) {
+        // Shared lighting shader is owned by LightingSystem.
+        material.shader = defaultShader_;
+        UnloadMaterial(material);
+    }
+}
+
+void DebrisSystem::setShader(const Shader& shader) {
+    for (auto& material : materials_) material.shader = shader;
 }
 
 void DebrisSystem::onPieceDeath(Damageable& entity) {

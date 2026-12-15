@@ -68,6 +68,9 @@ int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type 
      */
     void update(float dt, const std::vector<Vector3>& robotPositions);
 
+    /** Route chunk materials through the point-light shader. */
+    void setShader(const Shader& shader);
+
     /** Draw every live chunk. */
     void draw() const;
 
@@ -119,4 +122,5 @@ private:
     Mesh cubeMesh_{};
     /** Shared materials indexed by PieceType. */
     Material materials_[static_cast<int>(PieceType::Count)]{};
+    Shader defaultShader_{};
 };

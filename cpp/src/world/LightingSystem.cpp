@@ -1,7 +1,10 @@
 #include "world/LightingSystem.hpp"
 
+#include "rlgl.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace {
 float rand01() {
@@ -18,97 +21,111 @@ LightingSystem::~LightingSystem() {
 }
 
 void LightingSystem::init() {
-    // Load PBR shaders
     shader_ = LoadShader("src/shaders/lighting.vs", "src/shaders/lighting.fs");
-    
     if (shader_.id == 0) {
         TraceLog(LOG_ERROR, "LIGHTING: Failed to load PBR shaders");
         return;
     }
-    
-    // No global ambient or directional light - only point lights
-    int ambientLoc = GetShaderLocation(shader_, "ambientColor");
-    int ambientIntensityLoc = GetShaderLocation(shader_, "ambientIntensity");
-    float ambientColor[3] = {0.0f, 0.0f, 0.0f};
-    float ambientIntensity = 0.0f;
-    SetShaderValue(shader_, ambientLoc, ambientColor, SHADER_UNIFORM_VEC3);
-    SetShaderValue(shader_, ambientIntensityLoc, &ambientIntensity, SHADER_UNIFORM_FLOAT);
-    
+
     ready_ = true;
-    TraceLog(LOG_INFO, "LIGHTING: PBR lighting system initialized with point light support (no global ambient)");
+
+    // Physically based defaults shared by geometry that does not override them.
+    setMaterial(0.0f, 0.9f, 1.0f);
+
+    const float ambient[3] = {
+        ambientColor_.x, ambientColor_.y, ambientColor_.z,
+    };
+    SetShaderValue(shader_, GetShaderLocation(shader_, "ambientColor"), ambient,
+                   SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader_, GetShaderLocation(shader_, "ambientIntensity"),
+                   &ambientIntensity_, SHADER_UNIFORM_FLOAT);
+
+    TraceLog(LOG_INFO,
+             "LIGHTING: PBR point-light system initialized (max %d lights, dark ambient)",
+             kMaxPointLights);
 }
 
 void LightingSystem::beginLighting(const Camera3D& camera) const {
     if (!ready_) return;
-    
+
     rlEnableShader(shader_.id);
-    
-    // View/Projection matrices (raylib sets MVP automatically, but we need view for PBR)
-    Matrix view = MatrixLookAt(camera.position, camera.target, camera.up);
-    Matrix projection = MatrixPerspective(camera.fovy * DEG2RAD,
-                                           (float)GetScreenWidth() / GetScreenHeight(),
-                                           0.1f, 1000.0f);
-    
-    rlSetUniformMatrix(GetShaderLocation(shader_, "view"), view);
-    rlSetUniformMatrix(GetShaderLocation(shader_, "projection"), projection);
-    
-    // View position for specular
-    float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
-    SetShaderValue(shader_, GetShaderLocation(shader_, "viewPos"), viewPos, SHADER_UNIFORM_VEC3);
-    
-    // Update point light uniforms
-    int numLights = 0;
+
+    const float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
+    SetShaderValue(shader_, GetShaderLocation(shader_, "viewPos"), viewPos,
+                   SHADER_UNIFORM_VEC3);
+
+    int uniformIndex = 0;
     for (const auto& light : pointLights_) {
-        if (light.active) numLights++;
-    }
-    SetShaderValue(shader_, GetShaderLocation(shader_, "numPointLights"), &numLights, SHADER_UNIFORM_INT);
-    
-    for (size_t i = 0; i < pointLights_.size(); i++) {
-        const auto& light = pointLights_[i];
-        if (!light.active) continue;
-        
+        if (!light.active || uniformIndex >= kMaxPointLights) continue;
+
         char buffer[64];
-        snprintf(buffer, sizeof(buffer), "pointLights[%zu].position", i);
-        float pos[3] = {light.position.x, light.position.y, light.position.z};
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), pos, SHADER_UNIFORM_VEC3);
-        
-        snprintf(buffer, sizeof(buffer), "pointLights[%zu].color", i);
-        float col[3] = {light.color.x, light.color.y, light.color.z};
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), col, SHADER_UNIFORM_VEC3);
-        
-        snprintf(buffer, sizeof(buffer), "pointLights[%zu].intensity", i);
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &light.intensity, SHADER_UNIFORM_FLOAT);
-        
-        snprintf(buffer, sizeof(buffer), "pointLights[%zu].radius", i);
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &light.radius, SHADER_UNIFORM_FLOAT);
-        
-        snprintf(buffer, sizeof(buffer), "pointLights[%zu].flicker", i);
-        float flicker = 1.0f + light.flickerAmount * sinf(light.flickerPhase);
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &flicker, SHADER_UNIFORM_FLOAT);
-        
-        snprintf(buffer, sizeof(buffer), "pointLights[%zu].active", i);
-        int active = light.active ? 1 : 0;
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &active, SHADER_UNIFORM_INT);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].position", uniformIndex);
+        const float pos[3] = {light.position.x, light.position.y, light.position.z};
+        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), pos,
+                       SHADER_UNIFORM_VEC3);
+
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].color", uniformIndex);
+        const float col[3] = {light.color.x, light.color.y, light.color.z};
+        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), col,
+                       SHADER_UNIFORM_VEC3);
+
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].intensity", uniformIndex);
+        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &light.intensity,
+                       SHADER_UNIFORM_FLOAT);
+
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].radius", uniformIndex);
+        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &light.radius,
+                       SHADER_UNIFORM_FLOAT);
+
+        const float flicker = 1.0f + light.flickerAmount * std::sin(light.flickerPhase);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].flicker", uniformIndex);
+        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &flicker,
+                       SHADER_UNIFORM_FLOAT);
+
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].active", uniformIndex);
+        const int active = 1;
+        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &active,
+                       SHADER_UNIFORM_INT);
+
+        ++uniformIndex;
     }
+
+    SetShaderValue(shader_, GetShaderLocation(shader_, "numPointLights"), &uniformIndex,
+                   SHADER_UNIFORM_INT);
+    const int useVertexColor = 1;
+    SetShaderValue(shader_, GetShaderLocation(shader_, "useVertexColor"), &useVertexColor,
+                   SHADER_UNIFORM_INT);
+
+    // Route all following immediate-mode primitives through the batch using
+    // this shader instead of issuing one draw call per cube.
+    rlSetShader(shader_.id, shader_.locs);
+}
+
+void LightingSystem::endWorldPass() const {
+    if (!ready_) return;
+
+    rlDrawRenderBatchActive();
+    const int useVertexColor = 0;
+    SetShaderValue(shader_, GetShaderLocation(shader_, "useVertexColor"), &useVertexColor,
+                   SHADER_UNIFORM_INT);
 }
 
 void LightingSystem::endLighting() const {
     if (!ready_) return;
-    rlDisableShader();
+    rlSetShader(rlGetShaderIdDefault(), rlGetShaderLocsDefault());
 }
 
 void LightingSystem::drawSky() const {
-    // Sky is drawn via ClearBackground in main
+    // Sky is drawn via ClearBackground in main.
 }
 
 int LightingSystem::registerPointLight(const Vector3& position, const Vector3& color,
                                        float intensity, float radius,
                                        float flickerSpeed, float flickerAmount) {
     if (pointLights_.size() >= kMaxPointLights) {
-        TraceLog(LOG_WARNING, "LIGHTING: Max point lights (%d) reached", kMaxPointLights);
         return -1;
     }
-    
+
     PointLight light;
     light.position = position;
     light.color = color;
@@ -120,7 +137,7 @@ int LightingSystem::registerPointLight(const Vector3& position, const Vector3& c
     light.lifetime = 0.0f;
     light.active = true;
     light.id = nextLightId_++;
-    
+
     pointLights_.push_back(light);
     return light.id;
 }
@@ -138,53 +155,89 @@ void LightingSystem::unregisterPointLight(int lightId) {
 void LightingSystem::update(float dt) {
     for (auto& light : pointLights_) {
         if (!light.active) continue;
-        
-        // Update flicker
+
         light.flickerPhase += light.flickerSpeed * dt;
-        light.flickerPhase = fmodf(light.flickerPhase, 2.0f * PI);
-        
-        // Handle timed lights (lasers)
+        light.flickerPhase = std::fmod(light.flickerPhase, 2.0f * PI);
+
         if (light.lifetime > 0.0f) {
             light.lifetime -= dt;
-            if (light.lifetime <= 0.0f) {
-                light.active = false;
-            }
+            if (light.lifetime <= 0.0f) light.active = false;
         }
     }
-    
-    // Remove inactive lights (keep vector compact)
+
     pointLights_.erase(
         std::remove_if(pointLights_.begin(), pointLights_.end(),
-                       [](const PointLight& l) { return !l.active; }),
-        pointLights_.end()
-    );
+                       [](const PointLight& light) { return !light.active; }),
+        pointLights_.end());
 }
 
-void LightingSystem::setMaterial(const Vector3& albedo, float metallic, float roughness, float ao) const {
-    if (!ready_) return;
-    
-    float alb[3] = {albedo.x, albedo.y, albedo.z};
-    SetShaderValue(shader_, GetShaderLocation(shader_, "albedo"), alb, SHADER_UNIFORM_VEC3);
-    SetShaderValue(shader_, GetShaderLocation(shader_, "metallic"), &metallic, SHADER_UNIFORM_FLOAT);
-    SetShaderValue(shader_, GetShaderLocation(shader_, "roughness"), &roughness, SHADER_UNIFORM_FLOAT);
-    SetShaderValue(shader_, GetShaderLocation(shader_, "ao"), &ao, SHADER_UNIFORM_FLOAT);
-    
-    // Disable emissive
-    int isEmissiveLoc = GetShaderLocation(shader_, "isEmissive");
-    int zero = 0;
-    SetShaderValue(shader_, isEmissiveLoc, &zero, SHADER_UNIFORM_INT);
-}
-
-void LightingSystem::setEmissive(bool enabled, const Vector3& color, float intensity) const {
-    if (!ready_) return;
-    
-    int isEmissiveLoc = GetShaderLocation(shader_, "isEmissive");
-    int val = enabled ? 1 : 0;
-    SetShaderValue(shader_, isEmissiveLoc, &val, SHADER_UNIFORM_INT);
-    
-    if (enabled) {
-        float col[3] = {color.x, color.y, color.z};
-        SetShaderValue(shader_, GetShaderLocation(shader_, "emissiveColor"), col, SHADER_UNIFORM_VEC3);
-        SetShaderValue(shader_, GetShaderLocation(shader_, "emissiveIntensity"), &intensity, SHADER_UNIFORM_FLOAT);
+void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color color,
+                              float yaw, bool emissive,
+                              float emissiveIntensity) const {
+    if (!ready_) {
+        DrawCube(center, size.x, size.y, size.z, color);
+        return;
     }
+
+    unsigned char alpha = color.a;
+    if (emissive) {
+        const float scale = std::max(0.0f, emissiveIntensity);
+        const auto channel = [scale](unsigned char value) {
+            return static_cast<unsigned char>(
+                std::min(255.0f, static_cast<float>(value) * scale));
+        };
+        color.r = channel(color.r);
+        color.g = channel(color.g);
+        color.b = channel(color.b);
+        alpha = 0;  // shader marker for unlit emissive geometry
+    }
+
+    const float cosYaw = std::cos(yaw);
+    const float sinYaw = std::sin(yaw);
+    const Vector3 half = Vector3Scale(size, 0.5f);
+
+    const auto rotate = [&](const Vector3& local) {
+        return Vector3{local.x * cosYaw + local.z * sinYaw, local.y,
+                       -local.x * sinYaw + local.z * cosYaw};
+    };
+    const auto point = [&](float x, float y, float z) {
+        const Vector3 rotated = rotate(Vector3{x * half.x, y * half.y, z * half.z});
+        return Vector3{center.x + rotated.x, center.y + rotated.y, center.z + rotated.z};
+    };
+    const auto emitFace = [&](float nx, float ny, float nz, const Vector3& a,
+                              const Vector3& b, const Vector3& c, const Vector3& d) {
+        const Vector3 n = rotate(Vector3{nx, ny, nz});
+        const Vector3 corners[4] = {a, b, c, d};
+        for (const Vector3& corner : corners) {
+            rlNormal3f(n.x, n.y, n.z);
+            rlTexCoord2f(0.0f, 0.0f);
+            rlVertex3f(corner.x, corner.y, corner.z);
+        }
+    };
+
+    rlColor4ub(color.r, color.g, color.b, alpha);
+    rlBegin(RL_QUADS);
+    emitFace(0.0f, 0.0f, 1.0f, point(-1, -1, 1), point(1, -1, 1),
+             point(1, 1, 1), point(-1, 1, 1));
+    emitFace(0.0f, 0.0f, -1.0f, point(1, -1, -1), point(-1, -1, -1),
+             point(-1, 1, -1), point(1, 1, -1));
+    emitFace(1.0f, 0.0f, 0.0f, point(1, -1, 1), point(1, -1, -1),
+             point(1, 1, -1), point(1, 1, 1));
+    emitFace(-1.0f, 0.0f, 0.0f, point(-1, -1, -1), point(-1, -1, 1),
+             point(-1, 1, 1), point(-1, 1, -1));
+    emitFace(0.0f, 1.0f, 0.0f, point(-1, 1, 1), point(1, 1, 1),
+             point(1, 1, -1), point(-1, 1, -1));
+    emitFace(0.0f, -1.0f, 0.0f, point(-1, -1, -1), point(1, -1, -1),
+             point(1, -1, 1), point(-1, -1, 1));
+    rlEnd();
+}
+
+void LightingSystem::setMaterial(float metallic, float roughness, float ao) const {
+    if (!ready_) return;
+
+    SetShaderValue(shader_, GetShaderLocation(shader_, "metallic"), &metallic,
+                   SHADER_UNIFORM_FLOAT);
+    SetShaderValue(shader_, GetShaderLocation(shader_, "roughness"), &roughness,
+                   SHADER_UNIFORM_FLOAT);
+    SetShaderValue(shader_, GetShaderLocation(shader_, "ao"), &ao, SHADER_UNIFORM_FLOAT);
 }

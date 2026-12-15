@@ -79,11 +79,11 @@ struct Building {
 
 /**
  * Create one building at `position` (world-space x/z of its center, y = 0)
- * and register every piece with the DamageSystem.
- * @param lighting Optional LightingSystem to register point lights (fixtures).
+ * and register every piece with the DamageSystem. Wall fixtures are emissive
+ * geometry; street lamps provide the point-light illumination.
  */
 Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
-                        LightingSystem* lighting = nullptr, int seed = 0);
+                        int seed = 0);
 
 /** Colors used for building pieces (also reused for debris of the same kind). */
 Color pieceColor(PieceType type);

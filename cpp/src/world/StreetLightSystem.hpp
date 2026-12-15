@@ -1,9 +1,9 @@
 /**
- * StreetLightSystem — generates and manages street lights along roads.
- * 
- * Generates street lights along the arena's road network with regular spacing.
- * Each street light is a point light registered with the LightingSystem.
- * Includes a simple pole mesh for visual representation.
+ * StreetLightSystem — places warm lamp posts along the arena road network.
+ *
+ * Each lamp is a physical pole with an arm, housing and emissive lens, plus a
+ * point light registered with LightingSystem. The mesh does not float: the
+ * point light sits just under the lamp head at the end of the pole arm.
  */
 
 #pragma once
@@ -15,51 +15,37 @@ class LightingSystem;
 
 class StreetLightSystem {
 public:
-    StreetLightSystem(LightingSystem* lighting);
+    explicit StreetLightSystem(LightingSystem* lighting);
     ~StreetLightSystem();
 
     StreetLightSystem(const StreetLightSystem&) = delete;
     StreetLightSystem& operator=(const StreetLightSystem&) = delete;
 
-    /**
-     * Initialize the system: generate street lights along roads and create meshes.
-     * Must be called after OpenGL context is available.
-     */
-    void init(const std::vector<Arena::RoadSegment>& roads);
+    /** Generate lamp posts along roads, skipping building footprints. */
+    void init(const std::vector<Arena::RoadSegment>& roads, const Arena* arena = nullptr);
 
-    /**
-     * Update dynamic properties (light flicker).
-     * Called by LightingSystem::update() or directly.
-     */
+    /** Reserved for future per-lamp animation (lighting flickers itself). */
     void update(float dt);
 
-    /**
-     * Draw street light poles (visual only, lighting handled by LightingSystem).
-     */
-    void draw(const LightingSystem* lighting = nullptr) const;
+    /** Draw every pole, arm, housing and emissive lens. */
+    void draw() const;
 
-    /**
-     * Get the list of registered light IDs for cleanup.
-     */
     [[nodiscard]] const std::vector<int>& lightIds() const { return lightIds_; }
 
 private:
     struct StreetLight {
-        Vector3 position;
-        int lightId;
-        float flickerPhase;
-        float flickerSpeed;
+        Vector3 base{};
+        Vector3 head{};
+        Vector3 towardRoad{};
+        float yaw = 0.0f;
+        int lightId = -1;
     };
 
-    void generateLights(const std::vector<Arena::RoadSegment>& roads);
-    void createPoleMesh();
+    void generateLights(const std::vector<Arena::RoadSegment>& roads,
+                        const Arena* arena);
 
     LightingSystem* lighting_;
     std::vector<StreetLight> lights_;
     std::vector<int> lightIds_;
-    Mesh poleMesh_;
-    Mesh fixtureMesh_;
-    Material poleMaterial_;
-    Material fixtureMaterial_;
     bool ready_ = false;
 };
