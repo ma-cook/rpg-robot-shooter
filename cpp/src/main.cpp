@@ -571,7 +571,8 @@ struct Game {
         debrisSystem.update(dt, robotPositions());
         laserSystem.update(dt);
 
-        reticle.update(cameraController.hitEnemy, cameraController.hitAlly);
+        reticle.update(cameraController.hitEnemy, cameraController.hitAlly,
+                       cameraController.aimSwayPixels);
         reticle.setFirstPerson(cameraController.firstPerson);
         hud.setPointerLocked(smokeMode || input.isPointerLocked());
         updateHud();
@@ -691,6 +692,19 @@ bool runCombatSmokeTests() {
     bool oneLegJump = false;
     bool oneLegNoJet = false;
     bool noLegsNoJump = false;
+    bool crouchSpeed = false;
+    bool crouchStance = false;
+    bool groundJumpCrouch = false;
+    bool airNoCrouch = false;
+    bool hipSwagger = false;
+    bool hipNoSideStep = false;
+    bool aimKillsSwagger = false;
+    bool aimSideStep = false;
+    bool idleAimSettles = false;
+    bool idleSettles = false;
+    bool crouchAimSideStep = false;
+    bool aimSpeedPenalty = false;
+    bool crouchAimNoStack = false;
     {
         const Vector3 aim{0.0f, kRobotShoulderHeight, 10.0f};
 
@@ -773,6 +787,201 @@ bool runCombatSmokeTests() {
             noLegPlayer.update(kSmokeDelta, noLegInput, 0.0f, aim);
         }
         noLegsNoJump = noLegPeak < 0.01f;
+
+        // Holding C on the ground slows walking to one quarter speed and holds
+        // the crouched stance; airborne C crouch is suppressed, and a mid-air
+        // Space press ignites the jumpjets without adding any crouch.
+        DamageSystem normalWalkDamage;
+        PlayerRobot normalWalkPlayer{normalWalkDamage, nullptr, nullptr};
+        InputManager normalWalkInput;
+        normalWalkInput.setMoveState(true, false, false, false);
+        for (int i = 0; i < 60; ++i) {
+            normalWalkPlayer.update(kSmokeDelta, normalWalkInput, 0.0f, aim);
+        }
+        const float normalWalkDistance =
+            std::abs(normalWalkPlayer.position.z - (-40.0f));
+
+        DamageSystem crouchWalkDamage;
+        PlayerRobot crouchWalkPlayer{crouchWalkDamage, nullptr, nullptr};
+        InputManager crouchWalkInput;
+        crouchWalkInput.setMoveState(true, false, false, false);
+        crouchWalkInput.setCrouchState(true);
+        for (int i = 0; i < 60; ++i) {
+            crouchWalkPlayer.update(kSmokeDelta, crouchWalkInput, 0.0f, aim);
+        }
+        const float crouchWalkDistance =
+            std::abs(crouchWalkPlayer.position.z - (-40.0f));
+        crouchSpeed = crouchWalkPlayer.crouched() && crouchWalkPlayer.grounded() &&
+                      normalWalkDistance > 1.0f &&
+                      std::abs(crouchWalkDistance / normalWalkDistance - 0.25f) < 0.02f;
+
+        const bool stanceHeld = crouchWalkPlayer.rig.crouchBlend > 0.95f &&
+                                crouchWalkPlayer.rig.visualYOffset < -0.15f;
+        crouchWalkInput.setCrouchState(false);
+        for (int i = 0; i < 60; ++i) {
+            crouchWalkPlayer.update(kSmokeDelta, crouchWalkInput, 0.0f, aim);
+        }
+        const bool stanceReleased = !crouchWalkPlayer.crouched() &&
+                                    crouchWalkPlayer.rig.crouchBlend < 0.05f &&
+                                    std::abs(crouchWalkPlayer.rig.visualYOffset) < 0.01f;
+        crouchStance = stanceHeld && stanceReleased;
+
+        // A ground Space press still plays the brief launch crouch.
+        DamageSystem launchDamage;
+        PlayerRobot launchPlayer{launchDamage, nullptr, nullptr};
+        InputManager launchInput;
+        launchInput.setJumpState(true, true);
+        launchPlayer.update(kSmokeDelta, launchInput, 0.0f, aim);
+        groundJumpCrouch = !launchPlayer.grounded() &&
+                           launchPlayer.rig.jumpCrouch > 0.8f &&
+                           launchPlayer.rig.visualYOffset < -0.05f;
+
+        DamageSystem airDamage;
+        PlayerRobot airPlayer{airDamage, nullptr, nullptr};
+        InputManager airInput;
+        airInput.setCrouchState(true);
+        for (int i = 0; i < 30; ++i) {
+            airPlayer.update(kSmokeDelta, airInput, 0.0f, aim);
+        }
+        const bool groundCrouched = airPlayer.crouched() &&
+                                    airPlayer.rig.crouchBlend > 0.9f;
+        airInput.setJumpState(true, true);
+        airPlayer.update(kSmokeDelta, airInput, 0.0f, aim);
+        airInput.setJumpState(false, false);
+        for (int i = 0; i < 6; ++i) {
+            airPlayer.update(kSmokeDelta, airInput, 0.0f, aim);
+        }
+        const bool airborneBeforeJet = !airPlayer.grounded() && !airPlayer.crouched();
+        const float jumpCrouchBeforeJet = airPlayer.rig.jumpCrouch;
+        airInput.setJumpState(true, true);
+        airPlayer.update(kSmokeDelta, airInput, 0.0f, aim);
+        const bool jetStarted = airPlayer.jumpjetActive();
+        const bool jetDidNotCrouch =
+            airPlayer.rig.jumpCrouch <= jumpCrouchBeforeJet + 1e-5f;
+        airInput.setJumpState(false, true);
+        for (int i = 0; i < 8; ++i) {
+            airPlayer.update(kSmokeDelta, airInput, 0.0f, aim);
+        }
+        airNoCrouch = groundCrouched && airborneBeforeJet && jetStarted &&
+                      jetDidNotCrouch && !airPlayer.grounded() &&
+                      !airPlayer.crouched() &&
+                      std::abs(airPlayer.rig.visualYOffset) < 0.01f;
+
+        // --- Walk swagger / aiming side-step / aim walk speed -----------------
+        // Hip-fire walking sways the upper body and the aim ray with no leg
+        // abduction; holding Shift collapses the swagger to ~0, switches the
+        // gait to the lateral side-step shuffle (also crouched), and slows
+        // walking to 75% without stacking the crouch multiplier.
+        {
+            DamageSystem swaggerDamage;
+            PlayerRobot walker{swaggerDamage, nullptr, nullptr};
+            InputManager walkerInput;
+
+            float prevZ = walker.position.z;
+            walkerInput.setMoveState(true, false, false, false);
+            float maxRoll = 0.0f;
+            float maxAimYaw = 0.0f;
+            float maxLegZ = 0.0f;
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, walkerInput, 0.0f, aim);
+                maxRoll = std::max(maxRoll, std::abs(walker.rig.swaggerRoll));
+                maxAimYaw = std::max(maxAimYaw, std::abs(walker.rig.swaggerAimYaw));
+                maxLegZ = std::max(maxLegZ, std::abs(walker.rig.legLeftZ) +
+                                                 std::abs(walker.rig.legRightZ));
+            }
+            const float hipWalkDelta = std::abs(walker.position.z - prevZ);
+            hipSwagger = maxRoll > 0.01f && maxAimYaw > 0.01f;
+            hipNoSideStep = maxLegZ < 1e-4f;
+
+            prevZ = walker.position.z;
+            walkerInput.setAimState(true);
+            maxRoll = maxAimYaw = maxLegZ = 0.0f;
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, walkerInput, 0.0f, aim);
+                if (i >= 30) {  // after the raise blend has settled
+                    maxRoll = std::max(maxRoll, std::abs(walker.rig.swaggerRoll));
+                    maxAimYaw = std::max(maxAimYaw, std::abs(walker.rig.swaggerAimYaw));
+                }
+                maxLegZ = std::max(maxLegZ, std::abs(walker.rig.legLeftZ) +
+                                                 std::abs(walker.rig.legRightZ));
+            }
+            const float aimWalkDelta = std::abs(walker.position.z - prevZ);
+            aimKillsSwagger = maxRoll < 0.005f && maxAimYaw < 0.003f;
+            aimSideStep = maxLegZ > 0.1f;
+            aimSpeedPenalty = hipWalkDelta > 1.0f &&
+                              std::abs(aimWalkDelta / hipWalkDelta - 0.75f) < 0.02f;
+
+            // Idle while aiming: feet planted, everything settled.
+            walkerInput.setMoveState(false, false, false, false);
+            for (int i = 0; i < 45; ++i) {
+                walker.update(kSmokeDelta, walkerInput, 0.0f, aim);
+            }
+            idleAimSettles =
+                std::abs(walker.rig.legLeftZ) + std::abs(walker.rig.legRightZ) < 0.01f &&
+                std::abs(walker.rig.swaggerRoll) < 0.001f &&
+                std::abs(walker.rig.swaggerAimYaw) < 0.001f;
+
+            // Crouch + aim walking keeps the side-step shuffle going.
+            prevZ = walker.position.z;
+            walkerInput.setMoveState(true, false, false, false);
+            walkerInput.setCrouchState(true);
+            maxLegZ = 0.0f;
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, walkerInput, 0.0f, aim);
+                if (i >= 30) {
+                    maxLegZ = std::max(maxLegZ, std::abs(walker.rig.legLeftZ) +
+                                                     std::abs(walker.rig.legRightZ));
+                }
+            }
+            const float crouchAimDelta = std::abs(walker.position.z - prevZ);
+            crouchAimSideStep = walker.crouched() && maxLegZ > 0.05f;
+            // The aim penalty must not stack with the crouch multiplier.
+            crouchAimNoStack = crouchAimDelta > 1.0f &&
+                               std::abs(crouchAimDelta /
+                                            (PlayerRobot::kPlayerSpeed * kSmokeDelta * 60) -
+                                        PlayerRobot::kCrouchSpeedScale) < 0.02f;
+
+            // Releasing everything settles the gait and the swagger to zero.
+            walkerInput.setAimState(false);
+            walkerInput.setCrouchState(false);
+            walkerInput.setMoveState(false, false, false, false);
+            for (int i = 0; i < 45; ++i) {
+                walker.update(kSmokeDelta, walkerInput, 0.0f, aim);
+            }
+            idleSettles =
+                std::abs(walker.rig.legLeftZ) + std::abs(walker.rig.legRightZ) < 0.01f &&
+                std::abs(walker.rig.swaggerRoll) < 0.001f &&
+                std::abs(walker.rig.swaggerAimYaw) < 0.001f;
+        }
+    }
+
+    // Reticle sway pixels: hip-fire walking drifts the crosshair by several
+    // pixels; aiming settles it back onto the view center.
+    bool reticleHipSway = false;
+    bool reticleAimSteady = false;
+    {
+        Game game(MatchConfig::duel());
+        game.smokeMode = true;
+
+        game.input.setMoveState(true, false, false, false);
+        float maxSway = 0.0f;
+        for (int i = 0; i < 60; ++i) {
+            game.frame(kSmokeDelta);
+            maxSway = std::max(maxSway, std::abs(game.cameraController.aimSwayPixels.x));
+            maxSway = std::max(maxSway, std::abs(game.cameraController.aimSwayPixels.y));
+        }
+        reticleHipSway = maxSway > 3.0f;
+
+        game.input.setAimState(true);
+        maxSway = 0.0f;
+        for (int i = 0; i < 45; ++i) {
+            game.frame(kSmokeDelta);
+            if (i >= 25) {  // after the raise blend has settled
+                maxSway = std::max(maxSway, std::abs(game.cameraController.aimSwayPixels.x));
+                maxSway = std::max(maxSway, std::abs(game.cameraController.aimSwayPixels.y));
+            }
+        }
+        reticleAimSteady = maxSway < 0.5f;
     }
 
     bool aiReposition = false;
@@ -830,7 +1039,11 @@ bool runCombatSmokeTests() {
 
     passed = glassBlocked && destroyedGlassOpen && aiReposition && guardBlocked &&
              allyUnharmed && allyCleared && enemyHit && jumpArc && jumpjetThrust &&
-             jumpjetFuelDelay && oneLegJump && oneLegNoJet && noLegsNoJump;
+             jumpjetFuelDelay && oneLegJump && oneLegNoJet && noLegsNoJump &&
+             crouchSpeed && crouchStance && groundJumpCrouch && airNoCrouch &&
+             hipSwagger && hipNoSideStep && aimKillsSwagger && aimSideStep &&
+             idleAimSettles && idleSettles && crouchAimSideStep && aimSpeedPenalty &&
+             crouchAimNoStack && reticleHipSway && reticleAimSteady;
 
     TraceLog(LOG_INFO,
              "combat-smoke: glassBlocked=%d destroyedGlassOpen=%d aiReposition=%d "
@@ -842,6 +1055,16 @@ bool runCombatSmokeTests() {
              "oneLegNoJet=%d noLegsNoJump=%d",
              jumpArc, jumpjetThrust, jumpjetFuelDelay, oneLegJump, oneLegNoJet,
              noLegsNoJump);
+    TraceLog(LOG_INFO, "crouch-smoke: speed=%d stance=%d groundJump=%d airNoCrouch=%d",
+             crouchSpeed, crouchStance, groundJumpCrouch, airNoCrouch);
+    TraceLog(LOG_INFO,
+             "swagger-smoke: hipSwagger=%d hipNoSideStep=%d aimKillsSwagger=%d "
+             "aimSideStep=%d idleAimSettles=%d idleSettles=%d crouchAimSideStep=%d "
+             "aimSpeedPenalty=%d crouchAimNoStack=%d reticleHipSway=%d "
+             "reticleAimSteady=%d",
+             hipSwagger, hipNoSideStep, aimKillsSwagger, aimSideStep, idleAimSettles,
+             idleSettles, crouchAimSideStep, aimSpeedPenalty, crouchAimNoStack,
+             reticleHipSway, reticleAimSteady);
     return passed;
 }
 
@@ -852,6 +1075,7 @@ int main(int argc, char** argv) {
     bool aiDebugArg = false;
     bool combatSmokeArg = false;
     bool jumpSmokeArg = false;
+    bool aimSmokeArg = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smokeConfig = MatchConfig::duel();
@@ -864,6 +1088,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--smoke-jump") == 0) {
             smokeConfig = MatchConfig::duel();
             jumpSmokeArg = true;
+        } else if (std::strcmp(argv[i], "--smoke-aim") == 0) {
+            smokeConfig = MatchConfig::duel();
+            aimSmokeArg = true;
         } else if (std::strcmp(argv[i], "--ai-debug") == 0) {
             aiDebugArg = true;
         }
@@ -895,6 +1122,13 @@ int main(int argc, char** argv) {
     int smokeFrames = smokeStartFrames;
     float jumpSmokePeak = 0.0f;
     float jumpjetSmokePeak = 0.0f;
+    // --smoke-aim gait/swagger capture metrics (per script phase).
+    float aimHipMaxSway = 0.0f;
+    float aimHipMaxRoll = 0.0f;
+    float aimStepMaxAbduct = 0.0f;
+    float aimStepMaxRoll = 0.0f;
+    float aimCrouchMaxAbduct = 0.0f;
+    float aimIdleMaxSway = 0.0f;
 
     if (smoke) {
         activeConfig = *smokeConfig;
@@ -960,9 +1194,38 @@ int main(int argc, char** argv) {
             smokeElapsed = smokeStartFrames - smokeFrames;
             if (jumpSmokeArg) {
                 game->cameraController.firstPerson = false;
+                const bool crouchEarlier = smokeElapsed >= 20 && smokeElapsed < 56;
+                game->input.setCrouchState(crouchEarlier);
+                game->input.setMoveState(crouchEarlier, false, false, false);
                 const bool jumpEdge = smokeElapsed == 60 || smokeElapsed == 82;
                 const bool jumpHeld = smokeElapsed >= 60 && smokeElapsed < 150;
                 game->input.setJumpState(jumpEdge, jumpHeld);
+            }
+            if (aimSmokeArg) {
+                // Script: hip-fire swagger walk (first person, reticle sway),
+                // aim side-step (third person), crouch+aim side-step (third
+                // person), then idle aim (first person, settled reticle).
+                if (smokeElapsed < 90) {
+                    game->cameraController.firstPerson = true;
+                    game->input.setAimState(false);
+                    game->input.setCrouchState(false);
+                    game->input.setMoveState(true, false, false, false);
+                } else if (smokeElapsed < 180) {
+                    game->cameraController.firstPerson = false;
+                    game->input.setAimState(true);
+                    game->input.setCrouchState(false);
+                    game->input.setMoveState(true, false, false, false);
+                } else if (smokeElapsed < 270) {
+                    game->cameraController.firstPerson = false;
+                    game->input.setAimState(true);
+                    game->input.setCrouchState(true);
+                    game->input.setMoveState(true, false, false, false);
+                } else {
+                    game->cameraController.firstPerson = true;
+                    game->input.setAimState(true);
+                    game->input.setCrouchState(false);
+                    game->input.setMoveState(false, false, false, false);
+                }
             }
         }
 
@@ -980,8 +1243,34 @@ int main(int argc, char** argv) {
                 if (smokeElapsed >= 82) {
                     jumpjetSmokePeak = std::max(jumpjetSmokePeak, game->player.position.y);
                 }
+                if (smokeElapsed == 45) TakeScreenshot("smoke-crouch.png");
                 if (smokeElapsed == 78) TakeScreenshot("smoke-jump.png");
                 if (smokeElapsed == 125) TakeScreenshot("smoke-jumpjet.png");
+            }
+            if (aimSmokeArg) {
+                if (smokeElapsed == 60) TakeScreenshot("smoke-aim-hip.png");
+                if (smokeElapsed == 160) TakeScreenshot("smoke-aim-step.png");
+                if (smokeElapsed == 250) TakeScreenshot("smoke-aim-crouch.png");
+                if (smokeElapsed == 320) TakeScreenshot("smoke-aim-fp-aim.png");
+                const float swayPx = std::max(
+                    std::abs(game->cameraController.aimSwayPixels.x),
+                    std::abs(game->cameraController.aimSwayPixels.y));
+                const float legZ = std::abs(game->player.rig.legLeftZ) +
+                                   std::abs(game->player.rig.legRightZ);
+                const float rollAbs = std::abs(game->player.rig.swaggerRoll);
+                if (smokeElapsed < 90) {
+                    aimHipMaxSway = std::max(aimHipMaxSway, swayPx);
+                    aimHipMaxRoll = std::max(aimHipMaxRoll, rollAbs);
+                } else if (smokeElapsed < 180) {
+                    aimStepMaxAbduct = std::max(aimStepMaxAbduct, legZ);
+                    if (smokeElapsed >= 120) {
+                        aimStepMaxRoll = std::max(aimStepMaxRoll, rollAbs);
+                    }
+                } else if (smokeElapsed < 270) {
+                    aimCrouchMaxAbduct = std::max(aimCrouchMaxAbduct, legZ);
+                } else {
+                    aimIdleMaxSway = std::max(aimIdleMaxSway, swayPx);
+                }
             }
             if (smokeFrames == smokeStartFrames - kSmokeFriendlyFireDelay &&
                 game->config.isTeamMode() && !game->gameOver) {
@@ -1012,9 +1301,8 @@ int main(int argc, char** argv) {
                         Vector3Add(target->rig.position, Vector3{0.0f, 2.0f, 0.0f});
                     game->firePlayerVolley(&aim);
                     TraceLog(LOG_INFO,
-                             "smoke: forced shot, beams=%d aim=(%.1f,%.1f,%.1f)",
-                             static_cast<int>(game->laserSystem.beamCount()), aim.x, aim.y,
-                             aim.z);
+                             "smoke: forced shot, bolts=%d aim=(%.1f,%.1f,%.1f)",
+                             game->laserSystem.boltCount(), aim.x, aim.y, aim.z);
                 }
             }
             if (game->smokeAiBeamFrames_ > 0 && --game->smokeAiBeamFrames_ == 0) {
@@ -1070,6 +1358,10 @@ int main(int argc, char** argv) {
         if (jumpSmokeArg) {
             passed = jumpSmokePeak > 1.30f && jumpSmokePeak < 1.60f &&
                      jumpjetSmokePeak > 3.0f;
+        } else if (aimSmokeArg) {
+            passed = aimHipMaxSway > 3.0f && aimHipMaxRoll > 0.015f &&
+                     aimStepMaxAbduct > 0.1f && aimStepMaxRoll < 0.001f &&
+                     aimCrouchMaxAbduct > 0.05f && aimIdleMaxSway < 0.5f;
         } else if (game->config.isDuel()) {
             passed = primaryMoved && game->smokePlayerDamaged_;
         } else if (game->config.isTeamMode()) {
@@ -1094,6 +1386,13 @@ int main(int argc, char** argv) {
         if (jumpSmokeArg) {
             TraceLog(LOG_INFO, "jump-smoke-visual: jumpPeak=%.2f jumpjetPeak=%.2f",
                      jumpSmokePeak, jumpjetSmokePeak);
+        }
+        if (aimSmokeArg) {
+            TraceLog(LOG_INFO,
+                     "aim-smoke-visual: hipSwayPx=%.2f hipRoll=%.4f stepAbduct=%.3f "
+                     "stepRoll=%.4f crouchAbduct=%.3f idleSwayPx=%.2f",
+                     aimHipMaxSway, aimHipMaxRoll, aimStepMaxAbduct, aimStepMaxRoll,
+                     aimCrouchMaxAbduct, aimIdleMaxSway);
         }
         game.reset();  // release GPU resources while the context is still live
         CloseWindow();

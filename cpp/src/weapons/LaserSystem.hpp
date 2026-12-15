@@ -1,26 +1,30 @@
 /**
- * LaserSystem — instant-hit laser weapons for robots and world targets.
+ * LaserSystem — laser cannons for robots and world targets, drawn as energy
+ * bolts.
  *
- * Port of src/weapons/LaserSystem.js. fire() spawns one glowing additive beam
- * per arm. Each beam starts at its muzzle's world position and travels toward
- * `aimPoint`. A ray test determines the endpoint: the first intersection
- * against the opposing robot's hit boxes, the arena boundary walls,
- * or any other registered damageable entity — BuildingFactory's building
- * pieces and DebrisSystem's rubble chunks both register themselves, so lasers
- * hit, damage and destroy individual pieces (and can shoot rubble out of the
- * air). If a live entity is hit, damageSystem.applyDamage(hit, 5, point,
- * part) is called per beam — robot hits carry the struck body section
- * (torso/head/arm/leg) so damage lands in that section's health pool.
- * Destroyed arms fire no beam (LaserShot's fireLeft/fireRight flags).
+ * Port of src/weapons/LaserSystem.js. fire() resolves each surviving arm's
+ * shot with an instant ray test — the same authoritative hit the gameplay has
+ * always used: the first intersection against the opposing robot's hit boxes,
+ * the arena boundary walls, or any other registered damageable entity —
+ * BuildingFactory's building pieces and DebrisSystem's rubble chunks both
+ * register themselves, so lasers hit, damage and destroy individual pieces
+ * (and can shoot rubble out of the air). If a live entity is hit,
+ * damageSystem.applyDamage(hit, 5, point, part) is called per shot — robot
+ * hits carry the struck body section (torso/head/arm/leg) so damage lands in
+ * that section's health pool. Destroyed arms fire nothing (LaserShot's
+ * fireLeft/fireRight flags).
  *
- * Beams fade out over kBeamLifetime (0.22s) in update(dt). Each beam is two
- * additive cylinders — a bright near-white core inside a wider coloured glow
- * — and fades by shrinking to ~60% radius before disappearing, so it stays
- * clearly visible for its whole life (the JS faded a single thin beam's
- * opacity over 0.12s).
+ * Visually the shot is a bolt, not a beam: a short glowing slug that leaves
+ * the muzzle exactly at the barrel tip and flies along the resolved ray at
+ * kBoltSpeed, growing out of the barrel and ending in a small impact burst
+ * where the ray was clipped. Because bolts fly forward instead of hanging in
+ * the air, the shot visuals stay glued to the muzzles while a robot moves —
+ * the old static beam trailed up to ~2.6 units behind a 12 u/s robot over its
+ * 0.22s lifetime. A brief muzzle flash marks the barrel the instant each bolt
+ * leaves.
  *
- * Beam color is keyed off the source team: the player's team shoots blue
- * beams, hostile teams shoot red.
+ * Bolt color is keyed off the source team: the player's team shoots blue
+ * bolts, hostile teams shoot red.
  */
 
 #pragma once
@@ -32,15 +36,23 @@
 
 class LaserSystem {
 public:
-    /** Seconds a beam stays visible before being removed. */
-    static constexpr float kBeamLifetime = 0.22f;
-    /** Damage dealt per beam that hits the opposing robot. */
+    /** Bolt flight speed (units/second). */
+    static constexpr float kBoltSpeed = 100.0f;
+    /** Visible length of the glowing bolt slug. */
+    static constexpr float kBoltLength = 1.2f;
+    /** Damage dealt per shot that hits the opposing robot. */
     static constexpr float kBeamDamage = 5.0f;
     /** Max raycast distance (arena is 100x100, so this always leaves the box). */
     static constexpr float kBeamRange = 200.0f;
-    /** Beam visuals: outer coloured glow and its bright inner core. */
-    static constexpr float kBeamGlowRadius = 0.060f;
-    static constexpr float kBeamCoreRadius = 0.020f;
+    /** Bolt visuals: outer coloured glow and its bright inner core. */
+    static constexpr float kBoltGlowRadius = 0.075f;
+    static constexpr float kBoltCoreRadius = 0.026f;
+    /** Impact burst where a bolt is consumed. */
+    static constexpr float kImpactLifetime = 0.20f;
+    static constexpr float kImpactRadius = 0.55f;
+    /** Brief flash at the barrel tip when a bolt leaves. */
+    static constexpr float kMuzzleFlashLifetime = 0.07f;
+    static constexpr float kMuzzleFlashRadius = 0.20f;
 
     LaserSystem(DamageSystem& damageSystem, const Arena* arena);
     ~LaserSystem();
@@ -57,7 +69,7 @@ public:
     };
 
     /**
-     * Trace a single beam exactly as fire() resolves it: first live entity,
+     * Trace a single shot exactly as fire() resolves it: first live entity,
      * arena boundary, or full range. Destroyed pieces are skipped, leaving
      * their opening passable. Public so AI and smoke diagnostics can share the
      * authoritative hit test.
@@ -72,43 +84,67 @@ public:
     [[nodiscard]] bool wouldHitFriendly(const LaserShot& shot) const;
 
     /**
-     * Fire one beam per arm. Each beam runs muzzle -> aimPoint, clipped to
-     * the first obstacle or opposing-entity intersection.
+     * Fire one shot per arm. Each runs muzzle -> aimPoint, clipped to the
+     * first obstacle or opposing-entity intersection; damage is applied
+     * immediately (hitscan) and the bolt is the shot's traveling visual.
      * @returns total damage actually dealt to the opposing robot
      */
     float fire(const LaserShot& shot);
 
-    /** Advance beam fade-out. Call once per frame. */
+    /** Advance bolt flight + flash decay. Call once per frame. */
     void update(float dt);
 
-    /** Live beam count (diagnostics/tests). */
-    [[nodiscard]] int beamCount() const { return static_cast<int>(beams_.size()); }
+    /** Live bolt count (diagnostics/tests). */
+    [[nodiscard]] int boltCount() const { return static_cast<int>(bolts_.size()); }
 
-    /** Draw live beams (call inside BeginMode3D, after scene geometry). */
+    /** Draw live bolts and flashes (call inside BeginMode3D, after scene geometry). */
     void draw() const;
 
 private:
-    struct Beam {
-        Vector3 origin{};
-        Vector3 end{};
+    struct Bolt {
+        Vector3 origin{};      // muzzle tip at fire time
+        Vector3 direction{};   // normalized flight direction
+        Vector3 end{};         // resolved hit point (impact burst location)
+        float distance = 0.0f; // distance the bolt travels
+        float traveled = 0.0f; // distance covered so far
         bool friendly = false;
+        bool impact = false;   // burst at `end` when the bolt arrives
+    };
+
+    /** Expanding sphere burst; `muzzle` variants are the small barrel pop. */
+    struct Flash {
+        Vector3 position{};
+        bool friendly = false;
+        bool muzzle = false;
         float age = 0.0f;
     };
 
     /**
-     * Spawn a single beam from `muzzle` toward `aimPoint` and resolve its hit.
-     * @returns damage dealt by this beam (0 or kBeamDamage)
+     * Spawn a single bolt from `muzzle` toward `aimPoint` and resolve its hit
+     * (damage applies immediately — the bolt is the shot's visual).
+     * @returns damage dealt by this shot (0 or kBeamDamage)
      */
-    float fireBeam(const Vector3& muzzle, const Vector3& aimPoint, const Damageable* source);
+    float fireBolt(const Vector3& muzzle, const Vector3& aimPoint, const Damageable* source);
+
+    /** Draw one glowing cylinder from `tail` to `head` with the given radius. */
+    void drawSlug(const Vector3& tail, const Vector3& head, float length, float radius,
+                  const Material& material) const;
+    /** Draw an additive sphere flash with a per-draw color. */
+    void drawSphereFlash(const Vector3& position, float radius, const Color& color) const;
 
     DamageSystem& damageSystem_;
     const Arena* arena_;
-    std::vector<Beam> beams_;
+    std::vector<Bolt> bolts_;
+    std::vector<Flash> flashes_;
 
-    /** Shared +Y unit cylinder stretched per beam (radius scale x/z, length y). */
+    /** Shared +Y unit cylinder stretched per bolt (radius scale x/z, length y). */
     Mesh cylinder_{};
+    /** Shared unit sphere scaled per flash. */
+    Mesh sphere_{};
     Material playerGlowMaterial_{};
     Material aiGlowMaterial_{};
     Material playerCoreMaterial_{};
     Material aiCoreMaterial_{};
+    /** Diffuse color mutated per flash draw (draw() is const). */
+    mutable Material flashMaterial_{};
 };

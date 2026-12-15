@@ -234,11 +234,21 @@ void RobotRig::unload() {
 }
 
 namespace {
-/** Body group transform: translate to the feet, rotate yaw around Y. */
-Matrix bodyMatrix(const RobotRig& rig) {
-    return MatrixMultiply(
-        MatrixRotateY(rig.yaw),
-        MatrixTranslate(rig.position.x, rig.position.y + rig.visualYOffset, rig.position.z));
+/**
+ * Upper-body group transform: translate to the feet, rotate yaw around Y,
+ * then apply the walk swagger — a lateral sway + vertical bob offset in the
+ * yawed body frame and a roll about the body's forward axis. Only the upper
+ * torso/head/arms use this; the pelvis/legs stay planted so the swagger reads
+ * as torso motion. Composition (column vectors): T · Ry · Tsway · Rz.
+ */
+Matrix swaggerBodyMatrix(const RobotRig& rig) {
+    const Vector3 base = Vector3{rig.position.x, rig.position.y + rig.visualYOffset,
+                                 rig.position.z};
+    Matrix m = MatrixRotateZ(rig.swaggerRoll);
+    m = MatrixMultiply(m, MatrixTranslate(rig.swaggerSway, rig.swaggerBob, 0.0f));
+    m = MatrixMultiply(m, MatrixRotateY(rig.yaw));
+    m = MatrixMultiply(m, MatrixTranslate(base.x, base.y, base.z));
+    return m;
 }
 
 /** Pelvis group transform: same, but rotating by pelvisYaw (lower torso + legs). */
@@ -251,10 +261,15 @@ Matrix pelvisMatrix(const RobotRig& rig) {
 /**
  * Part transform: rotate the part about its own origin, then place its center
  * at `center` in group space (raymath's multiply is reversed: T * R).
+ * `rotationZ` (default 0) splays the part laterally after the X pitch —
+ * matches legPose's abduction composition (Rz applied outside Rx).
  */
-Matrix partTransform(const Vector3& center, float rotationX) {
-    return MatrixMultiply(MatrixRotateX(rotationX),
-                          MatrixTranslate(center.x, center.y, center.z));
+Matrix partTransform(const Vector3& center, float rotationX, float rotationZ = 0.0f) {
+    Matrix m = MatrixRotateX(rotationX);
+    if (rotationZ != 0.0f) {
+        m = MatrixMultiply(m, MatrixRotateZ(rotationZ));
+    }
+    return MatrixMultiply(m, MatrixTranslate(center.x, center.y, center.z));
 }
 
 /** part: local matrix relative to the group origin, drawn with a material. */
@@ -302,6 +317,27 @@ Matrix basisRotation(const CameraBasis& basis) {
         0.0f, 0.0f, 0.0f, 1.0f,
     };
 }
+
+/**
+ * Camera-space first-person frame shared by drawFirstPerson and
+ * viewMuzzleWorld so the drawn arms and the bolt origins stay exact: the
+ * anchor includes the walk-swagger offset and `roll` is the matching view
+ * roll applied about the anchor.
+ */
+struct FpFrame {
+    CameraBasis basis;
+    float roll = 0.0f;  // view-space roll (radians)
+    Vector3 anchorWorld{};
+};
+
+FpFrame fpFrame(const RobotRig& rig, const Camera3D& camera) {
+    FpFrame frame;
+    frame.basis = cameraBasis(camera);
+    frame.roll = rig.fpViewRoll();
+    frame.anchorWorld = Vector3Add(camera.position,
+                                   basisPoint(frame.basis, rig.fpAnchorLocal()));
+    return frame;
+}
 }  // namespace
 
 void RobotRig::applyMaterialColors() const {
@@ -314,8 +350,14 @@ void RobotRig::applyMaterialColors() const {
 }
 
 Vector3 RobotRig::localToWorld(const Vector3& local) const {
+    // Upper-body space: roll about local Z, then the swagger sway/bob offset
+    // (both body-local), then the yaw rotation — mirrors swaggerBodyMatrix so
+    // muzzles, burst points and hit-box centers track the drawn swagger.
+    const Vector3 rolled = Vector3RotateByAxisAngle(local, Vector3{0.0f, 0.0f, 1.0f},
+                                                    swaggerRoll);
+    const Vector3 swayed = Vector3Add(rolled, Vector3{swaggerSway, swaggerBob, 0.0f});
     return Vector3Add(Vector3{position.x, position.y + visualYOffset, position.z},
-                      Vector3RotateByAxisAngle(local, Vector3{0.0f, 1.0f, 0.0f}, yaw));
+                      Vector3RotateByAxisAngle(swayed, Vector3{0.0f, 1.0f, 0.0f}, yaw));
 }
 
 Vector3 RobotRig::localToWorldPelvis(const Vector3& local) const {
@@ -328,25 +370,42 @@ float RobotRig::shoulderElevation() const {
     return std::max(-kMaxShoulderElev, std::min(kMaxShoulderElev, elevation));
 }
 
+float RobotRig::crouchPoseAmount() const {
+    return std::max(jumpCrouch, crouchBlend) * (1.0f - jumpAirborne);
+}
+
 RobotRig::LegPose RobotRig::legPose(bool left) const {
     LegPose pose;
     const float side = left ? -1.0f : 1.0f;
     const Vector3 xAxis{1.0f, 0.0f, 0.0f};
+    const Vector3 zAxis{0.0f, 0.0f, 1.0f};
     const Vector3 down{0.0f, -1.0f, 0.0f};
 
-    pose.thighPitch = left ? legLeftX : legRightX;
-    pose.shinPitch = pose.thighPitch + (left ? kneeLeftX : kneeRightX);
+    const float walkThigh = left ? legLeftX : legRightX;
+    const float walkKnee = left ? kneeLeftX : kneeRightX;
+    pose.thighPitch = walkThigh + poseThighOffset_;
+    const float kneeFlex = std::max(0.0f, walkKnee + poseKneeOffset_);
+    pose.shinPitch = pose.thighPitch + kneeFlex;
+
+    // Lateral (Z) abduction for the aiming side-step shuffle, applied in the
+    // pelvis frame after the X pitch (outermost): the pitched leg splays out
+    // sideways, and the knee flex lifts the stepping foot.
+    pose.abduct = left ? legLeftZ : legRightZ;
 
     pose.hip = Vector3{side * kLegOffsetX, kLegHeight, 0.0f};
-    const Vector3 thighDir = Vector3RotateByAxisAngle(down, xAxis, pose.thighPitch);
-    const Vector3 shinDir = Vector3RotateByAxisAngle(down, xAxis, pose.shinPitch);
+    const Vector3 thighDir = Vector3RotateByAxisAngle(
+        Vector3RotateByAxisAngle(down, xAxis, pose.thighPitch), zAxis, pose.abduct);
+    const Vector3 shinDir = Vector3RotateByAxisAngle(
+        Vector3RotateByAxisAngle(down, xAxis, pose.shinPitch), zAxis, pose.abduct);
     pose.knee = Vector3Add(pose.hip, Vector3Scale(thighDir, kThighLen));
     pose.ankle = Vector3Add(pose.knee, Vector3Scale(shinDir, kShinLen));
 
-    // The foot stays level (parallel to the ground) regardless of leg bend.
+    // The foot stays level (parallel to the ground) regardless of leg bend,
+    // but its ankle offset splays with the abducted leg frame.
     pose.footPitch = 0.0f;
-    pose.footCenter = Vector3Add(pose.ankle,
-                                 Vector3{0.0f, -kFootHeight * 0.5f, kFootForward});
+    pose.footCenter = Vector3Add(
+        pose.ankle, Vector3RotateByAxisAngle(Vector3{0.0f, -kFootHeight * 0.5f, kFootForward},
+                                             zAxis, pose.abduct));
     return pose;
 }
 
@@ -397,12 +456,40 @@ RobotRig::ArmPose RobotRig::fpArmPose(bool left) const {
     return pose;
 }
 
-void RobotRig::poseWalk(float phase, float dt) {
-    const float swing = std::sin(phase) * kWalkHipAmplitude;
+void RobotRig::poseWalk(float phase, float dt, float aimBlend) {
+    const float crouch = crouchPoseAmount();
+    const float swingScale = 1.0f - kCrouchWalkAmplitudeScale * crouch;
+    aimBlend = std::max(0.0f, std::min(1.0f, aimBlend));
+    const float hipBlend = 1.0f - aimBlend;  // forward-gait + swagger weight
+
+    // Forward gait (fades out as the aim blend takes over).
+    const float swing = std::sin(phase) * kWalkHipAmplitude * swingScale * hipBlend;
 
     // Knees bend during the forward swing (opposite legs, half a cycle apart).
-    const float kneeLeft = std::max(0.0f, -std::cos(phase)) * kWalkKneeAmplitude;
-    const float kneeRight = std::max(0.0f, std::cos(phase)) * kWalkKneeAmplitude;
+    const float kneeLeftF =
+        std::max(0.0f, -std::cos(phase)) * kWalkKneeAmplitude * swingScale * hipBlend;
+    const float kneeRightF =
+        std::max(0.0f, std::cos(phase)) * kWalkKneeAmplitude * swingScale * hipBlend;
+
+    // Side-step shuffle (aiming gait, pelvis frame): the leading leg splays
+    // out laterally (left leg out while sin > 0, right while sin < 0) and the
+    // knee lifts the stepping foot; out-and-in alternation reads as a shuffle.
+    const float stepAmp = kSideStepAbduction * swingScale;
+    const float stepLeft = std::max(0.0f, std::sin(phase)) * stepAmp * aimBlend;
+    const float stepRight = std::max(0.0f, -std::sin(phase)) * stepAmp * aimBlend;
+    const float liftLeft = std::max(0.0f, std::sin(phase)) * kSideStepKneeLift *
+                           swingScale * aimBlend;
+    const float liftRight = std::max(0.0f, -std::sin(phase)) * kSideStepKneeLift *
+                            swingScale * aimBlend;
+
+    // Walk swagger (upper body + aim sway): strongest at a normal walk,
+    // reduced by crouch, suppressed to zero by aiming.
+    const float swaggerScale = hipBlend * swingScale;
+    swaggerRoll = std::sin(phase) * kSwaggerRoll * swaggerScale;
+    swaggerSway = std::sin(phase) * kSwaggerSway * swaggerScale;
+    swaggerBob = -std::abs(std::cos(phase)) * kSwaggerBob * swaggerScale;
+    swaggerAimYaw = std::sin(phase) * kSwaggerAimYaw * swaggerScale;
+    swaggerAimPitch = std::sin(phase * 2.0f) * kSwaggerAimPitch * swaggerScale;
 
     // Destroyed legs never swing: they ease back to the neutral vertical pose
     // (same settle curve as settleWalk) and stay there.
@@ -410,16 +497,20 @@ void RobotRig::poseWalk(float phase, float dt) {
     if (legDestroyed[0]) {
         legLeftX += -legLeftX * settle;
         kneeLeftX += -kneeLeftX * settle;
+        legLeftZ += -legLeftZ * settle;
     } else {
         legLeftX = swing;
-        kneeLeftX = kneeLeft;
+        kneeLeftX = kneeLeftF + liftLeft;
+        legLeftZ = -stepLeft;
     }
     if (legDestroyed[1]) {
         legRightX += -legRightX * settle;
         kneeRightX += -kneeRightX * settle;
+        legRightZ += -legRightZ * settle;
     } else {
         legRightX = -swing;
-        kneeRightX = kneeRight;
+        kneeRightX = kneeRightF + liftRight;
+        legRightZ = stepRight;
     }
 }
 
@@ -429,16 +520,25 @@ void RobotRig::settleWalk(float dt) {
     legRightX += -legRightX * settle;
     kneeLeftX += -kneeLeftX * settle;
     kneeRightX += -kneeRightX * settle;
+    legLeftZ += -legLeftZ * settle;
+    legRightZ += -legRightZ * settle;
+    swaggerRoll += -swaggerRoll * settle;
+    swaggerSway += -swaggerSway * settle;
+    swaggerBob += -swaggerBob * settle;
+    swaggerAimYaw += -swaggerAimYaw * settle;
+    swaggerAimPitch += -swaggerAimPitch * settle;
 }
 
 void RobotRig::startJumpCrouch() {
     jumpCrouch = 1.0f;
-    visualYOffset = -kJumpCrouchDrop;
+    visualYOffset = -kLegHeight * (1.0f - std::cos(kJumpCrouchBend));
 }
 
 void RobotRig::setJumpAirborne(bool airborne) { airborneTarget_ = airborne; }
 
 void RobotRig::setJumpjetActive(bool active) { jumpjetTarget_ = active; }
+
+void RobotRig::setCrouched(bool crouched) { crouchTarget_ = crouched; }
 
 void RobotRig::triggerLanding() {
     jumpCrouch = 1.0f;
@@ -446,38 +546,41 @@ void RobotRig::triggerLanding() {
     jumpjetBlend = 0.0f;
     airborneTarget_ = false;
     jumpjetTarget_ = false;
-    visualYOffset = -kJumpCrouchDrop;
+    visualYOffset = -kLegHeight * (1.0f - std::cos(kJumpCrouchBend));
 }
 
 void RobotRig::updateJumpAnimation(float dt) {
     const float airTarget = airborneTarget_ ? 1.0f : 0.0f;
     const float jetTarget = jumpjetTarget_ ? 1.0f : 0.0f;
+    const float stanceTarget = crouchTarget_ ? 1.0f : 0.0f;
     jumpAirborne +=
         (airTarget - jumpAirborne) * (1.0f - std::exp(-kJumpAirBlendRate * dt));
     jumpjetBlend +=
         (jetTarget - jumpjetBlend) * (1.0f - std::exp(-kJumpjetBlendRate * dt));
+    crouchBlend +=
+        (stanceTarget - crouchBlend) * (1.0f - std::exp(-kCrouchBlendRate * dt));
     jumpCrouch = std::max(0.0f, jumpCrouch - kJumpCrouchDecay * dt);
-    visualYOffset = -kJumpCrouchDrop * jumpCrouch * (1.0f - jumpAirborne);
+    // Grounded crouch only: both the Space launch crouch and the held C stance
+    // fade out as the robot leaves the ground, so mid-air jet input never
+    // produces a crouch pose. Bending the knees shortens both legs by
+    // kLegHeight * (1 - cos(angle)); lowering the rig by the same amount
+    // keeps the feet planted while the torso and camera drop.
+    const float crouchAngle = kJumpCrouchBend * crouchPoseAmount();
+    visualYOffset = -kLegHeight * (1.0f - std::cos(crouchAngle));
 }
 
 void RobotRig::poseJump() {
-    const float crouchAngle = kJumpCrouchBend * jumpCrouch;
-    legLeftX -= crouchAngle;
-    legRightX -= crouchAngle;
-    kneeLeftX += crouchAngle * 2.0f;
-    kneeRightX += crouchAngle * 2.0f;
+    const float crouchAngle = kJumpCrouchBend * crouchPoseAmount();
+    poseThighOffset_ = -crouchAngle;
+    poseKneeOffset_ = crouchAngle * 2.0f;
 
     const float air = jumpAirborne * (1.0f - 0.55f * jumpjetBlend);
-    legLeftX -= kJumpAirTuck * air;
-    legRightX -= kJumpAirTuck * air;
-    kneeLeftX += kJumpAirKnee * air;
-    kneeRightX += kJumpAirKnee * air;
+    poseThighOffset_ -= kJumpAirTuck * air;
+    poseKneeOffset_ += kJumpAirKnee * air;
 
     const float jet = jumpjetBlend;
-    legLeftX += 0.12f * jet;
-    legRightX += 0.12f * jet;
-    kneeLeftX = std::max(0.0f, kneeLeftX - 0.24f * jet);
-    kneeRightX = std::max(0.0f, kneeRightX - 0.24f * jet);
+    poseThighOffset_ += 0.12f * jet;
+    poseKneeOffset_ = std::max(0.0f, poseKneeOffset_ - 0.24f * jet);
 }
 
 void RobotRig::aimArms(float aimPitch, float raiseBlend) {
@@ -492,8 +595,8 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         overrideMaterial != nullptr ? *overrideMaterial : accentMaterial_;
     const Matrix partScale = MatrixScale(scale, scale, scale);
 
-    auto part = [&](const Vector3& center, float rotationX) {
-        return MatrixMultiply(partScale, partTransform(center, rotationX));
+    auto part = [&](const Vector3& center, float rotationX, float rotationZ = 0.0f) {
+        return MatrixMultiply(partScale, partTransform(center, rotationX, rotationZ));
     };
     auto placed = [&](const Vector3& center) {
         return MatrixMultiply(partScale, MatrixTranslate(center.x, center.y, center.z));
@@ -522,13 +625,13 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         const float sideF = left ? -1.0f : 1.0f;
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, thigh_, bodyMat, part(thighCenter, leg.thighPitch), pelvis);
+        drawPart(*this, thigh_, bodyMat, part(thighCenter, leg.thighPitch, leg.abduct), pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        drawPart(*this, shin_, bodyMat, part(shinCenter, leg.shinPitch), pelvis);
+        drawPart(*this, shin_, bodyMat, part(shinCenter, leg.shinPitch, leg.abduct), pelvis);
 
-        drawPart(*this, joint_, accentMat, part(leg.knee, leg.shinPitch), pelvis);
-        drawPart(*this, foot_, accentMat, part(leg.footCenter, leg.footPitch), pelvis);
+        drawPart(*this, joint_, accentMat, part(leg.knee, leg.shinPitch, leg.abduct), pelvis);
+        drawPart(*this, foot_, accentMat, part(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
 
         // Hip servo
         drawPart(*this, hipServo_, detailMat,
@@ -536,20 +639,16 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                  pelvis);
 
         // Thigh cable
+        const Vector3 thighCableCenter{sideF * (kLegOffsetX - 0.08f), thighCenter.y,
+                                       thighCenter.z};
         drawPart(*this, cableThigh_, cableMat,
-                 MatrixMultiply(partScale,
-                                MatrixMultiply(MatrixRotateZ(0.0f),
-                                               MatrixTranslate(sideF * (kLegOffsetX - 0.08f),
-                                                               kLegHeight - kThighLen * 0.4f, 0.0f))),
-                 pelvis);
+                 part(thighCableCenter, leg.thighPitch, leg.abduct), pelvis);
 
         // Shin cable
+        const Vector3 shinCableCenter{sideF * (kLegOffsetX - 0.06f), shinCenter.y,
+                                      shinCenter.z};
         drawPart(*this, cableShin_, cableMat,
-                 MatrixMultiply(partScale,
-                                MatrixMultiply(MatrixRotateZ(0.0f),
-                                               MatrixTranslate(sideF * (kLegOffsetX - 0.06f),
-                                                               kLegHeight - kThighLen - kShinLen * 0.4f, 0.0f))),
-                 pelvis);
+                 part(shinCableCenter, leg.shinPitch, leg.abduct), pelvis);
 
         // Knee armor + pistons
         const Vector3 kneePos = leg.knee;
@@ -767,7 +866,7 @@ void RobotRig::draw() const {
     applyMaterialColors();
     if (!visible) return;
 
-    const Matrix body = bodyMatrix(*this);
+    const Matrix body = swaggerBodyMatrix(*this);
     const Matrix pelvis = pelvisMatrix(*this);
 
     drawRobotPieces(body, pelvis);
@@ -789,22 +888,26 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const
 void RobotRig::drawFirstPerson(const Camera3D& camera) const {
     applyMaterialColors();
 
-    const CameraBasis basis = cameraBasis(camera);
-    const Vector3 anchorWorld = Vector3Add(
-        camera.position, basisPoint(basis, Vector3{0.0f, -kFpShoulderDrop, kFpForwardOffset}));
-    const Matrix basisMat = basisRotation(basis);
+    const FpFrame frame = fpFrame(*this, camera);
+    const Matrix rolledBasis = MatrixMultiply(MatrixRotateZ(frame.roll),
+                                              basisRotation(frame.basis));
 
     auto toWorld = [&](const Vector3& local) {
-        return Vector3Add(anchorWorld, basisPoint(basis, Vector3Scale(local, kFpScale)));
+        // Rigid viewmodel roll about the anchor (applied in view space), then
+        // the camera basis — shared with viewMuzzleWorld.
+        const Vector3 scaled = Vector3Scale(local, kFpScale);
+        const Vector3 rolled = Vector3RotateByAxisAngle(scaled, Vector3{0.0f, 0.0f, 1.0f},
+                                                        frame.roll);
+        return Vector3Add(frame.anchorWorld, basisPoint(frame.basis, rolled));
     };
 
     auto drawFpPart = [&](const Mesh& mesh, const Material& material,
                           const Vector3& center, float rotationX, float rotationY) {
         const Vector3 worldCenter = toWorld(center);
-        // raymath's MatrixMultiply(A, B) computes B*A; build Ry*Rx*Basis.
+        // raymath's MatrixMultiply(A, B) computes B*A; build Basis*roll*Ry*Rx.
         const Matrix rotLocal =
             MatrixMultiply(MatrixRotateX(rotationX), MatrixRotateY(rotationY));
-        const Matrix rotWorld = MatrixMultiply(rotLocal, basisMat);
+        const Matrix rotWorld = MatrixMultiply(rotLocal, rolledBasis);
         const Matrix transform = MatrixMultiply(
             MatrixMultiply(MatrixScale(kFpScale, kFpScale, kFpScale), rotWorld),
             MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z));
@@ -849,12 +952,24 @@ Vector3 RobotRig::armBurstPoint(bool left) const {
 }
 
 Vector3 RobotRig::viewMuzzleWorld(bool left, const Camera3D& camera) const {
-    const CameraBasis basis = cameraBasis(camera);
-    const Vector3 anchorWorld = Vector3Add(
-        camera.position, basisPoint(basis, Vector3{0.0f, -kFpShoulderDrop, kFpForwardOffset}));
-    const Vector3 muzzle = fpArmPose(left).muzzle;
-    return Vector3Add(anchorWorld, basisPoint(basis, Vector3Scale(muzzle, kFpScale)));
+    // Same swagger frame as drawFirstPerson so bolts leave the drawn barrels.
+    const FpFrame frame = fpFrame(*this, camera);
+    const Vector3 scaled = Vector3Scale(fpArmPose(left).muzzle, kFpScale);
+    const Vector3 rolled = Vector3RotateByAxisAngle(scaled, Vector3{0.0f, 0.0f, 1.0f},
+                                                    frame.roll);
+    return Vector3Add(frame.anchorWorld, basisPoint(frame.basis, rolled));
 }
+
+Vector3 RobotRig::fpAnchorLocal() const {
+    // The body sways under the steady camera, so its offset mirrors into view
+    // space (body-local +X shows up on the mirrored viewmodel x axis) and the
+    // bob dips the drawn arms with the body.
+    return Vector3{-swaggerSway * kFpSwaggerSway,
+                   -kFpShoulderDrop + swaggerBob * kFpSwaggerBob,
+                   kFpForwardOffset};
+}
+
+float RobotRig::fpViewRoll() const { return -swaggerRoll * kFpSwaggerRoll; }
 
 float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const {
     float best = maxDist;
@@ -862,12 +977,12 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
     RobotPart hitPart = RobotPart::None;
 
     auto testObb = [&](const Vector3& centerLocal, const Vector3& half, float pitch,
-                       RobotPart part, bool pelvisSpace) {
+                       RobotPart part, bool pelvisSpace, float roll = 0.0f) {
         const Vector3 centerWorld =
             pelvisSpace ? localToWorldPelvis(centerLocal) : localToWorld(centerLocal);
         const float spaceYaw = pelvisSpace ? pelvisYaw : yaw;
         const float t = geom::rayObb(ray.position, ray.direction, centerWorld, half, spaceYaw,
-                                     pitch, best);
+                                     pitch, best, roll);
         if (t >= 0.0f && t < best) {
             best = t;
             hit = true;
@@ -876,36 +991,40 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
     };
 
     // Torso halves (one shared Torso section) and head. The lower half is in
-    // pelvis space so it tracks the pelvis twist.
+    // pelvis space so it tracks the pelvis twist; the upper half carries the
+    // walk-swagger roll (its center comes from localToWorld, which also bakes
+    // in the sway/bob offset).
     testObb(Vector3{0.0f, kTorsoTopY, 0.0f},
             Vector3{kTorsoTopWidth * 0.5f, kTorsoTopHeight * 0.5f, kTorsoTopDepth * 0.5f}, 0.0f,
-            RobotPart::Torso, false);
+            RobotPart::Torso, false, swaggerRoll);
     testObb(Vector3{0.0f, kTorsoBottomY, 0.0f},
             Vector3{kTorsoWidth * 0.5f, kTorsoBottomHeight * 0.5f, kTorsoDepth * 0.5f}, 0.0f,
             RobotPart::Torso, true);
     testObb(Vector3{0.0f, kLegHeight + 1.2f + 0.3f, 0.0f},
-            Vector3{0.275f, 0.275f, 0.275f}, 0.0f, RobotPart::Head, false);
+            Vector3{0.275f, 0.275f, 0.275f}, 0.0f, RobotPart::Head, false, swaggerRoll);
 
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
         const RobotPart legPart = left ? RobotPart::LegL : RobotPart::LegR;
 
-        // Thigh / shin / foot (pelvis space).
+        // Thigh / shin / foot (pelvis space). The abduct term keeps the boxes
+        // aligned with the side-step splay.
         const LegPose leg = legPose(left);
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
         testObb(thighCenter,
                 Vector3{kThighWidth * 0.5f, kThighLen * 0.5f, kThighWidth * 0.5f},
-                leg.thighPitch, legPart, true);
+                leg.thighPitch, legPart, true, leg.abduct);
         testObb(shinCenter,
                 Vector3{kShinWidth * 0.5f, kShinLen * 0.5f, kShinWidth * 0.5f},
-                leg.shinPitch, legPart, true);
+                leg.shinPitch, legPart, true, leg.abduct);
         testObb(leg.footCenter,
                 Vector3{kFootWidth * 0.5f, kFootHeight * 0.5f, kFootLength * 0.5f},
-                leg.footPitch, legPart, true);
+                leg.footPitch, legPart, true, leg.abduct);
 
         // Upper arm / lower arm / weapon mount (body space). Destroyed arms
-        // shattered away: they no longer block beams.
+        // shattered away: they no longer block beams. They share the body
+        // swagger roll.
         if (armDestroyed[left ? 0 : 1]) continue;
         const RobotPart armPart = left ? RobotPart::ArmL : RobotPart::ArmR;
         const ArmPose arm = armPose(left);
@@ -913,11 +1032,12 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
         testObb(upperCenter,
                 Vector3{kUpperArmWidth * 0.5f, kUpperArmWidth * 0.5f, kUpperArmLen * 0.5f},
-                arm.upperPitch, armPart, false);
+                arm.upperPitch, armPart, false, swaggerRoll);
         testObb(lowerCenter,
                 Vector3{kLowerArmWidth * 0.5f, kLowerArmWidth * 0.5f, kLowerArmLen * 0.5f},
-                arm.lowerPitch, armPart, false);
-        testObb(arm.wrist, Vector3{0.16f, 0.13f, 0.13f}, arm.lowerPitch, armPart, false);
+                arm.lowerPitch, armPart, false, swaggerRoll);
+        testObb(arm.wrist, Vector3{0.16f, 0.13f, 0.13f}, arm.lowerPitch, armPart, false,
+                swaggerRoll);
     }
 
     if (hit && partOut != nullptr) *partOut = hitPart;

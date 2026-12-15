@@ -7,6 +7,8 @@
 namespace {
 /** Angular speed of the leg-swing sine wave while walking (rad/s). */
 constexpr float kWalkCycleSpeed = 10.0f;
+/** Walk-cycle speed multiplier while crouched (slower, heavier steps). */
+constexpr float kCrouchWalkCycleScale = 0.5f;
 /** How quickly the arm stance blends between hip-fire and raised aim. */
 constexpr float kRaiseBlendRate = 12.0f;
 /** How long the hit flash lasts (seconds). */
@@ -62,12 +64,15 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
 
     // 3. WASD movement relative to yaw (normalized so diagonals aren't faster).
     //    Destroyed legs slow the robot: one leg halves the speed, both
-    //    immobilize it. The same movement applies while airborne for air
-    //    control.
+    //    immobilize it. Holding C while grounded crouches and slows walking to
+    //    a quarter speed; aiming (Shift) slows walking by 25% instead — the
+    //    crouch multiplier is never stacked with the aim penalty. The same
+    //    movement applies while airborne for air control (uncrouched).
     const float moveX = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
     const float moveZ = (input.forward() ? 1.0f : 0.0f) - (input.back() ? 1.0f : 0.0f);
     const bool moving = moveX != 0.0f || moveZ != 0.0f;
 
+    float moveYaw = rig.pelvisYaw;
     if (moving) {
         const float len = std::sqrt(moveX * moveX + moveZ * moveZ);
         const float sinY = std::sin(yaw);
@@ -75,14 +80,24 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         // forward = (sin, 0, cos); right = forward x up = (-cos, 0, sin)
         const float dirX = (sinY * moveZ - cosY * moveX) / len;
         const float dirZ = (cosY * moveZ + sinY * moveX) / len;
-        const float speed = kPlayerSpeed * speedScale();
+        const bool crouchWalking = input.crouchHeld() && grounded_;
+        float speed = kPlayerSpeed * speedScale();
+        if (crouchWalking) {
+            speed *= kCrouchSpeedScale;
+        } else if (input.raiseArms()) {
+            speed *= kAimWalkSpeedScale;
+        }
         position.x += dirX * speed * dt;
         position.z += dirZ * speed * dt;
+        moveYaw = std::atan2(dirX, dirZ);
+    }
 
-        // Twist the pelvis (lower torso + legs) toward the movement direction;
-        // it keeps its last facing while idle.
-        const float moveYaw = std::atan2(dirX, dirZ);
-        float dyaw = moveYaw - rig.pelvisYaw;
+    // Twist the pelvis (lower torso + legs): toward the movement direction
+    // while walking, toward the aim direction while aiming (even when idle, so
+    // the side-step shuffle stays lateral), keeping its last facing otherwise.
+    {
+        const float pelvisTarget = input.raiseArms() ? yaw : moveYaw;
+        float dyaw = pelvisTarget - rig.pelvisYaw;
         dyaw = std::atan2(std::sin(dyaw), std::cos(dyaw));
         rig.pelvisYaw += dyaw * (1.0f - std::exp(-kPelvisTurnRate * dt));
     }
@@ -93,10 +108,14 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     if (arena_) arena_->collide(position, kRobotRadius);
 
     // 5. Sync the rig to the simulated state and advance jump animation.
+    //    Crouch is a grounded stance: it switches off as soon as the robot is
+    //    airborne and resumes on landing if C is still held.
+    crouched_ = input.crouchHeld() && grounded_;
     rig.position = position;
     rig.yaw = yaw;
     rig.setJumpAirborne(!grounded_);
     rig.setJumpjetActive(jumpjetActive_);
+    rig.setCrouched(crouched_);
     rig.updateJumpAnimation(dt);
 
     // 6. Animate: arms point at the aim point (hip level by default, raised
@@ -105,20 +124,24 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     const float dx = aimPoint.x - position.x;
     const float dz = aimPoint.z - position.z;
     const float horiz = std::sqrt(dx * dx + dz * dz);
+    const float shoulderY = position.y + rig.visualYOffset + kRobotShoulderHeight;
     float pitch;
     if (horiz > 0.05f) {
-        pitch = std::atan2(aimPoint.y - kRobotShoulderHeight, horiz);
+        pitch = std::atan2(aimPoint.y - shoulderY, horiz);
     } else {
-        pitch = aimPoint.y >= kRobotShoulderHeight ? RobotRig::kMaxArmPitch
-                                                   : -RobotRig::kMaxArmPitch;
+        pitch = aimPoint.y >= shoulderY ? RobotRig::kMaxArmPitch
+                                        : -RobotRig::kMaxArmPitch;
     }
     const float targetRaise = input.raiseArms() ? 1.0f : 0.0f;
     raiseBlend_ += (targetRaise - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
     rig.aimArms(pitch, raiseBlend_);
 
     if (moving && grounded_) {
-        walkPhase_ += dt * kWalkCycleSpeed;
-        rig.poseWalk(walkPhase_, dt);
+        walkPhase_ += dt * kWalkCycleSpeed *
+                      (crouched_ ? kCrouchWalkCycleScale : 1.0f);
+        // raiseBlend_ drives the gait blend: 0 = forward walk + swagger,
+        // 1 = aiming side-step shuffle with the swagger suppressed.
+        rig.poseWalk(walkPhase_, dt, raiseBlend_);
     } else {
         rig.settleWalk(dt);
     }

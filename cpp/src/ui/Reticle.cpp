@@ -7,9 +7,10 @@ constexpr Color kHitColor{255, 64, 64, 242};
 constexpr Color kAllyColor{255, 190, 70, 242};
 }  // namespace
 
-void Reticle::update(bool hitEnemy, bool hitAlly) {
+void Reticle::update(bool hitEnemy, bool hitAlly, Vector2 swayPixels) {
     hitEnemy_ = hitEnemy;
     hitAlly_ = hitAlly;
+    swayPixels_ = swayPixels;
 }
 
 void Reticle::setFirstPerson(bool isFirstPerson) { firstPerson_ = isFirstPerson; }
@@ -18,8 +19,9 @@ void Reticle::draw() const {
     if (!firstPerson_) return;
 
     const Color color = hitEnemy_ ? kHitColor : (hitAlly_ ? kAllyColor : kDefaultColor);
-    const Vector2 center{static_cast<float>(GetScreenWidth()) * 0.5f,
-                         static_cast<float>(GetScreenHeight()) * 0.5f};
+    // The crosshair rides the walk-swagger aim drift (zero while aiming).
+    const Vector2 center{static_cast<float>(GetScreenWidth()) * 0.5f + swayPixels_.x,
+                         static_cast<float>(GetScreenHeight()) * 0.5f + swayPixels_.y};
 
     // Center dot (2x2, rounded in the JS with border-radius; a circle here).
     DrawCircleV(center, 1.2f, color);

@@ -35,15 +35,20 @@ float rayAabb(const Vector3& origin, const Vector3& dir, const BoundingBox& box,
 
 /**
  * Ray vs oriented box: transforms the ray into box-local space (yaw around Y,
- * then optional pitch around X) and slab-tests the axis-aligned local box.
+ * then optional roll around Z, then optional pitch around X) and slab-tests
+ * the axis-aligned local box.
  * @param center box center (world)
  * @param half half-extents (local)
  * @param yaw rotation around Y (radians)
  * @param pitch rotation around X applied after yaw (radians)
+ * @param maxDist maximum hit distance along dir
+ * @param roll rotation around Z applied between yaw and pitch (radians);
+ *        used for body swagger roll and lateral leg abduction. Defaults to 0
+ *        so existing callers keep the plain yaw+pitch behavior.
  * @returns distance along dir to the hit, or -1.0f on miss
  */
 float rayObb(const Vector3& origin, const Vector3& dir, const Vector3& center,
-             const Vector3& half, float yaw, float pitch, float maxDist);
+             const Vector3& half, float yaw, float pitch, float maxDist, float roll = 0.0f);
 
 /**
  * Axis-aligned box from a center point and half-extents.

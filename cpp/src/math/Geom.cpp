@@ -39,13 +39,18 @@ float rayAabb(const Vector3& origin, const Vector3& dir, const BoundingBox& box,
 }
 
 float rayObb(const Vector3& origin, const Vector3& dir, const Vector3& center, const Vector3& half,
-             float yaw, float pitch, float maxDist) {
-    // World -> local: translate, rotate -yaw around Y, rotate -pitch around X.
+             float yaw, float pitch, float maxDist, float roll) {
+    // World -> local: translate, rotate -yaw around Y, rotate -roll around Z,
+    // rotate -pitch around X. The box's local->world orientation is
+    // yaw(y) * roll(z) * pitch(x), so the inverse peels them off in reverse
+    // (roll between yaw and pitch keeps leg abduction + swagger roll exact).
     const Vector3 rel = Vector3Subtract(origin, center);
+    const Vector3 relDeYaw = Vector3RotateByAxisAngle(rel, Vector3{0, 1, 0}, -yaw);
+    const Vector3 dirDeYaw = Vector3RotateByAxisAngle(dir, Vector3{0, 1, 0}, -yaw);
     const Vector3 localOrigin = Vector3RotateByAxisAngle(
-        Vector3RotateByAxisAngle(rel, Vector3{0, 1, 0}, -yaw), Vector3{1, 0, 0}, -pitch);
+        Vector3RotateByAxisAngle(relDeYaw, Vector3{0, 0, 1}, -roll), Vector3{1, 0, 0}, -pitch);
     const Vector3 localDir = Vector3RotateByAxisAngle(
-        Vector3RotateByAxisAngle(dir, Vector3{0, 1, 0}, -yaw), Vector3{1, 0, 0}, -pitch);
+        Vector3RotateByAxisAngle(dirDeYaw, Vector3{0, 0, 1}, -roll), Vector3{1, 0, 0}, -pitch);
     return rayAabb(localOrigin, localDir, Vector3{-half.x, -half.y, -half.z},
                    Vector3{half.x, half.y, half.z}, maxDist);
 }

@@ -50,8 +50,11 @@ void CameraController::update(float /*dt*/) {
 
     const Vector3 focusPosition =
         spectatorTarget_ != nullptr ? spectatorTarget_->position : player_.position;
+    const RobotRig& focusRig =
+        spectatorTarget_ != nullptr ? spectatorTarget_->rig : player_.rig;
     const Vector3 eyePosition =
-        Vector3Add(focusPosition, Vector3{0.0f, kRobotEyeHeight, 0.0f});
+        Vector3Add(focusPosition,
+                   Vector3{0.0f, kRobotEyeHeight + focusRig.visualYOffset, 0.0f});
 
     if (firstPerson && spectatorTarget_ == nullptr) {
         camera_.position = eyePosition;
@@ -64,7 +67,9 @@ void CameraController::update(float /*dt*/) {
                            -std::cos(yaw) * std::cos(pitch)};
         camera_.position = Vector3Add(eyePosition, Vector3Scale(back, kThirdPersonDistance));
         camera_.position.y = eyePosition.y + kThirdPersonHeight;
-        camera_.target = Vector3Add(focusPosition, Vector3{0.0f, kThirdPersonLookHeight, 0.0f});
+        camera_.target = Vector3Add(
+            focusPosition,
+            Vector3{0.0f, kThirdPersonLookHeight + focusRig.visualYOffset, 0.0f});
     }
 
     updateAim();
@@ -72,7 +77,40 @@ void CameraController::update(float /*dt*/) {
 
 void CameraController::updateAim() {
     const Vector3 cameraDir = Vector3Normalize(Vector3Subtract(camera_.target, camera_.position));
-    const Ray ray{camera_.position, cameraDir};
+
+    // Walk swagger sways the aim ray, not the camera view: rotate the ray by
+    // the rig's aim-sway yaw/pitch in camera space (yaw about the camera up,
+    // then pitch about the camera right). The reticle offset is the exact
+    // perspective projection of that rotation, so the crosshair sits on the
+    // ray the shots follow. Aiming (or spectating) settles the sway to zero.
+    Vector3 rayDir = cameraDir;
+    aimSwayPixels = Vector2{0.0f, 0.0f};
+    if (spectatorTarget_ == nullptr &&
+        (player_.rig.swaggerAimYaw != 0.0f || player_.rig.swaggerAimPitch != 0.0f)) {
+        Vector3 forward = cameraDir;
+        Vector3 right = Vector3CrossProduct(forward, camera_.up);
+        if (Vector3Length(right) < 1e-6f) right = Vector3{1.0f, 0.0f, 0.0f};
+        right = Vector3Normalize(right);
+        const Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+        rayDir = Vector3RotateByAxisAngle(forward, up, player_.rig.swaggerAimYaw);
+        rayDir = Vector3RotateByAxisAngle(rayDir, right, player_.rig.swaggerAimPitch);
+        rayDir = Vector3Normalize(rayDir);
+
+        const float zc = Vector3DotProduct(rayDir, forward);
+        if (zc > 1e-4f) {
+            const float tanHalfY = std::tan(camera_.fovy * DEG2RAD * 0.5f);
+            const float tanHalfX =
+                tanHalfY * static_cast<float>(GetScreenWidth()) /
+                static_cast<float>(GetScreenHeight());
+            aimSwayPixels.x = Vector3DotProduct(rayDir, right) / zc / tanHalfX *
+                              static_cast<float>(GetScreenWidth()) * 0.5f;
+            aimSwayPixels.y = -Vector3DotProduct(rayDir, up) / zc / tanHalfY *
+                              static_cast<float>(GetScreenHeight()) * 0.5f;
+        }
+    }
+
+    const Ray ray{camera_.position, rayDir};
 
     float bestT = -1.0f;
     hitEnemy = false;
@@ -120,7 +158,7 @@ void CameraController::updateAim() {
     if (bestT >= 0.0f) {
         aimPoint = Vector3Add(ray.position, Vector3Scale(ray.direction, bestT));
     } else {
-        aimPoint = Vector3Add(camera_.position, Vector3Scale(cameraDir, 60.0f));
+        aimPoint = Vector3Add(camera_.position, Vector3Scale(rayDir, 60.0f));
     }
-    aimDirection = cameraDir;
+    aimDirection = rayDir;
 }

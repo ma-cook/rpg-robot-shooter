@@ -21,8 +21,15 @@
  *     drawn nor hittable and cannot fire.
  *   - legs: hip joint -> thigh -> knee joint -> shin -> ankle -> foot. poseWalk()
  *     swings the thighs and flexes the knees; the feet counter-rotate to stay
- *     level with the ground. Destroyed legs never swing: they ease back to a
- *     neutral vertical pose and freeze.
+ *     level with the ground. With aimBlend (Shift stance) the gait blends into
+ *     a lateral side-step shuffle: the legs splay out and lift alternately in
+ *     the pelvis frame while the pelvis faces the aim direction. Destroyed
+ *     legs never swing: they ease back to a neutral vertical pose and freeze.
+ *
+ *   Walk swagger — while walking, poseWalk also drives a slight upper-body
+ *   roll/sway/bob (and matching aim-sway angles, exposed for the camera/aim
+ *   ray) scaled by (1 - aimBlend); the legs stay planted and the aim blend
+ *   kills all of it for a steady shoulder aim.
  *
  * Conventions the rest of the game relies on:
  *
@@ -116,14 +123,37 @@ public:
     float jumpCrouch = 0.0f;
     float jumpAirborne = 0.0f;
     float jumpjetBlend = 0.0f;
-    /** Render-only vertical offset (crouch lowers the torso while feet plant). */
+    /** Held C crouch stance blend (0..1); driven by setCrouched(). */
+    float crouchBlend = 0.0f;
+    /**
+     * Render-only vertical offset: the knee bend shortens the legs, so the
+     * whole rig drops by the lost leg height and the feet stay planted.
+     */
     float visualYOffset = 0.0f;
 
-    // Walk pose: hip (thigh) X rotations and knee flex (>= 0).
+    // Walk pose: hip (thigh) X rotations and knee flex (>= 0), plus lateral
+    // (Z-axis) abduction used by the aiming side-step shuffle. poseJump()
+    // layers its crouch/air/jet rotations as separate offsets in legPose().
     float legLeftX = 0.0f;
     float legRightX = 0.0f;
     float kneeLeftX = 0.0f;
     float kneeRightX = 0.0f;
+    /** Lateral leg splay (rad, Z rotation in the pelvis frame; out = signed). */
+    float legLeftZ = 0.0f;
+    float legRightZ = 0.0f;
+
+    /**
+     * Walk swagger (upper body only; legs stay planted). Driven by poseWalk
+     * from the walk phase, scaled by (1 - aimBlend); settleWalk eases all of
+     * it to zero when idle/airborne. The aim-sway angles rotate the aim ray
+     * (CameraController) so shots follow the swayed aim while the camera
+     * view itself stays steady.
+     */
+    float swaggerRoll = 0.0f;     // upper-body roll (rad, about local Z)
+    float swaggerSway = 0.0f;     // lateral offset (units, body-local X)
+    float swaggerBob = 0.0f;      // vertical offset (units, negative = dip)
+    float swaggerAimYaw = 0.0f;   // aim-sway yaw (rad) for the camera/reticle
+    float swaggerAimPitch = 0.0f; // aim-sway pitch (rad) for the camera/reticle
 
     // Destroyed limbs (index 0 = left, 1 = right). Destroyed arms vanish in a
     // debris burst; destroyed legs stay visible, frozen in a neutral pose.
@@ -149,9 +179,16 @@ public:
     /**
      * Draw a camera-space first-person viewmodel of the arm/weapon chain.
      * The world rig stays hidden in first person; the viewmodel sits just in
-     * front of the camera and draws with depth testing enabled.
+     * front of the camera and draws with depth testing enabled. Carries the
+     * walk-swagger drift (damped, mirrored into view space) — viewMuzzleWorld
+     * shares this exact frame so bolt origins match the drawn barrels.
      */
     void drawFirstPerson(const Camera3D& camera) const;
+
+    /** First-person viewmodel anchor (camera space) including walk swagger. */
+    [[nodiscard]] Vector3 fpAnchorLocal() const;
+    /** First-person viewmodel roll (camera space) matching the body swagger. */
+    [[nodiscard]] float fpViewRoll() const;
 
     /**
      * Draw the robot pieces (body, legs, torso, arms, etc.) using the given
@@ -166,14 +203,21 @@ public:
      */
     void drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const;
 
-    /** Shared walk animation helpers (used by PlayerRobot and AIRobot). */
-    void poseWalk(float phase, float dt);
+    /**
+     * Shared walk animation helpers (used by PlayerRobot and AIRobot).
+     * `aimBlend` 0 = forward gait + swagger, 1 = side-step shuffle with the
+     * swagger suppressed (shoulder-aim stance). AI robots keep the default 0
+     * (hip-fire walk swagger only).
+     */
+    void poseWalk(float phase, float dt, float aimBlend = 0.0f);
     void settleWalk(float dt);
 
     /** Jump/jet animation state. */
     void startJumpCrouch();
     void setJumpAirborne(bool airborne);
     void setJumpjetActive(bool active);
+    /** Hold the crouched stance (C). Crouch is suppressed while airborne. */
+    void setCrouched(bool crouched);
     void triggerLanding();
     void updateJumpAnimation(float dt);
     /** Add the active crouch/air/jet offsets on top of the current walk pose. */
@@ -215,6 +259,7 @@ private:
         float thighPitch = 0.0f;  // X rotation of the thigh
         float shinPitch = 0.0f;   // X rotation of the shin (hip + knee)
         float footPitch = 0.0f;   // X rotation of the foot in group space
+        float abduct = 0.0f;      // Z rotation (side-step lateral splay)
     };
 
     struct ArmPose {
@@ -243,6 +288,8 @@ private:
     /** Pelvis-space variant: rotates around Y by pelvisYaw instead of yaw. */
     [[nodiscard]] Vector3 localToWorldPelvis(const Vector3& local) const;
     [[nodiscard]] float shoulderElevation() const;
+    /** Active grounded crouch blend after airborne suppression. */
+    [[nodiscard]] float crouchPoseAmount() const;
     [[nodiscard]] LegPose legPose(bool left) const;
     [[nodiscard]] ArmPose armPose(bool left) const;
     [[nodiscard]] ArmPose fpArmPose(bool left) const;
@@ -293,18 +340,46 @@ private:
     static constexpr float kWalkHipAmplitude = 0.55f;
     static constexpr float kWalkKneeAmplitude = 0.9f;
     static constexpr float kWalkSettleRate = 10.0f;
+    /** Walk swing/knee reduction at full crouch (keeps the legs in a squat). */
+    static constexpr float kCrouchWalkAmplitudeScale = 0.5f;
+
+    // Walk swagger tuning (upper body + aim sway; starts slight, tuned from
+    // --smoke-aim captures). All of it scales with (1 - aimBlend) and with the
+    // crouch walk-amplitude scale, and settles to zero when idle/airborne.
+    static constexpr float kSwaggerRoll = 0.035f;      // body roll (rad)
+    static constexpr float kSwaggerSway = 0.10f;       // lateral sway (units)
+    static constexpr float kSwaggerBob = 0.05f;        // vertical dip (units)
+    static constexpr float kSwaggerAimYaw = 0.03f;     // aim-sway yaw (rad)
+    static constexpr float kSwaggerAimPitch = 0.015f;  // aim-sway pitch (rad)
+    // Side-step shuffle (aiming gait): lateral leg abduction + step knee lift.
+    static constexpr float kSideStepAbduction = 0.25f;  // rad
+    static constexpr float kSideStepKneeLift = 0.45f;   // rad
+
+    // First-person viewmodel swagger mapping: the viewmodel is rigid with the
+    // swaying body but sits close to the steady camera, so the world-space
+    // offsets are damped to keep the drift subtle (and matching between the
+    // drawn arms and viewMuzzleWorld bolt origins).
+    static constexpr float kFpSwaggerSway = 0.012f;
+    static constexpr float kFpSwaggerBob = 0.30f;
+    static constexpr float kFpSwaggerRoll = 1.0f;
 
     // Jump/jet pose tuning.
-    static constexpr float kJumpCrouchBend = 0.52f;
-    static constexpr float kJumpCrouchDrop = 0.18f;
+    static constexpr float kJumpCrouchBend = 0.80f;
     static constexpr float kJumpAirTuck = 0.30f;
     static constexpr float kJumpAirKnee = 0.62f;
     static constexpr float kJumpCrouchDecay = 4.5f;
     static constexpr float kJumpAirBlendRate = 10.0f;
     static constexpr float kJumpjetBlendRate = 14.0f;
+    static constexpr float kCrouchBlendRate = 12.0f;
 
     bool airborneTarget_ = false;
     bool jumpjetTarget_ = false;
+    bool crouchTarget_ = false;
+
+    // Per-frame jump/crouch/air/jet leg offsets applied on top of the walk
+    // pose without mutating the persistent walk-cycle angles.
+    float poseThighOffset_ = 0.0f;
+    float poseKneeOffset_ = 0.0f;
 
     // First-person viewmodel framing: forearms enter from the lower screen
     // corners, elbows just off-screen in hip-fire (so no shoulder/upper arm

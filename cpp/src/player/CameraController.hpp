@@ -8,11 +8,15 @@
  * Each update(dt):
  *   1. drains the mouse deltas and integrates yaw/pitch,
  *   2. positions the camera at the robot's head (first person, using
- *      kRobotEyeHeight) or behind and above it (third person); the player rig
+ *      kRobotEyeHeight plus the rig's crouch height offset) or behind and
+ *      above it (third person); the player rig
  *      is hidden in first person so its own boxes don't fill the view
  *      (enemy lasers still hit — the rig is just not drawn),
  *   3. raycasts from the camera through the screen center against the arena
- *      obstacles and all AI hit boxes to compute the aim point.
+ *      obstacles and all AI hit boxes to compute the aim point. The ray (not
+ *      the camera view) is rotated by the rig's walk-swagger aim angles while
+ *      hip-firing, so the crosshair (reticle offset) and the shots follow the
+ *      swayed ray; holding Shift settles the swagger and the ray.
  *
  * Conventions (mirroring RobotFactory / PlayerRobot):
  *   - yaw = atan2(dx, dz): the robot faces local +Z, so yaw 0 looks toward +Z.
@@ -73,6 +77,12 @@ public:
     Vector3 aimPoint{0.0f, kRobotEyeHeightDefault, 10.0f};
     /** Unit direction of the current center-screen aim ray. */
     Vector3 aimDirection{0.0f, 0.0f, 1.0f};
+    /**
+     * Walk-swagger aim drift in screen pixels: where the swayed aim ray
+     * crosses the screen relative to the (steady) view center. Feeds the
+     * reticle so the crosshair sits exactly on the ray the shots follow.
+     */
+    Vector2 aimSwayPixels{0.0f, 0.0f};
     /** True when the current aim raycast hit a hostile robot before anything else. */
     bool hitEnemy = false;
     /** True when the current aim raycast hit a same-team robot. */
