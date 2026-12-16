@@ -32,6 +32,7 @@
 
 class Arena;
 class DebrisSystem;
+class Highway;
 struct Building;
 
 class AIRobot : public Damageable {
@@ -50,6 +51,9 @@ public:
 
     /** Supply the static world and shared tactical map. */
     void setWorld(const Arena* arena, TacticalMap* map);
+
+    /** Attach the raised highway for ground-height movement (null = flat). */
+    void setHighway(const Highway* highway) { highway_ = highway; }
 
     /** Set the area searched before a hostile has been seen or heard. */
     void setSearchAnchor(const Vector3& position);
@@ -93,6 +97,16 @@ public:
      */
     [[nodiscard]] float speedScale() const;
 
+    // Mobility state (player parity; used by the tactics triggers and tests).
+    [[nodiscard]] bool grounded() const { return grounded_; }
+    [[nodiscard]] bool dashing() const { return dashing_; }
+    [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
+    [[nodiscard]] float dashFuel() const { return dashFuel_; }
+    [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
+    [[nodiscard]] bool crouching() const { return crouching_; }
+    /** Smoke-test hook: force the dash charge gauge (0..kDashFuelMax). */
+    void debugSetDashFuel(float fuel) { dashFuel_ = fuel; }
+
     /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
     [[nodiscard]] float totalPartsHealth() const;
 
@@ -116,12 +130,39 @@ private:
     /** Invoke the registered onFire callbacks with a LaserShot. */
     void fire();
 
+    // Mobility helpers (player-parity physics, see PlayerRobot).
+    bool tryJump();
+    bool tryActivateJumpjet();
+    void updateVerticalMotion(float dt);
+    void updateJumpjetFuel(float dt);
+    void updateDashFuel(float dt);
+
     const Arena* arena_ = nullptr;
+    const Highway* highway_ = nullptr;
     DebrisSystem* debris_ = nullptr;
+    DamageSystem& damageSystem_;
     AiTactics tactics_;
 
     Vector3 aimTarget_{0.0f, 2.0f, 0.0f};
     float pelvisYaw_ = -2.498f;
     float walkPhase_ = 0.0f;
+    float raiseBlend_ = 0.0f;  // shoulder-aim pose blend
     std::vector<std::function<void(const LaserShot&)>> fireCallbacks_;
+
+    // Jump/jet state.
+    bool grounded_ = true;
+    bool jumpjetActive_ = false;
+    float verticalVelocity_ = 0.0f;
+    float jumpjetFuel_ = robotMove::kJumpjetFuelMax;
+    float jumpjetRegenTimer_ = 0.0f;
+
+    // Dash state (direction locks at ignition, like the player).
+    bool dashing_ = false;
+    float dashTimer_ = 0.0f;
+    Vector3 dashDir_{};
+    float dashFuel_ = robotMove::kDashFuelMax;
+    float dashRegenTimer_ = 0.0f;
+
+    // Held crouch stance this frame (suppressed while dashing/airborne).
+    bool crouching_ = false;
 };

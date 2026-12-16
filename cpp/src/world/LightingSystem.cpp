@@ -172,8 +172,8 @@ void LightingSystem::update(float dt) {
 }
 
 void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color color,
-                              float yaw, bool emissive,
-                              float emissiveIntensity) const {
+                              float yaw, bool emissive, float emissiveIntensity, float pitch,
+                              float roll) const {
     if (!ready_) {
         DrawCube(center, size.x, size.y, size.z, color);
         return;
@@ -194,11 +194,24 @@ void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color 
 
     const float cosYaw = std::cos(yaw);
     const float sinYaw = std::sin(yaw);
+    const float cosPitch = std::cos(pitch);
+    const float sinPitch = std::sin(pitch);
+    const float cosRoll = std::cos(roll);
+    const float sinRoll = std::sin(roll);
     const Vector3 half = Vector3Scale(size, 0.5f);
 
+    // local->world orientation yaw(Y) * roll(Z) * pitch(X) — the inverse of
+    // geom::rayObb's world->local order. With pitch/roll = 0 this reduces to
+    // the original yaw-only rotation.
     const auto rotate = [&](const Vector3& local) {
-        return Vector3{local.x * cosYaw + local.z * sinYaw, local.y,
-                       -local.x * sinYaw + local.z * cosYaw};
+        float x = local.x;
+        float y = local.y * cosPitch - local.z * sinPitch;  // pitch about X
+        float z = local.y * sinPitch + local.z * cosPitch;
+        const float rolledX = x * cosRoll - y * sinRoll;    // roll about Z
+        const float rolledY = x * sinRoll + y * cosRoll;
+        x = rolledX;
+        y = rolledY;
+        return Vector3{x * cosYaw + z * sinYaw, y, -x * sinYaw + z * cosYaw};  // yaw about Y
     };
     const auto point = [&](float x, float y, float z) {
         const Vector3 rotated = rotate(Vector3{x * half.x, y * half.y, z * half.z});

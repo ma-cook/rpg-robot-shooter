@@ -1,7 +1,9 @@
 #include "ai/AIRobot.hpp"
 
 #include "world/Arena.hpp"
+#include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
+#include "world/Highway.hpp"
 
 namespace {
 /** How quickly the upper body turns toward its aim point (rad/s blend). */
@@ -10,6 +12,10 @@ constexpr float kAimTurnRate = 12.0f;
 constexpr float kPelvisTurnRate = 10.0f;
 /** Angular speed of the leg-swing sine wave while moving (rad/s). */
 constexpr float kWalkCycleSpeed = 10.0f;
+/** Walk-cycle speed multiplier while crouched (slower, heavier steps). */
+constexpr float kCrouchWalkCycleScale = 0.5f;
+/** How quickly the arm stance blends between hip-fire and raised aim. */
+constexpr float kRaiseBlendRate = 12.0f;
 /** Per-frame movement below this counts as standing still. */
 constexpr float kWalkMoveEpsilon = 0.001f;
 
@@ -23,7 +29,7 @@ float wrapAngle(float angle) { return std::atan2(std::sin(angle), std::cos(angle
 }  // namespace
 
 AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris)
-    : debris_(debris), rig({}) {
+    : debris_(debris), damageSystem_(damageSystem), rig({}) {
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
@@ -78,6 +84,11 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         speedScale(),
         teamId,
         this,
+        grounded_,
+        dashing_,
+        position.y > 0.5f,
+        dashFuel_,
+        jumpjetFuel_,
     };
     const AiIntent intent = tactics_.update(dt, self, targets);
     applyIntent(intent, dt);
@@ -89,13 +100,78 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     if (moveLength > 1e-5f) move = Vector3Scale(move, 1.0f / moveLength);
     else move = Vector3{};
 
-    const Vector3 previous = position;
-    if (speedScale() > 0.0f && Vector3LengthSqr(move) > 1e-6f) {
-        position.x += move.x * kAiSpeed * speedScale() * dt;
-        position.z += move.z * kAiSpeed * speedScale() * dt;
+    // 1. Dash ignition: a movement direction is required; the charge is spent
+    //    at ignition and the direction locks for the dash duration.
+    if (intent.dash && !dashing_ && speedScale() > 0.0f &&
+        dashFuel_ >= robotMove::kDashFuelCost && moveLength > 1e-5f) {
+        dashing_ = true;
+        dashTimer_ = robotMove::kDashDuration;
+        dashDir_ = move;
+        dashFuel_ -= robotMove::kDashFuelCost;
     }
-    position.y = 0.0f;
-    if (arena_) arena_->collide(position, kRobotRadius);
+
+    // 2. Jump edge while grounded; jetting sustains (and ignites) airborne.
+    if (intent.jump && !dashing_ && grounded_) {
+        tryJump();
+    }
+    if (intent.jetting && !dashing_ && !grounded_) {
+        tryActivateJumpjet();
+    }
+    if (jumpjetActive_ && !intent.jetting) {
+        jumpjetActive_ = false;
+    }
+
+    // 3. Horizontal movement: an active dash overrides walking (crouch
+    //    slows the walk; the dash bypasses it like the player's does).
+    const Vector3 previous = position;
+    const float prevX = position.x;
+    const float prevZ = position.z;
+    float intendedSpeed = 0.0f;
+    if (dashing_ && speedScale() > 0.0f) {
+        intendedSpeed = kAiSpeed * robotMove::kDashSpeedScale * speedScale();
+        position.x += dashDir_.x * intendedSpeed * dt;
+        position.z += dashDir_.z * intendedSpeed * dt;
+    } else if (speedScale() > 0.0f && Vector3LengthSqr(move) > 1e-6f) {
+        float speed = kAiSpeed * speedScale();
+        if (crouching_) speed *= robotMove::kCrouchSpeedScale;
+        intendedSpeed = speed;
+        position.x += move.x * intendedSpeed * dt;
+        position.z += move.z * intendedSpeed * dt;
+    }
+
+    // 4. Ground-height gate: ramp sides and deck rails wall off moves that
+    //    would need to climb more than kMaxStepUp (same as the player).
+    if ((dashing_ || Vector3LengthSqr(move) > 1e-6f) && highway_ != nullptr) {
+        const auto walled = [&](float x, float z) {
+            bool blocked = false;
+            highway_->groundHeight(Vector3{x, position.y, z}, position.y,
+                                   robotMove::kMaxStepUp, &blocked);
+            return blocked;
+        };
+        if (walled(position.x, position.z)) {
+            const float newX = position.x;
+            const float newZ = position.z;
+            if (!walled(newX, prevZ)) {
+                position.z = prevZ;
+            } else if (!walled(prevX, newZ)) {
+                position.x = prevX;
+            } else {
+                position.x = prevX;
+                position.z = prevZ;
+            }
+        }
+    }
+
+    if (dashing_) {
+        dashTimer_ -= dt;
+        if (dashTimer_ <= 0.0f) {
+            dashing_ = false;
+            dashTimer_ = 0.0f;
+            // The cooldown starts when the dash ends; updateDashFuel is
+            // suspended while dashing so the charge refills afterward.
+            dashRegenTimer_ = robotMove::kDashCooldown;
+        }
+    }
 
     aimTarget_ = intent.aimPoint;
     const Vector3 aimFlat = Vector3{aimTarget_.x - position.x, 0.0f, aimTarget_.z - position.z};
@@ -106,15 +182,43 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     }
 
     float pelvisTarget = yaw;
-    if (Vector3LengthSqr(move) > 1e-6f) {
+    if (dashing_) {
+        pelvisTarget = std::atan2(dashDir_.x, dashDir_.z);
+    } else if (Vector3LengthSqr(move) > 1e-6f) {
         pelvisTarget = std::atan2(move.x, move.z);
     }
     pelvisYaw_ += wrapAngle(pelvisTarget - pelvisYaw_) * (1.0f - std::exp(-kPelvisTurnRate * dt));
     pelvisYaw_ = wrapAngle(pelvisYaw_);
 
+    // 5. Fuel + vertical physics + horizontal collision. Walking into a
+    //    standing building piece grinds it; dashing obliterates it.
+    updateJumpjetFuel(dt);
+    updateDashFuel(dt);
+    updateVerticalMotion(dt);
+    if (arena_) {
+        if (BuildingPiece* contacted = arena_->collide(position, kRobotRadius);
+            contacted != nullptr && intendedSpeed > 0.0f) {
+            if (dashing_) {
+                damageSystem_.applyDamage(*contacted, 1.0e6f, position);
+            } else {
+                damageSystem_.applyDamage(*contacted,
+                                          intendedSpeed * kRamDamagePerSpeedSecond * dt,
+                                          position);
+            }
+        }
+    }
+
+    // 6. Sync the rig and animate: dash lunge / crouch / air poses layer on
+    //    top of the walk cycle exactly like the player rig.
+    crouching_ = intent.crouch && grounded_ && !dashing_;
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = pelvisYaw_;
+    rig.setJumpAirborne(!grounded_);
+    rig.setJumpjetActive(jumpjetActive_);
+    rig.setCrouched(crouching_);
+    rig.setDashing(dashing_);
+    rig.updateJumpAnimation(dt);
 
     const float horiz = std::sqrt(aimFlat.x * aimFlat.x + aimFlat.z * aimFlat.z);
     float pitch;
@@ -124,11 +228,16 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         pitch = aimTarget_.y >= kRobotShoulderHeight ? RobotRig::kMaxArmPitch
                                                      : -RobotRig::kMaxArmPitch;
     }
-    rig.aimArms(pitch, 0.0f);  // AI always uses the hip-fire stance (no Shift)
+    // Shoulder-aim pose while firing windows are open (raise blend, as if
+    // the AI were holding Shift).
+    const float raiseTarget = intent.armRaise;
+    raiseBlend_ += (raiseTarget - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
+    rig.aimArms(pitch, raiseBlend_);
 
     const float moved = Vector3Distance(previous, position);
     if (moved > kWalkMoveEpsilon) {
-        walkPhase_ += dt * kWalkCycleSpeed;
+        walkPhase_ += dt * kWalkCycleSpeed *
+                      (crouching_ ? kCrouchWalkCycleScale : 1.0f);
         rig.poseWalk(walkPhase_, dt);
     } else {
         rig.settleWalk(dt);
@@ -141,6 +250,103 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
 
     if (intent.fire && health > 0.0f) {
         fire();
+    }
+}
+
+bool AIRobot::tryJump() {
+    if (!grounded_ || speedScale() <= 0.0f) return false;
+    const float height = robotMove::kJumpHeight * speedScale();
+    verticalVelocity_ = std::sqrt(2.0f * robotMove::kJumpGravity * height);
+    grounded_ = false;
+    jumpjetActive_ = false;
+    rig.startJumpCrouch();
+    return true;
+}
+
+bool AIRobot::tryActivateJumpjet() {
+    if (grounded_ || jumpjetActive_ || speedScale() < 1.0f ||
+        jumpjetFuel_ <= 0.0f) {
+        return false;
+    }
+    jumpjetActive_ = true;
+    jumpjetRegenTimer_ = robotMove::kJumpjetRegenDelay;
+    return true;
+}
+
+void AIRobot::updateVerticalMotion(float dt) {
+    // Ground under the feet: the highway's walkable surface when attached,
+    // otherwise the flat arena floor.
+    const float ground =
+        highway_ != nullptr
+            ? highway_->groundHeight(position, position.y, robotMove::kMaxStepUp, nullptr)
+            : 0.0f;
+
+    if (grounded_) {
+        if (position.y - ground > robotMove::kMaxStepUp) {
+            grounded_ = false;  // walked off an edge: fall from here
+        } else {
+            position.y = ground;
+            verticalVelocity_ = 0.0f;
+            return;
+        }
+    }
+
+    verticalVelocity_ -= robotMove::kJumpGravity * dt;
+    if (jumpjetActive_) {
+        verticalVelocity_ += robotMove::kJumpjetThrust * dt;
+        verticalVelocity_ = std::min(verticalVelocity_, robotMove::kJumpjetMaxRise);
+    } else {
+        verticalVelocity_ = std::max(verticalVelocity_, -robotMove::kJumpTerminalFall);
+    }
+
+    const float previousY = position.y;
+    position.y += verticalVelocity_ * dt;
+
+    // Ceiling bonk: rising into the deck underside stops the climb.
+    if (highway_ != nullptr && verticalVelocity_ > 0.0f) {
+        const float ceiling = highway_->ceilingAbove(position, previousY);
+        if (position.y >= ceiling - 0.05f) {
+            position.y = ceiling - 0.05f;
+            verticalVelocity_ = 0.0f;
+        }
+    }
+
+    if (position.y > ground) return;
+
+    position.y = ground;
+    grounded_ = true;
+    jumpjetActive_ = false;
+    if (verticalVelocity_ < -3.0f) rig.triggerLanding();
+    verticalVelocity_ = 0.0f;
+}
+
+void AIRobot::updateJumpjetFuel(float dt) {
+    if (jumpjetActive_) {
+        jumpjetFuel_ = std::max(0.0f, jumpjetFuel_ - dt);
+        jumpjetRegenTimer_ = robotMove::kJumpjetRegenDelay;
+        if (jumpjetFuel_ <= 0.0f) jumpjetActive_ = false;
+        return;
+    }
+
+    if (jumpjetRegenTimer_ > 0.0f) {
+        jumpjetRegenTimer_ = std::max(0.0f, jumpjetRegenTimer_ - dt);
+    }
+    if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < robotMove::kJumpjetFuelMax) {
+        jumpjetFuel_ =
+            std::min(robotMove::kJumpjetFuelMax, jumpjetFuel_ + robotMove::kJumpjetRegenRate * dt);
+    }
+}
+
+void AIRobot::updateDashFuel(float dt) {
+    if (dashing_) return;  // the charge is spent at ignition; the cooldown
+                           // starts when the dash ends
+
+    if (dashRegenTimer_ > 0.0f) {
+        dashRegenTimer_ = std::max(0.0f, dashRegenTimer_ - dt);
+        dashFuel_ = std::min(
+            robotMove::kDashFuelMax,
+            dashFuel_ + (robotMove::kDashFuelMax / robotMove::kDashCooldown) * dt);
+        if (dashRegenTimer_ <= 0.0f) dashFuel_ = robotMove::kDashFuelMax;  // ready
     }
 }
 
@@ -287,6 +493,9 @@ void AIRobot::drawDebugHud() const {
     line(TextFormat("evading: %s   shot: %s", info.evading ? "yes" : "no",
                     info.shotBlocked ? "blocked" : "clear"),
          info.shotBlocked ? ColorHex(0xffb05c) : RAYWHITE);
+    line(TextFormat("dash: %s   jet: %s   crouch: %s   deck: %s", info.dashing ? "yes" : "no",
+                    info.jetting ? "yes" : "no", info.crouching ? "yes" : "no",
+                    info.elevated ? "yes" : "no"));
     if (info.hasLastKnown) {
         line(TextFormat("last known: %.1f, %.1f", info.lastKnown.x, info.lastKnown.z));
     }

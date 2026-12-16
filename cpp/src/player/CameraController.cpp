@@ -130,7 +130,8 @@ void CameraController::updateAim() {
                 if (!piece || piece->health <= 0.0f) continue;
                 const float t =
                     geom::rayObb(ray.position, ray.direction, piece->center, piece->half,
-                                 piece->yaw, 0.0f, bestT < 0.0f ? 1000.0f : bestT);
+                                 piece->yaw, piece->fallPitch,
+                                 bestT < 0.0f ? 1000.0f : bestT, piece->fallRoll);
                 if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
                     bestT = t;
                     hitRobot_ = nullptr;

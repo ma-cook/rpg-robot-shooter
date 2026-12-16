@@ -47,14 +47,24 @@ public:
      * Resolve a body (circle of `radius` on x/z) against walls and standing
      * building pieces. Walls clamp; pieces push out along the axis of least
      * penetration. Mutates position.
+     * @returns the live standing piece the push-out contacted (null when the
+     * body touched nothing or only walls) — callers use it for ram damage.
      */
-    void collide(Vector3& position, float radius) const;
+    [[nodiscard]] BuildingPiece* collide(Vector3& position, float radius) const;
 
     /**
      * True when a circle at `position` would overlap a boundary wall or a
      * standing building piece. Pure query (does not mutate position).
      */
     [[nodiscard]] bool isBlockedXZ(const Vector3& position, float radius) const;
+
+    /**
+     * Level-aware variant for elevated navigation: ignores nav-only pieces
+     * (ramps are the walkable surface at their own level) and pieces whose
+     * top is at/below `levelY` (e.g. pillars under the highway deck).
+     */
+    [[nodiscard]] bool isBlockedXZAt(const Vector3& position, float radius,
+                                     float levelY) const;
 
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
@@ -79,9 +89,11 @@ public:
 
 private:
     struct PieceBox {
-        const BuildingPiece* piece;
+        BuildingPiece* piece;
         Vector3 min;  // footprint (y ignored)
         Vector3 max;
+        float top = 0.0f;      // piece top (y) at registration
+        bool navOnly = false;  // blocks nav only; bodies pass (walkable via ground height)
     };
 
     std::vector<BoundingBox> obstacles_;  // boundary walls, for raycasts

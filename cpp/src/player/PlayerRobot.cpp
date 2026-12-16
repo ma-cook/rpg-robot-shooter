@@ -2,7 +2,9 @@
 
 #include "core/Input.hpp"
 #include "world/Arena.hpp"
+#include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
+#include "world/Highway.hpp"
 
 namespace {
 /** Angular speed of the leg-swing sine wave while walking (rad/s). */
@@ -19,7 +21,7 @@ constexpr float kArmDebrisSize = 0.55f;
 }  // namespace
 
 PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris)
-    : arena_(arena), debris_(debris), rig({}) {
+    : arena_(arena), debris_(debris), damageSystem_(damageSystem), rig({}) {
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
@@ -48,32 +50,72 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     //    arms follow them.
     yaw = aimYaw;
 
-    // 2. Jump input: Space launches from the ground, then re-triggers the
-    //    jumpjets in the air. Holding sustains an active jumpjet.
-    if (input.jumpPressed()) {
-        if (grounded_) {
-            tryJump();
-        } else {
-            tryActivateJumpjet();
+    // 2. Dash input: Ctrl + a movement key ignites a dash (grounded or
+    //    airborne) that locks the normalized movement direction for its
+    //    duration. The single dash charge is spent at ignition; destroyed
+    //    legs (speedScale 0) and an unready cooldown block the dash.
+    if (input.dashPressed() && !dashing_ && speedScale() > 0.0f &&
+        dashFuel_ >= kDashFuelCost) {
+        const float mx = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
+        const float mz = (input.forward() ? 1.0f : 0.0f) - (input.back() ? 1.0f : 0.0f);
+        if (mx != 0.0f || mz != 0.0f) {
+            const float len = std::sqrt(mx * mx + mz * mz);
+            const float sinY = std::sin(yaw);
+            const float cosY = std::cos(yaw);
+            // forward = (sin, 0, cos); right = forward x up = (-cos, 0, sin)
+            dashDir_ = Vector3{(sinY * mz - cosY * mx) / len, 0.0f,
+                               (cosY * mz + sinY * mx) / len};
+            dashing_ = true;
+            dashTimer_ = kDashDuration;
+            dashFuel_ -= kDashFuelCost;
         }
     }
-    if (jumpjetActive_ &&
-        (!input.jumpHeld() || jumpjetFuel_ <= 0.0f || !canActivateJumpjet())) {
-        jumpjetActive_ = false;
+
+    // 3. Jump input: Space launches from the ground, then re-triggers the
+    //    jumpjets in the air. Holding sustains an active jumpjet. Jump input
+    //    is ignored while dashing — the dash owns the robot for its duration.
+    if (!dashing_) {
+        if (input.jumpPressed()) {
+            if (grounded_) {
+                tryJump();
+            } else {
+                tryActivateJumpjet();
+            }
+        }
+        if (jumpjetActive_ &&
+            (!input.jumpHeld() || jumpjetFuel_ <= 0.0f || !canActivateJumpjet())) {
+            jumpjetActive_ = false;
+        }
     }
 
-    // 3. WASD movement relative to yaw (normalized so diagonals aren't faster).
+    // 4. WASD movement relative to yaw (normalized so diagonals aren't faster).
     //    Destroyed legs slow the robot: one leg halves the speed, both
     //    immobilize it. Holding C while grounded crouches and slows walking to
     //    a quarter speed; aiming (Shift) slows walking by 25% instead — the
     //    crouch multiplier is never stacked with the aim penalty. The same
-    //    movement applies while airborne for air control (uncrouched).
+    //    movement applies while airborne for air control (uncrouched). An
+    //    active dash overrides all of it: the locked dash direction at 2.5x
+    //    base speed, grounded or airborne. `intendedSpeed` (the horizontal
+    //    speed driving this frame's movement) feeds ram damage on collision.
     const float moveX = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
     const float moveZ = (input.forward() ? 1.0f : 0.0f) - (input.back() ? 1.0f : 0.0f);
     const bool moving = moveX != 0.0f || moveZ != 0.0f;
 
+    const float prevX = position.x;
+    const float prevZ = position.z;
     float moveYaw = rig.pelvisYaw;
-    if (moving) {
+    float intendedSpeed = 0.0f;
+    if (dashing_) {
+        // Dash movement: the locked direction at 2.5x base speed (leg damage
+        // still scales it), bypassing the crouch/aim walk modifiers. The
+        // timer decrements after moving so the ignition frame is dash frame
+        // one and the dash covers exactly kDashDuration of dash motion.
+        const float dashSpeed = kPlayerSpeed * kDashSpeedScale * speedScale();
+        position.x += dashDir_.x * dashSpeed * dt;
+        position.z += dashDir_.z * dashSpeed * dt;
+        intendedSpeed = dashSpeed;
+        moveYaw = std::atan2(dashDir_.x, dashDir_.z);
+    } else if (moving) {
         const float len = std::sqrt(moveX * moveX + moveZ * moveZ);
         const float sinY = std::sin(yaw);
         const float cosY = std::cos(yaw);
@@ -89,38 +131,95 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         }
         position.x += dirX * speed * dt;
         position.z += dirZ * speed * dt;
+        intendedSpeed = speed;
         moveYaw = std::atan2(dirX, dirZ);
     }
 
+    // Ground-height gate: ramp sides and deck rails wall off moves that would
+    // need to climb more than kMaxStepUp; retrying the axes separately keeps
+    // the robot sliding along the wall instead of stopping dead.
+    if ((dashing_ || moving) && highway_ != nullptr) {
+        const auto walled = [&](float x, float z) {
+            bool blocked = false;
+            highway_->groundHeight(Vector3{x, position.y, z}, position.y, kMaxStepUp,
+                                   &blocked);
+            return blocked;
+        };
+        if (walled(position.x, position.z)) {
+            const float newX = position.x;
+            const float newZ = position.z;
+            if (!walled(newX, prevZ)) {
+                position.z = prevZ;  // slide along the wall (keep x)
+            } else if (!walled(prevX, newZ)) {
+                position.x = prevX;  // slide along the wall (keep z)
+            } else {
+                position.x = prevX;  // fully walled: no move this frame
+                position.z = prevZ;
+            }
+        }
+    }
+
+    if (dashing_) {
+        dashTimer_ -= dt;
+        if (dashTimer_ <= 0.0f) {
+            dashing_ = false;
+            dashTimer_ = 0.0f;
+            // The cooldown starts when the dash ends; updateDashFuel is
+            // suspended while dashing so the charge refills afterward.
+            dashRegenTimer_ = kDashCooldown;
+        }
+    }
+
     // Twist the pelvis (lower torso + legs): toward the movement direction
-    // while walking, toward the aim direction while aiming (even when idle, so
-    // the side-step shuffle stays lateral), keeping its last facing otherwise.
+    // while walking (the locked dash direction while dashing), toward the aim
+    // direction while aiming (even when idle, so the side-step shuffle stays
+    // lateral), keeping its last facing otherwise.
     {
-        const float pelvisTarget = input.raiseArms() ? yaw : moveYaw;
+        const float pelvisTarget =
+            dashing_ ? moveYaw : (input.raiseArms() ? yaw : moveYaw);
         float dyaw = pelvisTarget - rig.pelvisYaw;
         dyaw = std::atan2(std::sin(dyaw), std::cos(dyaw));
         rig.pelvisYaw += dyaw * (1.0f - std::exp(-kPelvisTurnRate * dt));
     }
 
-    // 4. Fuel + vertical physics + horizontal collision.
+    // 5. Fuel + vertical physics + horizontal collision. Walking into a
+    //    standing building piece grinds it: damage per second scales with the
+    //    intended movement speed. A dash obliterates the piece on the first
+    //    contact frame (death listeners spawn debris and feed the collapse
+    //    trigger; the robot plows through the rubble next frame).
     updateJumpjetFuel(dt);
+    updateDashFuel(dt);
     updateVerticalMotion(dt);
-    if (arena_) arena_->collide(position, kRobotRadius);
+    if (arena_) {
+        if (BuildingPiece* contacted = arena_->collide(position, kRobotRadius);
+            contacted != nullptr && intendedSpeed > 0.0f) {
+            if (dashing_) {
+                damageSystem_.applyDamage(*contacted, 1.0e6f, position);
+            } else {
+                damageSystem_.applyDamage(*contacted,
+                                          intendedSpeed * kRamDamagePerSpeedSecond * dt,
+                                          position);
+            }
+        }
+    }
 
-    // 5. Sync the rig to the simulated state and advance jump animation.
+    // 6. Sync the rig to the simulated state and advance jump animation.
     //    Crouch is a grounded stance: it switches off as soon as the robot is
-    //    airborne and resumes on landing if C is still held.
-    crouched_ = input.crouchHeld() && grounded_;
+    //    airborne and resumes on landing if C is still held. The dash stance
+    //    suppresses it entirely (and Space jumps) for the dash duration.
+    crouched_ = input.crouchHeld() && grounded_ && !dashing_;
     rig.position = position;
     rig.yaw = yaw;
     rig.setJumpAirborne(!grounded_);
     rig.setJumpjetActive(jumpjetActive_);
     rig.setCrouched(crouched_);
+    rig.setDashing(dashing_);
     rig.updateJumpAnimation(dt);
 
-    // 6. Animate: arms point at the aim point (hip level by default, raised
+    // 7. Animate: arms point at the aim point (hip level by default, raised
     //    while Shift is held); legs swing while walking, then the active
-    //    jump/jet offsets layer on top.
+    //    jump/jet offsets layer on top. While dashing the walk cycle freezes
+    //    and the legs hand over to the dash lunge blend.
     const float dx = aimPoint.x - position.x;
     const float dz = aimPoint.z - position.z;
     const float horiz = std::sqrt(dx * dx + dz * dz);
@@ -136,7 +235,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     raiseBlend_ += (targetRaise - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
     rig.aimArms(pitch, raiseBlend_);
 
-    if (moving && grounded_) {
+    if (!dashing_ && moving && grounded_) {
         walkPhase_ += dt * kWalkCycleSpeed *
                       (crouched_ ? kCrouchWalkCycleScale : 1.0f);
         // raiseBlend_ drives the gait blend: 0 = forward walk + swagger,
@@ -183,10 +282,22 @@ bool PlayerRobot::canActivateJumpjet() const {
 }
 
 void PlayerRobot::updateVerticalMotion(float dt) {
+    // Ground under the feet: the highway's walkable surface when attached,
+    // otherwise the flat arena floor. `blocked` is irrelevant here (the
+    // horizontal gate already kept the body off walls).
+    const float ground =
+        highway_ != nullptr
+            ? highway_->groundHeight(position, position.y, kMaxStepUp, nullptr)
+            : 0.0f;
+
     if (grounded_) {
-        position.y = 0.0f;
-        verticalVelocity_ = 0.0f;
-        return;
+        if (position.y - ground > kMaxStepUp) {
+            grounded_ = false;  // walked off an edge: fall from here
+        } else {
+            position.y = ground;
+            verticalVelocity_ = 0.0f;
+            return;
+        }
     }
 
     verticalVelocity_ -= kJumpGravity * dt;
@@ -197,10 +308,21 @@ void PlayerRobot::updateVerticalMotion(float dt) {
         verticalVelocity_ = std::max(verticalVelocity_, -kJumpTerminalFall);
     }
 
+    const float previousY = position.y;
     position.y += verticalVelocity_ * dt;
-    if (position.y > 0.0f) return;
 
-    position.y = 0.0f;
+    // Ceiling bonk: rising into the deck underside stops the climb.
+    if (highway_ != nullptr && verticalVelocity_ > 0.0f) {
+        const float ceiling = highway_->ceilingAbove(position, previousY);
+        if (position.y >= ceiling - 0.05f) {
+            position.y = ceiling - 0.05f;
+            verticalVelocity_ = 0.0f;
+        }
+    }
+
+    if (position.y > ground) return;
+
+    position.y = ground;
     grounded_ = true;
     jumpjetActive_ = false;
     if (verticalVelocity_ < -3.0f) rig.triggerLanding();
@@ -220,6 +342,18 @@ void PlayerRobot::updateJumpjetFuel(float dt) {
     }
     if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < kJumpjetFuelMax) {
         jumpjetFuel_ = std::min(kJumpjetFuelMax, jumpjetFuel_ + kJumpjetRegenRate * dt);
+    }
+}
+
+void PlayerRobot::updateDashFuel(float dt) {
+    if (dashing_) return;  // the charge is spent at ignition; the cooldown
+                           // starts when the dash ends
+
+    if (dashRegenTimer_ > 0.0f) {
+        dashRegenTimer_ = std::max(0.0f, dashRegenTimer_ - dt);
+        dashFuel_ = std::min(kDashFuelMax,
+                             dashFuel_ + (kDashFuelMax / kDashCooldown) * dt);
+        if (dashRegenTimer_ <= 0.0f) dashFuel_ = kDashFuelMax;  // snap ready
     }
 }
 

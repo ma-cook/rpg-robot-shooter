@@ -77,6 +77,38 @@ constexpr float kRobotNoLegSpeedScale = 0.0f;
 constexpr float kRobotTorsoHealth = 100.0f;
 constexpr float kRobotShield = 100.0f;
 
+/**
+ * Shared movement tuning for player and AI robots: dash, jump/jumpjets,
+ * crouch and the ground-height step limit. Both robots run the same mobility
+ * state machines with these numbers (player parity).
+ */
+namespace robotMove {
+constexpr float kDashSpeedScale = 2.5f;    // dash speed multiplier (half the old 5x)
+constexpr float kDashDuration = 1.0f;      // seconds of dash motion
+constexpr float kDashFuelMax = 1.0f;       // single dash charge
+constexpr float kDashFuelCost = 1.0f;      // charges spent per dash
+constexpr float kDashCooldown = 3.0f;      // seconds to refill the charge after a dash
+constexpr float kJumpHeight = 1.45f;       // healthy jump apex (world units)
+constexpr float kJumpGravity = 22.0f;      // ballistic gravity
+constexpr float kJumpTerminalFall = 30.0f; // max fall speed
+constexpr float kJumpjetFuelMax = 5.0f;    // jumpjet fuel seconds
+constexpr float kJumpjetRegenDelay = 20.0f;
+constexpr float kJumpjetRegenRate = 0.25f;
+constexpr float kJumpjetThrust = 34.0f;
+constexpr float kJumpjetMaxRise = 8.0f;    // max rise speed while jetting
+constexpr float kCrouchSpeedScale = 0.25f; // walk multiplier while crouched
+constexpr float kMaxStepUp = 0.5f;         // climbable height without a jump
+}  // namespace robotMove
+
+/**
+ * Ram damage rate while a moving robot pushes into a standing building piece:
+ * damage per second = intended movement speed (u/s) * this factor. Walking at
+ * 12 u/s grinds a 50 hp wall panel in ~1.4 s of pushing. A dashing robot
+ * obliterates the contacted piece on the first contact frame.
+ * Standing still against a piece deals no damage.
+ */
+constexpr float kRamDamagePerSpeedSecond = 3.0f;
+
 /** Rig colors passed to buildRobot (JS: { color, accentColor }). */
 struct RobotColors {
     unsigned int body = 0x9aa3b2;
@@ -125,6 +157,8 @@ public:
     float jumpjetBlend = 0.0f;
     /** Held C crouch stance blend (0..1); driven by setCrouched(). */
     float crouchBlend = 0.0f;
+    /** Dash lunge stance blend (0..1); driven by setDashing(). */
+    float dashBlend = 0.0f;
     /**
      * Render-only vertical offset: the knee bend shortens the legs, so the
      * whole rig drops by the lost leg height and the feet stay planted.
@@ -218,6 +252,8 @@ public:
     void setJumpjetActive(bool active);
     /** Hold the crouched stance (C). Crouch is suppressed while airborne. */
     void setCrouched(bool crouched);
+    /** Hold the dash lunge stance (Ctrl dash). Works grounded or airborne. */
+    void setDashing(bool dashing);
     void triggerLanding();
     void updateJumpAnimation(float dt);
     /** Add the active crouch/air/jet offsets on top of the current walk pose. */
@@ -372,9 +408,22 @@ private:
     static constexpr float kJumpjetBlendRate = 14.0f;
     static constexpr float kCrouchBlendRate = 12.0f;
 
+    // Dash lunge pose tuning: a static sprint stance held for the whole dash.
+    // Signs follow the thigh convention (positive X pitch swings a leg
+    // backward, negative forward); the back foot pitches toe-down.
+    static constexpr float kDashBlendInRate = 18.0f;   // snap into the stance
+    static constexpr float kDashBlendOutRate = 10.0f;  // ease back to standing
+    static constexpr float kDashFrontThigh = -0.55f;   // front leg swings forward
+    static constexpr float kDashFrontKnee = 0.35f;     // slightly bent knee
+    static constexpr float kDashBackThigh = 0.75f;     // back leg sweeps backward
+    static constexpr float kDashBackKnee = 0.08f;      // nearly straight shin
+    static constexpr float kDashBackFootPitch = 0.65f; // back foot toe angles down
+    static constexpr float kDashCrouchBend = 0.30f;    // slight overall crouch dip
+
     bool airborneTarget_ = false;
     bool jumpjetTarget_ = false;
     bool crouchTarget_ = false;
+    bool dashTarget_ = false;
 
     // Per-frame jump/crouch/air/jet leg offsets applied on top of the walk
     // pose without mutating the persistent walk-cycle angles.

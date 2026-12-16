@@ -22,6 +22,27 @@ constexpr float kPathRepathInterval = 0.7f;
 constexpr float kPathRetargetDistance = 2.4f;
 constexpr float kWaypointRadius = 0.9f;
 
+// Strategic mobility triggers.
+constexpr float kDodgeDashRange = 28.0f;   // aim-on-me dash replaces strafe
+constexpr float kRetreatDashRange = 10.0f; // too-close escape dash
+constexpr float kDashTriggerCooldown = 1.5f;
+constexpr float kJetRetreatRange = 14.0f;  // cornered Recharge rocket-away
+constexpr float kJetRetreatFuel = 2.5f;
+constexpr float kJetRetreatBurn = 1.5f;    // thrust seconds per retreat
+constexpr float kJetRetreatCooldown = 6.0f;
+constexpr float kHighGroundCooldown = 15.0f;
+constexpr float kHighGroundMinHealth = 0.6f;
+constexpr float kHighGroundMinDistance = 30.0f;
+
+// Aim discipline.
+constexpr float kLeadBoltSpeed = 100.0f;   // laser bolt flight speed
+constexpr float kLeadFactor = 0.85f;       // fraction of perfect lead
+constexpr float kLeadMaxDistance = 6.0f;   // lead clamp (world units)
+constexpr float kHeadHuntTime = 1.2f;      // target stillness before head shots
+constexpr float kHeadHuntRange = 25.0f;
+constexpr float kHeadSpeedThreshold = 1.5f;
+constexpr float kAimDotFireGate = 0.985f;  // muzzle-on-target fire gate
+
 Vector3 horizontalForward(float yaw) {
     return Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
 }
@@ -325,8 +346,14 @@ std::optional<Vector3> AiTactics::findClearShotPoint(
 
 Vector3 AiTactics::navigateTo(const Vector3& destination, const AiSelfSnapshot& self) {
     Vector3 target = destination;
-    if (!map_->isWalkable(target)) {
-        const auto snapped = map_->snapToWalkable(target);
+    // Snap within the destination's own layer: a deck point must not fall
+    // back to the ground below it.
+    const bool elevatedTarget = map_->isElevatedPosition(target);
+    const bool walkable = elevatedTarget ? map_->isWalkableElevated(target)
+                                         : map_->isWalkable(target);
+    if (!walkable) {
+        const auto snapped = elevatedTarget ? map_->snapToWalkableElevated(target)
+                                            : map_->snapToWalkable(target);
         if (!snapped) return Vector3{};
         target = *snapped;
     }
@@ -343,6 +370,28 @@ Vector3 AiTactics::navigateTo(const Vector3& destination, const AiSelfSnapshot& 
         if (!pathValid_) path_.clear();
     }
     return followPath(self);
+}
+
+bool AiTactics::updateHighGroundSeek(const AiSelfSnapshot& self, Vector3& move) {
+    if (seekingHighGround_) {
+        move = navigateTo(highGroundTarget_, self);
+        if (self.elevated || Vector3LengthSqr(move) < 1e-6f || stateTimer_ > 10.0f) {
+            // Arrived on the deck (or gave up): hand movement back.
+            seekingHighGround_ = false;
+            highGroundTimer_ = kHighGroundCooldown;
+            return false;
+        }
+        return true;
+    }
+    if (highGroundTimer_ > 0.0f) return false;
+    if (const auto deckPoint = map_->deckPointNear(self.position)) {
+        seekingHighGround_ = true;
+        highGroundTarget_ = *deckPoint;
+        move = navigateTo(highGroundTarget_, self);
+        return true;
+    }
+    highGroundTimer_ = kHighGroundCooldown;
+    return false;
 }
 
 Vector3 AiTactics::followPath(const AiSelfSnapshot& self) const {
@@ -377,6 +426,12 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     repathTimer_ = std::max(0.0f, repathTimer_ - dt);
     repositionSearchTimer_ = std::max(0.0f, repositionSearchTimer_ - dt);
     allyBlockedTimer_ = std::max(0.0f, allyBlockedTimer_ - dt);
+    dashTriggerCooldown_ = std::max(0.0f, dashTriggerCooldown_ - dt);
+    jetRetreatCooldown_ = std::max(0.0f, jetRetreatCooldown_ - dt);
+    highGroundTimer_ = std::max(0.0f, highGroundTimer_ - dt);
+    if (jetRetreating_) {
+        jetRetreatTimer_ -= dt;
+    }
 
     const Vector3 selfChest =
         Vector3Add(self.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
@@ -409,6 +464,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     if (currentVisible) bestVisible = current;
     const bool playerVisible = bestVisible != nullptr;
     if (bestVisible != nullptr) {
+        if (bestVisible->entity != targetEntity_) targetStationaryTime_ = 0.0f;
         targetEntity_ = bestVisible->entity;
         lastKnown_ = bestVisible->position;
         hasLastKnown_ = true;
@@ -444,6 +500,15 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         Vector3Add(player.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
     const float distancePlayer = distanceXz(self.position, player.position);
     const float threatDistance = distanceXz(self.position, threat.position);
+    // Head-hunt bookkeeping: how long the threat has been nearly still.
+    const float threatSpeed =
+        Vector3Length(Vector3{player.velocity.x, 0.0f, player.velocity.z});
+    if (threatSpeed < kHeadSpeedThreshold) {
+        targetStationaryTime_ += dt;
+    } else {
+        targetStationaryTime_ = 0.0f;
+    }
+    const bool threatElevated = player.position.y > 0.5f;
     const float healthRatio =
         self.maxHealth > 0.0f ? self.health / self.maxHealth : 0.0f;
     const float shieldRatio =
@@ -519,6 +584,16 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             // Head to the last sighting/heard gunshot. Before either exists,
             // sweep the match-start player area supplied by the game shell.
             const Vector3 anchor = hasLastKnown_ ? lastKnown_ : searchAnchor_;
+            // A threat heard on the elevated highway: climb after it instead
+            // of staring up from below (the deck hides elevated players from
+            // ground-level sightlines).
+            if (!self.elevated && anchor.y > 0.5f && !seekingHighGround_ &&
+                highGroundTimer_ <= 0.0f) {
+                (void)updateHighGroundSeek(self, move);  // starts the seek
+            }
+            if (seekingHighGround_ && updateHighGroundSeek(self, move)) {
+                break;
+            }
             if (!hasSearchSweepTarget_ || distanceXz(searchSweepAnchor_, anchor) > 3.0f) {
                 searchSweepAnchor_ = anchor;
                 searchSweepTarget_ = anchor;
@@ -535,7 +610,10 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                     const Vector3 next =
                         Vector3Add(anchor, Vector3{std::sin(searchSweepAngle_) * 9.0f, 0.0f,
                                                    std::cos(searchSweepAngle_) * 9.0f});
-                    if (const auto snapped = map_->snapToWalkable(next)) {
+                    const auto snapped = map_->isElevatedPosition(next)
+                                             ? map_->snapToWalkableElevated(next)
+                                             : map_->snapToWalkable(next);
+                    if (snapped) {
                         searchSweepTarget_ = *snapped;
                     }
                 }
@@ -546,12 +624,38 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             break;
         }
         case AiState::Advance: {
+            // High-ground maneuver in progress: climb the ramp.
+            if (updateHighGroundSeek(self, move)) {
+                fireAllowed = playerVisible;
+                break;
+            }
+            // High-ground opportunism: when healthy and the fight is far,
+            // occasionally claim the highway deck (paths up the ramp base).
+            if (!self.elevated && !threatElevated &&
+                healthRatio > kHighGroundMinHealth &&
+                distancePlayer > kHighGroundMinDistance &&
+                updateHighGroundSeek(self, move)) {
+                fireAllowed = playerVisible;
+                break;
+            }
             move = navigateTo(threat.position, self);
             fireAllowed = playerVisible;
             break;
         }
         case AiState::Engage: {
             if (playerVisible) {
+                if (self.elevated && !threatElevated && distancePlayer <= kFireRange) {
+                    // Hold the high ground: strafe along the deck while
+                    // firing down instead of descending to orbit.
+                    strafeTimer_ += dt;
+                    if (strafeTimer_ > 2.4f) {
+                        strafeTimer_ = 0.0f;
+                        strafeSide_ = -strafeSide_;
+                    }
+                    move = Vector3{0.0f, 0.0f, static_cast<float>(strafeSide_)};
+                    fireAllowed = true;
+                    break;
+                }
                 if (distancePlayer < kTooCloseDistance) {
                     const Vector3 away = normalizeXz(Vector3Subtract(self.position, player.position));
                     const Vector3 retreat = Vector3Add(self.position, Vector3Scale(away, 8.0f));
@@ -614,6 +718,14 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 enterState(AiState::Engage, self, threat);
             } else {
                 move = navigateTo(flank_, self);
+                // Burst across the danger zone: dash the open first stretch.
+                if (stateTimer_ < 0.25f && self.dashFuel >= robotMove::kDashFuelCost &&
+                    dashTriggerCooldown_ <= 0.0f && !self.dashing &&
+                    Vector3LengthSqr(move) > 1e-6f &&
+                    map_->isWalkable(Vector3Add(self.position, Vector3Scale(move, 3.0f)))) {
+                    intent_.dash = true;
+                    dashTriggerCooldown_ = kDashTriggerCooldown;
+                }
                 fireAllowed = playerVisible;
             }
             break;
@@ -632,6 +744,14 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             }
             if (hasRepositionTarget_) {
                 move = navigateTo(repositionTarget_, self);
+                // Dash to the clear firing point when it just opened up.
+                if (stateTimer_ < 0.25f && self.dashFuel >= robotMove::kDashFuelCost &&
+                    dashTriggerCooldown_ <= 0.0f && !self.dashing &&
+                    Vector3LengthSqr(move) > 1e-6f &&
+                    map_->isWalkable(Vector3Add(self.position, Vector3Scale(move, 3.0f)))) {
+                    intent_.dash = true;
+                    dashTriggerCooldown_ = kDashTriggerCooldown;
+                }
             }
 
             if (Vector3LengthSqr(move) < 1e-6f) {
@@ -667,14 +787,41 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             if (Vector3LengthSqr(away) < 1e-5f) away = Vector3{0.0f, 0.0f, 1.0f};
             const Vector3 retreat = Vector3Add(self.position, Vector3Scale(away, 10.0f));
             move = navigateTo(retreat, self);
+            // Retreat dash when the threat presses too close.
+            if (distancePlayer < kRetreatDashRange &&
+                self.dashFuel >= robotMove::kDashFuelCost &&
+                dashTriggerCooldown_ <= 0.0f && !self.dashing &&
+                Vector3LengthSqr(move) > 1e-6f) {
+                intent_.dash = true;
+                dashTriggerCooldown_ = kDashTriggerCooldown;
+            }
             fireAllowed = false;
             break;
         }
     }
 
+    // Cornered rocket-away: in Recharge with a close threat, hop and burn the
+    // jumpjets away from the threat while the shield recharges.
+    if (jetRetreating_) {
+        intent_.jetting = true;  // hold thrust while the burn lasts
+        if (jetRetreatTimer_ <= 0.0f || self.grounded) {
+            jetRetreating_ = false;
+            jetRetreatTimer_ = 0.0f;
+            jetRetreatCooldown_ = kJetRetreatCooldown;
+        }
+    } else if (state_ == AiState::Recharge && distancePlayer < kJetRetreatRange &&
+               self.jetFuel >= kJetRetreatFuel && jetRetreatCooldown_ <= 0.0f &&
+               self.grounded && !self.dashing) {
+        intent_.jump = true;  // hop first; the burn sustains once airborne
+        jetRetreating_ = true;
+        jetRetreatTimer_ = kJetRetreatBurn;
+    }
+
     // Anticipatory strafe: if the target's aim ray is already on the AI, step
     // sideways before the next hitscan volley lands. This is deliberately not
-    // a post-hit dodge.
+    // a post-hit dodge. When the aim is on the AI at close range the strafe
+    // upgrades: a sideways dash while the charge is ready, otherwise a
+    // vertical dodge jump (breaks chest-height hitscan for a beat).
     if (playerVisible && evadeCooldown_ <= 0.0f && (state_ == AiState::Engage ||
                                                     state_ == AiState::Advance ||
                                                     state_ == AiState::Flank)) {
@@ -689,8 +836,23 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 evadeDirection_ = Vector3Negate(evadeDirection_);
             }
             if (map_->isWalkable(Vector3Add(self.position, Vector3Scale(evadeDirection_, 2.0f)))) {
-                evadeTimer_ = 0.45f;
-                evadeCooldown_ = 2.2f;
+                if (distancePlayer < kDodgeDashRange &&
+                    self.dashFuel >= robotMove::kDashFuelCost && !self.dashing) {
+                    // Dodge-dash: ignite along the evade direction; hold the
+                    // strafe move for the dash duration so the body commits.
+                    evadeTimer_ = robotMove::kDashDuration;
+                    evadeCooldown_ = 2.2f;
+                    intent_.dash = true;
+                } else if (!self.grounded || distancePlayer >= kDodgeDashRange) {
+                    // Airborne or far: the plain strafe still applies.
+                    evadeTimer_ = 0.45f;
+                    evadeCooldown_ = 2.2f;
+                } else {
+                    // Dash unavailable at close range: dodge-jump instead.
+                    evadeTimer_ = 0.3f;
+                    evadeCooldown_ = 2.2f;
+                    intent_.jump = true;
+                }
             }
         }
     }
@@ -725,9 +887,57 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         const Vector3 right{toPlayer.z, 0.0f, -toPlayer.x};
         aimPoint = Vector3Add(aimPoint,
                               Vector3Scale(right, std::sin(aimTime_ * 2.7f) * 0.14f));
+
+        // Lead the shot: bolts fly at a fixed speed, so aim where a moving
+        // target will be when one arrives (flattened, clamped).
+        Vector3 lead = Vector3Scale(player.velocity,
+                                    distancePlayer / kLeadBoltSpeed * kLeadFactor);
+        lead.y = 0.0f;
+        const float leadLength = Vector3Length(lead);
+        if (leadLength > kLeadMaxDistance) {
+            lead = Vector3Scale(lead, kLeadMaxDistance / leadLength);
+        }
+        aimPoint = Vector3Add(aimPoint, lead);
+
+        // Head-hunt still targets at fighting range (small box, high value).
+        if (targetStationaryTime_ > kHeadHuntTime && distancePlayer < kHeadHuntRange) {
+            aimPoint.y = player.position.y + 2.85f;
+        }
     }
     intent_.aimPoint = aimPoint;
     intent_.state = state_;
+
+    // Fire discipline: hold fire from a moving platform unless the muzzle is
+    // roughly on target (the body yaw lags the intent while dashing/turning).
+    if (intent_.fire && (self.dashing || !self.grounded)) {
+        const Vector3 toAim = normalizeXz(Vector3Subtract(aimPoint, self.position));
+        if (Vector3DotProduct(horizontalForward(self.yaw), toAim) < kAimDotFireGate) {
+            intent_.fire = false;
+        }
+    }
+
+    // Shoulder-aim pose while a fire window is open; hip-fire otherwise.
+    intent_.armRaise = (playerVisible && fireAllowed) ? 1.0f : 0.0f;
+
+    // Crouch when holding position behind cover or waiting out a recharge —
+    // a smaller, steadier silhouette. Stand the moment a fire window opens
+    // or the threat presses close again.
+    {
+        bool crouch = false;
+        if (self.grounded && !self.dashing) {
+            if (state_ == AiState::Peek && peekCycle_ >= 1.6f && hasCover_ &&
+                distanceXz(self.position, cover_) < 2.0f) {
+                crouch = true;  // hidden phase at cover
+            } else if (state_ == AiState::Recharge && stateTimer_ > 2.5f &&
+                       distancePlayer > 12.0f) {
+                // Retreat done: plant crouched and wait out the recharge.
+                crouch = true;
+                intent_.moveDir = Vector3{};
+            }
+        }
+        if (intent_.fire) crouch = false;
+        intent_.crouch = crouch;
+    }
 
     debug_.state = state_;
     debug_.targetVisible = playerVisible;
@@ -741,6 +951,10 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     debug_.pathValid = pathValid_;
     debug_.evading = intent_.evading;
     debug_.shotBlocked = shotBlocked;
+    debug_.dashing = self.dashing || intent_.dash;
+    debug_.jetting = intent_.jetting;
+    debug_.crouching = intent_.crouch;
+    debug_.elevated = self.elevated;
     debug_.lastKnown = lastKnown_;
     debug_.cover = cover_;
     debug_.peek = peek_;

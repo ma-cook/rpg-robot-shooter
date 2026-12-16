@@ -157,6 +157,9 @@ void Arena::generateGrassPatches() {
             buildingCenters.push_back({buildingX[b], 0.0f, rowZ[r]});
         }
     }
+    // Column across the raised highway (east side).
+    buildingCenters.push_back({89.0f, 0.0f, -20.0f});
+    buildingCenters.push_back({89.0f, 0.0f, 20.0f});
 
     // Check each grid cell
     for (int gx = 0; gx < gridSize; gx++) {
@@ -209,17 +212,22 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
                                     piece->type == PieceType::FoundationStep ||
                                     piece->type == PieceType::Pillar ||
                                     (piece->type == PieceType::FloorPanel && piece->floorIndex == 0);
-        if (!standsOnGround) continue;
+        // Highway ramps register nav-only: AI pathing avoids them, while the
+        // player climbs their slope via the ground-height system.
+        const bool isRamp = piece->type == PieceType::HighwayRamp;
+        if (!standsOnGround && !isRamp) continue;
 
         if (std::min(piece->half.x, piece->half.z) * 2.0f < kMinObstacleFootprint) continue;
 
         buildingBoxes_.push_back(
-            {piece.get(), Vector3{piece->center.x - piece->half.x, 0.0f, piece->center.z - piece->half.z},
-             Vector3{piece->center.x + piece->half.x, 0.0f, piece->center.z + piece->half.z}});
+            {piece.get(),
+             Vector3{piece->center.x - piece->half.x, 0.0f, piece->center.z - piece->half.z},
+             Vector3{piece->center.x + piece->half.x, 0.0f, piece->center.z + piece->half.z},
+             piece->center.y + piece->half.y, isRamp});
     }
 }
 
-void Arena::collide(Vector3& position, float radius) const {
+BuildingPiece* Arena::collide(Vector3& position, float radius) const {
     const float half = kArenaSize * 0.5f;
 
     // 1. Boundary walls: clamp inside the inner faces.
@@ -228,15 +236,25 @@ void Arena::collide(Vector3& position, float radius) const {
     position.z = std::max(-limit, std::min(limit, position.z));
 
     // 2. Standing building pieces: least-penetration push-out; the list prunes
-    //    lazily — a dead piece no longer blocks.
+    //    lazily - a dead piece no longer blocks. The last piece that actually
+    //    pushed the body out is reported so callers can ram-damage it. Pieces
+    //    entirely below the body's feet are stepped over (e.g. pillars under
+    //    the highway deck) and nav-only ramps never push (the player climbs
+    //    their slope).
+    BuildingPiece* contacted = nullptr;
     for (size_t i = buildingBoxes_.size(); i-- > 0;) {
         const PieceBox& entry = buildingBoxes_[i];
         if (entry.piece->health <= 0.0f) {
             buildingBoxes_.erase(buildingBoxes_.begin() + static_cast<long>(i));
             continue;
         }
-        geom::pushOutCircleXz(position, radius, entry.min, entry.max);
+        if (entry.navOnly) continue;
+        if (entry.top <= position.y + 0.1f) continue;
+        if (geom::pushOutCircleXz(position, radius, entry.min, entry.max)) {
+            contacted = entry.piece;
+        }
     }
+    return contacted;
 }
 
 bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
@@ -249,6 +267,26 @@ bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
 
     for (const PieceBox& entry : buildingBoxes_) {
         if (entry.piece->health <= 0.0f) continue;
+        if (position.x > entry.min.x - radius && position.x < entry.max.x + radius &&
+            position.z > entry.min.z - radius && position.z < entry.max.z + radius) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY) const {
+    const float half = kArenaSize * 0.5f;
+    const float limit = half - kWallThickness * 0.5f - radius;
+    if (position.x < -limit || position.x > limit || position.z < -limit ||
+        position.z > limit) {
+        return true;
+    }
+
+    for (const PieceBox& entry : buildingBoxes_) {
+        if (entry.piece->health <= 0.0f) continue;
+        if (entry.navOnly) continue;  // ramps are the walkable surface there
+        if (entry.top <= levelY + 0.1f) continue;  // piece is below this level
         if (position.x > entry.min.x - radius && position.x < entry.max.x + radius &&
             position.z > entry.min.z - radius && position.z < entry.max.z + radius) {
             return true;

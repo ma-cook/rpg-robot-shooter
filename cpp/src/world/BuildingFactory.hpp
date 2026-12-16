@@ -30,6 +30,18 @@ class LightingSystem;
 /** Height of one storey. */
 constexpr float kFloorHeight = 3.0f;
 
+/** Collapse physics tuning for falling pieces (driven by CollapseSystem). */
+constexpr float kCollapseDrift = 1.5f;     // max horizontal drift speed (u/s)
+constexpr float kCollapseSpinRate = 1.2f;  // max tumble rate (rad/s)
+constexpr float kCollapseStagger = 0.35f;  // max per-piece start delay (s)
+
+/** Piece lifecycle: standing -> falling (collapse) -> fallen (resting rubble). */
+enum class PieceState {
+    Standing = 0,
+    Falling,
+    Fallen,
+};
+
 /** Piece kinds — order matters for debris material mapping. */
 enum class PieceType {
     // Structural
@@ -46,6 +58,10 @@ enum class PieceType {
     RoofEdge,
     RoofFeature,
     LightFixture,
+    // Raised highway
+    HighwayDeck,
+    HighwayRamp,
+    HighwayRail,
     Count
 };
 
@@ -64,6 +80,18 @@ struct BuildingPiece : Damageable {
     /** Running scorch multiplier (darkens a little on every hit). */
     float scorch = 1.0f;
 
+    /** Collapse lifecycle (CollapseSystem drives Falling/Fallen). */
+    PieceState state = PieceState::Standing;
+    /** Fall physics: linear velocity + pitch/roll tumble rates. */
+    Vector3 velocity{};
+    Vector3 spin{};
+    float fallPitch = 0.0f;
+    float fallRoll = 0.0f;
+    /** Staggered start so a collapse cascades instead of moving as one block. */
+    float fallDelay = 0.0f;
+    /** A falling piece damages a robot at most once. */
+    bool hasHitRobot = false;
+
     void takeDamage(float amount, const Vector3& hitPoint) override;
     float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
 };
@@ -73,8 +101,20 @@ struct Building {
     Vector3 origin{};
     int floors = 0;
     std::vector<std::unique_ptr<BuildingPiece>> pieces;
+    /** Per-floor flags: floor f already triggered a collapse of everything above. */
+    std::vector<char> collapsedFloors;
 
     void draw(const LightingSystem* lighting = nullptr) const;
+
+    /**
+     * Destroyed/total ratio of the floor's structural metric pieces (Pillar,
+     * WallPanel, WindowFrame, WindowGlass). Pillars are single full-height
+     * pieces, so they count toward every floor's ratio.
+     */
+    [[nodiscard]] float structuralRatio(int floor) const;
+
+    /** Mark every alive standing piece above `floor` (plus the roof) as Falling. */
+    void triggerCollapse(int floor);
 };
 
 /**
@@ -84,6 +124,15 @@ struct Building {
  */
 Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                         int seed = 0);
+
+/**
+ * Add one piece to `building` and register it with the DamageSystem.
+ * @returns the raw piece pointer (owned by the building) so callers can tweak
+ *          piece state afterwards (e.g. the highway's ramp pitch).
+ */
+BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
+                                PieceType type, int floor, const Vector3& center,
+                                const Vector3& size, float yaw, const Color& baseColor);
 
 /** Colors used for building pieces (also reused for debris of the same kind). */
 Color pieceColor(PieceType type);

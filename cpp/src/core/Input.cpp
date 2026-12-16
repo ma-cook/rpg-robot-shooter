@@ -19,6 +19,7 @@ void InputManager::update() {
     jumpPressed_ = IsKeyPressed(KEY_SPACE);
     jumpHeld_ = IsKeyDown(KEY_SPACE);
     crouchHeld_ = IsKeyDown(KEY_C);
+    dashPressed_ = IsKeyPressed(KEY_LEFT_CONTROL) || IsKeyPressed(KEY_RIGHT_CONTROL);
 
     // Pointer lock ≈ disabled cursor. Click acquires it; Escape releases it
     // (the browser exits pointer lock on Escape too).
@@ -76,6 +77,7 @@ void InputManager::reset() {
     jumpPressed_ = false;
     jumpHeld_ = false;
     crouchHeld_ = false;
+    dashPressed_ = false;
     fire_ = false;
     firePressed_ = false;
     dx_ = 0.0f;

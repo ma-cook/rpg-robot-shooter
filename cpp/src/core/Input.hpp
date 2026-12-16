@@ -8,6 +8,7 @@
  *  - Shift raises the arms to shoulder aim (held)
  *  - Space jumps (edge) and sustains jumpjet thrust (held)
  *  - C holds the crouch stance (held)
+ *  - Ctrl dashes (edge)
  *  - left mouse button fire: mousedown while the pointer is locked sets
  *    `fire` (held) and `firePressed` (one-frame edge); the game shell uses
  *    the held state for hold-to-fire with a cooldown; the very click that
@@ -50,6 +51,8 @@ public:
     [[nodiscard]] bool jumpHeld() const { return jumpHeld_; }
     /** C held: hold the crouched stance. */
     [[nodiscard]] bool crouchHeld() const { return crouchHeld_; }
+    /** One-frame edge: Ctrl was pressed this frame (dash trigger). */
+    [[nodiscard]] bool dashPressed() const { return dashPressed_; }
 
     /** Smoke-test hook for scripted jump input. */
     void setJumpState(bool pressed, bool held) {
@@ -59,6 +62,9 @@ public:
 
     /** Smoke-test hook for scripted crouch input. */
     void setCrouchState(bool held) { crouchHeld_ = held; }
+
+    /** Smoke-test hook for scripted dash (Ctrl) input. */
+    void setDashState(bool pressed) { dashPressed_ = pressed; }
 
     /** Smoke-test hook for scripted WASD input. */
     void setMoveState(bool forward, bool back, bool left, bool right) {
@@ -82,6 +88,7 @@ private:
     bool jumpPressed_ = false;
     bool jumpHeld_ = false;
     bool crouchHeld_ = false;
+    bool dashPressed_ = false;
     bool fire_ = false;
     bool firePressed_ = false;
     bool pointerLocked_ = false;

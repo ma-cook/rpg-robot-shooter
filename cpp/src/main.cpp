@@ -21,7 +21,9 @@
 #include "weapons/LaserSystem.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
+#include "world/CollapseSystem.hpp"
 #include "world/DebrisSystem.hpp"
+#include "world/Highway.hpp"
 #include "world/LightingSystem.hpp"
 #include "world/StreetLightSystem.hpp"
 
@@ -72,12 +74,19 @@ struct Game {
     mutable LightingSystem lighting;
     StreetLightSystem streetLights{&lighting};
     DebrisSystem debrisSystem{damageSystem};
+    Highway highway;
 
     std::vector<Building> buildings;
     TacticalMap tacticalMap;
+    CollapseSystem collapseSystem{&buildings, damageSystem};
     PlayerRobot player{damageSystem, &arena, &debrisSystem};
     std::vector<std::unique_ptr<AIRobot>> aiRobots;
     std::vector<AIRobot*> aiTargets;
+    /** Stable robot refs for collapse interaction (built once in the ctor). */
+    std::vector<CollapseSystem::RobotTarget> collapseRobots;
+    /** Previous snapshot positions + frame dt for AI aim-leading. */
+    std::vector<Vector3> prevTargetPositions_;
+    float lastFrameDt_ = 0.0f;
 
     Camera3D camera{};
     CameraController cameraController{camera, player, input, arena, &aiTargets, &buildings};
@@ -131,9 +140,24 @@ struct Game {
             }
         }
 
+        // Column of two buildings across the raised highway, opposite the
+        // current building rows (mirrored from the x = 11 columns).
+        for (const float z : {-20.0f, 20.0f}) {
+            buildings.push_back(createBuilding({89.0f, 0.0f, z}, damageSystem,
+                                               buildingIndex));
+            ++buildingIndex;
+        }
+
+        // Raised highway along the eastern grass field: deck top at the
+        // height of a 3-storey building, on/off ramps at the map ends.
+        highway = createHighway(Vector3{50.0f, 0.0f, 0.0f}, 150.0f, damageSystem);
+
         for (Building& building : buildings) {
             arena.addBuildingPieces(building.pieces);
         }
+        arena.addBuildingPieces(highway.building.pieces);
+        collapseSystem.setHighway(&highway);
+        player.setHighway(&highway);
 
         // Street-lamp placement needs the building footprints so poles are not
         // generated inside facades.
@@ -152,7 +176,7 @@ struct Game {
         player.rig.yaw = player.yaw;
         player.rig.pelvisYaw = player.yaw;
 
-        tacticalMap.configure(&arena, &buildings);
+        tacticalMap.configure(&arena, &buildings, &highway);
 
         std::vector<SpawnPoint> spawns;
         spawns.push_back(SpawnPoint{playerSpawn, kPlayerTeam, true});
@@ -193,6 +217,7 @@ struct Game {
                 robot->setSearchAnchor(Vector3{});
             }
             robot->setWorld(&arena, &tacticalMap);
+            robot->setHighway(&highway);
             aiRobots.push_back(std::move(robot));
             aiTargets.push_back(aiRobots.back().get());
         }
@@ -201,6 +226,13 @@ struct Game {
             robot->onFire([this, robot](const LaserShot& shot) {
                 handleAiShot(*robot, shot);
             });
+        }
+
+        // Stable robot refs for collapse interaction (falling-damage + stepping).
+        collapseRobots.push_back(CollapseSystem::RobotTarget{&player, &player.position});
+        for (const auto& robot : aiRobots) {
+            collapseRobots.push_back(
+                CollapseSystem::RobotTarget{robot.get(), &robot->position});
         }
 
         camera.position = Vector3{player.position.x, kRobotEyeHeight,
@@ -332,12 +364,28 @@ struct Game {
         return snapshot;
     }
 
-    std::vector<AiTargetSnapshot> buildTargets() const {
+    std::vector<AiTargetSnapshot> buildTargets() {
         std::vector<AiTargetSnapshot> targets;
         targets.reserve(aiRobots.size() + 1);
         targets.push_back(playerSnapshot());
         for (const auto& robot : aiRobots) {
             targets.push_back(robotSnapshot(*robot));
+        }
+        // Per-target velocity by frame diffing: the AI leads moving targets.
+        const float dt = lastFrameDt_;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (dt > 1e-5f && i < prevTargetPositions_.size()) {
+                Vector3 velocity = Vector3Scale(
+                    Vector3Subtract(targets[i].position, prevTargetPositions_[i]),
+                    1.0f / dt);
+                velocity.y = 0.0f;
+                targets[i].velocity = velocity;
+            }
+            if (prevTargetPositions_.size() <= i) {
+                prevTargetPositions_.push_back(targets[i].position);
+            } else {
+                prevTargetPositions_[i] = targets[i].position;
+            }
         }
         return targets;
     }
@@ -504,6 +552,8 @@ struct Game {
         hud.update(player.parts, damageSystem.getShield(player), player.maxShield, target);
         hud.setJumpjetFuel(player.jumpjetFuel(), PlayerRobot::kJumpjetFuelMax,
                            player.jumpjetRegenerating());
+        hud.setDashFuel(player.dashFuel(), PlayerRobot::kDashFuelMax,
+                        player.dashRegenerating());
 
         if (config.isTeamMode()) {
             const int alliesAlive =
@@ -539,6 +589,7 @@ struct Game {
     }
 
     void frame(float dt) {
+        lastFrameDt_ = dt;
         if (!smokeMode) input.update();
 
         damageSystem.update(dt);
@@ -570,6 +621,7 @@ struct Game {
 
         debrisSystem.update(dt, robotPositions());
         laserSystem.update(dt);
+        collapseSystem.update(dt, collapseRobots);
 
         reticle.update(cameraController.hitEnemy, cameraController.hitAlly,
                        cameraController.aimSwayPixels);
@@ -612,6 +664,7 @@ struct Game {
 
         arena.draw(&lighting);
         for (const Building& building : buildings) building.draw(&lighting);
+        highway.building.draw(&lighting);
         streetLights.draw();
         drawPlayerJumpjet();
         lighting.endWorldPass();
@@ -955,6 +1008,221 @@ bool runCombatSmokeTests() {
         }
     }
 
+    // --- Dash: Ctrl + movement key, 2.5x speed for 1 s, 3 s cooldown --------
+    bool dashHalfDistance = false;
+    bool dashDuration = false;
+    bool dashCooldown = false;
+    bool dashNeedsMoveKey = false;
+    bool dashAirWorks = false;
+    bool dashSuppressesJump = false;
+    bool noLegsNoDash = false;
+    bool walkRamDamage = false;
+    bool ramIdleNoDamage = false;
+    bool dashRamSmashes = false;
+    bool ramOpensLaserGap = false;
+    {
+        const Vector3 aim{0.0f, kRobotShoulderHeight, 10.0f};
+
+        // Baseline: 60 frames of forward walking at 12 u/s.
+        DamageSystem dashDamage;
+        PlayerRobot dasher{dashDamage, nullptr, nullptr};
+        InputManager dashInput;
+        const auto dashStep = [&](float dt) { dasher.update(dt, dashInput, 0.0f, aim); };
+        dashInput.setMoveState(true, false, false, false);
+        const float walkStart = dasher.position.z;
+        for (int i = 0; i < 60; ++i) dashStep(kSmokeDelta);
+        const float walkDistance = dasher.position.z - walkStart;
+
+        // Ctrl edge + W: dash covers exactly 2.5x the walk distance in 60
+        // frames, then hands control back to the walk keys.
+        const float dashStart = dasher.position.z;
+        const float fuelFull = dasher.dashFuel();
+        dashInput.setDashState(true);
+        dashStep(kSmokeDelta);
+        dashInput.setDashState(false);
+        const bool ignited = dasher.dashing() &&
+                             std::abs(fuelFull - dasher.dashFuel() -
+                                      PlayerRobot::kDashFuelCost) < 1e-4f;
+        for (int i = 0; i < 59; ++i) dashStep(kSmokeDelta);
+        const float dashDistance = dasher.position.z - dashStart;
+        dashHalfDistance = ignited &&
+                           std::abs(dashDistance / walkDistance -
+                                    PlayerRobot::kDashSpeedScale) < 0.05f;
+        for (int i = 0; i < 3; ++i) dashStep(kSmokeDelta);  // dash expires here
+        dashDuration = !dasher.dashing();
+        const float afterStart = dasher.position.z;
+        for (int i = 0; i < 30; ++i) dashStep(kSmokeDelta);
+        const float afterDistance = dasher.position.z - afterStart;
+        dashDuration = dashDuration &&
+                       std::abs(afterDistance -
+                                PlayerRobot::kPlayerSpeed * kSmokeDelta * 30.0f) < 0.05f;
+
+        // Cooldown: the single charge drains at ignition, then refills over
+        // 3 s once the dash ends; presses before that are rejected.
+        DamageSystem fuelDamage;
+        PlayerRobot fueler{fuelDamage, nullptr, nullptr};
+        InputManager fuelInput;
+        const auto fuelStep = [&](float dt) { fueler.update(dt, fuelInput, 0.0f, aim); };
+        const auto dashOnce = [&]() {
+            fuelInput.setDashState(true);
+            fuelStep(kSmokeDelta);
+            fuelInput.setDashState(false);
+        };
+        fuelInput.setMoveState(true, false, false, false);
+        dashOnce();  // spend the only charge
+        for (int i = 0; i < 65; ++i) fuelStep(kSmokeDelta);  // dash expires
+        const bool chargeSpent = !fueler.dashing() && fueler.dashFuel() < 0.05f;
+        dashOnce();  // an immediate re-dash waits out the cooldown
+        const bool blockedAfterDash =
+            !fueler.dashing() && fueler.dashFuel() < 0.05f;
+        for (int i = 0; i < 170; ++i) fuelStep(kSmokeDelta);  // ~2.8 s in
+        const bool stillCooling = fueler.dashFuel() < PlayerRobot::kDashFuelMax - 0.005f;
+        dashOnce();  // still blocked just before the 3 s mark
+        const bool blockedBeforeReady = !fueler.dashing();
+        for (int i = 0; i < 15; ++i) fuelStep(kSmokeDelta);  // crosses 3 s
+        const bool readyAgain =
+            std::abs(fueler.dashFuel() - PlayerRobot::kDashFuelMax) < 1e-4f;
+        dashOnce();
+        const bool rechargedDash = fueler.dashing() && fueler.dashFuel() < 0.05f;
+        dashCooldown = chargeSpent && blockedAfterDash && stillCooling &&
+                       blockedBeforeReady && readyAgain && rechargedDash;
+
+        // Ctrl with no movement key held must not dash or spend fuel.
+        DamageSystem nkDamage;
+        PlayerRobot nk{nkDamage, nullptr, nullptr};
+        InputManager nkInput;
+        nkInput.setDashState(true);
+        nk.update(kSmokeDelta, nkInput, 0.0f, aim);
+        dashNeedsMoveKey = !nk.dashing() &&
+                           std::abs(nk.dashFuel() - PlayerRobot::kDashFuelMax) < 1e-5f;
+
+        // The dash also ignites mid-air and keeps its 2.5x speed after landing.
+        DamageSystem airDashDamage;
+        PlayerRobot airDasher{airDashDamage, nullptr, nullptr};
+        InputManager airDasherInput;
+        const auto airDashStep = [&](float dt) {
+            airDasher.update(dt, airDasherInput, 0.0f, aim);
+        };
+        airDasherInput.setMoveState(true, false, false, false);
+        airDasherInput.setJumpState(true, true);
+        airDashStep(kSmokeDelta);
+        airDasherInput.setJumpState(false, false);
+        for (int i = 0; i < 10; ++i) airDashStep(kSmokeDelta);
+        const bool airborneAtDash = !airDasher.grounded();
+        const float airDashStart = airDasher.position.z;
+        airDasherInput.setDashState(true);
+        airDashStep(kSmokeDelta);
+        airDasherInput.setDashState(false);
+        for (int i = 0; i < 59; ++i) airDashStep(kSmokeDelta);
+        const float airDashDistance = airDasher.position.z - airDashStart;
+        dashAirWorks = airborneAtDash &&
+                       airDasher.dashFuel() < PlayerRobot::kDashFuelMax - 0.9f &&
+                       std::abs(airDashDistance - PlayerRobot::kPlayerSpeed *
+                                                          PlayerRobot::kDashSpeedScale *
+                                                          1.0f) < 1.0f;
+
+        // Space is ignored while dashing; it works again right after.
+        DamageSystem sjDamage;
+        PlayerRobot sj{sjDamage, nullptr, nullptr};
+        InputManager sjInput;
+        sjInput.setMoveState(true, false, false, false);
+        sjInput.setDashState(true);
+        sj.update(kSmokeDelta, sjInput, 0.0f, aim);
+        sjInput.setDashState(false);
+        sjInput.setJumpState(true, true);
+        sj.update(kSmokeDelta, sjInput, 0.0f, aim);
+        const bool noJumpMidDash = sj.grounded() && std::abs(sj.position.y) < 1e-5f;
+        sjInput.setJumpState(false, false);
+        for (int i = 0; i < 61; ++i) sj.update(kSmokeDelta, sjInput, 0.0f, aim);
+        const bool dashOver = !sj.dashing();
+        sjInput.setJumpState(true, true);
+        sj.update(kSmokeDelta, sjInput, 0.0f, aim);
+        dashSuppressesJump = noJumpMidDash && dashOver && !sj.grounded();
+
+        // Destroyed legs (immobilized) cannot dash at all.
+        DamageSystem nlDashDamage;
+        PlayerRobot nlDasher{nlDashDamage, nullptr, nullptr};
+        nlDasher.takePartDamage(RobotPart::LegL, 1.0e6f, {});
+        nlDasher.takePartDamage(RobotPart::LegR, 1.0e6f, {});
+        InputManager nlDashInput;
+        nlDashInput.setMoveState(true, false, false, false);
+        nlDashInput.setDashState(true);
+        nlDasher.update(kSmokeDelta, nlDashInput, 0.0f, aim);
+        noLegsNoDash = !nlDasher.dashing() &&
+                       std::abs(nlDasher.dashFuel() - PlayerRobot::kDashFuelMax) < 1e-5f;
+
+        // --- Ram damage -------------------------------------------------------
+        // Walking into a standing building piece grinds it down; dashing into
+        // one smashes it almost instantly, and the dead piece stops blocking
+        // both movement and laser rays.
+        DamageSystem ramDamage;
+        Arena ramArena;
+        auto ramPiece = std::make_unique<BuildingPiece>();
+        // Pillar: a ground-standing piece type, so it registers as a movement
+        // obstacle (walls and upper pieces do not block a walking robot).
+        ramPiece->type = PieceType::Pillar;
+        ramPiece->center = Vector3{0.0f, 1.5f, 20.0f};
+        ramPiece->half = Vector3{6.0f, 1.5f, 0.5f};
+        ramPiece->health = ramPiece->maxHealth = 60.0f;
+        ramPiece->baseColor = ColorHex(0xa8a8a8);
+        ramDamage.registerEntity(*ramPiece);
+        std::vector<std::unique_ptr<BuildingPiece>> ramPieces;
+        ramPieces.push_back(std::move(ramPiece));
+        ramArena.addBuildingPieces(ramPieces);
+        BuildingPiece* ramPiecePtr = ramPieces.front().get();
+
+        PlayerRobot walker{ramDamage, &ramArena, nullptr};
+        walker.position = Vector3{0.0f, 0.0f, 10.0f};
+        walker.rig.position = walker.position;
+        InputManager walkerRamInput;
+        walkerRamInput.setMoveState(true, false, false, false);
+        for (int i = 0; i < 60; ++i) {
+            walker.update(kSmokeDelta, walkerRamInput, 0.0f, aim);
+        }
+        walkRamDamage = ramPiecePtr->health > 0.0f &&
+                        ramPiecePtr->health < 60.0f - 5.0f;
+        const float afterWalkHealth = ramPiecePtr->health;
+        walkerRamInput.setMoveState(false, false, false, false);
+        for (int i = 0; i < 30; ++i) {
+            walker.update(kSmokeDelta, walkerRamInput, 0.0f, aim);
+        }
+        ramIdleNoDamage = std::abs(ramPiecePtr->health - afterWalkHealth) < 1e-4f;
+
+        PlayerRobot dashSmasher{ramDamage, &ramArena, nullptr};
+        dashSmasher.position = Vector3{0.0f, 0.0f, 10.0f};
+        dashSmasher.rig.position = dashSmasher.position;
+        InputManager smasherInput;
+        smasherInput.setMoveState(true, false, false, false);
+        smasherInput.setDashState(true);
+        dashSmasher.update(kSmokeDelta, smasherInput, 0.0f, aim);
+        smasherInput.setDashState(false);
+        // Dash ram: the piece must be obliterated on the first contact frame
+        // (contact at z ~= 18.8 -> ~18 dash frames from the spawn at the
+        // 2.5x dash speed), not ground down over the dash.
+        int contactFrame = -1;
+        for (int i = 0; i < 40 && contactFrame < 0; ++i) {
+            dashSmasher.update(kSmokeDelta, smasherInput, 0.0f, aim);
+            if (ramPiecePtr->health <= 0.0f) contactFrame = i;
+        }
+        // Keep dashing past the rubble so the robot clears the footprint.
+        for (int i = 0; i < 10; ++i) {
+            dashSmasher.update(kSmokeDelta, smasherInput, 0.0f, aim);
+        }
+        dashRamSmashes = contactFrame >= 0 && contactFrame <= 20 &&
+                         dashSmasher.position.z > 21.0f;
+
+        // With both robots and the piece unregistered, the laser ray through
+        // where the piece stood flies to the boundary wall unimpeded.
+        ramDamage.unregister(walker);
+        ramDamage.unregister(dashSmasher);
+        LaserSystem ramLaser{ramDamage, &ramArena};
+        const Vector3 ramMuzzle{0.0f, 1.5f, 10.0f};
+        const Vector3 ramAim{0.0f, 1.5f, 40.0f};
+        const LaserSystem::BeamTrace ramTrace =
+            ramLaser.traceBeam(ramMuzzle, ramAim, nullptr);
+        ramOpensLaserGap = ramTrace.entity == nullptr && ramTrace.distance > 30.0f;
+    }
+
     // Reticle sway pixels: hip-fire walking drifts the crosshair by several
     // pixels; aiming settles it back onto the view center.
     bool reticleHipSway = false;
@@ -1037,19 +1305,500 @@ bool runCombatSmokeTests() {
                    enemyBefore - 1.0e-3f;
     }
 
+    // --- Floor collapse -------------------------------------------------------
+    // Killing >40% of a floor's metric pieces (Pillar/WallPanel/WindowFrame/
+    // WindowGlass) collapses every floor above into falling pieces that settle
+    // into resting rubble, damage robots they land on, and crumble when shot
+    // or stepped on.
+    bool collapseNoTriggerBelow = false;
+    bool collapseTriggered = false;
+    bool collapseSettles = false;
+    bool collapseFallDamage = false;
+    bool collapseCrumbleShot = false;
+    bool collapseCrumbleStep = false;
+    {
+        const auto metricPieces = [](Building& building, int floor) {
+            std::vector<BuildingPiece*> out;
+            for (const auto& piece : building.pieces) {
+                if (!piece) continue;
+                if (piece->type == PieceType::Pillar ||
+                    (piece->floorIndex == floor &&
+                     (piece->type == PieceType::WallPanel ||
+                      piece->type == PieceType::WindowFrame ||
+                      piece->type == PieceType::WindowGlass))) {
+                    out.push_back(piece.get());
+                }
+            }
+            return out;
+        };
+
+        // 1. Below-threshold kills must not collapse anything.
+        DamageSystem damage;
+        DebrisSystem debris(damage);
+        std::vector<Building> buildings;
+        buildings.push_back(createBuilding(Vector3{0.0f, 0.0f, 0.0f}, damage, 7));
+        CollapseSystem collapse(&buildings, damage);
+        Building& building = buildings.front();
+
+        const std::vector<BuildingPiece*> metric = metricPieces(building, 0);
+        const size_t belowCount =
+            static_cast<size_t>(static_cast<float>(metric.size()) * 0.3f);
+        for (size_t i = 0; i < belowCount; ++i) {
+            damage.applyDamage(*metric[i], 1.0e6f, metric[i]->center, RobotPart::None);
+        }
+        bool anyAboveMoving = false;
+        for (const auto& piece : building.pieces) {
+            if (piece && piece->floorIndex > 0 && piece->state != PieceState::Standing) {
+                anyAboveMoving = true;
+            }
+        }
+        collapseNoTriggerBelow = !anyAboveMoving;
+
+        // 2. Crossing 40% of floor 0 collapses every floor above (and the roof).
+        size_t idx = belowCount;
+        while (building.structuralRatio(0) <= CollapseSystem::kCollapseRatio &&
+               idx < metric.size()) {
+            damage.applyDamage(*metric[idx], 1.0e6f, metric[idx]->center, RobotPart::None);
+            ++idx;
+        }
+        bool upperAllFalling = true;
+        for (const auto& piece : building.pieces) {
+            if (!piece || piece->health <= 0.0f) continue;
+            const bool mustStay = piece->type == PieceType::Foundation ||
+                                  piece->type == PieceType::FoundationStep ||
+                                  piece->type == PieceType::Pillar ||
+                                  piece->floorIndex == 0;
+            const bool roofPiece = piece->floorIndex < 0 && !mustStay;
+            if (mustStay && piece->state != PieceState::Standing) upperAllFalling = false;
+            if ((piece->floorIndex > 0 || roofPiece) &&
+                piece->state == PieceState::Standing) {
+                upperAllFalling = false;
+            }
+        }
+        collapseTriggered = building.collapsedFloors[0] != 0 && upperAllFalling;
+
+        // 3. Falling pieces settle into resting rubble near the ground.
+        const std::vector<CollapseSystem::RobotTarget> noRobots;
+        for (int i = 0; i < 300; ++i) collapse.update(1.0f / 60.0f, noRobots);
+        bool allSettled = true;
+        bool allRestingLow = true;
+        for (const auto& piece : building.pieces) {
+            if (!piece || piece->health <= 0.0f) continue;
+            if (piece->state == PieceState::Falling) allSettled = false;
+            if (piece->state == PieceState::Fallen && piece->center.y > 3.0f) {
+                allRestingLow = false;
+            }
+        }
+        collapseSettles = allSettled && allRestingLow;
+
+        // 4. A falling piece damages a robot it lands on (shield absorbs first).
+        DamageSystem fallDamageSys;
+        DebrisSystem fallDebris(fallDamageSys);
+        std::vector<Building> fallBuildings;
+        fallBuildings.push_back(
+            createBuilding(Vector3{50.0f, 0.0f, 0.0f}, fallDamageSys, 11));
+        CollapseSystem fallCollapse(&fallBuildings, fallDamageSys);
+        Building& fallBuilding = fallBuildings.front();
+
+        BuildingPiece* landingPiece = nullptr;
+        for (const auto& piece : fallBuilding.pieces) {
+            if (piece && piece->floorIndex == 1 && piece->type == PieceType::WallPanel) {
+                landingPiece = piece.get();
+                break;
+            }
+        }
+        PlayerRobot victim{fallDamageSys, nullptr, nullptr};
+        if (landingPiece != nullptr) {
+            victim.position = Vector3{landingPiece->center.x, 0.0f, landingPiece->center.z};
+            victim.rig.position = victim.position;
+        }
+        const std::vector<BuildingPiece*> fallMetric = metricPieces(fallBuilding, 0);
+        for (size_t i = 0;
+             i < fallMetric.size() &&
+             fallBuilding.structuralRatio(0) <= CollapseSystem::kCollapseRatio;
+             ++i) {
+            fallDamageSys.applyDamage(*fallMetric[i], 1.0e6f, fallMetric[i]->center,
+                                      RobotPart::None);
+        }
+        const float effectiveBefore =
+            victim.totalPartsHealth() + fallDamageSys.getShield(victim);
+        const std::vector<CollapseSystem::RobotTarget> victimRobots{
+            CollapseSystem::RobotTarget{&victim, &victim.position}};
+        for (int i = 0; i < 300; ++i) fallCollapse.update(1.0f / 60.0f, victimRobots);
+        const float effectiveAfter =
+            victim.totalPartsHealth() + fallDamageSys.getShield(victim);
+        collapseFallDamage = landingPiece != nullptr && landingPiece->hasHitRobot &&
+                             effectiveAfter < effectiveBefore - 1.0e-3f;
+
+        // 5. Shooting resting rubble crumbles it (death -> debris burst).
+        BuildingPiece* rubble = nullptr;
+        for (const auto& piece : fallBuilding.pieces) {
+            if (piece && piece->state == PieceState::Fallen && piece->health > 0.0f) {
+                rubble = piece.get();
+                break;
+            }
+        }
+        if (rubble != nullptr) {
+            const int chunksBeforeShot = fallDebris.chunkCount();
+            fallDamageSys.applyDamage(*rubble, LaserSystem::kBeamDamage, rubble->center,
+                                      RobotPart::None);
+            // Chunks spawn unless the DebrisSystem cap evicted one-for-one.
+            const bool chunksSpawned = fallDebris.chunkCount() > chunksBeforeShot ||
+                                       fallDebris.chunkCount() >= DebrisSystem::kMaxChunks;
+            collapseCrumbleShot = rubble->health <= 0.0f && chunksSpawned;
+        }
+
+        // 6. Stepping on resting rubble crumbles it (at least one piece goes).
+        BuildingPiece* rubble2 = nullptr;
+        for (const auto& piece : fallBuilding.pieces) {
+            if (piece && piece->state == PieceState::Fallen && piece->health > 0.0f &&
+                piece.get() != rubble) {
+                rubble2 = piece.get();
+                break;
+            }
+        }
+        if (rubble2 != nullptr) {
+            int fallenAliveBefore = 0;
+            for (const auto& piece : fallBuilding.pieces) {
+                if (piece && piece->state == PieceState::Fallen && piece->health > 0.0f) {
+                    ++fallenAliveBefore;
+                }
+            }
+            victim.position = Vector3{rubble2->center.x, 0.0f, rubble2->center.z};
+            const int chunksBeforeStep = fallDebris.chunkCount();
+            fallCollapse.update(1.0f / 60.0f, victimRobots);
+            int fallenAliveAfter = 0;
+            for (const auto& piece : fallBuilding.pieces) {
+                if (piece && piece->state == PieceState::Fallen && piece->health > 0.0f) {
+                    ++fallenAliveAfter;
+                }
+            }
+            const bool chunksSpawnedStep =
+                fallDebris.chunkCount() > chunksBeforeStep ||
+                fallDebris.chunkCount() >= DebrisSystem::kMaxChunks;
+            collapseCrumbleStep =
+                fallenAliveAfter < fallenAliveBefore && chunksSpawnedStep;
+        }
+    }
+
+    // --- Raised highway -------------------------------------------------------
+    // Deck/ramps/rails/pillars at 3-storey height with walkable ramps: ground
+    // heights resolve, the ramp climbs, ramp sides wall the player off,
+    // pillars block at ground level but not under a body on the deck, and
+    // destroying >40% of the pillars drops the whole elevated structure.
+    bool highwayGround = false;
+    bool highwayClimb = false;
+    bool highwaySideBlocked = false;
+    bool highwayPillarsBlock = false;
+    bool highwayDeckWalk = false;
+    bool highwayCollapse = false;
+    {
+        DamageSystem damage;
+        DebrisSystem debris(damage);
+        Arena arena;
+        Highway highway = createHighway(Vector3{50.0f, 0.0f, 0.0f}, 150.0f, damage);
+        arena.addBuildingPieces(highway.building.pieces);
+
+        // Surface queries: deck top, under-deck ground, ramp slope, bare side.
+        const bool deckTop =
+            std::abs(highway.groundHeight(Vector3{50.0f, 0.0f, 0.0f}, 12.0f, 0.5f) -
+                     9.6f) < 0.01f;
+        const bool underDeck =
+            highway.groundHeight(Vector3{50.0f, 0.0f, 0.0f}, 0.0f, 0.5f) < 1e-4f;
+        const bool rampSlope =
+            std::abs(highway.groundHeight(Vector3{50.0f, 0.0f, -129.25f}, 12.0f, 0.5f) -
+                     4.8f) < 0.05f;
+        const bool besideRamp =
+            highway.groundHeight(Vector3{30.0f, 0.0f, -129.25f}, 12.0f, 0.5f) < 1e-4f;
+        highwayGround = deckTop && underDeck && rampSlope && besideRamp;
+
+        const Vector3 aim{0.0f, kRobotShoulderHeight, 10.0f};
+
+        // Climb the south on-ramp and walk the deck north (over the pillars).
+        DamageSystem climbDamage;
+        PlayerRobot climber{climbDamage, &arena, nullptr};
+        climber.setHighway(&highway);
+        climber.position = Vector3{50.0f, 0.0f, -148.0f};
+        climber.rig.position = climber.position;
+        InputManager climbInput;
+        climbInput.setMoveState(true, false, false, false);
+        for (int i = 0; i < 400; ++i) {
+            climber.update(kSmokeDelta, climbInput, 0.0f, aim);
+        }
+        highwayClimb = climber.grounded() &&
+                       std::abs(climber.position.y - 9.6f) < 0.2f &&
+                       climber.position.z > -90.0f;
+
+        // A ground-level approach into the ramp side walls off the move.
+        DamageSystem sideDamage;
+        PlayerRobot sider{sideDamage, &arena, nullptr};
+        sider.setHighway(&highway);
+        sider.position = Vector3{38.0f, 0.0f, -130.0f};
+        sider.rig.position = sider.position;
+        InputManager sideInput;
+        sideInput.setMoveState(true, false, false, false);
+        for (int i = 0; i < 60; ++i) {
+            sider.update(kSmokeDelta, sideInput, PI * 0.5f, aim);
+        }
+        highwaySideBlocked = sider.position.x < 44.0f && sider.position.x > 40.0f &&
+                             sider.position.y < 1e-4f;
+
+        // Pillars block navigation at ground level...
+        highwayPillarsBlock =
+            arena.isBlockedXZ(Vector3{50.0f, 0.0f, -100.0f}, 0.7f) &&
+            !arena.isBlockedXZ(Vector3{20.0f, 0.0f, -100.0f}, 0.7f);
+
+        // ...but a body on the deck walks right over them (y-aware collide).
+        DamageSystem deckDamage;
+        PlayerRobot deckWalker{deckDamage, &arena, nullptr};
+        deckWalker.setHighway(&highway);
+        deckWalker.position = Vector3{50.0f, 9.6f, -85.0f};
+        deckWalker.rig.position = deckWalker.position;
+        InputManager deckInput;
+        deckInput.setMoveState(true, false, false, false);
+        for (int i = 0; i < 60; ++i) {
+            deckWalker.update(kSmokeDelta, deckInput, 0.0f, aim);
+        }
+        highwayDeckWalk = deckWalker.position.z > -80.0f && deckWalker.grounded() &&
+                          std::abs(deckWalker.position.y - 9.6f) < 0.2f;
+
+        // Pillar collapse: 4/11 (36%) keeps the deck up; the 5th (45%) drops
+        // deck, ramps and rails while the pillars stay standing.
+        std::vector<BuildingPiece*> pillars;
+        for (const auto& piece : highway.building.pieces) {
+            if (piece && piece->type == PieceType::Pillar) pillars.push_back(piece.get());
+        }
+        CollapseSystem collapse(nullptr, damage);
+        collapse.setHighway(&highway);
+        const std::vector<CollapseSystem::RobotTarget> noRobots;
+        for (size_t i = 0; i < 4; ++i) {
+            damage.applyDamage(*pillars[i], 1.0e6f, pillars[i]->center, RobotPart::None);
+        }
+        bool deckStandingBelowThreshold = true;
+        for (const auto& piece : highway.building.pieces) {
+            if (piece && piece->type == PieceType::HighwayDeck &&
+                piece->state != PieceState::Standing) {
+                deckStandingBelowThreshold = false;
+            }
+        }
+        damage.applyDamage(*pillars[4], 1.0e6f, pillars[4]->center, RobotPart::None);
+        bool upperAllFalling = true;
+        for (const auto& piece : highway.building.pieces) {
+            if (!piece || piece->health <= 0.0f) continue;
+            if (piece->type == PieceType::Pillar) {
+                if (piece->state != PieceState::Standing) upperAllFalling = false;
+            } else if (piece->state == PieceState::Standing) {
+                upperAllFalling = false;
+            }
+        }
+        for (int i = 0; i < 300; ++i) collapse.update(kSmokeDelta, noRobots);
+        bool deckSettled = true;
+        for (const auto& piece : highway.building.pieces) {
+            if (!piece || piece->health <= 0.0f) continue;
+            if (piece->state == PieceState::Falling) deckSettled = false;
+            if (piece->state == PieceState::Fallen && piece->center.y > 4.0f) {
+                deckSettled = false;
+            }
+        }
+        highwayCollapse = pillars.size() == 11 && deckStandingBelowThreshold &&
+                          upperAllFalling && deckSettled;
+    }
+
+    // --- Strategic AI mobility -------------------------------------------------
+    // The tactics layer spends dash/jump/jet/crouch deliberately: dodge-dash
+    // (or dodge-jump when dry) when the player's aim lands on it, jet retreat
+    // when cornered at low shield, crouch while waiting at cover/recharge,
+    // lead moving targets, hunt heads on still ones, and climb to the highway
+    // deck when the player holds the high ground.
+    bool aiDodgeDash = false;
+    bool aiDodgeJump = false;
+    bool aiJetRetreat = false;
+    bool aiRechargeCrouch = false;
+    bool aiLeadAim = false;
+    bool aiHeadHunt = false;
+    bool aiChasesElevatedPlayer = false;
+    {
+        const auto craftSelf = [](float x, float z, float shield, float dashFuel,
+                                  float jetFuel, bool grounded) {
+            AiSelfSnapshot self{};
+            self.position = Vector3{x, 0.0f, z};
+            self.health = self.maxHealth = 100.0f;
+            self.shield = shield;
+            self.maxShield = 100.0f;
+            self.speedScale = 1.0f;
+            self.teamId = 1;
+            self.grounded = grounded;
+            self.dashFuel = dashFuel;
+            self.jetFuel = jetFuel;
+            return self;
+        };
+
+        DamageSystem aiDamage;
+        Arena aiArena;
+        std::vector<Building> aiBuildings;  // empty: open-field LOS everywhere
+        TacticalMap aiMap;
+        aiMap.configure(&aiArena, &aiBuildings, nullptr);
+        // A fresh brain per scenario: the state machine carries cooldowns and
+        // timers between updates, so tests must not share one.
+        const auto freshTactics = [&aiMap]() {
+            AiTactics tactics;
+            tactics.setMap(&aiMap);
+            return tactics;
+        };
+
+        Damageable dummyTarget{};
+        const auto aimedAtSelf = [&dummyTarget](float x, float z) {
+            AiTargetSnapshot target{};
+            target.entity = &dummyTarget;
+            target.position = Vector3{x, 0.0f, z};
+            target.health = target.maxHealth = 100.0f;
+            target.shield = target.maxShield = 100.0f;
+            target.teamId = 2;
+            target.aimDirection = Vector3{0.0f, 0.0f, -1.0f};  // toward self at origin
+            target.isPlayer = true;
+            return target;
+        };
+
+        // 1. Dodge-dash: the player's aim ray lands on the AI at close range.
+        {
+            AiTactics tactics = freshTactics();
+            AiSelfSnapshot self = craftSelf(0.0f, 0.0f, 100.0f, PlayerRobot::kDashFuelMax, 5.0f, true);
+            std::vector<AiTargetSnapshot> targets{aimedAtSelf(0.0f, 20.0f)};
+            const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+            aiDodgeDash = intent.dash && intent.evading;
+        }
+
+        // 2. Dodge-jump: same threat, dry dash tank.
+        {
+            AiTactics tactics = freshTactics();
+            AiSelfSnapshot self = craftSelf(0.0f, 0.0f, 100.0f, 0.0f, 5.0f, true);
+            std::vector<AiTargetSnapshot> targets{aimedAtSelf(0.0f, 20.0f)};
+            const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+            aiDodgeJump = intent.jump && !intent.dash;
+        }
+
+        // 3. Jet retreat: low shield, cornered in Recharge -> hop, then burn.
+        {
+            AiTactics tactics = freshTactics();
+            AiSelfSnapshot self = craftSelf(0.0f, 0.0f, 20.0f, 0.0f, 5.0f, true);
+            std::vector<AiTargetSnapshot> targets{aimedAtSelf(0.0f, 5.0f)};
+            bool jumped = false;
+            bool jetting = false;
+            for (int i = 0; i < 10; ++i) {
+                self.grounded = i == 0;
+                const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+                jumped = jumped || intent.jump;
+                jetting = jetting || intent.jetting;
+            }
+            aiJetRetreat = jumped && jetting;
+        }
+
+        // 4. Recharge crouch: after retreating, plant and wait out the shield.
+        {
+            AiTactics tactics = freshTactics();
+            AiSelfSnapshot self = craftSelf(0.0f, 0.0f, 20.0f, 0.0f, 0.0f, true);
+            std::vector<AiTargetSnapshot> targets{aimedAtSelf(0.0f, 20.0f)};
+            bool crouched = false;
+            for (int i = 0; i < 300; ++i) {
+                const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+                crouched = crouched || intent.crouch;
+            }
+            aiRechargeCrouch = crouched;
+        }
+
+        // 5. Aim leading: the aim point shifts ahead of a moving target.
+        {
+            AiTactics tactics = freshTactics();
+            AiSelfSnapshot self = craftSelf(0.0f, 0.0f, 100.0f, PlayerRobot::kDashFuelMax, 5.0f, true);
+            AiTargetSnapshot target = aimedAtSelf(0.0f, 20.0f);
+            target.aimDirection = Vector3{0.0f, 0.0f, -1.0f};
+            target.velocity = Vector3{12.0f, 0.0f, 0.0f};
+            std::vector<AiTargetSnapshot> targets{target};
+            tactics.update(kSmokeDelta, self, targets);  // settle into Engage
+            const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+            const float lead = intent.aimPoint.x - target.position.x;
+            aiLeadAim = lead > 1.2f && lead < 3.0f;
+        }
+
+        // 6. Head hunting: a still close target draws aim to the head box.
+        {
+            AiTactics tactics = freshTactics();
+            AiSelfSnapshot self = craftSelf(0.0f, 0.0f, 100.0f, PlayerRobot::kDashFuelMax, 5.0f, true);
+            std::vector<AiTargetSnapshot> targets{aimedAtSelf(0.0f, 20.0f)};
+            for (int i = 0; i < 100; ++i) tactics.update(kSmokeDelta, self, targets);
+            const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+            aiHeadHunt = intent.aimPoint.y > 2.6f;
+        }
+
+        // 7. Execution: an AI whose target holds the highway deck paths up the
+        //    ramp and fights from the elevated surface.
+        {
+            Game game(MatchConfig::duel());
+            game.smokeMode = true;
+            game.player.position = Vector3{50.0f, 9.6f, -80.0f};
+            game.player.rig.position = game.player.position;
+            AIRobot* bot = game.aiRobots.front().get();
+            bot->position = Vector3{35.0f, 0.0f, -130.0f};
+            bot->rig.position = bot->position;
+            // The deck hides an elevated player from ground sightlines, so the
+            // AI hears the shot and climbs after the shooter.
+            bot->notifyHostileShot(game.player.position, game.player.teamId);
+            bool climbed = false;
+            for (int i = 0; i < 700; ++i) {
+                game.frame(kSmokeDelta);
+                if (bot->position.y > 8.0f) {
+                    climbed = true;
+                    break;
+                }
+            }
+            aiChasesElevatedPlayer = climbed && bot->grounded();
+        }
+    }
+
     passed = glassBlocked && destroyedGlassOpen && aiReposition && guardBlocked &&
              allyUnharmed && allyCleared && enemyHit && jumpArc && jumpjetThrust &&
              jumpjetFuelDelay && oneLegJump && oneLegNoJet && noLegsNoJump &&
              crouchSpeed && crouchStance && groundJumpCrouch && airNoCrouch &&
              hipSwagger && hipNoSideStep && aimKillsSwagger && aimSideStep &&
              idleAimSettles && idleSettles && crouchAimSideStep && aimSpeedPenalty &&
-             crouchAimNoStack && reticleHipSway && reticleAimSteady;
+             crouchAimNoStack && reticleHipSway && reticleAimSteady &&
+             dashHalfDistance && dashDuration && dashCooldown &&
+             dashNeedsMoveKey && dashAirWorks &&
+             dashSuppressesJump && noLegsNoDash && walkRamDamage && ramIdleNoDamage &&
+             dashRamSmashes && ramOpensLaserGap && collapseNoTriggerBelow &&
+             collapseTriggered && collapseSettles && collapseFallDamage &&
+               collapseCrumbleShot && collapseCrumbleStep && highwayGround &&
+               highwayClimb && highwaySideBlocked && highwayPillarsBlock &&
+               highwayDeckWalk && highwayCollapse && aiDodgeDash && aiDodgeJump &&
+               aiJetRetreat && aiRechargeCrouch && aiLeadAim && aiHeadHunt &&
+               aiChasesElevatedPlayer;
 
     TraceLog(LOG_INFO,
              "combat-smoke: glassBlocked=%d destroyedGlassOpen=%d aiReposition=%d "
              "guardBlocked=%d allyUnharmed=%d allyCleared=%d enemyHit=%d",
              glassBlocked, destroyedGlassOpen, aiReposition, guardBlocked, allyUnharmed,
              allyCleared, enemyHit);
+    TraceLog(LOG_INFO,
+             "dash-smoke: halfDist=%d duration=%d cooldown=%d needsMoveKey=%d air=%d "
+             "noJump=%d noLegs=%d walkRam=%d idleRam=%d dashRam=%d gap=%d",
+             dashHalfDistance, dashDuration, dashCooldown, dashNeedsMoveKey,
+             dashAirWorks, dashSuppressesJump, noLegsNoDash, walkRamDamage,
+             ramIdleNoDamage, dashRamSmashes, ramOpensLaserGap);
+    TraceLog(LOG_INFO,
+             "collapse-smoke: noTriggerBelow=%d triggered=%d settles=%d fallDamage=%d "
+             "crumbleShot=%d crumbleStep=%d",
+             collapseNoTriggerBelow, collapseTriggered, collapseSettles,
+             collapseFallDamage, collapseCrumbleShot, collapseCrumbleStep);
+    TraceLog(LOG_INFO,
+             "highway-smoke: ground=%d climb=%d sideBlock=%d pillars=%d deckWalk=%d "
+             "collapse=%d",
+             highwayGround, highwayClimb, highwaySideBlocked, highwayPillarsBlock,
+             highwayDeckWalk, highwayCollapse);
+    TraceLog(LOG_INFO,
+             "ai-mobility-smoke: dodgeDash=%d dodgeJump=%d jetRetreat=%d "
+             "rechargeCrouch=%d leadAim=%d headHunt=%d deckChase=%d",
+             aiDodgeDash, aiDodgeJump, aiJetRetreat, aiRechargeCrouch, aiLeadAim,
+             aiHeadHunt, aiChasesElevatedPlayer);
     TraceLog(LOG_INFO,
              "jump-smoke: arc=%d jumpjetThrust=%d fuelDelay=%d oneLegJump=%d "
              "oneLegNoJet=%d noLegsNoJump=%d",
@@ -1076,6 +1825,7 @@ int main(int argc, char** argv) {
     bool combatSmokeArg = false;
     bool jumpSmokeArg = false;
     bool aimSmokeArg = false;
+    bool dashSmokeArg = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smokeConfig = MatchConfig::duel();
@@ -1091,6 +1841,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--smoke-aim") == 0) {
             smokeConfig = MatchConfig::duel();
             aimSmokeArg = true;
+        } else if (std::strcmp(argv[i], "--smoke-dash") == 0) {
+            smokeConfig = MatchConfig::duel();
+            dashSmokeArg = true;
         } else if (std::strcmp(argv[i], "--ai-debug") == 0) {
             aiDebugArg = true;
         }
@@ -1122,6 +1875,13 @@ int main(int argc, char** argv) {
     int smokeFrames = smokeStartFrames;
     float jumpSmokePeak = 0.0f;
     float jumpjetSmokePeak = 0.0f;
+    // --smoke-dash capture metrics (per script phase).
+    float dashGroundStartX = 0.0f;
+    float dashGroundEndX = 0.0f;
+    float dashAirStartX = 0.0f;
+    float dashAirEndX = 0.0f;
+    float dashGroundBlend = 0.0f;
+    float dashSmokeFuel = PlayerRobot::kDashFuelMax;
     // --smoke-aim gait/swagger capture metrics (per script phase).
     float aimHipMaxSway = 0.0f;
     float aimHipMaxRoll = 0.0f;
@@ -1201,6 +1961,28 @@ int main(int argc, char** argv) {
                 const bool jumpHeld = smokeElapsed >= 60 && smokeElapsed < 150;
                 game->input.setJumpState(jumpEdge, jumpHeld);
             }
+            if (dashSmokeArg) {
+                // Script: walk west, Ctrl-dash east-to-west along the clear
+                // southern corridor, wait out the 3 s dash cooldown, then jump,
+                // ignite the jets and dash again mid-air for the air pose
+                // capture. Facing west (-X) keeps the path clear of the
+                // building rows and the raised highway (x = 44..56).
+                game->cameraController.firstPerson = false;
+                game->cameraController.yaw = -PI * 0.5f;
+                game->input.setMoveState(true, false, false, false);
+                game->input.setDashState(smokeElapsed == 40 || smokeElapsed == 315);
+                game->input.setJumpState(smokeElapsed == 285 || smokeElapsed == 305,
+                                         smokeElapsed >= 285 && smokeElapsed < 390);
+                if (smokeElapsed == 40) dashGroundStartX = game->player.position.x;
+                if (smokeElapsed == 100) dashGroundEndX = game->player.position.x;
+                if (smokeElapsed == 315) dashAirStartX = game->player.position.x;
+                if (smokeElapsed == 375) dashAirEndX = game->player.position.x;
+                if (smokeElapsed >= 40 && smokeElapsed < 100) {
+                    dashGroundBlend = std::max(dashGroundBlend,
+                                               game->player.rig.dashBlend);
+                }
+                if (smokeElapsed == 335) dashSmokeFuel = game->player.dashFuel();
+            }
             if (aimSmokeArg) {
                 // Script: hip-fire swagger walk (first person, reticle sway),
                 // aim side-step (third person), crouch+aim side-step (third
@@ -1246,6 +2028,10 @@ int main(int argc, char** argv) {
                 if (smokeElapsed == 45) TakeScreenshot("smoke-crouch.png");
                 if (smokeElapsed == 78) TakeScreenshot("smoke-jump.png");
                 if (smokeElapsed == 125) TakeScreenshot("smoke-jumpjet.png");
+            }
+            if (dashSmokeArg) {
+                if (smokeElapsed == 70) TakeScreenshot("smoke-dash.png");
+                if (smokeElapsed == 335) TakeScreenshot("smoke-dash-air.png");
             }
             if (aimSmokeArg) {
                 if (smokeElapsed == 60) TakeScreenshot("smoke-aim-hip.png");
@@ -1358,6 +2144,12 @@ int main(int argc, char** argv) {
         if (jumpSmokeArg) {
             passed = jumpSmokePeak > 1.30f && jumpSmokePeak < 1.60f &&
                      jumpjetSmokePeak > 3.0f;
+        } else if (dashSmokeArg) {
+            const float groundDash = std::abs(dashGroundEndX - dashGroundStartX);
+            const float airDash = std::abs(dashAirEndX - dashAirStartX);
+            passed = groundDash > 25.0f && groundDash < 35.0f &&
+                     dashGroundBlend > 0.9f && airDash > 25.0f && airDash < 35.0f &&
+                     dashSmokeFuel < PlayerRobot::kDashFuelMax - 0.5f;
         } else if (aimSmokeArg) {
             passed = aimHipMaxSway > 3.0f && aimHipMaxRoll > 0.015f &&
                      aimStepMaxAbduct > 0.1f && aimStepMaxRoll < 0.001f &&
@@ -1386,6 +2178,13 @@ int main(int argc, char** argv) {
         if (jumpSmokeArg) {
             TraceLog(LOG_INFO, "jump-smoke-visual: jumpPeak=%.2f jumpjetPeak=%.2f",
                      jumpSmokePeak, jumpjetSmokePeak);
+        }
+        if (dashSmokeArg) {
+            TraceLog(LOG_INFO,
+                     "dash-smoke-visual: groundDash=%.2f groundBlend=%.3f airDash=%.2f "
+                     "fuel=%.2f",
+                     std::abs(dashGroundEndX - dashGroundStartX), dashGroundBlend,
+                     std::abs(dashAirEndX - dashAirStartX), dashSmokeFuel);
         }
         if (aimSmokeArg) {
             TraceLog(LOG_INFO,

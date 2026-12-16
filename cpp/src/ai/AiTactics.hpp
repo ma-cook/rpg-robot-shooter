@@ -70,6 +70,7 @@ private:
 
     [[nodiscard]] Vector3 navigateTo(const Vector3& destination, const AiSelfSnapshot& self);
     [[nodiscard]] Vector3 followPath(const AiSelfSnapshot& self) const;
+    [[nodiscard]] bool updateHighGroundSeek(const AiSelfSnapshot& self, Vector3& move);
     void clearPath();
 
     [[nodiscard]] static float distanceXz(const Vector3& a, const Vector3& b);
@@ -125,4 +126,14 @@ private:
     float fireCooldown_ = 0.7f;
     int burstRemaining_ = 0;
     float aimTime_ = 0.0f;
+
+    // Strategic mobility triggers (dash/jump/jet/crouch + aim discipline).
+    float targetStationaryTime_ = 0.0f;  // head-hunt window on still targets
+    float dashTriggerCooldown_ = 0.0f;   // paces tactical (non-dodge) dashes
+    bool jetRetreating_ = false;         // currently rocket-boosting away
+    float jetRetreatTimer_ = 0.0f;       // remaining jet-thrust time
+    float jetRetreatCooldown_ = 0.0f;
+    bool seekingHighGround_ = false;     // pathing to the highway deck
+    float highGroundTimer_ = 0.0f;       // opportunism cooldown
+    Vector3 highGroundTarget_{};
 };

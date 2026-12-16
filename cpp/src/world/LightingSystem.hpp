@@ -74,10 +74,13 @@ public:
     /**
      * Draw a lit box through the batched point-light path. Falls back to
      * raylib's default unlit cube only if shader initialization failed.
+     * `pitch`/`roll` tilt the box (local->world order yaw(Y) · roll(Z) ·
+     * pitch(X), matching geom::rayObb so visuals align with hit boxes).
      */
     void drawCube(const Vector3& center, const Vector3& size, Color color,
                   float yaw = 0.0f, bool emissive = false,
-                  float emissiveIntensity = 1.0f) const;
+                  float emissiveIntensity = 1.0f, float pitch = 0.0f,
+                  float roll = 0.0f) const;
 
     /**
      * Set physical material properties for the next drawing pass.

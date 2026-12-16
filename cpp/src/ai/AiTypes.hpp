@@ -50,6 +50,12 @@ struct AiSelfSnapshot {
     float speedScale = 1.0f;
     int teamId = -1;
     const Damageable* entity = nullptr;
+    // Mobility readiness (drives the strategic dash/jump/crouch triggers).
+    bool grounded = true;
+    bool dashing = false;
+    bool elevated = false;  // standing on the highway deck/ramps
+    float dashFuel = 0.0f;  // 0..kDashFuelMax
+    float jetFuel = 0.0f;   // 0..kJumpjetFuelMax
 };
 
 /** Read-only robot state supplied by the game shell each update. */
@@ -58,6 +64,7 @@ struct AiTargetSnapshot {
     Vector3 position{};
     float yaw = 0.0f;
     Vector3 aimDirection{0.0f, 0.0f, 1.0f};
+    Vector3 velocity{};  // x/z movement speed (units/s) for aim leading
     float health = 0.0f;
     float maxHealth = 0.0f;
     float shield = 0.0f;
@@ -73,6 +80,12 @@ struct AiIntent {
     Vector3 aimPoint{}; // world-space point the arms track
     bool fire = false;
     bool evading = false;
+    // Mobility commands (executed with player-parity physics by AIRobot).
+    bool dash = false;      // ignite a dash along moveDir this frame
+    bool jump = false;      // jump edge (grounded) / hop command
+    bool jetting = false;   // sustain the jumpjets while airborne
+    bool crouch = false;    // hold the crouched stance when stationary
+    float armRaise = 0.0f;  // 0 = hip-fire pose, 1 = raised shoulder aim
     AiState state = AiState::Search;
 };
 
@@ -90,6 +103,10 @@ struct AiDebugInfo {
     bool pathValid = false;
     bool evading = false;
     bool shotBlocked = false;
+    bool dashing = false;
+    bool jetting = false;
+    bool crouching = false;
+    bool elevated = false;
     Vector3 lastKnown{};
     Vector3 cover{};
     Vector3 peek{};

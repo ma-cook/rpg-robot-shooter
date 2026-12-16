@@ -74,6 +74,9 @@ int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type 
     /** Draw every live chunk. */
     void draw() const;
 
+    /** Live chunk count (diagnostics/tests). */
+    [[nodiscard]] int chunkCount() const { return static_cast<int>(chunks_.size()); }
+
     /** Remove every chunk. */
     void clear();
 

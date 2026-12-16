@@ -26,6 +26,7 @@ public:
                         int enemiesAlive, int enemiesTotal, int ffaAlive, int ffaTotal);
     void setSpectator(bool active, int allyNumber);
     void setJumpjetFuel(float fuel, float maxFuel, bool regenerating);
+    void setDashFuel(float fuel, float maxFuel, bool regenerating);
 
     void setPointerLocked(bool locked);
     void showGameOver(const char* winnerText);
@@ -48,6 +49,9 @@ private:
     float jumpjetFuel_ = 0.0f;
     float jumpjetMaxFuel_ = 0.0f;
     bool jumpjetRegenerating_ = false;
+    float dashFuel_ = 0.0f;
+    float dashMaxFuel_ = 0.0f;
+    bool dashRegenerating_ = false;
     bool pointerLocked_ = false;
     bool gameOver_ = false;
     const char* winnerText_ = "";

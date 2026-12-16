@@ -34,6 +34,9 @@ constexpr unsigned int kColCladding     = 0xa0a0a0;
 constexpr unsigned int kColRoofEdge     = 0x7a7a7a;
 constexpr unsigned int kColRoofFeature  = 0x555555;
 constexpr unsigned int kColLight        = 0xffe8a0;  // warm yellow
+constexpr unsigned int kColHighwayDeck  = 0x565c64;  // asphalt grey
+constexpr unsigned int kColHighwayRamp  = 0x4c525a;  // darker asphalt
+constexpr unsigned int kColHighwayRail  = 0x7d848e;  // steel guardrail
 
 // Health per piece type
 float healthByType(PieceType type) {
@@ -51,6 +54,9 @@ float healthByType(PieceType type) {
         case PieceType::RoofEdge:       return 60.0f;
         case PieceType::RoofFeature:    return 40.0f;
         case PieceType::LightFixture:   return 5.0f;
+        case PieceType::HighwayDeck:    return 200.0f;
+        case PieceType::HighwayRamp:    return 150.0f;
+        case PieceType::HighwayRail:    return 60.0f;
         default:                        return 30.0f;
     }
 }
@@ -76,18 +82,32 @@ int randIntFromSeed(uint32_t seed, int min, int max) {
 bool randBoolFromSeed(uint32_t seed, float prob = 0.5f) {
     return randFromSeed(seed, 0.0f, 1.0f) < prob;
 }
+
+/** Non-deterministic helpers for collapse physics (matches DebrisSystem). */
+float rand01() {
+    return static_cast<float>(GetRandomValue(0, 10000)) / 10000.0f;
+}
+
+float randRange(float amplitude) {  // [-amplitude, +amplitude]
+    return (rand01() - 0.5f) * 2.0f * amplitude;
+}
 }  // namespace
 
 // --- BuildingPiece --------------------------------------------------------------
 
 void BuildingPiece::takeDamage(float amount, const Vector3& /*hitPoint*/) {
+    (void)amount;
     if (health <= 0.0f) return;
     scorch *= 0.985f;
+    // Collapsed rubble crumbles away the first time it is damaged again; the
+    // DamageSystem death listeners then spawn the debris burst.
+    if (state != PieceState::Standing) health = 0.0f;
 }
 
 float BuildingPiece::rayHit(const Ray& ray, float maxDist, RobotPart* /*partOut*/) const {
     if (health <= 0.0f) return -1.0f;
-    return geom::rayObb(ray.position, ray.direction, center, half, yaw, 0.0f, maxDist);
+    return geom::rayObb(ray.position, ray.direction, center, half, yaw, fallPitch, maxDist,
+                        fallRoll);
 }
 
 // --- Building -------------------------------------------------------------------
@@ -106,18 +126,61 @@ void Building::draw(const LightingSystem* lighting) const {
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
         const bool emissive = piece->type == PieceType::LightFixture;
         if (lighting != nullptr) {
-            lighting->drawCube(piece->center, size, tint, piece->yaw, emissive, 3.0f);
+            lighting->drawCube(piece->center, size, tint, piece->yaw, emissive, 3.0f,
+                               piece->fallPitch, piece->fallRoll);
         } else {
             DrawCube(piece->center, size.x, size.y, size.z, tint);
         }
     }
 }
 
+float Building::structuralRatio(int floor) const {
+    if (floor < 0) return 0.0f;
+    float total = 0.0f;
+    float destroyed = 0.0f;
+    for (const auto& piece : pieces) {
+        if (!piece) continue;
+        const bool metric =
+            piece->type == PieceType::Pillar ||
+            (piece->floorIndex == floor &&
+             (piece->type == PieceType::WallPanel ||
+              piece->type == PieceType::WindowFrame ||
+              piece->type == PieceType::WindowGlass));
+        if (!metric) continue;
+        total += 1.0f;
+        if (piece->health <= 0.0f) destroyed += 1.0f;
+    }
+    return total > 0.0f ? destroyed / total : 0.0f;
+}
+
+void Building::triggerCollapse(int floor) {
+    // Roof furniture sits above the top storey (floorIndex -1 like the
+    // foundation, distinguished by height). Pillars are single full-height
+    // pieces and never fall.
+    const float roofBaseY = kFoundationHeight + static_cast<float>(floors) * kFloorHeight;
+    for (auto& piece : pieces) {
+        if (!piece || piece->health <= 0.0f) continue;
+        if (piece->state != PieceState::Standing) continue;
+        const bool above = piece->floorIndex > floor;
+        const bool roof = piece->floorIndex < 0 &&
+                          piece->type != PieceType::Pillar &&
+                          piece->type != PieceType::Foundation &&
+                          piece->type != PieceType::FoundationStep &&
+                          piece->center.y >= roofBaseY;
+        if (!above && !roof) continue;
+
+        piece->state = PieceState::Falling;
+        piece->fallDelay = rand01() * kCollapseStagger;
+        piece->velocity = Vector3{randRange(kCollapseDrift), 0.0f, randRange(kCollapseDrift)};
+        piece->spin = Vector3{randRange(kCollapseSpinRate), 0.0f, randRange(kCollapseSpinRate)};
+    }
+}
+
 // --- Helper: add a piece to the building --------------------------------------
 
-static void addPiece(Building& building, DamageSystem& damageSystem,
-                     PieceType type, int floor, const Vector3& center, const Vector3& size,
-                     float yaw, const Color& baseColor, uint32_t seed) {
+BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
+                                PieceType type, int floor, const Vector3& center,
+                                const Vector3& size, float yaw, const Color& baseColor) {
     auto piece = std::make_unique<BuildingPiece>();
     piece->type = type;
     piece->floorIndex = floor;
@@ -130,6 +193,14 @@ static void addPiece(Building& building, DamageSystem& damageSystem,
     piece->scorch = 1.0f;
     damageSystem.registerEntity(*piece);
     building.pieces.push_back(std::move(piece));
+    return building.pieces.back().get();
+}
+
+static void addPiece(Building& building, DamageSystem& damageSystem,
+                     PieceType type, int floor, const Vector3& center, const Vector3& size,
+                     float yaw, const Color& baseColor, uint32_t seed) {
+    (void)seed;
+    addBuildingPiece(building, damageSystem, type, floor, center, size, yaw, baseColor);
 }
 
 // --- createBuilding -------------------------------------------------------------
@@ -146,6 +217,7 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem, int
     const int maxFloors = 12;
     const int floors = randIntFromSeed(buildingSeed, minFloors, maxFloors);
     building.floors = floors;
+    building.collapsedFloors.assign(static_cast<size_t>(floors), 0);
 
     // Per-building random choices
     const bool hasCladding = randBoolFromSeed(buildingSeed ^ 0x1, 0.7f);
@@ -458,6 +530,9 @@ Color pieceColor(PieceType type) {
         case PieceType::RoofEdge:       return ColorHex(kColRoofEdge);
         case PieceType::RoofFeature:    return ColorHex(kColRoofFeature);
         case PieceType::LightFixture:   return ColorHex(kColLight);
+        case PieceType::HighwayDeck:    return ColorHex(kColHighwayDeck);
+        case PieceType::HighwayRamp:    return ColorHex(kColHighwayRamp);
+        case PieceType::HighwayRail:    return ColorHex(kColHighwayRail);
         default:                        return ColorHex(0x565f6e);
     }
 }

@@ -383,9 +383,22 @@ RobotRig::LegPose RobotRig::legPose(bool left) const {
 
     const float walkThigh = left ? legLeftX : legRightX;
     const float walkKnee = left ? kneeLeftX : kneeRightX;
-    pose.thighPitch = walkThigh + poseThighOffset_;
-    const float kneeFlex = std::max(0.0f, walkKnee + poseKneeOffset_);
-    pose.shinPitch = pose.thighPitch + kneeFlex;
+    float thighPitch = walkThigh + poseThighOffset_;
+    float kneeFlex = std::max(0.0f, walkKnee + poseKneeOffset_);
+
+    // Dash lunge (blends over the walk pose): the front leg reaches forward
+    // with a slightly bent knee while the back leg trails almost straight,
+    // its toe angled down against the ground. Destroyed legs keep their
+    // frozen neutral pose.
+    const int legIndex = left ? 0 : 1;
+    if (dashBlend > 0.001f && !legDestroyed[legIndex]) {
+        const float dashThigh = left ? kDashFrontThigh : kDashBackThigh;
+        const float dashKnee = left ? kDashFrontKnee : kDashBackKnee;
+        thighPitch += (dashThigh - thighPitch) * dashBlend;
+        kneeFlex += (dashKnee - kneeFlex) * dashBlend;
+    }
+    pose.thighPitch = thighPitch;
+    pose.shinPitch = thighPitch + kneeFlex;
 
     // Lateral (Z) abduction for the aiming side-step shuffle, applied in the
     // pelvis frame after the X pitch (outermost): the pitched leg splays out
@@ -401,8 +414,11 @@ RobotRig::LegPose RobotRig::legPose(bool left) const {
     pose.ankle = Vector3Add(pose.knee, Vector3Scale(shinDir, kShinLen));
 
     // The foot stays level (parallel to the ground) regardless of leg bend,
-    // but its ankle offset splays with the abducted leg frame.
+    // but the dash trails the back foot with the toe angled to the ground.
     pose.footPitch = 0.0f;
+    if (dashBlend > 0.001f && !legDestroyed[legIndex] && !left) {
+        pose.footPitch = kDashBackFootPitch * dashBlend;
+    }
     pose.footCenter = Vector3Add(
         pose.ankle, Vector3RotateByAxisAngle(Vector3{0.0f, -kFootHeight * 0.5f, kFootForward},
                                              zAxis, pose.abduct));
@@ -540,6 +556,8 @@ void RobotRig::setJumpjetActive(bool active) { jumpjetTarget_ = active; }
 
 void RobotRig::setCrouched(bool crouched) { crouchTarget_ = crouched; }
 
+void RobotRig::setDashing(bool dashing) { dashTarget_ = dashing; }
+
 void RobotRig::triggerLanding() {
     jumpCrouch = 1.0f;
     jumpAirborne = 0.0f;
@@ -553,20 +571,28 @@ void RobotRig::updateJumpAnimation(float dt) {
     const float airTarget = airborneTarget_ ? 1.0f : 0.0f;
     const float jetTarget = jumpjetTarget_ ? 1.0f : 0.0f;
     const float stanceTarget = crouchTarget_ ? 1.0f : 0.0f;
+    const float dashTarget = dashTarget_ ? 1.0f : 0.0f;
     jumpAirborne +=
         (airTarget - jumpAirborne) * (1.0f - std::exp(-kJumpAirBlendRate * dt));
     jumpjetBlend +=
         (jetTarget - jumpjetBlend) * (1.0f - std::exp(-kJumpjetBlendRate * dt));
     crouchBlend +=
         (stanceTarget - crouchBlend) * (1.0f - std::exp(-kCrouchBlendRate * dt));
+    // The dash stance snaps in fast and eases back out when it ends.
+    dashBlend += (dashTarget - dashBlend) *
+                 (1.0f - std::exp(-(dashTarget_ ? kDashBlendInRate : kDashBlendOutRate) * dt));
     jumpCrouch = std::max(0.0f, jumpCrouch - kJumpCrouchDecay * dt);
     // Grounded crouch only: both the Space launch crouch and the held C stance
     // fade out as the robot leaves the ground, so mid-air jet input never
     // produces a crouch pose. Bending the knees shortens both legs by
     // kLegHeight * (1 - cos(angle)); lowering the rig by the same amount
-    // keeps the feet planted while the torso and camera drop.
+    // keeps the feet planted while the torso and camera drop. The dash lunge
+    // adds the same style of small dip, grounded only (an airborne dash keeps
+    // the lunge in the legs without lowering the rig).
     const float crouchAngle = kJumpCrouchBend * crouchPoseAmount();
-    visualYOffset = -kLegHeight * (1.0f - std::cos(crouchAngle));
+    const float dashAngle = kDashCrouchBend * dashBlend * (1.0f - jumpAirborne);
+    visualYOffset = -kLegHeight * (1.0f - std::cos(crouchAngle)) -
+                    kLegHeight * (1.0f - std::cos(dashAngle));
 }
 
 void RobotRig::poseJump() {

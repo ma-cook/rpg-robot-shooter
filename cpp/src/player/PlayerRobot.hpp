@@ -43,6 +43,24 @@
  * Holding C on the ground keeps the robot crouched and slows walking to one
  * quarter speed (stacked with the leg-damage multiplier); crouch is suppressed
  * while airborne, including when Space ignites the jumpjets.
+ *
+ * Dashing: pressing Ctrl while a movement key is held ignites a dash —
+ * grounded or airborne — that carries the robot along the locked movement
+ * direction at 2.5x its base speed (still scaled by leg damage) for one
+ * second. A dash spends the single dash charge, which refills over three
+ * seconds once the dash ends (shown as the HUD DASH bar). While dashing the
+ * crouch/aim walk modifiers are bypassed, Space jumps are suppressed, and the
+ * rig holds a static lunge stance (front leg forward with a bent knee, back
+ * leg trailing toe-down); dashing into building pieces obliterates them on
+ * the first contact frame.
+ *
+ * Elevation: with a Highway attached, the ground under the robot is the
+ * highway's walkable surface (deck, ramps, rails) instead of the flat arena
+ * floor. Moves that would need to climb more than kMaxStepUp are walls
+ * (ramp sides, deck rails) — the movement retries axis-separated so the
+ * robot slides along them; walking off a deck edge starts a natural fall;
+ * jumps and jumpjets land on the surface below instead of y = 0; rising
+ * into the deck underside bonks the climb.
  */
 
 #pragma once
@@ -53,6 +71,7 @@
 
 class Arena;
 class DebrisSystem;
+class Highway;
 class InputManager;
 
 class PlayerRobot : public Damageable {
@@ -68,23 +87,39 @@ public:
     static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
 
     /** Healthy jump apex (world units) and the gravity used by the jump arc. */
-    static constexpr float kJumpHeight = 1.45f;
-    static constexpr float kJumpGravity = 22.0f;
-    static constexpr float kJumpTerminalFall = 30.0f;
+    static constexpr float kJumpHeight = robotMove::kJumpHeight;
+    static constexpr float kJumpGravity = robotMove::kJumpGravity;
+    static constexpr float kJumpTerminalFall = robotMove::kJumpTerminalFall;
     /** Jumpjet fuel/acceleration tuning. */
-    static constexpr float kJumpjetFuelMax = 5.0f;
-    static constexpr float kJumpjetRegenDelay = 20.0f;
-    static constexpr float kJumpjetRegenRate = 0.25f;
-    static constexpr float kJumpjetThrust = 34.0f;
-    static constexpr float kJumpjetMaxRise = 8.0f;
+    static constexpr float kJumpjetFuelMax = robotMove::kJumpjetFuelMax;
+    static constexpr float kJumpjetRegenDelay = robotMove::kJumpjetRegenDelay;
+    static constexpr float kJumpjetRegenRate = robotMove::kJumpjetRegenRate;
+    static constexpr float kJumpjetThrust = robotMove::kJumpjetThrust;
+    static constexpr float kJumpjetMaxRise = robotMove::kJumpjetMaxRise;
     /** Grounded walking speed multiplier while holding C. */
-    static constexpr float kCrouchSpeedScale = 0.25f;
+    static constexpr float kCrouchSpeedScale = robotMove::kCrouchSpeedScale;
     /**
      * Grounded walking speed multiplier while aiming (Shift). Applies only to
      * the un-crouched walk: the crouch multiplier is not stacked with it, so
      * crouch-walking stays at kCrouchSpeedScale whether aiming or not.
      */
     static constexpr float kAimWalkSpeedScale = 0.75f;
+    /**
+     * Dash tuning (shared with the AI, see robotMove): 2.5x base speed for 1 s
+     * (half the earlier 5x travel). The single charge is spent at ignition and
+     * refills over kDashCooldown once the dash ends; the HUD DASH bar shows
+     * dashFuel_ / kDashFuelMax.
+     */
+    static constexpr float kDashSpeedScale = robotMove::kDashSpeedScale;
+    static constexpr float kDashDuration = robotMove::kDashDuration;
+    static constexpr float kDashFuelMax = robotMove::kDashFuelMax;
+    static constexpr float kDashFuelCost = robotMove::kDashFuelCost;
+    static constexpr float kDashCooldown = robotMove::kDashCooldown;
+    /** Max height change the robot can step/climb without a jump. */
+    static constexpr float kMaxStepUp = robotMove::kMaxStepUp;
+
+    /** Attach the raised highway for ground-height movement (null = flat). */
+    void setHighway(const Highway* highway) { highway_ = highway; }
 
     PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris);
 
@@ -134,6 +169,11 @@ public:
         return !jumpjetActive_ && jumpjetFuel_ < kJumpjetFuelMax &&
                jumpjetRegenTimer_ > 0.0f;
     }
+    [[nodiscard]] bool dashing() const { return dashing_; }
+    [[nodiscard]] float dashFuel() const { return dashFuel_; }
+    [[nodiscard]] bool dashRegenerating() const {
+        return !dashing_ && dashFuel_ < kDashFuelMax && dashRegenTimer_ > 0.0f;
+    }
 
     RobotRig rig;
     Vector3 position{0.0f, 0.0f, -40.0f};  // south spawn
@@ -147,9 +187,12 @@ private:
     [[nodiscard]] bool canActivateJumpjet() const;
     void updateVerticalMotion(float dt);
     void updateJumpjetFuel(float dt);
+    void updateDashFuel(float dt);
 
     const Arena* arena_;
+    const Highway* highway_ = nullptr;
     DebrisSystem* debris_;
+    DamageSystem& damageSystem_;
 
     // Animation / damage state.
     float walkPhase_ = 0.0f;
@@ -162,4 +205,13 @@ private:
     float verticalVelocity_ = 0.0f;
     float jumpjetFuel_ = kJumpjetFuelMax;
     float jumpjetRegenTimer_ = 0.0f;
+
+    // Dash state: direction locks at ignition. dashFuel_ is a 0..1 readiness
+    // gauge drained at ignition; dashRegenTimer_ holds the cooldown remaining
+    // after the dash ends (kDashCooldown), during which the gauge refills.
+    bool dashing_ = false;
+    float dashTimer_ = 0.0f;
+    Vector3 dashDir_{};
+    float dashFuel_ = kDashFuelMax;
+    float dashRegenTimer_ = 0.0f;
 };
