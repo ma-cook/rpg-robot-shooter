@@ -41,6 +41,13 @@ public:
     void setSearchAnchor(const Vector3& position);
 
     /**
+     * Set the area the AI wanders while searching: it randomly moves and
+     * stops within kSensorRange of this center (the team shares one).
+     */
+    void setSearchCenter(const Vector3& center);
+    [[nodiscard]] const Vector3& searchCenter() const { return searchCenter_; }
+
+    /**
      * The authoritative muzzle raycast found an ally in the firing line even
      * though the coarse tactical test missed it. Force a short reposition so
      * the AI does not stand still repeatedly attempting a blocked volley.
@@ -88,6 +95,12 @@ private:
     bool hasLastKnown_ = false;
     float timeSinceSeen_ = 999.0f;
 
+    // Search wander: random moves and stops within kSensorRange of the center.
+    Vector3 searchCenter_{};
+    bool hasSearchCenter_ = false;
+    float searchPauseTimer_ = 0.0f;
+    float investigateTimer_ = 0.0f;  // path to lastKnown before wandering
+
     Vector3 cover_{};
     Vector3 peek_{};
     Vector3 flank_{};
@@ -112,11 +125,8 @@ private:
     float strafeTimer_ = 0.0f;
     int strafeSide_ = 1;
     float flankCooldown_ = 4.0f;
-    Vector3 searchSweepTarget_{};
-    Vector3 searchSweepAnchor_{};
+    Vector3 searchSweepTarget_{};  // current wander destination
     bool hasSearchSweepTarget_ = false;
-    float searchSweepTimer_ = 0.0f;
-    float searchSweepAngle_ = 0.0f;
 
     Vector3 repositionTarget_{};
     bool hasRepositionTarget_ = false;

@@ -28,7 +28,7 @@ class TacticalMap {
 public:
     static constexpr float kCellSize = 1.5f;
     static constexpr float kAgentRadius = 0.75f;
-    static constexpr float kNavHalfExtent = 150.0f;
+    static constexpr float kNavHalfExtent = 300.0f;  // matches the 600x600 arena
     static constexpr float kChestHeight = 1.9f;
     /** Max surface-height step between connected nav nodes (matches the
      *  robots' climb gate with margin; ramp cells rise 0.36 per cell). */

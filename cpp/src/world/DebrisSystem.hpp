@@ -97,6 +97,7 @@ private:
         PieceType type = PieceType::WallPanel;
 
         float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
+        bool rayBounds(Vector3& minOut, Vector3& maxOut) const override;
     };
 
     /**

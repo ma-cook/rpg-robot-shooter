@@ -85,6 +85,15 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
     float bestT = kBeamRange;
     for (Damageable* entity : damageSystem_.entities()) {
         if (entity == source || !damageSystem_.isAlive(*entity)) continue;
+        // Broadphase: entities that publish a conservative AABB are skipped
+        // entirely when the (shrinking) ray misses their bounds — this keeps
+        // the per-shot cost near O(visible pieces) instead of O(all pieces).
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        if (entity->rayBounds(boundsMin, boundsMax) &&
+            geom::rayAabb(muzzle, direction, boundsMin, boundsMax, bestT) < 0.0f) {
+            continue;
+        }
         RobotPart part = RobotPart::None;
         const float t = entity->rayHit(ray, bestT, &part);
         if (t >= 0.0f && t < bestT) {

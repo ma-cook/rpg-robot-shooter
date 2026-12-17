@@ -43,6 +43,11 @@ constexpr float kHeadHuntRange = 25.0f;
 constexpr float kHeadSpeedThreshold = 1.5f;
 constexpr float kAimDotFireGate = 0.985f;  // muzzle-on-target fire gate
 
+// Search behavior.
+constexpr float kInvestigateMemory = 8.0f;  // path to lastKnown before wandering
+constexpr float kWanderPauseMin = 1.0f;     // random stop at a wander spot
+constexpr float kWanderPauseSpan = 2.0f;
+
 Vector3 horizontalForward(float yaw) {
     return Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
 }
@@ -56,6 +61,16 @@ void AiTactics::setMap(TacticalMap* map) {
 void AiTactics::noteHostileShot(const Vector3& position) {
     lastKnown_ = position;
     hasLastKnown_ = true;
+    // A heard shot always sends the AI looking before it wanders again.
+    investigateTimer_ = kInvestigateMemory;
+}
+
+void AiTactics::setSearchCenter(const Vector3& center) {
+    searchCenter_ = center;
+    hasSearchCenter_ = true;
+    // Re-pick the wander destination inside the new area.
+    hasSearchSweepTarget_ = false;
+    searchPauseTimer_ = 0.0f;
 }
 
 void AiTactics::setSearchAnchor(const Vector3& position) {
@@ -135,6 +150,8 @@ void AiTactics::enterState(AiState state, const AiSelfSnapshot& self,
             break;
         case AiState::Search:
             hasSearchSweepTarget_ = false;
+            // A recent sighting/heard shot: investigate before wandering.
+            investigateTimer_ = hasLastKnown_ ? kInvestigateMemory : 0.0f;
             break;
         default:
             break;
@@ -437,9 +454,12 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         Vector3Add(self.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
 
     const AiTargetSnapshot* current = nullptr;
-    const AiTargetSnapshot* bestVisible = nullptr;
+    const AiTargetSnapshot* bestVisible = nullptr;   // LOS: can fire
+    const AiTargetSnapshot* bestDetected = nullptr;  // LOS or movement sensor
     bool currentVisible = false;
+    bool currentDetected = false;
     float bestVisibleScore = 1e30f;
+    float bestDetectedScore = 1e30f;
 
     for (const AiTargetSnapshot& candidate : targets) {
         if (candidate.entity == nullptr || candidate.teamId == self.teamId) continue;
@@ -448,25 +468,42 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         const bool isCurrent = candidate.entity == targetEntity_;
         if (isCurrent) current = &candidate;
 
+        const float distance = distanceXz(self.position, candidate.position);
         const Vector3 targetChest =
             Vector3Add(candidate.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
-        if (!map_->lineOfSight(selfChest, targetChest)) continue;
+        const bool los = map_->lineOfSight(selfChest, targetChest);
+        // Movement sensor: a hostile moving inside kSensorRange is detected
+        // even through walls (standing still keeps you hidden).
+        const float candidateSpeed =
+            Vector3Length(Vector3{candidate.velocity.x, 0.0f, candidate.velocity.z});
+        const bool sensed = distance <= kSensorRange && candidateSpeed >= kMovingThreshold;
+        if (!los && !sensed) continue;
 
-        if (isCurrent) currentVisible = true;
-        const float score = distanceXz(self.position, candidate.position) -
-                            (candidate.isPlayer ? 2.0f : 0.0f);
-        if (bestVisible == nullptr || score < bestVisibleScore) {
+        if (isCurrent) {
+            currentVisible = los;
+            currentDetected = true;
+        }
+        const float score = distance - (candidate.isPlayer ? 2.0f : 0.0f);
+        if (los && (bestVisible == nullptr || score < bestVisibleScore)) {
             bestVisible = &candidate;
             bestVisibleScore = score;
         }
+        if (bestDetected == nullptr || score < bestDetectedScore) {
+            bestDetected = &candidate;
+            bestDetectedScore = score;
+        }
     }
 
+    if (currentDetected) bestDetected = current;
     if (currentVisible) bestVisible = current;
+    // Maneuvering runs on detection (LOS or sensor); firing stays LOS-gated.
+    const AiTargetSnapshot* best = bestVisible != nullptr ? bestVisible : bestDetected;
     const bool playerVisible = bestVisible != nullptr;
-    if (bestVisible != nullptr) {
-        if (bestVisible->entity != targetEntity_) targetStationaryTime_ = 0.0f;
-        targetEntity_ = bestVisible->entity;
-        lastKnown_ = bestVisible->position;
+    const bool playerDetected = best != nullptr;
+    if (best != nullptr) {
+        if (best->entity != targetEntity_) targetStationaryTime_ = 0.0f;
+        targetEntity_ = best->entity;
+        lastKnown_ = best->position;
         hasLastKnown_ = true;
         timeSinceSeen_ = 0.0f;
     } else {
@@ -482,8 +519,8 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     }
 
     AiTargetSnapshot threat{};
-    if (bestVisible != nullptr) {
-        threat = *bestVisible;
+    if (best != nullptr) {
+        threat = *best;
     } else if (current != nullptr) {
         threat = *current;
         threat.position = hasLastKnown_ ? lastKnown_ : current->position;
@@ -543,7 +580,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         if (state_ == AiState::TakeCover || state_ == AiState::Peek ||
             state_ == AiState::Recharge) {
             desired = AiState::Engage;
-        } else if (playerVisible) {
+        } else if (playerDetected) {
             if (state_ == AiState::Flank) {
                 if (stateTimer_ > 7.0f) desired = AiState::Engage;
             } else if (state_ == AiState::Advance) {
@@ -581,46 +618,61 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
 
     switch (state_) {
         case AiState::Search: {
-            // Head to the last sighting/heard gunshot. Before either exists,
-            // sweep the match-start player area supplied by the game shell.
-            const Vector3 anchor = hasLastKnown_ ? lastKnown_ : searchAnchor_;
-            // A threat heard on the elevated highway: climb after it instead
-            // of staring up from below (the deck hides elevated players from
-            // ground-level sightlines).
-            if (!self.elevated && anchor.y > 0.5f && !seekingHighGround_ &&
-                highGroundTimer_ <= 0.0f) {
-                (void)updateHighGroundSeek(self, move);  // starts the seek
-            }
-            if (seekingHighGround_ && updateHighGroundSeek(self, move)) {
+            // Battle-memory investigation: a recent sighting or heard shot
+            // paths to the last-known position before the wander resumes.
+            if (investigateTimer_ > 0.0f && hasLastKnown_) {
+                investigateTimer_ -= dt;
+                move = navigateTo(lastKnown_, self);
+                if (Vector3LengthSqr(move) < 1e-6f) {
+                    investigateTimer_ = 0.0f;  // arrived (or no path): wander
+                }
+                // A threat heard on the elevated highway: climb after it
+                // instead of staring up from below.
+                if (!self.elevated && lastKnown_.y > 0.5f && !seekingHighGround_ &&
+                    highGroundTimer_ <= 0.0f) {
+                    (void)updateHighGroundSeek(self, move);
+                }
+                if (seekingHighGround_ && updateHighGroundSeek(self, move)) {
+                    break;
+                }
                 break;
             }
-            if (!hasSearchSweepTarget_ || distanceXz(searchSweepAnchor_, anchor) > 3.0f) {
-                searchSweepAnchor_ = anchor;
-                searchSweepTarget_ = anchor;
-                searchSweepAngle_ = 0.0f;
-                searchSweepTimer_ = 0.0f;
-                hasSearchSweepTarget_ = true;
-            }
 
-            if (distanceXz(self.position, searchSweepTarget_) < 1.4f) {
-                searchSweepTimer_ += dt;
-                if (searchSweepTimer_ > 1.2f) {
-                    searchSweepTimer_ = 0.0f;
-                    searchSweepAngle_ += 1.1f;
-                    const Vector3 next =
-                        Vector3Add(anchor, Vector3{std::sin(searchSweepAngle_) * 9.0f, 0.0f,
-                                                   std::cos(searchSweepAngle_) * 9.0f});
-                    const auto snapped = map_->isElevatedPosition(next)
-                                             ? map_->snapToWalkableElevated(next)
-                                             : map_->snapToWalkable(next);
-                    if (snapped) {
+            // Wander: random moves and stops within kSensorRange of the
+            // search center (the shared team area in team matches).
+            if (searchPauseTimer_ > 0.0f) {
+                searchPauseTimer_ -= dt;  // stand still and listen
+                if (searchPauseTimer_ <= 0.0f) hasSearchSweepTarget_ = false;
+                break;  // move stays zero
+            }
+            if (!hasSearchSweepTarget_) {
+                for (int attempt = 0; attempt < 8 && !hasSearchSweepTarget_; ++attempt) {
+                    const float angle =
+                        static_cast<float>(GetRandomValue(0, 6283)) / 1000.0f;
+                    const float dist = std::sqrt(
+                        static_cast<float>(GetRandomValue(0, 10000)) / 10000.0f) *
+                        kSensorRange;
+                    const Vector3 candidate{
+                        searchCenter_.x + std::sin(angle) * dist, 0.0f,
+                        searchCenter_.z + std::cos(angle) * dist};
+                    if (const auto snapped = map_->snapToWalkable(candidate)) {
                         searchSweepTarget_ = *snapped;
+                        hasSearchSweepTarget_ = true;
                     }
                 }
-            } else {
-                searchSweepTimer_ = 0.0f;
+                if (!hasSearchSweepTarget_) {
+                    searchPauseTimer_ = kWanderPauseMin;  // nothing walkable: wait
+                    break;
+                }
             }
             move = navigateTo(searchSweepTarget_, self);
+            if (Vector3LengthSqr(move) < 1e-6f) {
+                // Reached the spot (or no path): pause, then pick another.
+                hasSearchSweepTarget_ = false;
+                searchPauseTimer_ =
+                    kWanderPauseMin + static_cast<float>(GetRandomValue(0, 10000)) /
+                                          10000.0f * kWanderPauseSpan;
+            }
             break;
         }
         case AiState::Advance: {
@@ -643,7 +695,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             break;
         }
         case AiState::Engage: {
-            if (playerVisible) {
+            if (playerDetected) {
                 if (self.elevated && !threatElevated && distancePlayer <= kFireRange) {
                     // Hold the high ground: strafe along the deck while
                     // firing down instead of descending to orbit.
@@ -878,9 +930,9 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
 
     intent_.moveDir = normalizeXz(move);
     Vector3 aimPoint = playerChest;
-    if (!playerVisible && hasLastKnown_) {
-        aimPoint = Vector3Add(lastKnown_, Vector3{0.0f, kCoverChestHeight, 0.0f});
-    } else if (!playerVisible) {
+    if (!playerDetected && hasLastKnown_) {
+          aimPoint = Vector3Add(lastKnown_, Vector3{0.0f, kCoverChestHeight, 0.0f});
+    } else if (!playerDetected) {
         aimPoint = Vector3Add(selfChest, Vector3Scale(horizontalForward(self.yaw), 20.0f));
     } else {
         const Vector3 toPlayer = normalizeXz(Vector3Subtract(player.position, self.position));

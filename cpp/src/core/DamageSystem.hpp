@@ -18,6 +18,8 @@
 
 #include "common.hpp"
 
+#include <unordered_set>
+
 /**
  * Base class for every damageable entity. Concrete entities override
  * takeDamage() for their own hit response (flash, mesh detach, ...) and may
@@ -70,6 +72,16 @@ struct Damageable {
         (void)maxDist;
         (void)partOut;
         return -1.0f;
+    }
+
+    /**
+     * Conservative world-space AABB for cheap raycast broadphase rejection.
+     * @returns false when the entity supplies no bounds (always tested exactly).
+     */
+    virtual bool rayBounds(Vector3& minOut, Vector3& maxOut) const {
+        (void)minOut;
+        (void)maxOut;
+        return false;
     }
 
     float health = 0.0f;
@@ -138,5 +150,6 @@ public:
 
 private:
     std::vector<Damageable*> entities_;
+    std::unordered_set<const Damageable*> registered_;
     std::vector<std::function<void(Damageable&)>> deathListeners_;
 };

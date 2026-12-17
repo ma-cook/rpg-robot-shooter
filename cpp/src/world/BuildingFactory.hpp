@@ -14,8 +14,12 @@
  *   - RoofEdge: parapet/cornice
  *   - RoofFeatures: HVAC units, vents, antennae
  *   - LightFixtures: wall-mounted emissive lights
+ *   - Rubble: static pre-collapse debris piles (destructible like any piece)
  * 
- * Variable heights (4-12 floors), procedural details per building.
+ * Variable heights (4-12 floors), procedural details per building. The city
+ * preset can hand each building a decay profile (weathered facades, destroyed
+ * top floors, or a fully collapsed ruin) while the default profile stays
+ * byte-for-byte intact for smoke tests.
  * All pieces register with DamageSystem for individual destruction.
  */
 
@@ -23,6 +27,7 @@
 
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
+#include "math/Geom.hpp"
 #include "world/LightingSystem.hpp"
 
 class LightingSystem;
@@ -42,6 +47,18 @@ enum class PieceState {
     Fallen,
 };
 
+/** Render LOD tiers by camera distance (see buildingLodTier). */
+enum class BuildingLodTier {
+    Near = 0,   // < 60u: draw every piece
+    Mid,        // 60-120u: skip small decoration pieces
+    Far,        // 120-200u: structural pieces only
+    Silhouette, // > 200u: one precomputed bounding box for the building
+};
+
+constexpr float kLodNearDistance = 60.0f;
+constexpr float kLodMidDistance = 120.0f;
+constexpr float kLodFarDistance = 200.0f;
+
 /** Piece kinds — order matters for debris material mapping. */
 enum class PieceType {
     // Structural
@@ -58,6 +75,7 @@ enum class PieceType {
     RoofEdge,
     RoofFeature,
     LightFixture,
+    Rubble,
     // Raised highway
     HighwayDeck,
     HighwayRamp,
@@ -79,6 +97,9 @@ struct BuildingPiece : Damageable {
     Color baseColor{};
     /** Running scorch multiplier (darkens a little on every hit). */
     float scorch = 1.0f;
+    /** LightFixture only: part of the failing half that flickers occasionally. */
+    bool flickers = false;
+    uint32_t flickerSeed = 0;
 
     /** Collapse lifecycle (CollapseSystem drives Falling/Fallen). */
     PieceState state = PieceState::Standing;
@@ -94,17 +115,93 @@ struct BuildingPiece : Damageable {
 
     void takeDamage(float amount, const Vector3& hitPoint) override;
     float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
+    bool rayBounds(Vector3& minOut, Vector3& maxOut) const override;
+};
+
+/** Tier for a piece's distance from the camera. */
+[[nodiscard]] BuildingLodTier buildingLodTier(float distance);
+
+/** Small/thin decorations skipped at mid distance. */
+[[nodiscard]] bool isDetailPiece(PieceType type);
+
+/** Everything skipped at far distance (detail pieces + frames/doors). */
+[[nodiscard]] bool isFarDetailPiece(PieceType type);
+
+/** Whether the piece survives the tier's simplification. */
+[[nodiscard]] bool pieceVisibleInTier(const BuildingPiece& piece, BuildingLodTier tier);
+
+/** Optional pre-collapsed decay preset applied when the city is generated. */
+enum class BuildingDecay {
+    None = 0,     // intact layout (smoke-test baseline)
+    Weathered,    // all floors, missing facade pieces, base debris piles
+    TopFloorLost, // top floor gone, its rubble piled on the remaining roof
+    TopHalfLost,  // top half of the floors gone, rubble piled on remaining roof
+    TotalRuin,    // every floor gone, large ground rubble mound remains
+};
+
+/** Extruded footprint shapes for the city skyline. */
+enum class BuildingShape {
+    Square = 0,             // rectangular/square prism (legacy default 12x12)
+    Octagon,                // 8-sided chamfered-square prism (octagonal)
+    HalfSquareHalfOctagon,  // square half + chamfered octagonal half
+    Quadrilateral,          // non-rectangular convex 4-gon (trapezoid/parallelogram/etc.)
+    Count
+};
+
+/** Placement + shape description for one city building. */
+struct BuildingSpec {
+    Vector3 position{};
+    float yaw = 0.0f;
+    BuildingShape shape = BuildingShape::Square;
+    int variant = 0;        // shape sub-variant (e.g. quadrilateral flavour)
+    int seed = 0;
+    BuildingDecay decay = BuildingDecay::None;
+    int floorsOverride = 0; // 0 = random 4-12; 2/3 forces a low-rise block
 };
 
 /** One destructible building: origin + its pieces. */
 struct Building {
     Vector3 origin{};
+    float yaw = 0.0f;
+    BuildingShape shape = BuildingShape::Square;
+    /** Standing floors (after decay); drives collapse roof line and ratios. */
     int floors = 0;
+    /** Floors the building was originally designed with (before decay). */
+    int plannedFloors = 0;
+    BuildingDecay decay = BuildingDecay::None;
+    /** World-space footprint polygon (x/z), CCW, including rotation. */
+    std::vector<Vector2> footprint;
+    /** World-space AABB of the whole building (padded slightly). */
+    Vector3 boundsMin{};
+    Vector3 boundsMax{};
     std::vector<std::unique_ptr<BuildingPiece>> pieces;
     /** Per-floor flags: floor f already triggered a collapse of everything above. */
     std::vector<char> collapsedFloors;
 
-    void draw(const LightingSystem* lighting = nullptr) const;
+    /**
+     * Silhouette-tier optimization state. While `allowSilhouette` and
+     * `silhouetteValid` are both true, far (> kLodFarDistance) buildings draw
+     * as a single precomputed bounds box. Losing a piece that the Far tier
+     * would have drawn (or a collapse/pre-decay missing pieces) invalidates
+     * it so the surviving Far-tier pieces draw with the gaps visible.
+     */
+    bool allowSilhouette = true;
+    bool silhouetteValid = true;
+
+    /** Invalidate the silhouette if the lost piece is visible at Far tier. */
+    void markPieceLost(const BuildingPiece& piece);
+    /** Invalidate the silhouette unconditionally (collapse). */
+    void invalidateSilhouette() { silhouetteValid = false; }
+
+    /**
+     * Draw the building with view culling and LOD simplification.
+     * @param frustum view frustum (null = no view culling)
+     * @param cameraPos camera position (null = no LOD: every piece draws)
+     * @returns the number of pieces actually drawn (diagnostics/tests)
+     */
+    int draw(const LightingSystem* lighting = nullptr,
+             const geom::Frustum* frustum = nullptr,
+             const Vector3* cameraPos = nullptr) const;
 
     /**
      * Destroyed/total ratio of the floor's structural metric pieces (Pillar,
@@ -121,9 +218,24 @@ struct Building {
  * Create one building at `position` (world-space x/z of its center, y = 0)
  * and register every piece with the DamageSystem. Wall fixtures are emissive
  * geometry; street lamps provide the point-light illumination.
+ * `decay` applies a pre-collapsed dystopian state; `BuildingDecay::None`
+ * preserves the original intact layout.
  */
 Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
-                        int seed = 0);
+                        int seed = 0, BuildingDecay decay = BuildingDecay::None);
+
+/** Create a building from a full layout spec (shape, yaw, low-rise override). */
+Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem);
+
+/** Local-space footprint polygon for a shape variant (x/z, CCW, origin-centered). */
+std::vector<Vector2> buildingFootprintLocal(BuildingShape shape, int variant);
+
+/** Transform a local footprint polygon into world space for (origin, yaw). */
+std::vector<Vector2> transformFootprint(const std::vector<Vector2>& local,
+                                        const Vector3& origin, float yaw);
+
+/** Rotate a local XZ offset into world for a building yaw (rayObb convention). */
+Vector3 buildingLocalToWorld(const Vector3& local, float yaw);
 
 /**
  * Add one piece to `building` and register it with the DamageSystem.
@@ -136,3 +248,11 @@ BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
 
 /** Colors used for building pieces (also reused for debris of the same kind). */
 Color pieceColor(PieceType type);
+
+// Rubble helpers (also used by the highway for destroyed-section debris piles).
+BuildingPiece* addRubbleChunk(Building& building, DamageSystem& damageSystem,
+                              uint32_t seed, const Vector3& center, const Vector3& size,
+                              float yaw, float pitch, float roll, int floorIndex);
+void addRubbleMound(Building& building, DamageSystem& damageSystem, uint32_t seed,
+                    const Vector3& baseCenter, float baseY, float radiusX,
+                    float radiusZ, float height, int count, int floorIndex);

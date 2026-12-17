@@ -21,6 +21,7 @@
 #include "weapons/LaserSystem.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
+#include "world/CityLayout.hpp"
 #include "world/CollapseSystem.hpp"
 #include "world/DebrisSystem.hpp"
 #include "world/Highway.hpp"
@@ -41,6 +42,8 @@ constexpr int kWindowHeight = 720;
 
 constexpr float kPlayerFireCooldown = 0.2f;
 constexpr float kAiTargetLinger = 4.0f;
+/** Team matches relocate the shared AI search area this often. */
+constexpr float kSearchRelocateInterval = 30.0f;
 
 constexpr int kShotFpFrame = kSmokeFrames - 20;
 constexpr int kShotFpFireFrame = kShotFpFrame + 2;
@@ -64,6 +67,23 @@ float distanceXz(const Vector3& a, const Vector3& b) {
 Vector3 toward(const Vector3& from, const Vector3& to) {
     return Vector3{to.x - from.x, 0.0f, to.z - from.z};
 }
+
+/** --smoke-city first-person vantage points for the city showcase captures. */
+struct CityShot {
+    Vector3 position;
+    float height;
+    float yaw;
+    float pitch;
+    const char* file;
+};
+constexpr int kCityShotPhaseFrames = 12;
+constexpr int kCityShotCount = 4;
+constexpr CityShot kCityShots[kCityShotCount] = {
+    {{-22.0f, 10.0f, -68.0f}, 10.0f, 0.0f, -0.35f, "smoke-city-ruin.png"},
+    {{-82.0f, 30.0f, -85.0f}, 30.0f, 0.0f, -0.55f, "smoke-city-shapes.png"},
+    {{40.0f, 26.0f, -225.0f}, 26.0f, -0.552f, -0.30f, "smoke-city-highway.png"},
+    {{270.0f, 70.0f, -270.0f}, 70.0f, -0.785f, -0.45f, "smoke-city-overview.png"},
+};
 }  // namespace
 
 struct Game {
@@ -75,6 +95,8 @@ struct Game {
     StreetLightSystem streetLights{&lighting};
     DebrisSystem debrisSystem{damageSystem};
     Highway highway;
+    /** Deterministic city description (buildings, roads, spawns, highway). */
+    CityLayout cityLayout = makeCityLayout();
 
     std::vector<Building> buildings;
     TacticalMap tacticalMap;
@@ -86,7 +108,11 @@ struct Game {
     std::vector<CollapseSystem::RobotTarget> collapseRobots;
     /** Previous snapshot positions + frame dt for AI aim-leading. */
     std::vector<Vector3> prevTargetPositions_;
+    std::vector<Vector3> lastTargetVelocities_;
     float lastFrameDt_ = 0.0f;
+    /** Team-match shared search areas + relocation timers. */
+    Vector3 teamSearchCenters_[2]{};
+    float teamSearchRelocateTimer_[2] = {kSearchRelocateInterval, kSearchRelocateInterval};
 
     Camera3D camera{};
     CameraController cameraController{camera, player, input, arena, &aiTargets, &buildings};
@@ -116,41 +142,22 @@ struct Game {
     bool spectating_ = false;
 
     explicit Game(MatchConfig matchConfig) : config(matchConfig.normalized()) {
+        arena.configureLayout(cityLayout);
         arena.init(&lighting);
         lighting.init();
 
         player.rig.setShader(lighting.getShader());
         debrisSystem.setShader(lighting.getShader());
 
-        constexpr float kRowSpacing = 40.0f;
-        constexpr float kPairGap = 8.0f;
-        constexpr float kBuildingWidth = 14.0f;
-        constexpr float kRowStartZ = -100.0f;
-        constexpr int kRowCount = 5;
-        constexpr float kPairOffsetX = (kPairGap + kBuildingWidth) * 0.5f;
-
-        int buildingIndex = 0;
-        for (int row = 0; row < kRowCount; ++row) {
-            const float z = kRowStartZ + row * kRowSpacing;
-            for (int pair = 0; pair < 2; ++pair) {
-                const float x = (pair == 0) ? -kPairOffsetX : kPairOffsetX;
-                buildings.push_back(createBuilding(
-                    {x, 0.0f, z}, damageSystem, buildingIndex));
-                ++buildingIndex;
-            }
+        // 100 mixed-shape buildings from the deterministic city layout.
+        buildings.reserve(cityLayout.buildings.size());
+        for (const BuildingSpec& spec : cityLayout.buildings) {
+            buildings.push_back(createBuilding(spec, damageSystem));
         }
 
-        // Column of two buildings across the raised highway, opposite the
-        // current building rows (mirrored from the x = 11 columns).
-        for (const float z : {-20.0f, 20.0f}) {
-            buildings.push_back(createBuilding({89.0f, 0.0f, z}, damageSystem,
-                                               buildingIndex));
-            ++buildingIndex;
-        }
-
-        // Raised highway along the eastern grass field: deck top at the
-        // height of a 3-storey building, on/off ramps at the map ends.
-        highway = createHighway(Vector3{50.0f, 0.0f, 0.0f}, 150.0f, damageSystem);
+        // Oval raised highway around the whole city, with four diagonal ramps
+        // and four destroyed deck sections.
+        highway = createHighway(cityLayout.highway, damageSystem);
 
         for (Building& building : buildings) {
             arena.addBuildingPieces(building.pieces);
@@ -235,6 +242,46 @@ struct Game {
                 CollapseSystem::RobotTarget{robot.get(), &robot->position});
         }
 
+        // Search areas: each AI wanders around its own spawn; team matches
+        // share one area per team (centered on the team's spawn row).
+        for (size_t i = 0; i < aiRobots.size(); ++i) {
+            aiRobots[i]->setSearchCenter(aiSpawns[static_cast<size_t>(i)]);
+        }
+        if (config.isTeamMode()) {
+            const int teamIds[2] = {kPlayerTeam, kEnemyTeam};
+            for (int t = 0; t < 2; ++t) {
+                Vector3 center{};
+                int count = 0;
+                for (size_t i = 0; i < aiRobots.size(); ++i) {
+                    if (aiRobots[i]->teamId == teamIds[t]) {
+                        center = Vector3Add(center, aiSpawns[static_cast<size_t>(i)]);
+                        ++count;
+                    }
+                }
+                if (count == 0) continue;
+                teamSearchCenters_[t] =
+                    Vector3Scale(center, 1.0f / static_cast<float>(count));
+                for (auto& robot : aiRobots) {
+                    if (robot->teamId == teamIds[t]) {
+                        robot->setSearchCenter(teamSearchCenters_[t]);
+                    }
+                }
+            }
+        }
+
+        // Minimap world: building footprints + the highway deck strip.
+        {
+            std::vector<MinimapRect> rects;
+            for (const Building& building : buildings) {
+                rects.push_back(MinimapRect{
+                    Vector2{building.origin.x, building.origin.z}, Vector2{7.5f, 7.5f}});
+            }
+            rects.push_back(MinimapRect{
+                Vector2{highway.building.origin.x, highway.building.origin.z},
+                Vector2{6.0f, 110.0f}});
+            hud.setMinimapWorld(rects);
+        }
+
         camera.position = Vector3{player.position.x, kRobotEyeHeight,
                                   player.position.z - 8.0f};
         camera.target = Vector3{player.position.x, kRobotEyeHeight,
@@ -251,41 +298,25 @@ struct Game {
         aiSpawns.clear();
 
         if (config.isDuel()) {
-            constexpr float kRowSpacing = 40.0f;
-            constexpr float kPairGap = 8.0f;
-            constexpr float kBuildingWidth = 14.0f;
-            constexpr float kRowStartZ = -100.0f;
-            constexpr float kPairOffsetX = (kPairGap + kBuildingWidth) * 0.5f;
-            playerSpawn = {-kPairOffsetX - 6.0f, 0.0f, kRowStartZ - 20.0f};
-            aiSpawns.push_back(
-                {kPairOffsetX + 6.0f, 0.0f, kRowStartZ + 3 * kRowSpacing + 20.0f});
+            playerSpawn = cityLayout.duelPlayerSpawn;
+            aiSpawns.push_back(cityLayout.duelOpponentSpawn);
             return;
         }
-
-        constexpr float kSouthZ = -124.0f;
-        constexpr float kNorthZ = 88.0f;
-        constexpr float kOffsets[] = {0.0f, -20.0f, 20.0f, -40.0f, 40.0f, -60.0f, 60.0f};
 
         if (config.isTeamMode()) {
-            playerSpawn = {kOffsets[0], 0.0f, kSouthZ};
+            playerSpawn = cityLayout.teamSouthSpawns.front();
             for (int i = 0; i < config.alliedAiCount; ++i) {
-                aiSpawns.push_back({kOffsets[i + 1], 0.0f, kSouthZ});
+                aiSpawns.push_back(cityLayout.teamSouthSpawns[static_cast<size_t>(i + 1)]);
             }
             for (int i = 0; i < config.enemyAiCount; ++i) {
-                aiSpawns.push_back({kOffsets[i], 0.0f, kNorthZ});
+                aiSpawns.push_back(cityLayout.teamNorthSpawns[static_cast<size_t>(i)]);
             }
             return;
         }
 
-        const Vector3 ring[] = {
-            {0.0f, 0.0f, -128.0f},   {96.0f, 0.0f, -96.0f},
-            {128.0f, 0.0f, 0.0f},    {96.0f, 0.0f, 96.0f},
-            {0.0f, 0.0f, 128.0f},    {-96.0f, 0.0f, 96.0f},
-            {-128.0f, 0.0f, 0.0f},   {-96.0f, 0.0f, -96.0f},
-        };
-        playerSpawn = ring[0];
+        playerSpawn = cityLayout.ffaSpawns.front();
         for (int i = 0; i < config.ffaAiCount; ++i) {
-            aiSpawns.push_back(ring[static_cast<size_t>(i + 1)]);
+            aiSpawns.push_back(cityLayout.ffaSpawns[static_cast<size_t>(i + 1)]);
         }
     }
 
@@ -373,6 +404,7 @@ struct Game {
         }
         // Per-target velocity by frame diffing: the AI leads moving targets.
         const float dt = lastFrameDt_;
+        lastTargetVelocities_.assign(targets.size(), Vector3{});
         for (size_t i = 0; i < targets.size(); ++i) {
             if (dt > 1e-5f && i < prevTargetPositions_.size()) {
                 Vector3 velocity = Vector3Scale(
@@ -380,6 +412,7 @@ struct Game {
                     1.0f / dt);
                 velocity.y = 0.0f;
                 targets[i].velocity = velocity;
+                lastTargetVelocities_[i] = velocity;
             }
             if (prevTargetPositions_.size() <= i) {
                 prevTargetPositions_.push_back(targets[i].position);
@@ -550,6 +583,27 @@ struct Game {
         }
 
         hud.update(player.parts, damageSystem.getShield(player), player.maxShield, target);
+
+        // Minimap sensor frame: moving robots inside the sensor range around
+        // the player (or the spectated ally).
+        {
+            const bool spectated = spectating_ && spectatorAi_ != nullptr;
+            const Vector3 focusPos = spectated ? spectatorAi_->position : player.position;
+            const float focusYaw = spectated ? spectatorAi_->yaw : player.yaw;
+            std::vector<MinimapBlip> blips;
+            for (size_t i = 0; i < aiRobots.size(); ++i) {
+                const size_t velocityIndex = i + 1;
+                if (velocityIndex >= lastTargetVelocities_.size()) break;
+                const float speed =
+                    Vector3Length(lastTargetVelocities_[velocityIndex]);
+                if (speed < kMovingThreshold) continue;
+                blips.push_back(MinimapBlip{
+                    Vector2{aiRobots[i]->position.x, aiRobots[i]->position.z},
+                    aiRobots[i]->teamId == player.teamId});
+            }
+            hud.updateMinimap(focusPos, focusYaw, blips);
+        }
+
         hud.setJumpjetFuel(player.jumpjetFuel(), PlayerRobot::kJumpjetFuelMax,
                            player.jumpjetRegenerating());
         hud.setDashFuel(player.dashFuel(), PlayerRobot::kDashFuelMax,
@@ -611,6 +665,31 @@ struct Game {
 
         tacticalMap.refreshIfNeeded();
 
+        // Team matches: relocate the shared search area to a random spot on
+        // the opposite side of the map (mirrored through the map center with
+        // a random jitter) so teams sweep across the arena.
+        if (config.isTeamMode() && !gameOver) {
+            const int teamIds[2] = {kPlayerTeam, kEnemyTeam};
+            for (int t = 0; t < 2; ++t) {
+                teamSearchRelocateTimer_[t] -= dt;
+                if (teamSearchRelocateTimer_[t] > 0.0f) continue;
+                teamSearchRelocateTimer_[t] = kSearchRelocateInterval;
+                Vector3 next = Vector3Negate(teamSearchCenters_[t]);
+                next.x += static_cast<float>(GetRandomValue(-3000, 3000)) / 100.0f;
+                next.z += static_cast<float>(GetRandomValue(-3000, 3000)) / 100.0f;
+                next.x = std::max(-140.0f, std::min(140.0f, next.x));
+                next.z = std::max(-140.0f, std::min(140.0f, next.z));
+                if (const auto snapped = tacticalMap.snapToWalkable(next)) {
+                    teamSearchCenters_[t] = *snapped;
+                    for (auto& robot : aiRobots) {
+                        if (robot->teamId == teamIds[t]) {
+                            robot->setSearchCenter(teamSearchCenters_[t]);
+                        }
+                    }
+                }
+            }
+        }
+
         if (!gameOver) {
             const std::vector<AiTargetSnapshot> targets = buildTargets();
             for (const auto& robot : aiRobots) {
@@ -630,7 +709,7 @@ struct Game {
         updateHud();
         jetFlamePhase_ += player.jumpjetActive() ? dt : 0.0f;
         lighting.update(dt);
-        streetLights.update(dt);
+        streetLights.update(dt, camera.position);
     }
 
     void drawPlayerJumpjet() const {
@@ -660,12 +739,15 @@ struct Game {
         ClearBackground(kSkyColor);
 
         lighting.beginLighting(camera);
+        const geom::Frustum frustum = geom::Frustum::fromCamera(camera);
         BeginMode3D(camera);
 
         arena.draw(&lighting);
-        for (const Building& building : buildings) building.draw(&lighting);
-        highway.building.draw(&lighting);
-        streetLights.draw();
+        for (const Building& building : buildings) {
+            building.draw(&lighting, &frustum, &camera.position);
+        }
+        highway.building.draw(&lighting, &frustum, &camera.position);
+        streetLights.draw(&frustum);
         drawPlayerJumpjet();
         lighting.endWorldPass();
 
@@ -1481,6 +1563,274 @@ bool runCombatSmokeTests() {
         }
     }
 
+    // --- Dystopian decay presets + flickering lights -------------------------
+    bool decayRuin = false;
+    bool decayTopHalf = false;
+    bool decayTopFloor = false;
+    bool decayWeathered = false;
+    bool decayRubblePlacement = false;
+    bool flickerPattern = false;
+    bool flickerSelection = false;
+    bool cityDecayLayout = false;
+    {
+        DamageSystem decayDamage;
+        Building ruin = createBuilding(Vector3{0.0f, 0.0f, 0.0f}, decayDamage, 101,
+                                       BuildingDecay::TotalRuin);
+        Building half = createBuilding(Vector3{40.0f, 0.0f, 0.0f}, decayDamage, 102,
+                                       BuildingDecay::TopHalfLost);
+        Building top = createBuilding(Vector3{80.0f, 0.0f, 0.0f}, decayDamage, 103,
+                                      BuildingDecay::TopFloorLost);
+        Building worn = createBuilding(Vector3{-40.0f, 0.0f, 0.0f}, decayDamage, 104,
+                                       BuildingDecay::Weathered);
+        Building intact = createBuilding(Vector3{-80.0f, 0.0f, 0.0f}, decayDamage, 104,
+                                         BuildingDecay::None);
+
+        const auto rubbleStats = [](const Building& b, int floorIndex, int& count,
+                                    float& minY, float& maxY) {
+            count = 0;
+            minY = 1.0e9f;
+            maxY = -1.0e9f;
+            for (const auto& piece : b.pieces) {
+                if (!piece || piece->type != PieceType::Rubble ||
+                    piece->floorIndex != floorIndex) {
+                    continue;
+                }
+                ++count;
+                minY = std::min(minY, piece->center.y);
+                maxY = std::max(maxY, piece->center.y);
+            }
+        };
+        const auto metricCount = [](const Building& b, int floor) {
+            int total = 0;
+            for (const auto& piece : b.pieces) {
+                if (!piece) continue;
+                if (piece->type == PieceType::Pillar ||
+                    (piece->floorIndex == floor &&
+                     (piece->type == PieceType::WallPanel ||
+                      piece->type == PieceType::WindowFrame ||
+                      piece->type == PieceType::WindowGlass))) {
+                    ++total;
+                }
+            }
+            return total;
+        };
+        const auto totalMetric = [&](const Building& b) {
+            int total = 0;
+            for (int f = 0; f < b.floors; ++f) total += metricCount(b, f);
+            return total;
+        };
+        const auto floorWearOk = [&](const Building& b) {
+            for (int f = 0; f < b.floors; ++f) {
+                // Upper storeys carry 8 windows (door-side walls included) so a
+                // full floor is 32 metric pieces, 30 on the door storey.
+                const int metric = metricCount(b, f);
+                if (metric < 24 || metric > 32) return false;
+                if (b.structuralRatio(f) >= 0.25f) return false;
+            }
+            return true;
+        };
+        const auto fixtureSplit = [](const Building& b, int& total, int& flick) {
+            total = 0;
+            flick = 0;
+            for (const auto& piece : b.pieces) {
+                if (!piece || piece->type != PieceType::LightFixture) continue;
+                ++total;
+                if (piece->flickers) ++flick;
+            }
+        };
+
+        // TotalRuin: foundation + pillar stumps + one big ground rubble mound.
+        int ruinRubble = 0;
+        float ruinMinY = 0.0f;
+        float ruinMaxY = 0.0f;
+        rubbleStats(ruin, 0, ruinRubble, ruinMinY, ruinMaxY);
+        int ruinAbove = 0;
+        int ruinStubs = 0;
+        bool ruinHeightOk = true;
+        for (const auto& piece : ruin.pieces) {
+            if (!piece) continue;
+            if (piece->type == PieceType::Pillar) {
+                ++ruinStubs;
+                if (piece->center.y + piece->half.y > 3.0f) ruinHeightOk = false;
+            } else if (piece->type != PieceType::Foundation &&
+                       piece->type != PieceType::FoundationStep &&
+                       piece->type != PieceType::Rubble) {
+                ++ruinAbove;
+            }
+            if (piece->type == PieceType::Rubble &&
+                piece->center.y + piece->half.y > 6.5f) {
+                ruinHeightOk = false;
+            }
+        }
+        decayRuin = ruin.decay == BuildingDecay::TotalRuin && ruin.floors == 0 &&
+                    ruin.plannedFloors >= 4 && ruinAbove == 0 && ruinStubs == 4 &&
+                    ruinRubble >= 60 && ruinHeightOk && ruinMaxY < 6.5f &&
+                    ruinMinY >= 0.0f;
+
+        // TopHalfLost: top half of the storeys replaced by a roof rubble pile.
+        int halfRoofRubble = 0;
+        int halfBaseRubble = 0;
+        float halfRoofMinY = 0.0f;
+        float halfRoofMaxY = 0.0f;
+        float halfBaseMinY = 0.0f;
+        float halfBaseMaxY = 0.0f;
+        rubbleStats(half, half.floors, halfRoofRubble, halfRoofMinY, halfRoofMaxY);
+        rubbleStats(half, 0, halfBaseRubble, halfBaseMinY, halfBaseMaxY);
+        const float halfRoofTop = 0.6f + half.floors * 3.0f + 0.25f;
+        bool halfNoUpper = true;
+        for (const auto& piece : half.pieces) {
+            if (piece && piece->type != PieceType::Rubble &&
+                piece->type != PieceType::Pillar && piece->floorIndex >= half.floors) {
+                halfNoUpper = false;
+            }
+        }
+        decayTopHalf = half.decay == BuildingDecay::TopHalfLost &&
+                       half.floors == half.plannedFloors - half.plannedFloors / 2 &&
+                       half.floors > 0 && half.floors < half.plannedFloors &&
+                       halfRoofRubble >= 40 && halfBaseRubble >= 30 &&
+                       halfRoofMinY > halfRoofTop - 1.0f &&
+                       halfRoofMaxY < halfRoofTop + 4.5f && halfNoUpper &&
+                       floorWearOk(half);
+
+        // TopFloorLost: only the top storey is gone, with its rubble on the roof.
+        int topRoofRubble = 0;
+        int topBaseRubble = 0;
+        float topRoofMinY = 0.0f;
+        float topRoofMaxY = 0.0f;
+        float topBaseMinY = 0.0f;
+        float topBaseMaxY = 0.0f;
+        rubbleStats(top, top.floors, topRoofRubble, topRoofMinY, topRoofMaxY);
+        rubbleStats(top, 0, topBaseRubble, topBaseMinY, topBaseMaxY);
+        const float topRoofTop = 0.6f + top.floors * 3.0f + 0.25f;
+        bool topNoUpper = true;
+        for (const auto& piece : top.pieces) {
+            if (piece && piece->type != PieceType::Rubble &&
+                piece->type != PieceType::Pillar && piece->floorIndex >= top.floors) {
+                topNoUpper = false;
+            }
+        }
+        decayTopFloor = top.decay == BuildingDecay::TopFloorLost &&
+                        top.floors == top.plannedFloors - 1 &&
+                        top.plannedFloors >= 4 &&
+                        topRoofRubble >= 30 && topBaseRubble >= 18 &&
+                        topRoofMinY > topRoofTop - 1.0f &&
+                        topRoofMaxY < topRoofTop + 4.0f && topNoUpper &&
+                        floorWearOk(top);
+
+        decayRubblePlacement =
+            halfRoofMinY > halfRoofTop - 1.0f &&
+            halfRoofMaxY < halfRoofTop + 4.5f &&
+            halfBaseMinY >= 0.0f && halfBaseMinY < 1.0f &&
+            topRoofMinY > topRoofTop - 1.0f &&
+            topRoofMaxY < topRoofTop + 4.0f &&
+            topBaseMinY >= 0.0f && topBaseMinY < 1.0f &&
+            ruinMinY >= 0.0f && ruinMaxY < 6.5f;
+
+        // Weathered: same height as intact, missing facade pieces, base piles only.
+        int wornBaseRubble = 0;
+        float wornBaseMinY = 0.0f;
+        float wornBaseMaxY = 0.0f;
+        rubbleStats(worn, 0, wornBaseRubble, wornBaseMinY, wornBaseMaxY);
+        int wornUpperRubble = 0;
+        float wornUpperMinY = 0.0f;
+        float wornUpperMaxY = 0.0f;
+        rubbleStats(worn, 1, wornUpperRubble, wornUpperMinY, wornUpperMaxY);
+        decayWeathered =
+            worn.decay == BuildingDecay::Weathered &&
+            worn.floors == worn.plannedFloors &&
+            intact.floors == worn.plannedFloors && metricCount(intact, 0) == 30 &&
+            wornBaseRubble >= 16 && wornBaseMinY >= 0.0f && wornBaseMaxY < 3.0f &&
+            wornUpperRubble == 0 &&
+            totalMetric(worn) < totalMetric(intact) &&
+            totalMetric(worn) >= worn.floors * 23 &&
+            floorWearOk(worn) && floorWearOk(intact);
+
+        // Flicker pattern: mostly steady, occasional short dim/bright bursts.
+        int dips = 0;
+        int bright = 0;
+        int steady = 0;
+        float minLevel = 2.0f;
+        float maxLevel = -1.0f;
+        for (int i = 0; i < 7200; ++i) {
+            const float level = LightingSystem::flickerLevel(0x5EED1234u, i / 60.0f);
+            if (level < 0.5f) ++dips;
+            else if (level > 1.0f) ++bright;
+            if (level == 1.0f) ++steady;
+            minLevel = std::min(minLevel, level);
+            maxLevel = std::max(maxLevel, level);
+        }
+        const float repeatA = LightingSystem::flickerLevel(0x5EED1234u, 12.5f);
+        const float repeatB = LightingSystem::flickerLevel(0x5EED1234u, 12.5f);
+        const float other = LightingSystem::flickerLevel(0x0BADF00Du, 7.25f);
+        flickerPattern = dips > 0 && bright > 0 && steady > 5000 &&
+                         minLevel >= 0.059f && maxLevel <= 1.26f &&
+                         repeatA == repeatB && other >= 0.059f && other <= 1.26f;
+
+        // Half the fixtures per building + half the city's street lamps flicker,
+        // and the live city carries the expected decay profile distribution.
+        int wornFixtures = 0;
+        int wornFlicker = 0;
+        fixtureSplit(worn, wornFixtures, wornFlicker);
+        int intactFixtures = 0;
+        int intactFlicker = 0;
+        fixtureSplit(intact, intactFixtures, intactFlicker);
+        flickerSelection = wornFixtures > 0 && intactFixtures > 0 &&
+                           wornFlicker == wornFixtures / 2 &&
+                           intactFlicker == intactFixtures / 2;
+        const int ruinFixtures = [&]() {
+            int total = 0;
+            for (const auto& piece : ruin.pieces) {
+                if (piece && piece->type == PieceType::LightFixture) ++total;
+            }
+            return total;
+        }();
+        flickerSelection = flickerSelection && ruinFixtures == 0;
+
+        Game game(MatchConfig::duel());
+        game.smokeMode = true;
+        int ruinCount = 0;
+        int halfCount = 0;
+        int topCount = 0;
+        int weatheredCount = 0;
+        int intactCount = 0;
+        bool fixtureHalvesOk = true;
+        for (const Building& b : game.buildings) {
+            switch (b.decay) {
+                case BuildingDecay::TotalRuin: ++ruinCount; break;
+                case BuildingDecay::TopHalfLost: ++halfCount; break;
+                case BuildingDecay::TopFloorLost: ++topCount; break;
+                case BuildingDecay::Weathered: ++weatheredCount; break;
+                case BuildingDecay::None: ++intactCount; break;
+            }
+            int total = 0;
+            int flick = 0;
+            fixtureSplit(b, total, flick);
+            if (flick != total / 2) fixtureHalvesOk = false;
+        }
+        const int lamps = game.streetLights.lightCount();
+        const int flickerLamps = game.streetLights.flickeringLightCount();
+        const Building& first = game.buildings[0];
+        const Building& lotEast = game.buildings[96];
+        const Building& lotWest = game.buildings[97];
+        cityDecayLayout =
+            game.buildings.size() == 100 &&
+            ruinCount == 4 && halfCount == 12 && topCount == 12 &&
+            weatheredCount == 72 && intactCount == 0 &&
+            first.decay == BuildingDecay::TotalRuin &&
+            std::abs(first.origin.x + 22.0f) < 1e-3f &&
+            std::abs(first.origin.z + 46.0f) < 1e-3f &&
+            lotEast.shape == BuildingShape::Octagon &&
+            lotEast.plannedFloors == 2 && lotEast.floors == 2 &&
+            std::abs(lotEast.origin.x - 270.0f) < 1e-3f &&
+            std::abs(lotEast.origin.z - 172.0f) < 1e-3f &&
+            lotWest.shape == BuildingShape::HalfSquareHalfOctagon &&
+            lotWest.plannedFloors == 3 && lotWest.floors == 3 &&
+            std::abs(lotWest.origin.x + 270.0f) < 1e-3f &&
+            std::abs(lotWest.origin.z - 172.0f) < 1e-3f;
+        flickerSelection = flickerSelection && fixtureHalvesOk && lamps > 0 &&
+                           flickerLamps == lamps / 2;
+    }
+
     // --- Raised highway -------------------------------------------------------
     // Deck/ramps/rails/pillars at 3-storey height with walkable ramps: ground
     // heights resolve, the ramp climbs, ramp sides wall the player off,
@@ -1602,6 +1952,94 @@ bool runCombatSmokeTests() {
         }
         highwayCollapse = pillars.size() == 11 && deckStandingBelowThreshold &&
                           upperAllFalling && deckSettled;
+    }
+
+    // --- Oval city highway -----------------------------------------------------
+    // The 96-chord ring loses 20 chords in four cardinal gaps (with ground
+    // rubble piles), keeps 28 full pillars (20 broken stubs), and carries four
+    // 16-segment diagonal ramps; 12 of 28 pillar kills (43%) collapse it.
+    bool highwayOvalStructure = false;
+    bool highwayOvalGaps = false;
+    bool highwayOvalRamps = false;
+    bool highwayOvalCollapse = false;
+    {
+        DamageSystem damage;
+        Highway highway = createHighway(makeOvalHighwaySpec(), damage);
+
+        int deckCount = 0;
+        int railCount = 0;
+        int pillarCount = 0;
+        int rampCount = 0;
+        for (const auto& piece : highway.building.pieces) {
+            if (!piece || piece->health <= 0.0f) continue;
+            switch (piece->type) {
+                case PieceType::HighwayDeck: ++deckCount; break;
+                case PieceType::HighwayRail: ++railCount; break;
+                case PieceType::HighwayRamp: ++rampCount; break;
+                case PieceType::Pillar: ++pillarCount; break;
+                default: break;
+            }
+        }
+        highwayOvalStructure =
+            deckCount == 76 && railCount == 136 && pillarCount == 28 &&
+            rampCount == 64 && static_cast<int>(highway.ramps().size()) == 64;
+
+        // Gaps: no deck surface above the destroyed chords; a surviving chord
+        // still resolves to the deck top.
+        bool gapClear = true;
+        for (int seg : makeHighwayDestroyedSegments(96)) {
+            const float angle =
+                2.0f * PI * (static_cast<float>(seg) + 0.5f) / 96.0f;
+            const Vector3 p{252.0f * std::cos(angle), 0.0f, 160.0f * std::sin(angle)};
+            if (highway.groundHeight(p, 12.0f, 0.5f) > 1e-4f) gapClear = false;
+        }
+        const bool deckResolves =
+            std::abs(highway.groundHeight(Vector3{193.04f, 0.0f, 102.85f}, 12.0f, 0.5f) -
+                     9.6f) < 0.01f;
+        highwayOvalGaps = gapClear && deckResolves;
+
+        // Ramp: the middle NE ramp segment resolves to its analytic midpoint.
+        const Highway::RampSurface& mid = highway.ramps()[8];
+        const Vector3 midPoint{(mid.p0.x + mid.p1.x) * 0.5f, 0.0f,
+                               (mid.p0.z + mid.p1.z) * 0.5f};
+        highwayOvalRamps =
+            std::abs(highway.groundHeight(midPoint, 12.0f, 0.5f) -
+                     (mid.h0 + mid.h1) * 0.5f) < 0.05f;
+
+        // Pillar collapse: 11/28 (39%) keeps the deck up; the 12th (43%) drops
+        // every deck/ramp/rail while the remaining pillars stand (rubble stays).
+        std::vector<BuildingPiece*> pillars;
+        for (const auto& piece : highway.building.pieces) {
+            if (piece && piece->type == PieceType::Pillar) pillars.push_back(piece.get());
+        }
+        CollapseSystem collapse(nullptr, damage);
+        collapse.setHighway(&highway);
+        const std::vector<CollapseSystem::RobotTarget> noRobots;
+        for (size_t i = 0; i < 11; ++i) {
+            damage.applyDamage(*pillars[i], 1.0e6f, pillars[i]->center, RobotPart::None);
+        }
+        bool deckStandingBelowThreshold = true;
+        for (const auto& piece : highway.building.pieces) {
+            if (piece && piece->type == PieceType::HighwayDeck &&
+                piece->state != PieceState::Standing) {
+                deckStandingBelowThreshold = false;
+            }
+        }
+        damage.applyDamage(*pillars[11], 1.0e6f, pillars[11]->center, RobotPart::None);
+        bool upperAllFalling = true;
+        for (const auto& piece : highway.building.pieces) {
+            if (!piece || piece->health <= 0.0f) continue;
+            if (piece->type == PieceType::Pillar) {
+                if (piece->state != PieceState::Standing) upperAllFalling = false;
+            } else if (piece->type != PieceType::Rubble &&
+                       piece->type != PieceType::Foundation &&
+                       piece->type != PieceType::FoundationStep &&
+                       piece->state == PieceState::Standing) {
+                upperAllFalling = false;
+            }
+        }
+        highwayOvalCollapse =
+            pillars.size() == 28 && deckStandingBelowThreshold && upperAllFalling;
     }
 
     // --- Strategic AI mobility -------------------------------------------------
@@ -1735,16 +2173,18 @@ bool runCombatSmokeTests() {
         {
             Game game(MatchConfig::duel());
             game.smokeMode = true;
-            game.player.position = Vector3{50.0f, 9.6f, -80.0f};
+            // Player holds the deck at the NE outer ramp merge (angle 45°).
+            game.player.position = Vector3{178.2f, 9.6f, 113.1f};
             game.player.rig.position = game.player.position;
             AIRobot* bot = game.aiRobots.front().get();
-            bot->position = Vector3{35.0f, 0.0f, -130.0f};
+            // Bot starts on the ground just inside the NE outer ramp base.
+            bot->position = Vector3{224.0f, 0.0f, 76.0f};
             bot->rig.position = bot->position;
             // The deck hides an elevated player from ground sightlines, so the
             // AI hears the shot and climbs after the shooter.
             bot->notifyHostileShot(game.player.position, game.player.teamId);
             bool climbed = false;
-            for (int i = 0; i < 700; ++i) {
+            for (int i = 0; i < 1500; ++i) {
                 game.frame(kSmokeDelta);
                 if (bot->position.y > 8.0f) {
                     climbed = true;
@@ -1753,6 +2193,453 @@ bool runCombatSmokeTests() {
             }
             aiChasesElevatedPlayer = climbed && bot->grounded();
         }
+    }
+
+    // --- Minimap + AI sensor/search ------------------------------------------
+    // The minimap shows buildings and moving robots only, within 150 units,
+    // rotated so the player faces up. The AI mirrors that awareness: a moving
+    // hostile inside 150 units is detected even through walls, a still one is
+    // not; while searching the AI randomly moves and stops within 150 units
+    // of its (team-shared) search center, which team matches relocate to a
+    // mirrored-random opposite-side spot every 30 seconds.
+    bool minimapMovingOnly = false;
+    bool minimapMapping = false;
+    bool aiSensorMoving = false;
+    bool aiSensorStill = false;
+    bool aiSensorRange = false;
+    bool aiSensorLos = false;
+    bool aiSearchWander = false;
+    bool aiTeamRelocation = false;
+    {
+        // 1. Minimap blips: only moving robots appear, flagged ally/enemy.
+        {
+            Game game(MatchConfig::duel());
+            game.smokeMode = true;
+            AIRobot* bot = game.aiRobots.front().get();
+            bot->takePartDamage(RobotPart::LegL, 1.0e6f, {});
+            bot->takePartDamage(RobotPart::LegR, 1.0e6f, {});  // pinned: never moves
+            game.frame(kSmokeDelta);                           // seed the diff
+            const Vector3 start = bot->position;
+            bot->position = Vector3{start.x + 2.0f, 0.0f, start.z};
+            game.frame(kSmokeDelta);
+            const bool movingBlip = game.hud.lastMinimapBlips().size() == 1 &&
+                                    !game.hud.lastMinimapBlips()[0].ally;
+            // Same spot next frame: the velocity diff drops to ~zero.
+            game.frame(kSmokeDelta);
+            game.frame(kSmokeDelta);
+            minimapMovingOnly = movingBlip && game.hud.lastMinimapBlips().empty();
+        }
+
+        // 2. Rotation math: a target straight ahead of the focus maps up.
+        {
+            const Vector2 ahead =
+                HUD::mapWorldToMinimap(Vector2{0.0f, 75.0f}, Vector2{0.0f, 0.0f}, 0.0f);
+            const bool forwardUp =
+                std::abs(ahead.x - 110.0f) < 0.6f && ahead.y < 75.0f && ahead.y > 30.0f;
+            const Vector2 east = HUD::mapWorldToMinimap(
+                Vector2{75.0f, 0.0f}, Vector2{0.0f, 0.0f}, PI * 0.5f);
+            const bool rotated =
+                std::abs(east.x - 110.0f) < 0.6f && east.y < 75.0f && east.y > 30.0f;
+            minimapMapping = forwardUp && rotated;
+        }
+
+        // 3-6. Sensor + search (a wall hides a hostile from line of sight).
+        DamageSystem sensorDamage;
+        Arena sensorArena;
+        std::vector<Building> sensorBuildings;
+        {
+            Building wallBuilding;
+            auto wallPiece = std::make_unique<BuildingPiece>();
+            wallPiece->type = PieceType::WallPanel;
+            wallPiece->center = Vector3{0.0f, 2.0f, 10.0f};
+            wallPiece->half = Vector3{12.0f, 2.0f, 0.5f};
+            wallPiece->health = wallPiece->maxHealth = 1.0e6f;
+            wallPiece->baseColor = ColorHex(0xa8a8a8);
+            wallBuilding.pieces.push_back(std::move(wallPiece));
+            sensorBuildings.push_back(std::move(wallBuilding));
+        }
+        TacticalMap sensorMap;
+        sensorMap.configure(&sensorArena, &sensorBuildings, nullptr);
+        Damageable dummySensorTarget{};
+
+        const auto sensorSelf = [](float shield) {
+            AiSelfSnapshot self{};
+            self.position = Vector3{0.0f, 0.0f, 0.0f};
+            self.health = self.maxHealth = 100.0f;
+            self.shield = shield;
+            self.maxShield = 100.0f;
+            self.teamId = 1;
+            self.grounded = true;
+            self.dashFuel = 3.0f;
+            self.jetFuel = 5.0f;
+            return self;
+        };
+        const auto sensorTarget = [&dummySensorTarget](float x, float z, float vx,
+                                                       bool moving) {
+            AiTargetSnapshot target{};
+            target.entity = &dummySensorTarget;
+            target.position = Vector3{x, 0.0f, z};
+            target.health = target.maxHealth = 100.0f;
+            target.shield = target.maxShield = 100.0f;
+            target.teamId = 2;
+            target.aimDirection = Vector3{0.0f, 0.0f, -1.0f};
+            target.velocity = moving ? Vector3{vx, 0.0f, 0.0f} : Vector3{};
+            target.isPlayer = true;
+            return target;
+        };
+
+        // 3. Moving hostile behind the wall, inside the sensor: battle mode.
+        {
+            AiTactics tactics;
+            tactics.setMap(&sensorMap);
+            std::vector<AiTargetSnapshot> targets{sensorTarget(0.0f, 20.0f, 8.0f, true)};
+            const AiIntent intent = tactics.update(kSmokeDelta, sensorSelf(100.0f), targets);
+            aiSensorMoving = intent.state != AiState::Search;
+        }
+
+        // 4. Stationary hostile behind the wall: hidden.
+        {
+            AiTactics tactics;
+            tactics.setMap(&sensorMap);
+            std::vector<AiTargetSnapshot> targets{sensorTarget(0.0f, 20.0f, 0.0f, false)};
+            const AiIntent intent = tactics.update(kSmokeDelta, sensorSelf(100.0f), targets);
+            aiSensorStill = intent.state == AiState::Search;
+        }
+
+        // 5. Moving hostile beyond sensor range: hidden.
+        {
+            AiTactics tactics;
+            tactics.setMap(&sensorMap);
+            std::vector<AiTargetSnapshot> targets{sensorTarget(0.0f, 200.0f, 8.0f, true)};
+            const AiIntent intent = tactics.update(kSmokeDelta, sensorSelf(100.0f), targets);
+            aiSensorRange = intent.state == AiState::Search;
+        }
+
+        // 6. Stationary hostile with line of sight: still detected (LOS).
+        {
+            AiTactics tactics;
+            tactics.setMap(&sensorMap);
+            std::vector<AiTargetSnapshot> targets{sensorTarget(30.0f, 5.0f, 0.0f, false)};
+            const AiIntent intent = tactics.update(kSmokeDelta, sensorSelf(100.0f), targets);
+            aiSensorLos = intent.state != AiState::Search;
+        }
+
+        // 7. Search wander: random moving + stopping, all inside the radius.
+        {
+            AiTactics tactics;
+            tactics.setMap(&sensorMap);
+            AiSelfSnapshot self = sensorSelf(100.0f);
+            std::vector<AiTargetSnapshot> targets{};
+            bool moved = false;
+            bool paused = false;
+            bool inRange = true;
+            for (int i = 0; i < 1500; ++i) {
+                const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
+                // Fake locomotion: the snapshot follows the commanded move so
+                // the AI can actually arrive at its wander spots.
+                self.position.x += intent.moveDir.x * 12.0f * kSmokeDelta;
+                self.position.z += intent.moveDir.z * 12.0f * kSmokeDelta;
+                if (Vector3LengthSqr(intent.moveDir) > 1e-6f) moved = true;
+                else paused = true;
+                const Vector3& dest = tactics.debug().destination;
+                if (dest.x != 0.0f || dest.z != 0.0f) {
+                    if (std::sqrt(dest.x * dest.x + dest.z * dest.z) >
+                        kSensorRange + 1.0f) {
+                        inRange = false;
+                    }
+                }
+            }
+            aiSearchWander = moved && paused && inRange;
+        }
+
+        // 8. Team relocation: one shared, opposite-side search area per team.
+        {
+            Game game(MatchConfig::team(3, 3));
+            game.smokeMode = true;
+            game.teamSearchRelocateTimer_[0] = 0.0f;  // fire on the next frame
+            game.teamSearchRelocateTimer_[1] = 1.0e9f;
+            game.frame(kSmokeDelta);
+            const Vector3 allyCenter = game.aiRobots.front()->searchCenter();
+            bool shared = true;
+            for (const auto& robot : game.aiRobots) {
+                if (robot->teamId != kPlayerTeam) continue;
+                if (Vector3LengthSqr(Vector3Subtract(robot->searchCenter(), allyCenter)) >
+                    1e-4f) {
+                    shared = false;
+                }
+            }
+            aiTeamRelocation = shared && allyCenter.z > 0.0f;
+        }
+    }
+
+    // --- Render LOD: frustum culling, building tiers, lamp light pool ---------
+    bool frustumCulling = false;
+    bool lodTiers = false;
+    bool lodSilhouette = false;
+    bool lodDetailKeepsSilhouette = false;
+    bool lodDamagedFallback = false;
+    bool lodCollapseFallback = false;
+    bool lodDecayFallback = false;
+    bool lodHighwayFallback = false;
+    bool lightLodPool = false;
+    bool lightEviction = false;
+    {
+        // 1. Frustum extraction: behind/off-axis spheres culled, front kept.
+        Camera3D lodCamera{};
+        lodCamera.position = Vector3{0.0f, 0.0f, 0.0f};
+        lodCamera.target = Vector3{0.0f, 0.0f, 10.0f};
+        lodCamera.up = Vector3{0.0f, 1.0f, 0.0f};
+        lodCamera.fovy = 70.0f;
+        lodCamera.projection = CAMERA_PERSPECTIVE;
+        const geom::Frustum lodFrustum = geom::Frustum::fromCamera(lodCamera);
+        const bool behind = !lodFrustum.intersectsSphere(Vector3{0.0f, 0.0f, -5.0f}, 1.0f);
+        const bool front = lodFrustum.intersectsSphere(Vector3{0.0f, 0.0f, 5.0f}, 1.0f);
+        const bool offAxis = !lodFrustum.intersectsSphere(Vector3{100.0f, 0.0f, 5.0f}, 1.0f);
+        frustumCulling = behind && front && offAxis;
+
+        // 2. LOD tiers: classification by type and distance.
+        BuildingPiece glassPiece;
+        glassPiece.type = PieceType::WindowGlass;
+        BuildingPiece wallPiece;
+        wallPiece.type = PieceType::WallPanel;
+        lodTiers = pieceVisibleInTier(glassPiece, BuildingLodTier::Near) &&
+                   !pieceVisibleInTier(glassPiece, BuildingLodTier::Mid) &&
+                   !pieceVisibleInTier(glassPiece, BuildingLodTier::Far) &&
+                   pieceVisibleInTier(wallPiece, BuildingLodTier::Mid) &&
+                   pieceVisibleInTier(wallPiece, BuildingLodTier::Far) &&
+                   buildingLodTier(30.0f) == BuildingLodTier::Near &&
+                   buildingLodTier(90.0f) == BuildingLodTier::Mid &&
+                   buildingLodTier(150.0f) == BuildingLodTier::Far &&
+                   buildingLodTier(250.0f) == BuildingLodTier::Silhouette;
+
+        // 3. Draw counts: a near building draws many pieces, a far one only
+        //    its single silhouette box.
+        DamageSystem lodDamage;
+        std::vector<Building> lodBuildings;
+        lodBuildings.reserve(2);
+        lodBuildings.push_back(createBuilding(Vector3{0.0f, 0.0f, 0.0f}, lodDamage, 3));
+        CollapseSystem lodCollapse(&lodBuildings, lodDamage);
+        Building& lodBuilding = lodBuildings.front();
+        const Vector3 nearPos{0.0f, 0.0f, 30.0f};
+        const Vector3 farPos{0.0f, 0.0f, 250.0f};
+        const int nearCount = lodBuilding.draw(nullptr, nullptr, &nearPos);
+        const int farCount = lodBuilding.draw(nullptr, nullptr, &farPos);
+        lodSilhouette = nearCount > 100 && farCount == 1;
+
+        // 3b. Damage-aware silhouette: detail loss keeps the one-box fast path,
+        //     structural loss opens holes via Far-tier geometry, collapse also
+        //     drops the box, and decayed layouts never use it.
+        const auto farVisibleAlive = [](const Building& building) {
+            int count = 0;
+            for (const auto& piece : building.pieces) {
+                if (piece && piece->health > 0.0f && !isFarDetailPiece(piece->type)) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        BuildingPiece* lodGlass = nullptr;
+        BuildingPiece* lodWall = nullptr;
+        for (const auto& piece : lodBuilding.pieces) {
+            if (!piece) continue;
+            if (lodGlass == nullptr && piece->type == PieceType::WindowGlass) {
+                lodGlass = piece.get();
+            }
+            if (lodWall == nullptr && piece->type == PieceType::WallPanel) {
+                lodWall = piece.get();
+            }
+        }
+        if (lodGlass != nullptr && lodWall != nullptr) {
+            const int farVisibleBefore = farVisibleAlive(lodBuilding);
+            lodDamage.applyDamage(*lodGlass, 1.0e6f, lodGlass->center, RobotPart::None);
+            const int detailFarCount = lodBuilding.draw(nullptr, nullptr, &farPos);
+            lodDetailKeepsSilhouette =
+                lodGlass->health <= 0.0f && detailFarCount == 1;
+
+            lodDamage.applyDamage(*lodWall, 1.0e6f, lodWall->center, RobotPart::None);
+            const int damagedFarCount = lodBuilding.draw(nullptr, nullptr, &farPos);
+            lodDamagedFallback =
+                lodWall->health <= 0.0f && farVisibleBefore > 1 &&
+                damagedFarCount == farVisibleAlive(lodBuilding) &&
+                damagedFarCount == farVisibleBefore - 1;
+        }
+
+        // Collapse moves pieces while they stay alive: the box must still go.
+        {
+            lodBuildings.push_back(
+                createBuilding(Vector3{60.0f, 0.0f, 0.0f}, lodDamage, 9));
+            Building& collapseBuilding = lodBuildings.back();
+            const Vector3 collapseFar{60.0f, 0.0f, 250.0f};
+            const int before = collapseBuilding.draw(nullptr, nullptr, &collapseFar);
+            collapseBuilding.triggerCollapse(0);
+            const int after = collapseBuilding.draw(nullptr, nullptr, &collapseFar);
+            lodCollapseFallback = before == 1 && after > 1 &&
+                                  after == farVisibleAlive(collapseBuilding);
+        }
+
+        // Pre-decayed facade/floor gaps must show at silhouette range.
+        {
+            std::vector<Building> decayBuildings;
+            decayBuildings.reserve(1);
+            decayBuildings.push_back(createBuilding(Vector3{0.0f, 0.0f, 0.0f}, lodDamage,
+                                                    17, BuildingDecay::Weathered));
+            const Building& decayBuilding = decayBuildings.front();
+            const int farDrawn = decayBuilding.draw(nullptr, nullptr, &farPos);
+            lodDecayFallback =
+                farDrawn > 1 && farDrawn == farVisibleAlive(decayBuilding);
+        }
+
+        // The oval highway bounds span the city: must use Far-tier pieces.
+        {
+            Highway oval = createHighway(makeOvalHighwaySpec(), lodDamage);
+            const Vector3 highwayFar{0.0f, 0.0f, 250.0f};
+            const int farDrawn = oval.building.draw(nullptr, nullptr, &highwayFar);
+            lodHighwayFallback =
+                farDrawn > 1 && farDrawn == farVisibleAlive(oval.building);
+        }
+
+        // 4. Lamp light pool: only the nearest budget lamps stay registered.
+        LightingSystem lodLights;
+        lodLights.init();
+        StreetLightSystem lodStreet(&lodLights);
+        Arena lodArena;
+        lodArena.configureLayout(makeCityLayout());
+        lodStreet.init(lodArena.roads(), &lodArena);
+        const bool noneAtInit = lodStreet.activeLampCount() == 0 &&
+                                lodLights.activeLightCount() == 0;
+        lodStreet.update(0.3f, Vector3{0.0f, 0.0f, 0.0f});  // immediate refresh
+        TraceLog(LOG_INFO,
+                 "lamppool placed=%d active=%d lightsActive=%d lightsDynamic=%d "
+                 "ready=%d",
+                 lodStreet.lightCount(), lodStreet.activeLampCount(),
+                 lodLights.activeLightCount(), lodLights.dynamicLightCount(),
+                 lodLights.isReady() ? 1 : 0);
+        lightLodPool = noneAtInit &&
+                       lodStreet.activeLampCount() > 0 &&
+                       lodStreet.activeLampCount() <=
+                           StreetLightSystem::kActiveLampBudget &&
+                       lodLights.activeLightCount() == lodStreet.activeLampCount();
+
+        // 5. Eviction: 60 dynamic lights against a full pool never fail; the
+        //    managed lamps survive and the cube counter tracks draws.
+        bool allRegistered = true;
+        int registered = 0;
+        for (int i = 0; i < 60; ++i) {
+            const int id = lodLights.registerPointLight(
+                Vector3{0.0f, 5.0f, static_cast<float>(i)}, Vector3{1.0f, 1.0f, 1.0f},
+                1.0f, 5.0f);
+            if (id < 0) allRegistered = false;
+            else ++registered;
+        }
+        lodLights.beginLighting(lodCamera);
+        lodLights.drawCube(Vector3{0.0f, 2.0f, 0.0f}, Vector3{1.0f, 1.0f, 1.0f}, WHITE);
+        lodLights.drawCube(Vector3{1.0f, 2.0f, 0.0f}, Vector3{1.0f, 1.0f, 1.0f}, WHITE);
+        lightEviction = allRegistered && registered == 60 &&
+                        lodLights.activeLightCount() == LightingSystem::kMaxPointLights &&
+                        lodLights.dynamicLightCount() ==
+                            LightingSystem::kMaxPointLights -
+                                StreetLightSystem::kActiveLampBudget &&
+                        lodLights.cubesDrawn() == 2;
+    }
+
+    // --- Non-square footprint geometry -----------------------------------------
+    // Chamfered vertices used to spike foundation/parapet slabs outside the
+    // footprint and expose floor rim at acute corners. The strips now align
+    // with the wall span and jitter their height to avoid coplanar overlap.
+    bool octagonCornerFit = false;
+    bool octagonFloorNoZFight = false;
+    {
+        const auto cornerFits = [](const Building& building) {
+            struct EdgeFrame {
+                Vector2 mid, tangent, outward;
+                float len;
+            };
+            std::vector<EdgeFrame> frames;
+            const auto& poly = building.footprint;
+            for (size_t i = 0; i < poly.size(); ++i) {
+                const Vector2 a = poly[i];
+                const Vector2 b = poly[(i + 1) % poly.size()];
+                const float dx = b.x - a.x;
+                const float dz = b.y - a.y;
+                const float len = std::sqrt(dx * dx + dz * dz);
+                if (len < 1e-4f) continue;
+                const Vector2 tangent{dx / len, dz / len};
+                const Vector2 outward{tangent.y, -tangent.x};
+                frames.push_back(EdgeFrame{
+                    Vector2{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f}, tangent,
+                    outward, len});
+            }
+
+            for (const auto& piece : building.pieces) {
+                if (!piece) continue;
+                const bool isFoundation = piece->type == PieceType::Foundation;
+                const bool isRoof = piece->type == PieceType::RoofEdge;
+                const bool isFloor = piece->type == PieceType::FloorPanel;
+                if (!isFoundation && !isRoof && !isFloor) continue;
+                const float skirt = isFloor ? 0.20f : 1.15f;
+
+                const float cy = std::cos(piece->yaw);
+                const float sy = std::sin(piece->yaw);
+                for (const float sx : {-1.0f, 1.0f}) {
+                    for (const float sz : {-1.0f, 1.0f}) {
+                        const float lx = sx * piece->half.x;
+                        const float lz = sz * piece->half.z;
+                        const float wx = piece->center.x + lx * cy + lz * sy;
+                        const float wz = piece->center.z - lx * sy + lz * cy;
+                        bool insideSomeFrame = false;
+                        for (const EdgeFrame& f : frames) {
+                            const float rx = wx - f.mid.x;
+                            const float rz = wz - f.mid.y;
+                            const float along =
+                                rx * f.tangent.x + rz * f.tangent.y;
+                            const float outward =
+                                rx * f.outward.x + rz * f.outward.y;
+                            // Corner must not poke past an edge's span along
+                            // the edge, nor exceed the allowed outward skirt.
+                            if (std::abs(along) <= f.len * 0.5f + 0.15f &&
+                                outward <= skirt) {
+                                insideSomeFrame = true;
+                                break;
+                            }
+                        }
+                        if (!insideSomeFrame) return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        const auto distinctFloorHeights = [](const Building& building) {
+            // The jitter should spread strip heights within each floor; before
+            // the fix every strip shared one exact y (coplanar z-fighting).
+            std::vector<float> heights;
+            for (const auto& piece : building.pieces) {
+                if (piece && piece->type == PieceType::FloorPanel) {
+                    heights.push_back(piece->center.y);
+                }
+            }
+            if (heights.empty()) return false;
+            const auto minmax = std::minmax_element(heights.begin(), heights.end());
+            return (*minmax.second - *minmax.first) > 0.008f;
+        };
+
+        DamageSystem damage;
+        bool allFit = true;
+        bool allDistinct = true;
+        for (const BuildingShape shape :
+             {BuildingShape::Octagon, BuildingShape::HalfSquareHalfOctagon,
+              BuildingShape::Quadrilateral}) {
+            BuildingSpec spec;
+            spec.position = Vector3{0.0f, 0.0f, 0.0f};
+            spec.shape = shape;
+            spec.variant = 3;
+            spec.seed = 5;
+            Building building = createBuilding(spec, damage);
+            allFit = allFit && cornerFits(building);
+            allDistinct = allDistinct && distinctFloorHeights(building);
+        }
+        octagonCornerFit = allFit;
+        octagonFloorNoZFight = allDistinct;
     }
 
     passed = glassBlocked && destroyedGlassOpen && aiReposition && guardBlocked &&
@@ -1765,13 +2652,24 @@ bool runCombatSmokeTests() {
              dashHalfDistance && dashDuration && dashCooldown &&
              dashNeedsMoveKey && dashAirWorks &&
              dashSuppressesJump && noLegsNoDash && walkRamDamage && ramIdleNoDamage &&
-             dashRamSmashes && ramOpensLaserGap && collapseNoTriggerBelow &&
-             collapseTriggered && collapseSettles && collapseFallDamage &&
-               collapseCrumbleShot && collapseCrumbleStep && highwayGround &&
-               highwayClimb && highwaySideBlocked && highwayPillarsBlock &&
-               highwayDeckWalk && highwayCollapse && aiDodgeDash && aiDodgeJump &&
+              dashRamSmashes && ramOpensLaserGap && collapseNoTriggerBelow &&
+              collapseTriggered && collapseSettles && collapseFallDamage &&
+                collapseCrumbleShot && collapseCrumbleStep && highwayGround &&
+                highwayClimb && highwaySideBlocked && highwayPillarsBlock &&
+                highwayDeckWalk && highwayCollapse && highwayOvalStructure &&
+                highwayOvalGaps && highwayOvalRamps && highwayOvalCollapse &&
+                decayRuin && decayTopHalf &&
+               decayTopFloor && decayWeathered && decayRubblePlacement &&
+               flickerPattern && flickerSelection && cityDecayLayout &&
+               aiDodgeDash && aiDodgeJump &&
                aiJetRetreat && aiRechargeCrouch && aiLeadAim && aiHeadHunt &&
-               aiChasesElevatedPlayer;
+               aiChasesElevatedPlayer && minimapMovingOnly && minimapMapping &&
+               aiSensorMoving && aiSensorStill && aiSensorRange && aiSensorLos &&
+               aiSearchWander && aiTeamRelocation && frustumCulling && lodTiers &&
+               lodSilhouette && lodDetailKeepsSilhouette && lodDamagedFallback &&
+               lodCollapseFallback && lodDecayFallback && lodHighwayFallback &&
+               lightLodPool && lightEviction && octagonCornerFit &&
+               octagonFloorNoZFight;
 
     TraceLog(LOG_INFO,
              "combat-smoke: glassBlocked=%d destroyedGlassOpen=%d aiReposition=%d "
@@ -1790,15 +2688,39 @@ bool runCombatSmokeTests() {
              collapseNoTriggerBelow, collapseTriggered, collapseSettles,
              collapseFallDamage, collapseCrumbleShot, collapseCrumbleStep);
     TraceLog(LOG_INFO,
+             "decay-smoke: ruin=%d topHalf=%d topFloor=%d weathered=%d rubble=%d "
+             "layout=%d",
+             decayRuin, decayTopHalf, decayTopFloor, decayWeathered,
+             decayRubblePlacement, cityDecayLayout);
+    TraceLog(LOG_INFO, "flicker-smoke: pattern=%d selection=%d", flickerPattern,
+             flickerSelection);
+    TraceLog(LOG_INFO,
              "highway-smoke: ground=%d climb=%d sideBlock=%d pillars=%d deckWalk=%d "
              "collapse=%d",
              highwayGround, highwayClimb, highwaySideBlocked, highwayPillarsBlock,
              highwayDeckWalk, highwayCollapse);
     TraceLog(LOG_INFO,
+             "highway-oval-smoke: structure=%d gaps=%d ramps=%d collapse=%d",
+             highwayOvalStructure, highwayOvalGaps, highwayOvalRamps,
+             highwayOvalCollapse);
+    TraceLog(LOG_INFO,
              "ai-mobility-smoke: dodgeDash=%d dodgeJump=%d jetRetreat=%d "
              "rechargeCrouch=%d leadAim=%d headHunt=%d deckChase=%d",
              aiDodgeDash, aiDodgeJump, aiJetRetreat, aiRechargeCrouch, aiLeadAim,
              aiHeadHunt, aiChasesElevatedPlayer);
+    TraceLog(LOG_INFO,
+             "sensor-minimap-smoke: movingOnly=%d mapping=%d sensorMoving=%d "
+             "sensorStill=%d sensorRange=%d sensorLos=%d wander=%d teamRelocate=%d",
+             minimapMovingOnly, minimapMapping, aiSensorMoving, aiSensorStill,
+             aiSensorRange, aiSensorLos, aiSearchWander, aiTeamRelocation);
+    TraceLog(LOG_INFO,
+             "lod-smoke: frustum=%d tiers=%d silhouette=%d detailKeep=%d damaged=%d "
+             "collapse=%d decay=%d highway=%d lampPool=%d eviction=%d",
+             frustumCulling, lodTiers, lodSilhouette, lodDetailKeepsSilhouette,
+             lodDamagedFallback, lodCollapseFallback, lodDecayFallback,
+             lodHighwayFallback, lightLodPool, lightEviction);
+    TraceLog(LOG_INFO, "octagon-smoke: cornerFit=%d floorNoZFight=%d",
+             octagonCornerFit, octagonFloorNoZFight);
     TraceLog(LOG_INFO,
              "jump-smoke: arc=%d jumpjetThrust=%d fuelDelay=%d oneLegJump=%d "
              "oneLegNoJet=%d noLegsNoJump=%d",
@@ -1826,6 +2748,7 @@ int main(int argc, char** argv) {
     bool jumpSmokeArg = false;
     bool aimSmokeArg = false;
     bool dashSmokeArg = false;
+    bool citySmokeArg = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smokeConfig = MatchConfig::duel();
@@ -1844,6 +2767,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--smoke-dash") == 0) {
             smokeConfig = MatchConfig::duel();
             dashSmokeArg = true;
+        } else if (std::strcmp(argv[i], "--smoke-city") == 0) {
+            smokeConfig = MatchConfig::duel();
+            citySmokeArg = true;
         } else if (std::strcmp(argv[i], "--ai-debug") == 0) {
             aiDebugArg = true;
         }
@@ -1889,6 +2815,7 @@ int main(int argc, char** argv) {
     float aimStepMaxRoll = 0.0f;
     float aimCrouchMaxAbduct = 0.0f;
     float aimIdleMaxSway = 0.0f;
+    int cityShotsTaken = 0;
 
     if (smoke) {
         activeConfig = *smokeConfig;
@@ -1952,6 +2879,12 @@ int main(int argc, char** argv) {
         int smokeElapsed = 0;
         if (smoke) {
             smokeElapsed = smokeStartFrames - smokeFrames;
+            if (!jumpSmokeArg && !dashSmokeArg && !aimSmokeArg &&
+                !game->config.isTeamMode() && !game->config.isFfa()) {
+                // Walk the corridor toward the AI: a moving player lights up
+                // the wandering AI's movement sensor.
+                game->input.setMoveState(smokeElapsed < 1200, false, false, false);
+            }
             if (jumpSmokeArg) {
                 game->cameraController.firstPerson = false;
                 const bool crouchEarlier = smokeElapsed >= 20 && smokeElapsed < 56;
@@ -1982,6 +2915,22 @@ int main(int argc, char** argv) {
                                                game->player.rig.dashBlend);
                 }
                 if (smokeElapsed == 335) dashSmokeFuel = game->player.dashFuel();
+            }
+            if (citySmokeArg) {
+                // Script: hold the player at a scripted aerial first-person
+                // vantage per phase (re-pinned every frame so it stays aloft).
+                const int phase =
+                    std::min(smokeElapsed / kCityShotPhaseFrames, kCityShotCount - 1);
+                const CityShot& shot = kCityShots[phase];
+                game->cameraController.firstPerson = true;
+                game->cameraController.yaw = shot.yaw;
+                game->cameraController.pitch = shot.pitch;
+                const Vector3 eyeBase{shot.position.x, shot.height, shot.position.z};
+                game->player.position = eyeBase;
+                game->player.rig.position = eyeBase;
+                game->player.rig.yaw = shot.yaw;
+                game->player.rig.pelvisYaw = shot.yaw;
+                game->player.yaw = shot.yaw;
             }
             if (aimSmokeArg) {
                 // Script: hip-fire swagger walk (first person, reticle sway),
@@ -2032,6 +2981,15 @@ int main(int argc, char** argv) {
             if (dashSmokeArg) {
                 if (smokeElapsed == 70) TakeScreenshot("smoke-dash.png");
                 if (smokeElapsed == 335) TakeScreenshot("smoke-dash-air.png");
+            }
+            if (citySmokeArg) {
+                const int phase =
+                    std::min(smokeElapsed / kCityShotPhaseFrames, kCityShotCount - 1);
+                if (smokeElapsed < kCityShotCount * kCityShotPhaseFrames &&
+                    smokeElapsed % kCityShotPhaseFrames == 6) {
+                    TakeScreenshot(kCityShots[phase].file);
+                    ++cityShotsTaken;
+                }
             }
             if (aimSmokeArg) {
                 if (smokeElapsed == 60) TakeScreenshot("smoke-aim-hip.png");
@@ -2098,6 +3056,10 @@ int main(int argc, char** argv) {
             if (smokeFrames == kShotFpFrame) TakeScreenshot("smoke-fp.png");
             if (smokeFrames == kShotEarlyFrame) TakeScreenshot("smoke-early.png");
             if (smokeFrames == kShotBeamFrame) TakeScreenshot("smoke-beam.png");
+            if (citySmokeArg &&
+                smokeElapsed >= kCityShotCount * kCityShotPhaseFrames) {
+                break;
+            }
             if (--smokeFrames <= 0) break;
             continue;
         }
@@ -2150,6 +3112,8 @@ int main(int argc, char** argv) {
             passed = groundDash > 25.0f && groundDash < 35.0f &&
                      dashGroundBlend > 0.9f && airDash > 25.0f && airDash < 35.0f &&
                      dashSmokeFuel < PlayerRobot::kDashFuelMax - 0.5f;
+        } else if (citySmokeArg) {
+            passed = cityShotsTaken == kCityShotCount;
         } else if (aimSmokeArg) {
             passed = aimHipMaxSway > 3.0f && aimHipMaxRoll > 0.015f &&
                      aimStepMaxAbduct > 0.1f && aimStepMaxRoll < 0.001f &&
@@ -2185,6 +3149,9 @@ int main(int argc, char** argv) {
                      "fuel=%.2f",
                      std::abs(dashGroundEndX - dashGroundStartX), dashGroundBlend,
                      std::abs(dashAirEndX - dashAirStartX), dashSmokeFuel);
+        }
+        if (citySmokeArg) {
+            TraceLog(LOG_INFO, "city-smoke-visual: shots=%d", cityShotsTaken);
         }
         if (aimSmokeArg) {
             TraceLog(LOG_INFO,

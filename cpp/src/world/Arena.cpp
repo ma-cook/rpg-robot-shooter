@@ -1,39 +1,23 @@
 #include "world/Arena.hpp"
 
-#include "world/BuildingFactory.hpp"
-#include "world/LightingSystem.hpp"
 #include "math/Geom.hpp"
+#include "world/BuildingFactory.hpp"
+#include "world/CityLayout.hpp"
+#include "world/LightingSystem.hpp"
 
 #include <algorithm>
-#include <random>
+#include <cmath>
 
 namespace {
 constexpr float kMinObstacleFootprint = 0.5f;
 
 // Colors
-constexpr unsigned int kColRoad      = 0x2a2a2a;  // dark grey
-constexpr unsigned int kColWall      = 0x1a1a2e;  // very dark blue-grey
-constexpr unsigned int kColGrass     = 0x2d5a2d;  // muted green
-
-// Deterministic hash
-uint32_t hash32(uint32_t x) {
-    x ^= x >> 16;
-    x *= 0x7feb352d;
-    x ^= x >> 15;
-    x *= 0x846ca68b;
-    x ^= x >> 16;
-    return x;
-}
-
-float randFromSeed(uint32_t seed, float min, float max) {
-    return min + (static_cast<float>(hash32(seed) & 0xFFFFFF) / 0xFFFFFF) * (max - min);
-}
+constexpr unsigned int kColRoad  = 0x2a2a2a;  // dark grey
+constexpr unsigned int kColWall  = 0x1a1a2e;  // very dark blue-grey
+constexpr unsigned int kColGrass = 0x2d5a2d;  // muted green
 }  // namespace
 
-Arena::Arena() {
-    generateRoadNetwork();
-    generateGrassPatches();
-
+Arena::Arena() : grid_(kGridDim * kGridDim) {
     const float half = kArenaSize * 0.5f;
 
     // --- Boundary walls ------------------------------------------------------
@@ -57,161 +41,102 @@ Arena::~Arena() = default;
 
 void Arena::init(LightingSystem* /*lighting*/) {
     // Fog is handled by the lighting shader
-    // Could register ground/road materials here if needed
 }
 
-void Arena::generateRoadNetwork() {
-    // City layout: 5 rows (z = -100, -60, -20, +20, +60), each with 2 buildings
-    // Road spacing: 40 units between rows, 8 units between building pairs
-    // Roads form a grid pattern
-
-    constexpr int kRowCount = 5;
-    const float rowZ[kRowCount] = {-100.0f, -60.0f, -20.0f, 20.0f, 60.0f};
-    const float pairGap = 8.0f;  // distance between the two buildings in a row
-    const float buildingWidth = 12.0f + 2.0f;  // 12 building + foundation extra
-    const float rowStartX = -(pairGap + buildingWidth * 2.0f) * 0.5f;  // center the pair
-
-    // Horizontal roads (between rows and at edges)
-    const float roadWidth = 8.0f;
-    const float arenaHalf = kArenaSize * 0.5f;
-
-    // Main horizontal roads at row centers and edges
-    float roadY = 0.02f;  // slightly above ground to avoid z-fighting
-
-    // Road at each row center (between the building pairs)
-    for (int r = 0; r < kRowCount; r++) {
-        RoadSegment road;
-        road.center = {0.0f, roadY, rowZ[r]};
-        road.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
-        road.yaw = 0.0f;
-        roads_.push_back(road);
+void Arena::configureLayout(const CityLayout& layout) {
+    roads_.clear();
+    grassPatches_.clear();
+    roads_.reserve(layout.roads.size());
+    grassPatches_.reserve(layout.grass.size());
+    for (const CityRoad& road : layout.roads) {
+        roads_.push_back(RoadSegment{road.center, road.half, road.yaw});
     }
-
-    // Horizontal roads at top/bottom of arena
-    RoadSegment topRoad;
-    topRoad.center = {0.0f, roadY, arenaHalf - roadWidth * 0.5f};
-    topRoad.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
-    topRoad.yaw = 0.0f;
-    roads_.push_back(topRoad);
-
-    RoadSegment bottomRoad;
-    bottomRoad.center = {0.0f, roadY, -arenaHalf + roadWidth * 0.5f};
-    bottomRoad.half = {arenaHalf, 0.01f, roadWidth * 0.5f};
-    bottomRoad.yaw = 0.0f;
-    roads_.push_back(bottomRoad);
-
-    // Vertical roads (between building pairs and at sides)
-    // Between the two buildings in each row
-    for (int r = 0; r < kRowCount; r++) {
-        RoadSegment vroad;
-        vroad.center = {0.0f, roadY, rowZ[r]};
-        vroad.half = {roadWidth * 0.5f, 0.01f, roadWidth * 0.5f + 2.0f};  // cross intersection
-        vroad.yaw = 0.0f;
-        roads_.push_back(vroad);
+    for (const CityGrassPatch& patch : layout.grass) {
+        grassPatches_.push_back(GrassPatch{patch.center, patch.half});
     }
-
-    // Vertical roads connecting rows (along building edges)
-    const float buildingEdgeX[2] = {rowStartX - pairGap * 0.5f, rowStartX + pairGap * 0.5f + buildingWidth};
-    for (int b = 0; b < 2; b++) {
-        RoadSegment vroad;
-        vroad.center = {buildingEdgeX[b], roadY, 0.0f};
-        vroad.half = {roadWidth * 0.5f, 0.01f, arenaHalf};
-        vroad.yaw = 0.0f;
-        roads_.push_back(vroad);
-    }
-
-    // Perimeter roads
-    RoadSegment leftRoad;
-    leftRoad.center = {-arenaHalf + roadWidth * 0.5f, roadY, 0.0f};
-    leftRoad.half = {roadWidth * 0.5f, 0.01f, arenaHalf};
-    leftRoad.yaw = 0.0f;
-    roads_.push_back(leftRoad);
-
-    RoadSegment rightRoad;
-    rightRoad.center = {arenaHalf - roadWidth * 0.5f, roadY, 0.0f};
-    rightRoad.half = {roadWidth * 0.5f, 0.01f, arenaHalf};
-    rightRoad.yaw = 0.0f;
-    roads_.push_back(rightRoad);
 }
 
-void Arena::generateGrassPatches() {
-    // Generate grass patches in areas not covered by roads or buildings
-    // Use a grid-based approach with noise for organic shapes
+void Arena::rebuildGrid() {
+    for (auto& cell : grid_) cell.clear();
+    visitStamp_.assign(buildingBoxes_.size(), 0);
+    for (size_t i = 0; i < buildingBoxes_.size(); ++i) {
+        registerBoxInGrid(i);
+    }
+}
 
-    const float cellSize = 20.0f;
-    const int gridSize = static_cast<int>(kArenaSize / cellSize);
-    const float arenaHalf = kArenaSize * 0.5f;
-    const float roadWidth = 8.0f;
-
-    // Building positions (same as in main.cpp)
-    constexpr int kRowCount = 5;
-    const float rowZ[kRowCount] = {-100.0f, -60.0f, -20.0f, 20.0f, 60.0f};
-    const float pairGap = 8.0f;
-    const float buildingWidth = 14.0f;  // 12 + foundation
-    const float rowStartX = -(pairGap + buildingWidth * 2.0f) * 0.5f;
-    const float buildingX[2] = {rowStartX, rowStartX + pairGap + buildingWidth};
-
-    std::vector<Vector3> buildingCenters;
-    for (int r = 0; r < kRowCount; r++) {
-        for (int b = 0; b < 2; b++) {
-            buildingCenters.push_back({buildingX[b], 0.0f, rowZ[r]});
+void Arena::registerBoxInGrid(size_t index) {
+    const PieceBox& box = buildingBoxes_[index];
+    if (visitStamp_.size() < buildingBoxes_.size()) {
+        visitStamp_.resize(buildingBoxes_.size(), 0);
+    }
+    const float half = kArenaSize * 0.5f;
+    const float ex = std::fabs(box.cosYaw) * box.half.x + std::fabs(box.sinYaw) * box.half.z;
+    const float ez = std::fabs(box.sinYaw) * box.half.x + std::fabs(box.cosYaw) * box.half.z;
+    const auto cellIndex = [&](float v) {
+        return std::clamp(static_cast<int>(std::floor((v + half) / kGridCellSize)), 0,
+                          kGridDim - 1);
+    };
+    const int x0 = cellIndex(box.center.x - ex);
+    const int x1 = cellIndex(box.center.x + ex);
+    const int z0 = cellIndex(box.center.z - ez);
+    const int z1 = cellIndex(box.center.z + ez);
+    for (int z = z0; z <= z1; ++z) {
+        for (int x = x0; x <= x1; ++x) {
+            grid_[static_cast<size_t>(z * kGridDim + x)].push_back(index);
         }
     }
-    // Column across the raised highway (east side).
-    buildingCenters.push_back({89.0f, 0.0f, -20.0f});
-    buildingCenters.push_back({89.0f, 0.0f, 20.0f});
+}
 
-    // Check each grid cell
-    for (int gx = 0; gx < gridSize; gx++) {
-        for (int gz = 0; gz < gridSize; gz++) {
-            float cx = -arenaHalf + (gx + 0.5f) * cellSize;
-            float cz = -arenaHalf + (gz + 0.5f) * cellSize;
+const std::vector<size_t>& Arena::queryCandidates(const Vector3& pos, float radius) const {
+    queryScratch_.clear();
+    if (queryStamp_ == 0x7fffffff) {
+        std::fill(visitStamp_.begin(), visitStamp_.end(), 0);
+        queryStamp_ = 1;
+    } else {
+        ++queryStamp_;
+    }
 
-            // Check if in road
-            bool inRoad = false;
-            for (const auto& road : roads_) {
-                if (cx > road.center.x - road.half.x - roadWidth * 0.5f &&
-                    cx < road.center.x + road.half.x + roadWidth * 0.5f &&
-                    cz > road.center.z - road.half.z - roadWidth * 0.5f &&
-                    cz < road.center.z + road.half.z + roadWidth * 0.5f) {
-                    inRoad = true;
-                    break;
-                }
-            }
-            if (inRoad) continue;
+    const float half = kArenaSize * 0.5f;
+    const auto cellIndex = [&](float v) {
+        return static_cast<int>(std::floor((v + half) / kGridCellSize));
+    };
+    const int x0 = std::max(cellIndex(pos.x - radius), 0);
+    const int x1 = std::min(cellIndex(pos.x + radius), kGridDim - 1);
+    const int z0 = std::max(cellIndex(pos.z - radius), 0);
+    const int z1 = std::min(cellIndex(pos.z + radius), kGridDim - 1);
+    if (x0 > x1 || z0 > z1) return queryScratch_;
 
-            // Check if in building footprint
-            bool inBuilding = false;
-            for (const auto& bc : buildingCenters) {
-                if (std::abs(cx - bc.x) < buildingWidth * 0.6f &&
-                    std::abs(cz - bc.z) < buildingWidth * 0.6f) {
-                    inBuilding = true;
-                    break;
-                }
-            }
-            if (inBuilding) continue;
-
-            // Add grass patch with some randomness
-            uint32_t seed = hash32(static_cast<uint32_t>((cx + arenaHalf) * 1000 + (cz + arenaHalf)));
-            if (randFromSeed(seed, 0.0f, 1.0f) < 0.7f) {  // 70% chance
-                GrassPatch patch;
-                patch.center = {cx + randFromSeed(seed ^ 0x1, -4.0f, 4.0f), 0.01f,
-                                cz + randFromSeed(seed ^ 0x2, -4.0f, 4.0f)};
-                float size = randFromSeed(seed ^ 0x3, 8.0f, 18.0f);
-                patch.half = {size * 0.5f, 0.01f, size * 0.5f};
-                grassPatches_.push_back(patch);
+    for (int z = z0; z <= z1; ++z) {
+        for (int x = x0; x <= x1; ++x) {
+            for (size_t index : grid_[static_cast<size_t>(z * kGridDim + x)]) {
+                if (index >= visitStamp_.size()) continue;
+                if (visitStamp_[index] == queryStamp_) continue;
+                visitStamp_[index] = queryStamp_;
+                queryScratch_.push_back(index);
             }
         }
     }
+    return queryScratch_;
+}
+
+bool Arena::circleTouchesObb(const Vector3& pos, float radius, const PieceBox& box) {
+    const float dx = pos.x - box.center.x;
+    const float dz = pos.z - box.center.z;
+    const float lx = dx * box.cosYaw - dz * box.sinYaw;
+    const float lz = dx * box.sinYaw + dz * box.cosYaw;
+    return std::fabs(lx) <= box.half.x + radius && std::fabs(lz) <= box.half.z + radius;
 }
 
 void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>& pieces) {
     for (const auto& piece : pieces) {
         if (!piece) continue;
+        const bool groundRubble =
+            piece->type == PieceType::Rubble && piece->center.y - piece->half.y < 2.0f;
         const bool standsOnGround = piece->type == PieceType::Foundation ||
                                     piece->type == PieceType::FoundationStep ||
                                     piece->type == PieceType::Pillar ||
-                                    (piece->type == PieceType::FloorPanel && piece->floorIndex == 0);
+                                    (piece->type == PieceType::FloorPanel && piece->floorIndex == 0) ||
+                                    groundRubble;
         // Highway ramps register nav-only: AI pathing avoids them, while the
         // player climbs their slope via the ground-height system.
         const bool isRamp = piece->type == PieceType::HighwayRamp;
@@ -219,11 +144,17 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
 
         if (std::min(piece->half.x, piece->half.z) * 2.0f < kMinObstacleFootprint) continue;
 
-        buildingBoxes_.push_back(
-            {piece.get(),
-             Vector3{piece->center.x - piece->half.x, 0.0f, piece->center.z - piece->half.z},
-             Vector3{piece->center.x + piece->half.x, 0.0f, piece->center.z + piece->half.z},
-             piece->center.y + piece->half.y, isRamp});
+        PieceBox box;
+        box.piece = piece.get();
+        box.center = Vector3{piece->center.x, 0.0f, piece->center.z};
+        box.half = Vector3{piece->half.x, 0.0f, piece->half.z};
+        box.yaw = piece->yaw;
+        box.cosYaw = std::cos(piece->yaw);
+        box.sinYaw = std::sin(piece->yaw);
+        box.top = piece->center.y + piece->half.y;
+        box.navOnly = isRamp;
+        buildingBoxes_.push_back(box);
+        registerBoxInGrid(buildingBoxes_.size() - 1);
     }
 }
 
@@ -235,22 +166,20 @@ BuildingPiece* Arena::collide(Vector3& position, float radius) const {
     position.x = std::max(-limit, std::min(limit, position.x));
     position.z = std::max(-limit, std::min(limit, position.z));
 
-    // 2. Standing building pieces: least-penetration push-out; the list prunes
-    //    lazily - a dead piece no longer blocks. The last piece that actually
-    //    pushed the body out is reported so callers can ram-damage it. Pieces
+    // 2. Standing building pieces: least-penetration push-out in the piece's
+    //    local frame. Dead pieces are skipped lazily. The last piece that
+    //    actually pushed the body out is reported for ram damage. Pieces
     //    entirely below the body's feet are stepped over (e.g. pillars under
-    //    the highway deck) and nav-only ramps never push (the player climbs
-    //    their slope).
+    //    the highway deck) and nav-only ramps never push.
     BuildingPiece* contacted = nullptr;
-    for (size_t i = buildingBoxes_.size(); i-- > 0;) {
-        const PieceBox& entry = buildingBoxes_[i];
-        if (entry.piece->health <= 0.0f) {
-            buildingBoxes_.erase(buildingBoxes_.begin() + static_cast<long>(i));
-            continue;
-        }
+    const std::vector<size_t>& candidates = queryCandidates(position, radius);
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
+        if (entry.piece->health <= 0.0f) continue;
         if (entry.navOnly) continue;
         if (entry.top <= position.y + 0.1f) continue;
-        if (geom::pushOutCircleXz(position, radius, entry.min, entry.max)) {
+        if (geom::pushOutCircleObbXz(position, radius, entry.center,
+                                     Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
             contacted = entry.piece;
         }
     }
@@ -265,12 +194,11 @@ bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
         return true;
     }
 
-    for (const PieceBox& entry : buildingBoxes_) {
+    const std::vector<size_t>& candidates = queryCandidates(position, radius);
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
         if (entry.piece->health <= 0.0f) continue;
-        if (position.x > entry.min.x - radius && position.x < entry.max.x + radius &&
-            position.z > entry.min.z - radius && position.z < entry.max.z + radius) {
-            return true;
-        }
+        if (circleTouchesObb(position, radius, entry)) return true;
     }
     return false;
 }
@@ -283,14 +211,13 @@ bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY) c
         return true;
     }
 
-    for (const PieceBox& entry : buildingBoxes_) {
+    const std::vector<size_t>& candidates = queryCandidates(position, radius);
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
         if (entry.piece->health <= 0.0f) continue;
-        if (entry.navOnly) continue;  // ramps are the walkable surface there
+        if (entry.navOnly) continue;            // ramps are the walkable surface there
         if (entry.top <= levelY + 0.1f) continue;  // piece is below this level
-        if (position.x > entry.min.x - radius && position.x < entry.max.x + radius &&
-            position.z > entry.min.z - radius && position.z < entry.max.z + radius) {
-            return true;
-        }
+        if (circleTouchesObb(position, radius, entry)) return true;
     }
     return false;
 }

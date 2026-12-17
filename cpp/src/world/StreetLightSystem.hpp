@@ -9,12 +9,16 @@
 #pragma once
 
 #include "common.hpp"
+#include "math/Geom.hpp"
 #include "world/Arena.hpp"
 
 class LightingSystem;
 
 class StreetLightSystem {
 public:
+    /** Lamps kept lit at once (the rest are unregistered until close). */
+    static constexpr int kActiveLampBudget = 16;
+
     explicit StreetLightSystem(LightingSystem* lighting);
     ~StreetLightSystem();
 
@@ -24,13 +28,23 @@ public:
     /** Generate lamp posts along roads, skipping building footprints. */
     void init(const std::vector<Arena::RoadSegment>& roads, const Arena* arena = nullptr);
 
-    /** Reserved for future per-lamp animation (lighting flickers itself). */
-    void update(float dt);
+    /**
+     * Light LOD: register the kActiveLampBudget lamps nearest `cameraPos`
+     * (refreshed every 0.25s with a hysteresis bonus so boundary lamps do not
+     * pop), unregistering the rest. Poles always draw.
+     */
+    void update(float dt, const Vector3& cameraPos);
 
-    /** Draw every pole, arm, housing and emissive lens. */
-    void draw() const;
+    /** Draw every pole, arm, housing and emissive lens (frustum-culled). */
+    void draw(const geom::Frustum* frustum = nullptr) const;
 
     [[nodiscard]] const std::vector<int>& lightIds() const { return lightIds_; }
+    /** Number of placed lamp posts (flickering and steady). */
+    [[nodiscard]] int lightCount() const { return static_cast<int>(lights_.size()); }
+    /** Number of lamps currently registered with the lighting pool. */
+    [[nodiscard]] int activeLampCount() const { return activeLampCount_; }
+    /** Number of lamp posts assigned the occasional-flicker pattern. */
+    [[nodiscard]] int flickeringLightCount() const;
 
 private:
     struct StreetLight {
@@ -39,13 +53,18 @@ private:
         Vector3 towardRoad{};
         float yaw = 0.0f;
         int lightId = -1;
+        bool flickers = false;
+        uint32_t flickerSeed = 0;
     };
 
     void generateLights(const std::vector<Arena::RoadSegment>& roads,
                         const Arena* arena);
+    int registerLamp(const StreetLight& light);
 
     LightingSystem* lighting_;
     std::vector<StreetLight> lights_;
     std::vector<int> lightIds_;
+    float lodRefreshTimer_ = 0.0f;
+    int activeLampCount_ = 0;
     bool ready_ = false;
 };

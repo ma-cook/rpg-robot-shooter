@@ -12,10 +12,6 @@
 namespace {
 constexpr float kSqrt2 = 1.41421356f;
 constexpr int kGridSearchRadius = 7;
-constexpr int kCoverSamples = 16;
-// 6 m building half-width + 1 m foundation overhang + agent clearance + margin.
-// A square perimeter keeps every sample outside the foundation's expanded box.
-constexpr float kCoverStandoff = 8.35f;
 constexpr float kGroundBlockerEpsilon = 1e-3f;
 
 struct OpenNode {
@@ -144,20 +140,40 @@ bool TacticalMap::lineOfSight(const Vector3& from, const Vector3& to) const {
         }
     }
 
-    if (!buildings_) return true;
+    if (!buildings_ && !highway_) return true;
 
-    for (const Building& building : *buildings_) {
-        const BoundingBox bounds{
-            Vector3{building.origin.x - 7.5f, 0.0f, building.origin.z - 7.5f},
-            Vector3{building.origin.x + 7.5f, 40.0f, building.origin.z + 7.5f},
-        };
-        if (!buildingBoundsHit(bounds, from, dir, distance)) continue;
+    const auto pieceBlocks = [&](const std::unique_ptr<BuildingPiece>& piece) {
+        if (!piece || piece->health <= 0.0f) return false;
+        const float t = geom::rayObb(from, dir, piece->center, piece->half, piece->yaw,
+                                     piece->fallPitch, distance, piece->fallRoll);
+        return t >= 0.0f && t < distance - kEps;
+    };
 
-        for (const auto& piece : building.pieces) {
-            if (!piece || piece->health <= 0.0f) continue;
-            const float t = geom::rayObb(from, dir, piece->center, piece->half, piece->yaw,
-                                         piece->fallPitch, distance, piece->fallRoll);
-            if (t >= 0.0f && t < distance - kEps) return false;
+    if (buildings_) {
+        for (const Building& building : *buildings_) {
+            // Building AABB broadphase (fallback: no bounds -> test all pieces).
+            const bool hasBounds = building.boundsMax.x > building.boundsMin.x;
+            if (hasBounds &&
+                !buildingBoundsHit(BoundingBox{building.boundsMin, building.boundsMax},
+                                   from, dir, distance)) {
+                continue;
+            }
+            for (const auto& piece : building.pieces) {
+                if (pieceBlocks(piece)) return false;
+            }
+        }
+    }
+
+    if (highway_ != nullptr) {
+        const Building& highwayBuilding = highway_->building;
+        const bool hasBounds = highwayBuilding.boundsMax.x > highwayBuilding.boundsMin.x;
+        if (!hasBounds ||
+            buildingBoundsHit(
+                BoundingBox{highwayBuilding.boundsMin, highwayBuilding.boundsMax}, from,
+                dir, distance)) {
+            for (const auto& piece : highwayBuilding.pieces) {
+                if (pieceBlocks(piece)) return false;
+            }
         }
     }
     return true;
@@ -393,15 +409,28 @@ bool TacticalMap::walkableLine(const Vector3& a, const Vector3& b) const {
 }
 
 int TacticalMap::countGroundBlockers() const {
-    if (!buildings_) return 0;
     int count = 0;
-    for (const Building& building : *buildings_) {
-        for (const auto& piece : building.pieces) {
+    if (buildings_) {
+        for (const Building& building : *buildings_) {
+            for (const auto& piece : building.pieces) {
+                if (!piece || piece->health <= kGroundBlockerEpsilon) continue;
+                if (piece->type == PieceType::Foundation ||
+                    piece->type == PieceType::FoundationStep ||
+                    piece->type == PieceType::Pillar ||
+                    piece->type == PieceType::Rubble ||
+                    (piece->type == PieceType::FloorPanel && piece->floorIndex == 0)) {
+                    ++count;
+                }
+            }
+        }
+    }
+    // Highway ground blockers: pillars and rubble affect the ground layer and
+    // ramps block ground pathing (nav-only), so their deaths must refresh.
+    if (highway_ != nullptr) {
+        for (const auto& piece : highway_->building.pieces) {
             if (!piece || piece->health <= kGroundBlockerEpsilon) continue;
-            if (piece->type == PieceType::Foundation ||
-                piece->type == PieceType::FoundationStep ||
-                piece->type == PieceType::Pillar ||
-                (piece->type == PieceType::FloorPanel && piece->floorIndex == 0)) {
+            if (piece->type == PieceType::Pillar || piece->type == PieceType::Rubble ||
+                piece->type == PieceType::HighwayRamp) {
                 ++count;
             }
         }
@@ -442,28 +471,118 @@ void TacticalMap::rebuildGrid() {
     cellHeight_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0.0f);
     hasElevated_ = false;
 
-    // Highway footprint for a cheap per-cell reject before surface sampling.
-    const bool sampleHighway = highway_ != nullptr;
-    const float highwayX = sampleHighway ? highway_->building.origin.x : 0.0f;
-
+    // --- Ground layer: walls + ground blockers via the arena's grid query ---
     for (int cz = 0; cz < cellsZ_; ++cz) {
         for (int cx = 0; cx < cellsX_; ++cx) {
             const Vector3 center = cellCenter(cx, cz);
             if (!arena_->isBlockedXZ(center, kAgentRadius)) {
                 walkable_[static_cast<size_t>(index(cx, cz))] = 1;
             }
-            if (!sampleHighway) continue;
-            if (std::fabs(center.x - highwayX) > kCellSize * 5.0f) continue;
-            // Raw surface sample: bodyY/stepUp pushed high so any standable
-            // highway surface (deck, ramps, rails) qualifies. The low floor
-            // keeps the ramp's first cells as nodes so paths can step on.
-            const float surface = highway_->groundHeight(
-                Vector3{center.x, 100.0f, center.z}, 100.0f, 100.0f, nullptr);
-            if (surface < 0.15f) continue;
-            if (arena_->isBlockedXZAt(center, kAgentRadius, surface)) continue;
+        }
+    }
+
+    if (highway_ == nullptr) return;
+
+    // --- Elevated layer: rasterize live highway surfaces directly -----------
+    // Sampling groundHeight() per cell would be O(cells x pieces); instead
+    // each Standing deck slab spreads its top over the cells its OBB covers,
+    // and each ramp segment fills cells near its analytic wedge. Rails are
+    // excluded: they sit 0.8 above the deck (> kNavMaxStep), so rail cells
+    // would be unreachable nav islands blocking deckPointNear with targets
+    // no path can reach.
+    constexpr float kSurfaceMargin = 0.25f;
+    constexpr float kMinElevatedSurface = 0.15f;
+    const auto cellOf = [&](float v) {
+        return static_cast<int>(std::floor((v + kNavHalfExtent) / kCellSize));
+    };
+
+    for (const auto& piece : highway_->building.pieces) {
+        if (!piece || piece->health <= 0.0f) continue;
+        if (piece->state != PieceState::Standing) continue;
+        if (piece->type != PieceType::HighwayDeck) continue;
+        const float cosYaw = std::cos(piece->yaw);
+        const float sinYaw = std::sin(piece->yaw);
+        const float ex =
+            std::fabs(cosYaw) * piece->half.x + std::fabs(sinYaw) * piece->half.z;
+        const float ez =
+            std::fabs(sinYaw) * piece->half.x + std::fabs(cosYaw) * piece->half.z;
+        const float top = piece->center.y + piece->half.y;
+        const int x0 = std::max(cellOf(piece->center.x - ex - kSurfaceMargin), 0);
+        const int x1 = std::min(cellOf(piece->center.x + ex + kSurfaceMargin), cellsX_ - 1);
+        const int z0 = std::max(cellOf(piece->center.z - ez - kSurfaceMargin), 0);
+        const int z1 = std::min(cellOf(piece->center.z + ez + kSurfaceMargin), cellsZ_ - 1);
+        for (int cz = z0; cz <= z1; ++cz) {
+            for (int cx = x0; cx <= x1; ++cx) {
+                const Vector3 center = cellCenter(cx, cz);
+                const float dx = center.x - piece->center.x;
+                const float dz = center.z - piece->center.z;
+                const float lx = dx * cosYaw - dz * sinYaw;
+                const float lz = dx * sinYaw + dz * cosYaw;
+                if (std::fabs(lx) > piece->half.x + kSurfaceMargin ||
+                    std::fabs(lz) > piece->half.z + kSurfaceMargin) {
+                    continue;
+                }
+                const size_t idx = static_cast<size_t>(index(cx, cz));
+                if (top > cellHeight_[idx]) cellHeight_[idx] = top;
+            }
+        }
+    }
+
+    for (const Highway::RampSurface& ramp : highway_->ramps()) {
+        if (ramp.piece != nullptr &&
+            (ramp.piece->health <= 0.0f || ramp.piece->state != PieceState::Standing)) {
+            continue;
+        }
+        const float dx = ramp.p1.x - ramp.p0.x;
+        const float dz = ramp.p1.z - ramp.p0.z;
+        const float len2 = dx * dx + dz * dz;
+        if (len2 < 1.0e-6f) continue;
+        // Nav-only lateral extension: the physical slab is halfWidth wide, but
+        // the ramp's navOnly footprint blocks ground cells out to
+        // halfWidth + kAgentRadius. Extending the nav surface by the same
+        // amount guarantees the ground layer always has a low (steppable)
+        // ramp cell orthogonally adjacent to a walkable ground cell at the
+        // ramp base — without it, a diagonal ramp's cell lattice can leave a
+        // dead zone with no ground->elevated cross edge at all.
+        const float lateral = ramp.halfWidth + kAgentRadius + kSurfaceMargin;
+        const int x0 = std::max(cellOf(std::min(ramp.p0.x, ramp.p1.x) - lateral), 0);
+        const int x1 = std::min(cellOf(std::max(ramp.p0.x, ramp.p1.x) + lateral), cellsX_ - 1);
+        const int z0 = std::max(cellOf(std::min(ramp.p0.z, ramp.p1.z) - lateral), 0);
+        const int z1 = std::min(cellOf(std::max(ramp.p0.z, ramp.p1.z) + lateral), cellsZ_ - 1);
+        for (int cz = z0; cz <= z1; ++cz) {
+            for (int cx = x0; cx <= x1; ++cx) {
+                const Vector3 center = cellCenter(cx, cz);
+                const float px = center.x - ramp.p0.x;
+                const float pz = center.z - ramp.p0.z;
+                const float u = (px * dx + pz * dz) / len2;
+                // Strict u in [0,1]: neighbour segments cover the seam slack.
+                if (u < 0.0f || u > 1.0f) continue;
+                const float cxp = ramp.p0.x + dx * u;
+                const float czp = ramp.p0.z + dz * u;
+                const float distSq = (center.x - cxp) * (center.x - cxp) +
+                                     (center.z - czp) * (center.z - czp);
+                if (distSq > lateral * lateral) continue;
+                const float top = ramp.h0 + (ramp.h1 - ramp.h0) * u;
+                const size_t idx = static_cast<size_t>(index(cx, cz));
+                if (top > cellHeight_[idx]) cellHeight_[idx] = top;
+            }
+        }
+    }
+
+    // Filter: keep only cells with a standable surface nothing walls off.
+    for (int cz = 0; cz < cellsZ_; ++cz) {
+        for (int cx = 0; cx < cellsX_; ++cx) {
             const size_t idx = static_cast<size_t>(index(cx, cz));
+            const float surface = cellHeight_[idx];
+            if (surface < kMinElevatedSurface) {
+                cellHeight_[idx] = 0.0f;
+                continue;
+            }
+            if (arena_->isBlockedXZAt(cellCenter(cx, cz), kAgentRadius, surface)) {
+                cellHeight_[idx] = 0.0f;
+                continue;
+            }
             deckWalkable_[idx] = 1;
-            cellHeight_[idx] = surface;
             hasElevated_ = true;
         }
     }
@@ -485,6 +604,7 @@ void TacticalMap::rebuildCoverPoints() {
             case PieceType::Door: return 1.0f;
             case PieceType::Foundation: return 2.5f;
             case PieceType::FoundationStep: return 1.0f;
+            case PieceType::Rubble: return 1.0f;
             default: return 0.5f;
         }
     };
@@ -499,38 +619,46 @@ void TacticalMap::rebuildCoverPoints() {
         }
         if (!hasLivePiece) continue;
 
-        for (int sample = 0; sample < kCoverSamples; ++sample) {
-            const float perimeter =
-                (static_cast<float>(sample) + 0.5f) / static_cast<float>(kCoverSamples) * 4.0f;
-            const int side = static_cast<int>(perimeter);
-            const float along = (perimeter - static_cast<float>(side)) * 2.0f - 1.0f;
-            const float offset = along * kCoverStandoff;
-            Vector3 candidate{};
-            switch (side) {
-                case 0: candidate = {kCoverStandoff, 0.0f, offset}; break;
-                case 1: candidate = {-offset, 0.0f, kCoverStandoff}; break;
-                case 2: candidate = {-kCoverStandoff, 0.0f, -offset}; break;
-                default: candidate = {offset, 0.0f, -kCoverStandoff}; break;
-            }
-            candidate.x += building.origin.x;
-            candidate.z += building.origin.z;
-            if (!isWalkable(candidate)) continue;
+        // Sample along the building's actual footprint edges (world x/z CCW
+        // polygon, Vector2.y = world z), offset outward past the foundation
+        // slab. Works for every extruded shape, including rotated ones.
+        constexpr float kFoundationExtra = 1.0f;   // foundation slab overhang
+        constexpr float kStandoff = kFoundationExtra + kAgentRadius + 0.45f;
+        constexpr float kShortEdge = 4.0f;
 
-            // Prefer a candidate that is actually beside a sturdy piece. The
-            // LOS filter happens at decision time because it depends on the
-            // player's position.
-            float bestWeight = 0.0f;
-            for (const auto& piece : building.pieces) {
-                if (!piece || piece->health <= 0.0f || piece->floorIndex != 0) continue;
-                const float dx = candidate.x - piece->center.x;
-                const float dz = candidate.z - piece->center.z;
-                if (dx * dx + dz * dz > 4.0f * 4.0f) continue;
-                const float healthRatio =
-                    piece->maxHealth > 0.0f ? piece->health / piece->maxHealth : 0.0f;
-                bestWeight = std::max(bestWeight, weightFor(piece->type) * healthRatio);
+        const size_t edgeCount = building.footprint.size();
+        for (size_t e = 0; e < edgeCount; ++e) {
+            const Vector2 a = building.footprint[e];
+            const Vector2 b = building.footprint[(e + 1) % edgeCount];
+            const float ex = b.x - a.x;
+            const float ez = b.y - a.y;
+            const float edgeLen = std::sqrt(ex * ex + ez * ez);
+            if (edgeLen < 1.0e-3f) continue;
+            const Vector2 outward{ez / edgeLen, -ex / edgeLen};  // CCW outward normal
+
+            const int samples = edgeLen < kShortEdge ? 1 : 2;
+            for (int s = 0; s < samples; ++s) {
+                const float t = (samples == 1) ? 0.5f : (s == 0 ? 0.3f : 0.7f);
+                const Vector3 candidate{a.x + ex * t + outward.x * kStandoff, 0.0f,
+                                        a.y + ez * t + outward.y * kStandoff};
+                if (!isWalkable(candidate)) continue;
+
+                // Prefer a candidate that is actually beside a sturdy piece. The
+                // LOS filter happens at decision time because it depends on the
+                // player's position.
+                float bestWeight = 0.0f;
+                for (const auto& piece : building.pieces) {
+                    if (!piece || piece->health <= 0.0f || piece->floorIndex != 0) continue;
+                    const float dx = candidate.x - piece->center.x;
+                    const float dz = candidate.z - piece->center.z;
+                    if (dx * dx + dz * dz > 4.0f * 4.0f) continue;
+                    const float healthRatio =
+                        piece->maxHealth > 0.0f ? piece->health / piece->maxHealth : 0.0f;
+                    bestWeight = std::max(bestWeight, weightFor(piece->type) * healthRatio);
+                }
+                if (bestWeight <= 0.0f) continue;
+                coverPoints_.push_back(CoverPoint{candidate, bestWeight});
             }
-            if (bestWeight <= 0.0f) continue;
-            coverPoints_.push_back(CoverPoint{candidate, bestWeight});
         }
     }
 }

@@ -7,10 +7,39 @@
 #include <cstdio>
 
 namespace {
-float rand01() {
-    return static_cast<float>(GetRandomValue(0, 10000)) / 10000.0f;
+uint32_t hash32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352d;
+    x ^= x >> 15;
+    x *= 0x846ca68b;
+    x ^= x >> 16;
+    return x;
+}
+
+float hash01(uint32_t seed) {
+    return static_cast<float>(hash32(seed) & 0xFFFFFF) / static_cast<float>(0xFFFFFF);
 }
 }  // namespace
+
+float LightingSystem::flickerLevel(uint32_t seed, float time) {
+    // One quiet cycle per 6-14 s; a single short burst of erratic steps starts
+    // at a per-light random offset inside each cycle.
+    const float period = 6.0f + hash01(seed ^ 0x51f15e5du) * 8.0f;
+    const float t = time + hash01(seed ^ 0x9e3779b9u) * period;
+    const float cycle = std::floor(t / period);
+    const float local = t - cycle * period;
+    const uint32_t cycleSeed =
+        hash32(seed ^ static_cast<uint32_t>(cycle) * 0x9e3779b1u);
+    const float start = hash01(cycleSeed) * (period - 2.0f);
+    const float duration = 0.25f + hash01(cycleSeed ^ 0xa5a5a5a5u) * 1.1f;
+    if (local < start || local >= start + duration) return 1.0f;
+
+    // ~24 steps/s: mostly dark dips with occasional bright flashes.
+    const uint32_t step =
+        static_cast<uint32_t>(std::floor((local - start) * 24.0f));
+    const float r = hash01(hash32(cycleSeed ^ (step * 0x85ebca6bu)));
+    return r < 0.55f ? 0.06f + 0.28f * r : 0.85f + 0.4f * r;
+}
 
 LightingSystem::LightingSystem() {
     pointLights_.reserve(kMaxPointLights);
@@ -28,73 +57,83 @@ void LightingSystem::init() {
     }
 
     ready_ = true;
+    cacheUniformLocations();
 
     // Physically based defaults shared by geometry that does not override them.
     setMaterial(0.0f, 0.9f, 1.0f);
 
-    const float ambient[3] = {
-        ambientColor_.x, ambientColor_.y, ambientColor_.z,
-    };
-    SetShaderValue(shader_, GetShaderLocation(shader_, "ambientColor"), ambient,
-                   SHADER_UNIFORM_VEC3);
-    SetShaderValue(shader_, GetShaderLocation(shader_, "ambientIntensity"),
-                   &ambientIntensity_, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(shader_, ambientLoc_ != -1 ? ambientLoc_
+                                              : GetShaderLocation(shader_, "ambientColor"),
+                   &ambientColor_.x, SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader_, ambientIntensityLoc_, &ambientIntensity_,
+                   SHADER_UNIFORM_FLOAT);
 
     TraceLog(LOG_INFO,
              "LIGHTING: PBR point-light system initialized (max %d lights, dark ambient)",
              kMaxPointLights);
 }
 
+void LightingSystem::cacheUniformLocations() {
+    for (int i = 0; i < kMaxPointLights; ++i) {
+        char buffer[64];
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].position", i);
+        lightLocs_[i][0] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].color", i);
+        lightLocs_[i][1] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].intensity", i);
+        lightLocs_[i][2] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].radius", i);
+        lightLocs_[i][3] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].flicker", i);
+        lightLocs_[i][4] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].active", i);
+        lightLocs_[i][5] = GetShaderLocation(shader_, buffer);
+    }
+    viewPosLoc_ = GetShaderLocation(shader_, "viewPos");
+    numLightsLoc_ = GetShaderLocation(shader_, "numPointLights");
+    useVertexColorLoc_ = GetShaderLocation(shader_, "useVertexColor");
+    ambientLoc_ = GetShaderLocation(shader_, "ambientColor");
+    ambientIntensityLoc_ = GetShaderLocation(shader_, "ambientIntensity");
+}
+
 void LightingSystem::beginLighting(const Camera3D& camera) const {
     if (!ready_) return;
+
+    lastCameraPos_ = camera.position;
+    cubesDrawn_ = 0;
 
     rlEnableShader(shader_.id);
 
     const float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
-    SetShaderValue(shader_, GetShaderLocation(shader_, "viewPos"), viewPos,
-                   SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader_, viewPosLoc_, viewPos, SHADER_UNIFORM_VEC3);
 
     int uniformIndex = 0;
     for (const auto& light : pointLights_) {
         if (!light.active || uniformIndex >= kMaxPointLights) continue;
 
-        char buffer[64];
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].position", uniformIndex);
+        const int* locs = lightLocs_[uniformIndex];
         const float pos[3] = {light.position.x, light.position.y, light.position.z};
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), pos,
-                       SHADER_UNIFORM_VEC3);
+        SetShaderValue(shader_, locs[0], pos, SHADER_UNIFORM_VEC3);
 
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].color", uniformIndex);
         const float col[3] = {light.color.x, light.color.y, light.color.z};
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), col,
-                       SHADER_UNIFORM_VEC3);
+        SetShaderValue(shader_, locs[1], col, SHADER_UNIFORM_VEC3);
 
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].intensity", uniformIndex);
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &light.intensity,
-                       SHADER_UNIFORM_FLOAT);
+        SetShaderValue(shader_, locs[2], &light.intensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(shader_, locs[3], &light.radius, SHADER_UNIFORM_FLOAT);
 
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].radius", uniformIndex);
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &light.radius,
-                       SHADER_UNIFORM_FLOAT);
+        const float flicker =
+            light.flickers ? flickerLevel(light.flickerSeed, time_) : 1.0f;
+        SetShaderValue(shader_, locs[4], &flicker, SHADER_UNIFORM_FLOAT);
 
-        const float flicker = 1.0f + light.flickerAmount * std::sin(light.flickerPhase);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].flicker", uniformIndex);
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &flicker,
-                       SHADER_UNIFORM_FLOAT);
-
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].active", uniformIndex);
         const int active = 1;
-        SetShaderValue(shader_, GetShaderLocation(shader_, buffer), &active,
-                       SHADER_UNIFORM_INT);
+        SetShaderValue(shader_, locs[5], &active, SHADER_UNIFORM_INT);
 
         ++uniformIndex;
     }
 
-    SetShaderValue(shader_, GetShaderLocation(shader_, "numPointLights"), &uniformIndex,
-                   SHADER_UNIFORM_INT);
+    SetShaderValue(shader_, numLightsLoc_, &uniformIndex, SHADER_UNIFORM_INT);
     const int useVertexColor = 1;
-    SetShaderValue(shader_, GetShaderLocation(shader_, "useVertexColor"), &useVertexColor,
-                   SHADER_UNIFORM_INT);
+    SetShaderValue(shader_, useVertexColorLoc_, &useVertexColor, SHADER_UNIFORM_INT);
 
     // Route all following immediate-mode primitives through the batch using
     // this shader instead of issuing one draw call per cube.
@@ -120,10 +159,27 @@ void LightingSystem::drawSky() const {
 }
 
 int LightingSystem::registerPointLight(const Vector3& position, const Vector3& color,
-                                       float intensity, float radius,
-                                       float flickerSpeed, float flickerAmount) {
+                                       float intensity, float radius, bool flickers,
+                                       uint32_t flickerSeed, bool managed) {
     if (pointLights_.size() >= kMaxPointLights) {
-        return -1;
+        // Pool full: evict the dynamic light farthest from the camera so new
+        // flashes always land. Lamp-managed lights are never evicted here.
+        int evictIndex = -1;
+        float evictDistance = -1.0f;
+        for (size_t i = 0; i < pointLights_.size(); ++i) {
+            const PointLight& light = pointLights_[i];
+            if (light.managed) continue;
+            const float dx = light.position.x - lastCameraPos_.x;
+            const float dy = light.position.y - lastCameraPos_.y;
+            const float dz = light.position.z - lastCameraPos_.z;
+            const float distance = dx * dx + dy * dy + dz * dz;
+            if (distance > evictDistance) {
+                evictDistance = distance;
+                evictIndex = static_cast<int>(i);
+            }
+        }
+        if (evictIndex < 0) return -1;
+        pointLights_.erase(pointLights_.begin() + evictIndex);
     }
 
     PointLight light;
@@ -131,12 +187,12 @@ int LightingSystem::registerPointLight(const Vector3& position, const Vector3& c
     light.color = color;
     light.intensity = intensity;
     light.radius = radius;
-    light.flickerPhase = rand01() * 2.0f * PI;
-    light.flickerSpeed = flickerSpeed;
-    light.flickerAmount = flickerAmount;
+    light.flickers = flickers;
+    light.flickerSeed = flickerSeed;
     light.lifetime = 0.0f;
     light.active = true;
     light.id = nextLightId_++;
+    light.managed = managed;
 
     pointLights_.push_back(light);
     return light.id;
@@ -153,11 +209,10 @@ void LightingSystem::unregisterPointLight(int lightId) {
 }
 
 void LightingSystem::update(float dt) {
+    time_ += dt;
+
     for (auto& light : pointLights_) {
         if (!light.active) continue;
-
-        light.flickerPhase += light.flickerSpeed * dt;
-        light.flickerPhase = std::fmod(light.flickerPhase, 2.0f * PI);
 
         if (light.lifetime > 0.0f) {
             light.lifetime -= dt;
@@ -171,9 +226,26 @@ void LightingSystem::update(float dt) {
         pointLights_.end());
 }
 
+int LightingSystem::activeLightCount() const {
+    int count = 0;
+    for (const PointLight& light : pointLights_) {
+        if (light.active) ++count;
+    }
+    return count;
+}
+
+int LightingSystem::dynamicLightCount() const {
+    int count = 0;
+    for (const PointLight& light : pointLights_) {
+        if (light.active && !light.managed) ++count;
+    }
+    return count;
+}
+
 void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color color,
                               float yaw, bool emissive, float emissiveIntensity, float pitch,
                               float roll) const {
+    ++cubesDrawn_;
     if (!ready_) {
         DrawCube(center, size.x, size.y, size.z, color);
         return;

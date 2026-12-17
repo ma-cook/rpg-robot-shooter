@@ -50,3 +50,10 @@ struct PartVitals {
     float max = 0.0f;
     bool destroyed = false;
 };
+
+/**
+ * Sensor/awareness tuning shared by the player HUD and the AI: both read the
+ * world at this range, and both only register robots that are moving.
+ */
+constexpr float kSensorRange = 150.0f;      // world units
+constexpr float kMovingThreshold = 0.5f;    // speed (u/s) that counts as moving

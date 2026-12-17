@@ -42,8 +42,8 @@ public:
     static constexpr float kBoltLength = 1.2f;
     /** Damage dealt per shot that hits the opposing robot. */
     static constexpr float kBeamDamage = 5.0f;
-    /** Max raycast distance (arena is 100x100, so this always leaves the box). */
-    static constexpr float kBeamRange = 200.0f;
+    /** Max raycast distance (spans the 600x600 city's main sightlines). */
+    static constexpr float kBeamRange = 600.0f;
     /** Bolt visuals: outer coloured glow and its bright inner core. */
     static constexpr float kBoltGlowRadius = 0.075f;
     static constexpr float kBoltCoreRadius = 0.026f;

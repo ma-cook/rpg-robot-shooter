@@ -3,7 +3,7 @@
 #include <algorithm>
 
 void DamageSystem::registerEntity(Damageable& entity) {
-    if (std::find(entities_.begin(), entities_.end(), &entity) != entities_.end()) {
+    if (!registered_.insert(&entity).second) {
         return;  // already registered
     }
     if (entity.maxHealth <= 0.0f) {
@@ -13,6 +13,7 @@ void DamageSystem::registerEntity(Damageable& entity) {
 }
 
 void DamageSystem::unregister(Damageable& entity) {
+    registered_.erase(&entity);
     std::erase(entities_, &entity);
 }
 
@@ -77,8 +78,7 @@ void DamageSystem::update(float dt) {
 }
 
 bool DamageSystem::isAlive(const Damageable& entity) const {
-    return std::find(entities_.begin(), entities_.end(), &entity) != entities_.end() &&
-           entity.health > 0.0f;
+    return registered_.contains(&entity) && entity.health > 0.0f;
 }
 
 float DamageSystem::getHealth(const Damageable& entity) const {

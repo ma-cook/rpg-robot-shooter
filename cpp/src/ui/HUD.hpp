@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "common.hpp"
 
 struct HudTarget {
@@ -11,6 +13,18 @@ struct HudTarget {
     int number = 1;
 };
 
+/** World-space XZ rectangle shown on the minimap (building, deck strip...). */
+struct MinimapRect {
+    Vector2 center{};
+    Vector2 half{};
+};
+
+/** One moving robot on the minimap. Vector2.y carries world z. */
+struct MinimapBlip {
+    Vector2 pos{};
+    bool ally = false;
+};
+
 enum class HudGameOverAction {
     None,
     Restart,
@@ -19,6 +33,8 @@ enum class HudGameOverAction {
 
 class HUD {
 public:
+    ~HUD();
+
     void update(const PartVitals* playerParts, float playerShield, float playerMaxShield,
                 const HudTarget& target);
 
@@ -27,6 +43,16 @@ public:
     void setSpectator(bool active, int allyNumber);
     void setJumpjetFuel(float fuel, float maxFuel, bool regenerating);
     void setDashFuel(float fuel, float maxFuel, bool regenerating);
+
+    /** Static world features shown on the minimap (set once after spawn). */
+    void setMinimapWorld(const std::vector<MinimapRect>& rects);
+
+    /**
+     * Per-frame sensor frame: the minimap centers on `focusPos` (rotated so
+     * its yaw faces up) and shows `blips` (moving robots).
+     */
+    void updateMinimap(const Vector3& focusPos, float focusYaw,
+                       const std::vector<MinimapBlip>& blips);
 
     void setPointerLocked(bool locked);
     void showGameOver(const char* winnerText);
@@ -39,8 +65,18 @@ public:
         return action;
     }
 
+    // Test accessors.
+    [[nodiscard]] const std::vector<MinimapBlip>& lastMinimapBlips() const {
+        return minimapBlips_;
+    }
+    /** World XZ -> minimap texture pixels for a focus position/yaw. */
+    static Vector2 mapWorldToMinimap(const Vector2& world, const Vector2& focus,
+                                     float yaw);
+
 private:
     void drawRobotDiagram(float x, float y, const PartVitals* parts) const;
+    void drawMinimap();
+    void ensureMinimapResources() const;
 
     PartVitals playerParts_[static_cast<int>(RobotPart::Count)]{};
     HudTarget target_{};
@@ -68,4 +104,15 @@ private:
 
     bool spectating_ = false;
     int spectatorNumber_ = 1;
+
+    // Round rotating minimap (top-left): world rects + moving-robot blips.
+    std::vector<MinimapRect> minimapWorld_{};
+    std::vector<MinimapBlip> minimapBlips_{};
+    Vector3 minimapFocus_{};
+    float minimapYaw_ = 0.0f;
+    mutable RenderTexture minimapTarget_{};
+    mutable Shader minimapMask_{};
+    mutable bool minimapResourcesLoaded_ = false;
+
+    void unloadMinimapResources();
 };

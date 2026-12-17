@@ -55,11 +55,27 @@ public:
 
     /**
      * Register a point light source.
-     * @returns light ID for later removal, or -1 if at capacity
+     * @param flickers true for the failing half of the city's lights: they stay
+     *                 steady most of the time and buzz/drop out occasionally
+     * @param flickerSeed deterministic phase/pattern seed for a flickering light
+     * @param managed true for LOD-managed lamps (never evicted by the pool)
+     * @returns light ID for later removal, or -1 when even eviction fails
      */
     int registerPointLight(const Vector3& position, const Vector3& color = {1.0f, 0.91f, 0.63f},
                            float intensity = 0.8f, float radius = 8.0f,
-                           float flickerSpeed = 0.5f, float flickerAmount = 0.15f);
+                           bool flickers = false, uint32_t flickerSeed = 0,
+                           bool managed = false);
+
+    /**
+     * Deterministic "occasional failure" brightness multiplier: 1.0 for long
+     * stretches, with a short burst of rapid dim/off/bright steps every few
+     * seconds. Pure function of (seed, time) so point lights, emissive lamp
+     * lenses and smoke tests all agree without per-light state.
+     */
+    [[nodiscard]] static float flickerLevel(uint32_t seed, float time);
+
+    /** Seconds elapsed since the lighting system started (drives flicker). */
+    [[nodiscard]] float time() const { return time_; }
 
     /**
      * Unregister a point light by ID.
@@ -74,7 +90,7 @@ public:
     /**
      * Draw a lit box through the batched point-light path. Falls back to
      * raylib's default unlit cube only if shader initialization failed.
-     * `pitch`/`roll` tilt the box (local->world order yaw(Y) · roll(Z) ·
+     * `pitch`/`roll` tilt the box (local->world order yaw(Y), roll(Z),
      * pitch(X), matching geom::rayObb so visuals align with hit boxes).
      */
     void drawCube(const Vector3& center, const Vector3& size, Color color,
@@ -93,27 +109,47 @@ public:
     /** Get the PBR shader for external use (e.g., robots). */
     [[nodiscard]] const Shader& getShader() const { return shader_; }
 
+    /** Active (registered and alive) lights, lamp-managed + dynamic. */
+    [[nodiscard]] int activeLightCount() const;
+    /** Active lights that the eviction pool may replace (non-lamp). */
+    [[nodiscard]] int dynamicLightCount() const;
+    /** Lit cubes emitted since the last beginLighting (culling diagnostics). */
+    [[nodiscard]] int cubesDrawn() const { return cubesDrawn_; }
+
 private:
     struct PointLight {
         Vector3 position;
         Vector3 color;
         float intensity;
         float radius;
-        float flickerPhase;
-        float flickerSpeed;
-        float flickerAmount;
+        bool flickers = false;
+        uint32_t flickerSeed = 0;
         float lifetime;        // 0 = infinite, >0 = time remaining
         bool active;
         int id;
+        bool managed = false;  // lamp LOD pool: never evicted by registerPointLight
     };
+
+    void cacheUniformLocations();
 
     Shader shader_;
     int nextLightId_ = 1;
     std::vector<PointLight> pointLights_;
+    float time_ = 0.0f;
 
     // Near-black night fill; point lights provide almost all illumination.
     Vector3 ambientColor_ = {0.012f, 0.015f, 0.025f};
     float ambientIntensity_ = 1.0f;
 
     bool ready_ = false;
+
+    // Cached uniform locations (resolved once; beginLighting uploads only).
+    int lightLocs_[kMaxPointLights][6]{};
+    int viewPosLoc_ = -1;
+    int numLightsLoc_ = -1;
+    int useVertexColorLoc_ = -1;
+    int ambientLoc_ = -1;
+    int ambientIntensityLoc_ = -1;
+    mutable Vector3 lastCameraPos_{};  // drives farthest-first eviction
+    mutable int cubesDrawn_ = 0;
 };

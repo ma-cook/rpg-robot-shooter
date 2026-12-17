@@ -33,6 +33,15 @@ float DebrisSystem::Chunk::rayHit(const Ray& ray, float maxDist, RobotPart* /*pa
     return geom::rayAabb(localOrigin, localDir, Vector3Negate(halfLocal), halfLocal, maxDist);
 }
 
+bool DebrisSystem::Chunk::rayBounds(Vector3& minOut, Vector3& maxOut) const {
+    // Conservative sphere bound: rotation-independent, and chunks are small,
+    // so the slack costs little broadphase precision.
+    const float radius = 0.5f * Vector3Length(scale);
+    minOut = Vector3Subtract(position, Vector3{radius, radius, radius});
+    maxOut = Vector3Add(position, Vector3{radius, radius, radius});
+    return true;
+}
+
 // --- Lifecycle -------------------------------------------------------------------
 
 DebrisSystem::DebrisSystem(DamageSystem& damageSystem) : damageSystem_(damageSystem) {

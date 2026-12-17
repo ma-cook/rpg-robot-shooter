@@ -81,4 +81,105 @@ bool pushOutCircleXz(Vector3& position, float radius, const Vector3& boxMin, con
     return true;
 }
 
+Vector3 worldToLocalXz(float dx, float dz, float yaw) {
+    // local->world: x' = lx*cos + lz*sin, z' = -lx*sin + lz*cos (yaw about Y,
+    // matching LightingSystem::drawCube and rayObb). Inverse:
+    const float c = std::cos(yaw);
+    const float s = std::sin(yaw);
+    return Vector3{dx * c - dz * s, 0.0f, dx * s + dz * c};
+}
+
+Vector3 localToWorldXz(float lx, float lz, float yaw) {
+    const float c = std::cos(yaw);
+    const float s = std::sin(yaw);
+    return Vector3{lx * c + lz * s, 0.0f, -lx * s + lz * c};
+}
+
+bool pointNearObbXz(const Vector3& point, float margin, const Vector3& center,
+                    const Vector3& half, float yaw) {
+    const Vector3 local = worldToLocalXz(point.x - center.x, point.z - center.z, yaw);
+    return std::fabs(local.x) <= half.x + margin &&
+           std::fabs(local.z) <= half.z + margin;
+}
+
+bool pushOutCircleObbXz(Vector3& position, float radius, const Vector3& center,
+                        const Vector3& half, float yaw) {
+    const Vector3 local = worldToLocalXz(position.x - center.x, position.z - center.z, yaw);
+    const float hx = half.x + radius;
+    const float hz = half.z + radius;
+    if (std::fabs(local.x) > hx || std::fabs(local.z) > hz) return false;
+
+    const float penX = hx - std::fabs(local.x);
+    const float penZ = hz - std::fabs(local.z);
+    float lx = local.x;
+    float lz = local.z;
+    if (penX < penZ) {
+        lx += lx >= 0.0f ? penX : -penX;
+    } else {
+        lz += lz >= 0.0f ? penZ : -penZ;
+    }
+    const Vector3 world = localToWorldXz(lx, lz, yaw);
+    position.x = center.x + world.x;
+    position.z = center.z + world.z;
+    return true;
+}
+
+}  // namespace geom
+
+// --- Frustum --------------------------------------------------------------------
+
+namespace geom {
+
+Frustum Frustum::fromCamera(const Camera3D& camera) {
+    const Matrix view = GetCameraMatrix(camera);
+    const float aspect =
+        static_cast<float>(GetScreenWidth()) / static_cast<float>(GetScreenHeight());
+    const Matrix projection = MatrixPerspective(camera.fovy * DEG2RAD, aspect,
+                                                RL_CULL_DISTANCE_NEAR,
+                                                RL_CULL_DISTANCE_FAR);
+    // raymath's MatrixMultiply(a, b) applies `a` after `b` (column-vector
+    // terms), so this yields the view-projection product P * V.
+    const Matrix vp = MatrixMultiply(view, projection);
+
+    // Gribb-Hartmann: the six clip planes are each matrix row combined with
+    // the w row (rows 3 +/- rowN), normalized to unit inward normals.
+    // raylib stores matrices column-major: m0..m3 are the first column, so
+    // row i is (m[i], m[4+i], m[8+i], m[12+i]).
+    const float rows[4][4] = {
+        {vp.m0, vp.m4, vp.m8, vp.m12},
+        {vp.m1, vp.m5, vp.m9, vp.m13},
+        {vp.m2, vp.m6, vp.m10, vp.m14},
+        {vp.m3, vp.m7, vp.m11, vp.m15},
+    };
+    const int rowForPlane[6] = {0, 0, 1, 1, 2, 2};
+    const float planeSign[6] = {1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f};
+
+    Frustum frustum;
+    for (int p = 0; p < 6; ++p) {
+        const float sign = planeSign[p];
+        const float* r = rows[rowForPlane[p]];
+        Vector4 plane{rows[3][0] + sign * r[0], rows[3][1] + sign * r[1],
+                      rows[3][2] + sign * r[2], rows[3][3] + sign * r[3]};
+        const float len = std::sqrt(plane.x * plane.x + plane.y * plane.y +
+                                    plane.z * plane.z);
+        if (len > 1e-8f) {
+            plane.x /= len;
+            plane.y /= len;
+            plane.z /= len;
+            plane.w /= len;
+        }
+        frustum.planes[p] = plane;
+    }
+    return frustum;
+}
+
+bool Frustum::intersectsSphere(const Vector3& center, float radius) const {
+    for (const Vector4& plane : planes) {
+        const float distance = plane.x * center.x + plane.y * center.y +
+                               plane.z * center.z + plane.w;
+        if (distance < -radius) return false;
+    }
+    return true;
+}
+
 }  // namespace geom

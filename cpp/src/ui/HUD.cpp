@@ -25,6 +25,29 @@ constexpr Color kShieldTrackBg{0, 0, 0, 140};
 constexpr Color kStatusBg{0, 0, 0, 150};
 constexpr Color kStatusBorder{140, 235, 255, 76};
 
+// Round rotating minimap (top-left).
+constexpr float kMinimapSize = 220.0f;   // texture + on-screen diameter (px)
+constexpr float kMinimapMargin = 20.0f;  // screen inset
+constexpr float kMinimapScale = (kMinimapSize * 0.5f - 4.0f) / kSensorRange;
+constexpr Color kMinimapBg{8, 10, 14, 205};
+constexpr Color kMinimapBuilding{52, 58, 70, 235};
+constexpr Color kMinimapBorder{140, 235, 255, 190};
+constexpr Color kMinimapAlly{90, 205, 255, 255};
+constexpr Color kMinimapEnemy{255, 90, 90, 255};
+constexpr Color kMinimapSelf{240, 244, 250, 255};
+
+const char* const kMinimapMaskFs = R"(#version 330
+in vec2 fragTexCoord;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec2 uCenter;
+uniform float uRadius;
+void main() {
+    if (distance(fragTexCoord, uCenter) > uRadius) discard;
+    finalColor = texture(texture0, fragTexCoord);
+}
+)";
+
 constexpr int kBarMargin = 16;
 constexpr int kPartFontSize = 10;
 constexpr int kLabelFontSize = 12;
@@ -131,6 +154,113 @@ void HUD::setDashFuel(float fuel, float maxFuel, bool regenerating) {
 
 void HUD::setPointerLocked(bool locked) { pointerLocked_ = locked; }
 
+void HUD::setMinimapWorld(const std::vector<MinimapRect>& rects) {
+    minimapWorld_ = rects;
+}
+
+HUD::~HUD() { unloadMinimapResources(); }
+
+void HUD::updateMinimap(const Vector3& focusPos, float focusYaw,
+                        const std::vector<MinimapBlip>& blips) {
+    minimapFocus_ = focusPos;
+    minimapYaw_ = focusYaw;
+    minimapBlips_ = blips;
+}
+
+Vector2 HUD::mapWorldToMinimap(const Vector2& world, const Vector2& focus, float yaw) {
+    // Player-relative rotating mapping: the focus yaw points up on the map.
+    // right = forward x up (right-handed camera basis, matching the FPS view):
+    // forward = (sin yaw, cos yaw) in (x, z), right = (-cos yaw, sin yaw).
+    const float relX = world.x - focus.x;
+    const float relZ = world.y - focus.y;  // Vector2.y carries world z
+    const float s = std::sin(yaw);
+    const float c = std::cos(yaw);
+    const float mapX = -relX * c + relZ * s;
+    const float mapY = -(relX * s + relZ * c);
+    return Vector2{kMinimapSize * 0.5f + mapX * kMinimapScale,
+                   kMinimapSize * 0.5f + mapY * kMinimapScale};
+}
+
+void HUD::ensureMinimapResources() const {
+    if (minimapResourcesLoaded_) return;
+    minimapTarget_ = LoadRenderTexture(static_cast<int>(kMinimapSize),
+                                       static_cast<int>(kMinimapSize));
+    minimapMask_ = LoadShaderFromMemory(nullptr, kMinimapMaskFs);
+    if (minimapMask_.id != 0) {
+        const float center[2] = {0.5f, 0.5f};
+        SetShaderValue(minimapMask_, GetShaderLocation(minimapMask_, "uCenter"),
+                       center, SHADER_UNIFORM_VEC2);
+        const float radius = (kMinimapSize * 0.5f - 2.0f) / kMinimapSize;
+        SetShaderValue(minimapMask_, GetShaderLocation(minimapMask_, "uRadius"),
+                       &radius, SHADER_UNIFORM_FLOAT);
+    }
+    minimapResourcesLoaded_ = true;
+}
+
+void HUD::unloadMinimapResources() {
+    if (!minimapResourcesLoaded_) return;
+    UnloadRenderTexture(minimapTarget_);
+    if (minimapMask_.id != 0) UnloadShader(minimapMask_);
+    minimapResourcesLoaded_ = false;
+}
+
+void HUD::drawMinimap() {
+    ensureMinimapResources();
+    const Vector2 disc{kMinimapSize * 0.5f, kMinimapSize * 0.5f};
+
+    BeginTextureMode(minimapTarget_);
+    ClearBackground(BLANK);
+    DrawCircleV(disc, kMinimapSize * 0.5f - 1.0f, kMinimapBg);
+
+    // World features, rotated with the player (rects are center-rotated).
+    const float rotDeg = minimapYaw_ * RAD2DEG;
+    for (const MinimapRect& rect : minimapWorld_) {
+        const Vector2 p = mapWorldToMinimap(rect.center, Vector2{minimapFocus_.x, minimapFocus_.z},
+                                            minimapYaw_);
+        const float bound =
+            std::sqrt(rect.half.x * rect.half.x + rect.half.y * rect.half.y) * kMinimapScale;
+        if (Vector2Distance(p, disc) > kMinimapSize * 0.5f + bound) continue;
+        const float w = rect.half.x * 2.0f * kMinimapScale;
+        const float h = rect.half.y * 2.0f * kMinimapScale;
+        DrawRectanglePro(Rectangle{p.x, p.y, w, h}, Vector2{w * 0.5f, h * 0.5f}, rotDeg,
+                         kMinimapBuilding);
+    }
+
+    // Moving-robot blips.
+    for (const MinimapBlip& blip : minimapBlips_) {
+        const Vector2 p =
+            mapWorldToMinimap(blip.pos, Vector2{minimapFocus_.x, minimapFocus_.z},
+                              minimapYaw_);
+        if (Vector2Distance(p, disc) > kMinimapSize * 0.5f - 6.0f) continue;
+        DrawCircleV(p, 4.5f, blip.ally ? kMinimapAlly : kMinimapEnemy);
+    }
+
+    // Player wedge at the center, always pointing up.
+    DrawTriangle(Vector2{disc.x, disc.y - 8.0f}, Vector2{disc.x - 5.5f, disc.y + 5.0f},
+                 Vector2{disc.x + 5.5f, disc.y + 5.0f}, kMinimapSelf);
+    EndTextureMode();
+
+    // Circular mask blit + ring border.
+    const Vector2 origin{kMinimapMargin, kMinimapMargin};
+    BeginShaderMode(minimapMask_);
+    DrawTextureRec(minimapTarget_.texture,
+                   Rectangle{0.0f, 0.0f, kMinimapSize, -kMinimapSize}, origin, WHITE);
+    EndShaderMode();
+    DrawRing(Vector2Add(origin, disc), kMinimapSize * 0.5f - 1.5f,
+             kMinimapSize * 0.5f + 1.5f, 0.0f, 360.0f, 48, kMinimapBorder);
+
+    // North tick: world +z direction in map space.
+    const float northAngle = std::atan2(-std::cos(minimapYaw_), std::sin(minimapYaw_));
+    const Vector2 tick{
+        origin.x + disc.x + std::cos(northAngle) * (kMinimapSize * 0.5f - 10.0f),
+        origin.y + disc.y + std::sin(northAngle) * (kMinimapSize * 0.5f - 10.0f)};
+    DrawCircleV(tick, 8.0f, kMinimapBg);
+    DrawCircleLines(static_cast<int>(tick.x), static_cast<int>(tick.y), 8.0f,
+                    kMinimapBorder);
+    DrawText("N", static_cast<int>(tick.x) - 4, static_cast<int>(tick.y) - 5, 10,
+             kMinimapBorder);
+}
+
 void HUD::showGameOver(const char* winnerText) {
     if (gameOver_) return;
     gameOver_ = true;
@@ -181,6 +311,8 @@ void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
 }
 
 void HUD::draw() {
+    if (!minimapWorld_.empty()) drawMinimap();
+
     {
         const float panelWidth = kDiagramWidth + 24.0f;
         const int fuelRows = (jumpjetMaxFuel_ > 0.0f ? 1 : 0) +

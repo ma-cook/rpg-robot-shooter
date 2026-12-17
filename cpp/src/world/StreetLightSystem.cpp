@@ -7,11 +7,12 @@
 #include <limits>
 
 namespace {
-constexpr int kMaxStreetLights = 44;
+// LightingSystem's shader caps point lights at 64; leave headroom below it.
+constexpr int kMaxStreetLights = 60;
 constexpr float kSpacing = 35.0f;
 constexpr float kPoleHeight = 6.4f;
 constexpr float kPoleHalfWidth = 0.09f;
-constexpr float kRoadOffset = 5.2f;
+constexpr float kKerbMargin = 1.2f;  // pole setback beyond the road edge
 constexpr float kArmReach = 1.8f;
 constexpr float kLampY = 6.2f;
 constexpr float kDuplicateDistance = 10.0f;
@@ -75,24 +76,27 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
 
         const int count = std::max(1, static_cast<int>(length / kSpacing));
         const float slotSpacing = length / static_cast<float>(count);
+        // Set the pole just past the kerb of whichever road width we are on.
+        const float lateralHalf = alongX ? road.half.z : road.half.x;
+        const float roadOffset = lateralHalf + kKerbMargin;
         for (int i = 0; i < count; ++i) {
             const float alongOffset = -halfLength + slotSpacing * (i + 0.5f);
             const int side = ((i + static_cast<int>(roadIndex)) % 2 == 0) ? -1 : 1;
 
             Vector3 base{
                 road.center.x + along.x * alongOffset +
-                    lateral.x * side * kRoadOffset,
+                    lateral.x * side * roadOffset,
                 0.0f,
                 road.center.z + along.z * alongOffset +
-                    lateral.z * side * kRoadOffset,
+                    lateral.z * side * roadOffset,
             };
 
             if (arena != nullptr && arena->isBlockedXZ(base, kBaseClearance)) {
                 // Try the opposite kerb before giving up on this spacing slot.
                 base.x = road.center.x + along.x * alongOffset -
-                         lateral.x * side * kRoadOffset;
+                         lateral.x * side * roadOffset;
                 base.z = road.center.z + along.z * alongOffset -
-                         lateral.z * side * kRoadOffset;
+                         lateral.z * side * roadOffset;
                 if (arena->isBlockedXZ(base, kBaseClearance)) continue;
             }
 
@@ -158,28 +162,98 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
         select(best);
     }
 
+    int lampIndex = 0;
     for (int index : selected) {
         StreetLight light = candidates[static_cast<size_t>(index)];
-        const int lightId = lighting_->registerPointLight(
-            Vector3{light.head.x, light.head.y - 0.3f, light.head.z},
-            Vector3{1.0f, 0.78f, 0.46f}, kLightIntensity, kLightRadius, 0.12f,
-            0.06f);
-        if (lightId < 0) break;
-
-        light.lightId = lightId;
+        // Alternating lamps are the failing half: steady for long stretches,
+        // then a short burst of erratic dim/off steps now and then.
+        light.flickers = (lampIndex % 2 == 0);
+        light.flickerSeed =
+            static_cast<uint32_t>(lampIndex) * 2654435761u ^
+            static_cast<uint32_t>(std::abs(light.base.x * 97.0f) * 131.0f +
+                                  std::abs(light.base.z * 89.0f) * 73.0f);
+        // Lights are registered lazily by the distance-based LOD pool in
+        // update(), not here: only the nearest budget lamps stay lit.
         lights_.push_back(light);
-        lightIds_.push_back(lightId);
+        ++lampIndex;
     }
 }
 
-void StreetLightSystem::update(float dt) {
-    (void)dt;
+int StreetLightSystem::registerLamp(const StreetLight& light) {
+    return lighting_->registerPointLight(
+        Vector3{light.head.x, light.head.y - 0.3f, light.head.z},
+        Vector3{1.0f, 0.78f, 0.46f}, kLightIntensity, kLightRadius,
+        light.flickers, light.flickerSeed, /*managed=*/true);
 }
 
-void StreetLightSystem::draw() const {
+int StreetLightSystem::flickeringLightCount() const {
+    int count = 0;
+    for (const StreetLight& light : lights_) {
+        if (light.flickers) ++count;
+    }
+    return count;
+}
+
+void StreetLightSystem::update(float dt, const Vector3& cameraPos) {
+    if (!ready_) return;
+
+    // Throttled LOD refresh.
+    lodRefreshTimer_ -= dt;
+    if (lodRefreshTimer_ > 0.0f) return;
+    lodRefreshTimer_ = 0.25f;
+
+    // Rank lamps by distance to the camera; already-active lamps get a
+    // hysteresis bonus so lamps at the swap boundary do not pop.
+    struct Ranked {
+        float distance;
+        size_t index;
+    };
+    std::vector<Ranked> ranked;
+    ranked.reserve(lights_.size());
+    for (size_t i = 0; i < lights_.size(); ++i) {
+        const float dx = lights_[i].head.x - cameraPos.x;
+        const float dz = lights_[i].head.z - cameraPos.z;
+        const float d = dx * dx + dz * dz;
+        ranked.push_back(Ranked{lights_[i].lightId >= 0 ? d * 0.7f : d, i});
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const Ranked& a, const Ranked& b) { return a.distance < b.distance; });
+
+    std::vector<char> selected(lights_.size(), 0);
+    int budget = std::min<int>(kActiveLampBudget, static_cast<int>(lights_.size()));
+    for (const Ranked& rank : ranked) {
+        if (budget-- <= 0) break;
+        selected[rank.index] = 1;
+    }
+
+    lightIds_.clear();
+    activeLampCount_ = 0;
+    for (size_t i = 0; i < lights_.size(); ++i) {
+        StreetLight& light = lights_[i];
+        if (selected[i] && light.lightId < 0) {
+            light.lightId = registerLamp(light);
+        } else if (!selected[i] && light.lightId >= 0) {
+            lighting_->unregisterPointLight(light.lightId);
+            light.lightId = -1;
+        }
+        if (light.lightId >= 0) {
+            lightIds_.push_back(light.lightId);
+            ++activeLampCount_;
+        }
+    }
+}
+
+void StreetLightSystem::draw(const geom::Frustum* frustum) const {
     if (!ready_ || lighting_ == nullptr) return;
 
     for (const StreetLight& light : lights_) {
+        // One bounding sphere for the whole lamp post (base to lens).
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(Vector3{light.base.x, kPoleHeight * 0.5f,
+                                               light.base.z},
+                                       kPoleHeight)) {
+            continue;
+        }
         // Concrete foot and pole.
         lighting_->drawCube(
             Vector3{light.base.x, 0.12f, light.base.z},
@@ -195,11 +269,17 @@ void StreetLightSystem::draw() const {
                     light.base.z + light.towardRoad.z * kArmReach * 0.5f},
             Vector3{0.11f, 0.11f, kArmReach}, kPoleColor, light.yaw);
 
-        // Lamp housing and downward-facing emissive lens.
+        // Lamp housing and downward-facing emissive lens. Flickering lamps
+        // dim their lens glow in step with the point-light shader multiplier.
         lighting_->drawCube(light.head, Vector3{0.58f, 0.26f, 0.40f},
                             kHousingColor, light.yaw);
+        const float lensLevel =
+            light.flickers
+                ? LightingSystem::flickerLevel(light.flickerSeed, lighting_->time())
+                : 1.0f;
         lighting_->drawCube(
             Vector3{light.head.x, light.head.y - 0.15f, light.head.z},
-            Vector3{0.46f, 0.05f, 0.30f}, kLensColor, light.yaw, true, 6.0f);
+            Vector3{0.46f, 0.05f, 0.30f}, kLensColor, light.yaw, true,
+            6.0f * lensLevel);
     }
 }

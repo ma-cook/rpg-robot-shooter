@@ -67,4 +67,42 @@ BoundingBox aabbFrom(const Vector3& center, const Vector3& half);
  */
 bool pushOutCircleXz(Vector3& position, float radius, const Vector3& boxMin, const Vector3& boxMax);
 
+/**
+ * Resolve a circle body (on the XZ plane) against an oriented box footprint
+ * (local box x/z half-extents `half`, rotated by `yaw` using the same
+ * local->world convention as rayObb/drawCube). Pushes out along the local
+ * axis of least penetration. Only x/z are touched.
+ * @returns true if the footprint (expanded by radius) overlapped the point.
+ */
+bool pushOutCircleObbXz(Vector3& position, float radius, const Vector3& center,
+                        const Vector3& half, float yaw);
+
+/**
+ * True when the XZ point is within `margin` of an oriented box footprint
+ * (local half-extents `half`, rotated by `yaw`).
+ */
+bool pointNearObbXz(const Vector3& point, float margin, const Vector3& center,
+                    const Vector3& half, float yaw);
+
+/** Rotate an XZ offset from world into a box's local frame for `yaw`. */
+Vector3 worldToLocalXz(float dx, float dz, float yaw);
+
+/** Rotate an XZ offset from a box's local frame into world for `yaw`. */
+Vector3 localToWorldXz(float lx, float lz, float yaw);
+
+/**
+ * View frustum for render culling (Gribb-Hartmann plane extraction).
+ * Each plane stores its inward-facing normal in xyz and the offset in w:
+ * a point is inside when dot(n, p) + w >= 0.
+ */
+struct Frustum {
+    Vector4 planes[6]{};
+
+    /** Extract the six culling planes from a camera's view-projection. */
+    [[nodiscard]] static Frustum fromCamera(const Camera3D& camera);
+
+    /** True when a sphere is at least partially inside the frustum. */
+    [[nodiscard]] bool intersectsSphere(const Vector3& center, float radius) const;
+};
+
 }  // namespace geom

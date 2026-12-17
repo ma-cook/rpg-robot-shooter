@@ -58,6 +58,10 @@ public:
     /** Set the area searched before a hostile has been seen or heard. */
     void setSearchAnchor(const Vector3& position);
 
+    /** Set the area the AI wanders while searching (team matches share one). */
+    void setSearchCenter(const Vector3& center) { tactics_.setSearchCenter(center); }
+    [[nodiscard]] const Vector3& searchCenter() const { return tactics_.searchCenter(); }
+
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
 
