@@ -24,6 +24,7 @@ struct PointLight {
 uniform PointLight pointLights[MAX_POINT_LIGHTS];
 uniform int numPointLights;
 
+uniform sampler2D texture0;
 uniform vec4 colDiffuse;
 uniform float metallic;
 uniform float roughness;
@@ -65,7 +66,7 @@ float pointLightAttenuation(float dist, float radius) {
 
 void main() {
     vec4 baseColor = useVertexColor ? VertexColor : colDiffuse;
-    vec3 albedo = baseColor.rgb;
+    vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
     vec3 N = normalize(Normal);
     vec3 V = normalize(viewPos - FragPos);
 

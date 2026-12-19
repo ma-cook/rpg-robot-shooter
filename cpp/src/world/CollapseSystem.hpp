@@ -33,8 +33,6 @@ public:
     static constexpr float kCollapseRatio = 0.40f;
     /** Vertical gravity for falling pieces (matches DebrisSystem). */
     static constexpr float kGravity = 22.0f;
-    /** Approximate robot height for falling-hit overlap tests. */
-    static constexpr float kRobotTopHeight = 3.0f;
     /** Landing damage: 10 + 4 * (half-extent sum), clamped to [10, 70]. */
     static constexpr float kFallDamageScale = 4.0f;
     static constexpr float kFallDamageMin = 10.0f;

@@ -293,7 +293,7 @@ bool AiTactics::allyBlocksShot(const AiSelfSnapshot& self, const Vector3& from,
     const float segmentLength = distanceXz(from, targetPosition);
     if (segmentLength < 1e-3f) return false;
     const Vector3 direction = normalizeXz(Vector3Subtract(targetPosition, from));
-    const float padding = kRobotRadius + kAllyShotPadding;
+    const float padding = self.radius + kAllyShotPadding;
 
     for (const AiTargetSnapshot& ally : targets) {
         if (ally.entity == nullptr || ally.dead || ally.teamId != self.teamId) continue;

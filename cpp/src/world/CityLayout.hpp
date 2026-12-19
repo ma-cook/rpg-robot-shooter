@@ -75,6 +75,8 @@ struct CityLayout {
 
     Vector3 duelPlayerSpawn{};
     Vector3 duelOpponentSpawn{};
+    /** Second new-game opponent (heavy bird robot + smaller standard robot). */
+    Vector3 duelOpponentSpawn2{};
     /** Up to 7 south-team positions (index 0 = player). */
     std::vector<Vector3> teamSouthSpawns;
     /** Up to 7 north-team positions (index 0 = first enemy). */

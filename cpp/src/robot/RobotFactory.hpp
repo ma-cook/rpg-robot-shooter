@@ -49,6 +49,11 @@
  * gets its own material instances (body + accent) so damage-flash effects
  * tint them independently.
  *
+ * The skeleton dimensions and robot stats come from a `RobotBuild` profile
+ * (standardBuild() / heavyBuild()), so the same rig code draws the standard
+ * humanoid robot and the heavy squat bird robot (bird profile: short thick
+ * legs, broad low torso, beaked head) with class-scaled hit boxes.
+ *
  * Matrix note: raymath's MatrixMultiply(a, b) computes b * a in column-vector
  * terms, so a part rotated about X and then translated to `center` is
  * MatrixMultiply(MatrixRotateX(angle), MatrixTranslate(center)).
@@ -63,6 +68,9 @@ constexpr float kRobotRadius = 0.7f;
 
 /** Height of the head/eyes above the group origin (first-person camera height). */
 constexpr float kRobotEyeHeight = 2.9f;
+
+/** Approximate full body height above the feet (floor underside/side tests). */
+constexpr float kRobotTopHeight = 3.0f;
 
 /** Distance from a shoulder pivot to the muzzle tip, along the arm. */
 constexpr float kRobotMuzzleReach = 1.18f;
@@ -122,13 +130,91 @@ constexpr float kArmHealth = 40.0f;
 constexpr float kLegHealth = 50.0f;
 }  // namespace robotVitals
 
+/** Robot classes: the standard humanoid rig and the heavy squat bird rig. */
+enum class RobotClass {
+    Standard,
+    Heavy,
+};
+
+/**
+ * Full skeleton + stat profile for one robot class. Every mesh and hit box in
+ * the rig is generated from these numbers, so a class change rescales the
+ * whole body. Default construction yields the standard humanoid build.
+ */
+struct RobotBuild {
+    RobotColors colors{};
+
+    // -- Stats --
+    float speed = kRobotBaseSpeed;
+    float torsoHealth = kRobotTorsoHealth;
+    float headHealth = robotVitals::kHeadHealth;
+    float armHealth = robotVitals::kArmHealth;
+    float legHealth = robotVitals::kLegHealth;
+    float shield = kRobotShield;
+
+    // -- Skeleton dimensions (defaults = standard humanoid build) --
+    float legHeight = 1.4f;     // hip pivot height
+    float legOffsetX = 0.40f;   // wider stance
+    float thighLen = 0.75f;
+    float thighWidth = 0.44f;
+    float shinLen = 0.65f;
+    float shinWidth = 0.36f;
+    float footWidth = 0.40f;
+    float footHeight = 0.22f;
+    float footLength = 0.70f;
+    float footForward = 0.10f;
+    float torsoBottomHeight = 0.5f;
+    float torsoTopHeight = 0.7f;
+    float torsoWidth = 1.0f;
+    float torsoDepth = 0.6f;
+    float torsoTopWidth = 0.9f;
+    float torsoTopDepth = 0.55f;
+    float shoulderX = 0.65f;
+    float shoulderY = kRobotShoulderHeight;
+    float shoulderZ = 0.15f;
+    float upperArmLen = 0.65f;
+    float upperArmWidth = 0.32f;
+    float lowerArmLen = 0.55f;
+    float lowerArmWidth = 0.28f;
+    float barrelLength = 0.18f;
+    float headWidth = 0.55f;
+    float headHeight = 0.55f;
+    float headDepth = 0.55f;
+    bool bird = false;  // beak/eyes/crest head instead of the humanoid visor
+
+    // -- Derived frame (recomputed by heavyBuild(); standard values here) --
+    float radius = kRobotRadius;      // arena collision radius
+    float eyeHeight = kRobotEyeHeight;
+    float topHeight = kRobotTopHeight;
+    float torsoBottomY = 1.65f;  // center of the lower torso box
+    float torsoTopY = 2.25f;     // center of the upper torso box
+    float headY = kRobotEyeHeight;
+};
+
+/** Standard humanoid skeleton + stats. */
+[[nodiscard]] RobotBuild standardBuild();
+
+/** Heavy squat bird skeleton + stats (1.3x bulk, squashed, -30% speed). */
+[[nodiscard]] RobotBuild heavyBuild();
+
+/** Build profile for a robot class. */
+[[nodiscard]] inline RobotBuild buildForClass(RobotClass robotClass) {
+    return robotClass == RobotClass::Heavy ? heavyBuild() : standardBuild();
+}
+
 class RobotRig {
 public:
     /** Clamp for the arm aim pitch (positive = up), so arms never fold in. */
     static constexpr float kMaxArmPitch = 1.25f;
 
-    explicit RobotRig(const RobotColors& colors = {});
+    explicit RobotRig(const RobotBuild& build = {});
     ~RobotRig();
+
+    /** The skeleton/stat profile this rig was built from. */
+    [[nodiscard]] const RobotBuild& build() const { return build_; }
+    /** Height of the shoulder pivots above the origin (aim-pitch reference). */
+    [[nodiscard]] float shoulderHeight() const { return build_.shoulderY; }
+
 
     RobotRig(const RobotRig&) = delete;
     RobotRig& operator=(const RobotRig&) = delete;
@@ -136,9 +222,20 @@ public:
     /** Route all rig materials through the point-light shader. */
     void setShader(const Shader& shader);
 
+    /** Bind a shared, externally owned detail texture to the body/accent materials. */
+    void setMetalTexture(const Texture2D& texture);
+
+    /** True when both body and accent diffuse maps reference this shared texture. */
+    [[nodiscard]] bool usesMetalTexture(const Texture2D& texture) const {
+        return texture.id != 0 &&
+               bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id == texture.id &&
+               accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id == texture.id;
+    }
+
     // --- Simulated pose ------------------------------------------------------
     Vector3 position{0.0f, 0.0f, 0.0f};  // feet, world space
     float yaw = 0.0f;                    // facing: +Z at yaw 0
+
     /**
      * Facing of the lower torso + legs (the pelvis). The player twists it
      * toward the movement direction; the upper body keeps tracking `yaw`.
@@ -334,39 +431,8 @@ private:
     /** Overlay shell scale: slightly larger than the body so it is not z-fighting. */
     static constexpr float kShieldOverlayScale = 1.05f;
 
-    // Skeleton dimensions.
-    static constexpr float kLegHeight = 1.4f;  // hip pivot height
-    static constexpr float kLegOffsetX = 0.40f;  // wider stance
-    static constexpr float kThighLen = 0.75f;
-    static constexpr float kThighWidth = 0.44f;
-    static constexpr float kShinLen = 0.65f;
-    static constexpr float kShinWidth = 0.36f;
-    static constexpr float kFootWidth = 0.40f;
-    static constexpr float kFootHeight = 0.22f;
-    static constexpr float kFootLength = 0.70f;
-    static constexpr float kFootForward = 0.10f;
-
-    // Split torso: thinner torso - smaller lower piece, larger upper piece
-    static constexpr float kTorsoBottomHeight = 0.5f;
-    static constexpr float kTorsoTopHeight = 0.7f;
-    static constexpr float kTorsoWidth = 1.0f;   // thinner torso (was 1.4)
-    static constexpr float kTorsoDepth = 0.6f;   // thinner torso (was 0.8)
-    static constexpr float kTorsoBottomY = kLegHeight + kTorsoBottomHeight * 0.5f;   // 1.65
-    static constexpr float kTorsoTopY = kLegHeight + kTorsoBottomHeight +
-                                        kTorsoTopHeight * 0.5f;                      // 2.25
-
-    // Torso top is narrower than bottom
-    static constexpr float kTorsoTopWidth = 0.9f;
-    static constexpr float kTorsoTopDepth = 0.55f;
-
-    static constexpr float kShoulderX = 0.65f;  // narrower shoulders
-    static constexpr float kShoulderY = kRobotShoulderHeight;
-    static constexpr float kShoulderZ = 0.15f;
-    static constexpr float kUpperArmLen = 0.65f;
-    static constexpr float kUpperArmWidth = 0.32f;
-    static constexpr float kLowerArmLen = 0.55f;
-    static constexpr float kLowerArmWidth = 0.28f;
-    static constexpr float kBarrelLength = 0.18f;
+    // Skeleton dimensions, stats and paint for this robot class.
+    RobotBuild build_{};
 
     // Hip-fire bend applied to the shoulder (the forearm still aims exactly).
     static constexpr float kHipDroop = 0.9f;
@@ -452,6 +518,9 @@ private:
     // Shared part meshes (sized at construction, transformed per frame).
     Mesh thigh_{}, shin_{}, foot_{}, joint_{}, torsoBottom_{}, torsoTop_{}, head_{}, visor_{},
         chest_{}, pad_{}, upperArm_{}, lowerArm_{}, gunMount_{}, barrel_{};
+
+    // Bird-class head meshes (only generated for the bird build profile).
+    Mesh beak_{}, beakLower_{}, eye_{}, crest_{};
 
     // Detail meshes for industrial/mech aesthetic
     Mesh torsoPanel1_{}, torsoPanel2_{}, torsoPanel3_{}, torsoPanel4_{}, torsoPanel5_{}, torsoPanel6_{};

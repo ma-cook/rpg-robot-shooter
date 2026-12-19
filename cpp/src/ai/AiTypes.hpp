@@ -11,6 +11,7 @@
 
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
+#include "robot/RobotFactory.hpp"
 
 /** Tactical states shown by the debug overlay and used for transitions. */
 enum class AiState {
@@ -56,6 +57,7 @@ struct AiSelfSnapshot {
     bool elevated = false;  // standing on the highway deck/ramps
     float dashFuel = 0.0f;  // 0..kDashFuelMax
     float jetFuel = 0.0f;   // 0..kJumpjetFuelMax
+    float radius = kRobotRadius;  // body circle radius (robot class)
 };
 
 /** Read-only robot state supplied by the game shell each update. */

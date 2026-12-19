@@ -13,6 +13,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "world/SurfaceTextures.hpp"
 
 class LightingSystem {
 public:
@@ -96,7 +97,8 @@ public:
     void drawCube(const Vector3& center, const Vector3& size, Color color,
                   float yaw = 0.0f, bool emissive = false,
                   float emissiveIntensity = 1.0f, float pitch = 0.0f,
-                  float roll = 0.0f) const;
+                  float roll = 0.0f,
+                  SurfaceKind surface = SurfaceKind::Default) const;
 
     /**
      * Set physical material properties for the next drawing pass.
@@ -109,12 +111,28 @@ public:
     /** Get the PBR shader for external use (e.g., robots). */
     [[nodiscard]] const Shader& getShader() const { return shader_; }
 
+    /** Runtime-generated surface detail textures and readiness diagnostics. */
+    [[nodiscard]] bool surfaceTexturesReady() const { return surfaceTextures_.isReady(); }
+    [[nodiscard]] const Texture2D& robotMetalTexture() const {
+        return surfaceTextures_.robotMetalTexture();
+    }
+    [[nodiscard]] const Texture2D& pillarMetalTexture() const {
+        return surfaceTextures_.pillarMetalTexture();
+    }
+    [[nodiscard]] const Texture2D& concreteTexture() const {
+        return surfaceTextures_.concreteTexture();
+    }
+
     /** Active (registered and alive) lights, lamp-managed + dynamic. */
     [[nodiscard]] int activeLightCount() const;
     /** Active lights that the eviction pool may replace (non-lamp). */
     [[nodiscard]] int dynamicLightCount() const;
     /** Lit cubes emitted since the last beginLighting (culling diagnostics). */
     [[nodiscard]] int cubesDrawn() const { return cubesDrawn_; }
+    /** Non-empty surface groups and cube counts from the last world flush. */
+    [[nodiscard]] int lastFlushedSurfaceGroups() const { return lastFlushedSurfaceGroups_; }
+    [[nodiscard]] int lastFlushedConcreteCubes() const { return lastFlushedConcreteCubes_; }
+    [[nodiscard]] int lastFlushedMetalCubes() const { return lastFlushedMetalCubes_; }
 
 private:
     struct PointLight {
@@ -130,9 +148,22 @@ private:
         bool managed = false;  // lamp LOD pool: never evicted by registerPointLight
     };
 
+    struct PendingCube {
+        Vector3 center{};
+        Vector3 size{};
+        Color color{};
+        float yaw = 0.0f;
+        float pitch = 0.0f;
+        float roll = 0.0f;
+        SurfaceKind surface = SurfaceKind::Default;
+    };
+
     void cacheUniformLocations();
+    void flushWorldDraws() const;
+    void emitCube(const PendingCube& cube) const;
 
     Shader shader_;
+    SurfaceTextures surfaceTextures_;
     int nextLightId_ = 1;
     std::vector<PointLight> pointLights_;
     float time_ = 0.0f;
@@ -150,6 +181,14 @@ private:
     int useVertexColorLoc_ = -1;
     int ambientLoc_ = -1;
     int ambientIntensityLoc_ = -1;
+    int metallicLoc_ = -1;
+    int roughnessLoc_ = -1;
+    int aoLoc_ = -1;
+    int diffuseMapLoc_ = -1;
     mutable Vector3 lastCameraPos_{};  // drives farthest-first eviction
     mutable int cubesDrawn_ = 0;
+    mutable int lastFlushedSurfaceGroups_ = 0;
+    mutable int lastFlushedConcreteCubes_ = 0;
+    mutable int lastFlushedMetalCubes_ = 0;
+    mutable std::vector<PendingCube> pendingCubes_;
 };

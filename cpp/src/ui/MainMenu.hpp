@@ -2,7 +2,8 @@
  * MainMenu — title-screen overlay.
  *
  * Port of src/ui/MainMenu.js. Shows the game title and three buttons:
- *   - New Game: starts the 1v1 duel.
+ *   - New Game: starts the duel against the heavy bird robot and a smaller
+ *     standard robot.
  *   - Skirmish: opens the FFA/team setup screen.
  *   - Options:  placeholder — logs "coming soon".
  *

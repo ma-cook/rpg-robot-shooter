@@ -5,6 +5,7 @@
 #include <queue>
 
 #include "math/Geom.hpp"
+#include "robot/RobotFactory.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/Highway.hpp"
@@ -144,8 +145,9 @@ bool TacticalMap::lineOfSight(const Vector3& from, const Vector3& to) const {
 
     const auto pieceBlocks = [&](const std::unique_ptr<BuildingPiece>& piece) {
         if (!piece || piece->health <= 0.0f) return false;
-        const float t = geom::rayObb(from, dir, piece->center, piece->half, piece->yaw,
-                                     piece->fallPitch, distance, piece->fallRoll);
+        // Hollow window/door frames only block on their border bars, matching
+        // what the player sees and shoots through.
+        const float t = piece->rayHit(Ray{from, dir}, distance, nullptr);
         return t >= 0.0f && t < distance - kEps;
     };
 
@@ -414,11 +416,18 @@ int TacticalMap::countGroundBlockers() const {
         for (const Building& building : *buildings_) {
             for (const auto& piece : building.pieces) {
                 if (!piece || piece->health <= kGroundBlockerEpsilon) continue;
+                if (isUprightFacadePiece(piece->type)) {
+                    if (piece->state != PieceState::Standing) continue;
+                    const float bottom = piece->center.y - piece->half.y;
+                    const float top = piece->center.y + piece->half.y;
+                    if (top <= 0.1f || bottom >= kRobotTopHeight - 0.05f) continue;
+                    ++count;
+                    continue;
+                }
                 if (piece->type == PieceType::Foundation ||
                     piece->type == PieceType::FoundationStep ||
                     piece->type == PieceType::Pillar ||
-                    piece->type == PieceType::Rubble ||
-                    (piece->type == PieceType::FloorPanel && piece->floorIndex == 0)) {
+                    piece->type == PieceType::Rubble) {
                     ++count;
                 }
             }

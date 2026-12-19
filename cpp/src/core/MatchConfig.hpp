@@ -55,7 +55,7 @@ struct MatchConfig {
 
     [[nodiscard]] int aiCount() const {
         switch (mode) {
-            case MatchMode::Duel: return 1;
+            case MatchMode::Duel: return 2;  // heavy bird robot + smaller robot
             case MatchMode::FFA: return ffaAiCount;
             case MatchMode::Team: return alliedAiCount + enemyAiCount;
         }

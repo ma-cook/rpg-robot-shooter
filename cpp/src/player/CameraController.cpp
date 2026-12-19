@@ -54,7 +54,7 @@ void CameraController::update(float /*dt*/) {
         spectatorTarget_ != nullptr ? spectatorTarget_->rig : player_.rig;
     const Vector3 eyePosition =
         Vector3Add(focusPosition,
-                   Vector3{0.0f, kRobotEyeHeight + focusRig.visualYOffset, 0.0f});
+                   Vector3{0.0f, focusRig.build().eyeHeight + focusRig.visualYOffset, 0.0f});
 
     if (firstPerson && spectatorTarget_ == nullptr) {
         camera_.position = eyePosition;
@@ -69,7 +69,7 @@ void CameraController::update(float /*dt*/) {
         camera_.position.y = eyePosition.y + kThirdPersonHeight;
         camera_.target = Vector3Add(
             focusPosition,
-            Vector3{0.0f, kThirdPersonLookHeight + focusRig.visualYOffset, 0.0f});
+            Vector3{0.0f, focusRig.shoulderHeight() + focusRig.visualYOffset, 0.0f});
     }
 
     updateAim();
@@ -128,10 +128,10 @@ void CameraController::updateAim() {
         for (const Building& building : *buildings_) {
             for (const auto& piece : building.pieces) {
                 if (!piece || piece->health <= 0.0f) continue;
+                // Use the piece's own hit test so hollow window/door frames
+                // let the aim ray through their opening.
                 const float t =
-                    geom::rayObb(ray.position, ray.direction, piece->center, piece->half,
-                                 piece->yaw, piece->fallPitch,
-                                 bestT < 0.0f ? 1000.0f : bestT, piece->fallRoll);
+                    piece->rayHit(ray, bestT < 0.0f ? 1000.0f : bestT, nullptr);
                 if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
                     bestT = t;
                     hitRobot_ = nullptr;

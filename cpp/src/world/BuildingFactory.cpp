@@ -17,15 +17,17 @@ constexpr float kPillarSize = 0.5f;          // Pillar cross-section
 constexpr float kFloorThickness = 0.25f;     // Floor panel thickness
 constexpr float kWallThickness = 0.2f;       // Wall panel thickness
 constexpr float kFrameDepth = 0.15f;         // Window/door frame depth
-constexpr float kGlassInset = 0.12f;         // Glass inset from frame
 constexpr float kCladdingWidth = 0.3f;       // Cladding strip width
 constexpr float kCladdingDepth = 0.08f;      // Cladding depth
 constexpr float kRoofEdgeHeight = 1.2f;      // Parapet height
 constexpr float kRoofEdgeDepth = 0.6f;       // Parapet depth
 constexpr float kLightSize = 0.25f;          // Light fixture size
+constexpr float kWindowFrameBorder = 0.3f;   // Window frame bar thickness
+constexpr float kDoorFrameBorder = 0.25f;    // Door frame bar thickness
 
-// Color palette: weathered dystopian concrete, corroded steel and dark teal
-// glass, lit by dim amber fixtures.
+// Color palette: weathered dystopian concrete and corroded steel, lit by dim
+// amber fixtures. (kColGlass survives only as an occasional rubble tint;
+// buildings are built with open window frames and no glass panes.)
 constexpr unsigned int kColFoundation   = 0x3a3d40;  // stained concrete
 constexpr unsigned int kColPillar       = 0x4c5257;  // corroded structural steel
 constexpr unsigned int kColFloor        = 0x43464a;  // dusty slab
@@ -101,6 +103,75 @@ float rand01FromSeed(uint32_t seed) {
     return randFromSeed(seed, 0.0f, 1.0f);
 }
 
+// --- Hollow frame helpers ------------------------------------------------------
+// Window/door frames are one damageable piece but render (and hit-test) as four
+// border bars, leaving a real opening for the door. Windows are built with the
+// frame alone (no glass panes), so every window opening stays truly open.
+
+bool isFramePiece(PieceType type) {
+    return type == PieceType::WindowFrame || type == PieceType::DoorFrame;
+}
+
+SurfaceKind surfaceForPiece(PieceType type) {
+    switch (type) {
+        case PieceType::Foundation:
+        case PieceType::FloorPanel:
+        case PieceType::WallPanel:
+        case PieceType::RoofEdge:
+            return SurfaceKind::Concrete;
+        case PieceType::Pillar:
+            return SurfaceKind::Metal;
+        default:
+            return SurfaceKind::Default;
+    }
+}
+
+float frameBorderFor(PieceType type) {
+    return type == PieceType::DoorFrame ? kDoorFrameBorder : kWindowFrameBorder;
+}
+
+/** local->world rotation: yaw(Y) * roll(Z) * pitch(X), matching drawCube/rayObb. */
+Vector3 rotatePieceOffset(const Vector3& local, float yaw, float pitch, float roll) {
+    const float cosYaw = std::cos(yaw);
+    const float sinYaw = std::sin(yaw);
+    const float cosPitch = std::cos(pitch);
+    const float sinPitch = std::sin(pitch);
+    const float cosRoll = std::cos(roll);
+    const float sinRoll = std::sin(roll);
+
+    float x = local.x;
+    float y = local.y * cosPitch - local.z * sinPitch;
+    float z = local.y * sinPitch + local.z * cosPitch;
+    const float rolledX = x * cosRoll - y * sinRoll;
+    const float rolledY = x * sinRoll + y * cosRoll;
+    return Vector3{rolledX * cosYaw + z * sinYaw, rolledY,
+                   -rolledX * sinYaw + z * cosYaw};
+}
+
+struct FrameBar {
+    Vector3 offset;  // local-space bar center relative to the piece center
+    Vector3 half;    // bar half extents
+};
+
+/** Fill `out` with the four border bars; returns the bar count (0 = solid). */
+int frameBars(const BuildingPiece& piece, FrameBar out[4]) {
+    const float border = frameBorderFor(piece.type);
+    const float hx = piece.half.x;
+    const float hy = piece.half.y;
+    const float hz = piece.half.z;
+    if (border <= 0.0f || hx <= border || hy <= border) return 0;
+
+    out[0] = FrameBar{{0.0f, hy - border * 0.5f, 0.0f},
+                      Vector3{hx, border * 0.5f, hz}};
+    out[1] = FrameBar{{0.0f, -hy + border * 0.5f, 0.0f},
+                      Vector3{hx, border * 0.5f, hz}};
+    out[2] = FrameBar{{-hx + border * 0.5f, 0.0f, 0.0f},
+                      Vector3{border * 0.5f, hy - border, hz}};
+    out[3] = FrameBar{{hx - border * 0.5f, 0.0f, 0.0f},
+                      Vector3{border * 0.5f, hy - border, hz}};
+    return 4;
+}
+
 /** Per-piece grime: darken and slightly warm/cool the base colour. */
 Color weatherColor(Color base, uint32_t seed, float amount = 1.0f) {
     const float brightness = 1.0f - amount * randFromSeed(seed ^ 0x51u, 0.0f, 0.24f);
@@ -143,6 +214,22 @@ void BuildingPiece::takeDamage(float amount, const Vector3& /*hitPoint*/) {
 
 float BuildingPiece::rayHit(const Ray& ray, float maxDist, RobotPart* /*partOut*/) const {
     if (health <= 0.0f) return -1.0f;
+    if (isFramePiece(type)) {
+        FrameBar bars[4];
+        const int barCount = frameBars(*this, bars);
+        if (barCount > 0) {
+            float best = -1.0f;
+            for (int i = 0; i < barCount; ++i) {
+                const Vector3 barCenter = Vector3Add(
+                    center, rotatePieceOffset(bars[i].offset, yaw, fallPitch, fallRoll));
+                const float t = geom::rayObb(ray.position, ray.direction, barCenter,
+                                             bars[i].half, yaw, fallPitch,
+                                             best < 0.0f ? maxDist : best, fallRoll);
+                if (t >= 0.0f && (best < 0.0f || t < best)) best = t;
+            }
+            return best;
+        }
+    }
     return geom::rayObb(ray.position, ray.direction, center, half, yaw, fallPitch, maxDist,
                         fallRoll);
 }
@@ -179,6 +266,21 @@ BuildingLodTier buildingLodTier(float distance) {
     return BuildingLodTier::Silhouette;
 }
 
+bool isUprightFacadePiece(PieceType type) {
+    switch (type) {
+        case PieceType::WallPanel:
+        case PieceType::WindowFrame:
+        case PieceType::WindowGlass:
+        case PieceType::DoorFrame:
+        case PieceType::Door:
+        case PieceType::Cladding:
+        case PieceType::RoofEdge:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool isDetailPiece(PieceType type) {
     switch (type) {
         case PieceType::WindowGlass:
@@ -211,9 +313,14 @@ bool pieceVisibleInTier(const BuildingPiece& piece, BuildingLodTier tier) {
 }
 
 void Building::markPieceLost(const BuildingPiece& piece) {
-    // Detail pieces are not drawn at Far range either, so their loss does not
-    // change the silhouette; anything visible at Far opens a visible gap.
-    if (!isFarDetailPiece(piece.type)) silhouetteValid = false;
+    // Lights and ground rubble do not change the facade silhouette. Every
+    // other loss means real damage: drop the one-box fast path and remember
+    // it so the fallback renders full detail with the missing piece visible.
+    if (piece.type == PieceType::LightFixture || piece.type == PieceType::Rubble) {
+        return;
+    }
+    silhouetteValid = false;
+    runtimeDamage = true;
 }
 
 int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
@@ -232,9 +339,10 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
             : BuildingLodTier::Near;
 
       // Far beyond the fog line: one silhouette box replaces the piece list
-      // while the building may use it and is still intact. Damaged, collapsed
-      // or pre-decayed buildings fall through to Far-tier geometry so the
-      // missing pieces show as gaps.
+      // while the building may use it and is still intact. Damaged buildings
+      // fall through to full Near-tier geometry so destroyed frames/walls are
+      // visibly missing; pre-decayed layouts only need the cheaper Far tier
+      // for their missing structural pieces.
       if (tier == BuildingLodTier::Silhouette) {
           if (allowSilhouette && silhouetteValid) {
               const Vector3 size = Vector3Scale(boundsHalf, 2.0f);
@@ -246,7 +354,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               }
               return 1;
           }
-          tier = BuildingLodTier::Far;
+          tier = runtimeDamage ? BuildingLodTier::Near : BuildingLodTier::Far;
       }
 
       int drawn = 0;
@@ -270,13 +378,34 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
 
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
         const bool emissive = piece->type == PieceType::LightFixture;
-        if (lighting != nullptr) {
+        const SurfaceKind surface = surfaceForPiece(piece->type);
+
+        // Window/door frames draw as four border bars so the opening stays
+        // hollow: breaking the glass/door leaves a visible hole instead of a
+        // solid backing slab.
+        FrameBar bars[4];
+        const int barCount = isFramePiece(piece->type) ? frameBars(*piece, bars) : 0;
+        if (barCount > 0) {
+            for (int i = 0; i < barCount; ++i) {
+                const Vector3 barCenter = Vector3Add(
+                    piece->center,
+                    rotatePieceOffset(bars[i].offset, piece->yaw, piece->fallPitch,
+                                      piece->fallRoll));
+                const Vector3 barSize = Vector3Scale(bars[i].half, 2.0f);
+                if (lighting != nullptr) {
+                    lighting->drawCube(barCenter, barSize, tint, piece->yaw, false, 1.0f,
+                                       piece->fallPitch, piece->fallRoll);
+                } else {
+                    DrawCube(barCenter, barSize.x, barSize.y, barSize.z, tint);
+                }
+            }
+        } else if (lighting != nullptr) {
             const float glow =
                 (emissive && piece->flickers)
                     ? LightingSystem::flickerLevel(piece->flickerSeed, lighting->time())
                     : 1.0f;
             lighting->drawCube(piece->center, size, tint, piece->yaw, emissive, 3.0f * glow,
-                               piece->fallPitch, piece->fallRoll);
+                               piece->fallPitch, piece->fallRoll, surface);
         } else {
             DrawCube(piece->center, size.x, size.y, size.z, tint);
         }
@@ -759,9 +888,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     }
 
     // --- Floors ---------------------------------------------------------------
-    const float frameWidth = 0.3f;
     const float doorWidth = 1.8f;
-    const float doorFrameWidth = 0.25f;
     const float doorHeight = kFloorHeight * 0.75f;
 
     int baseMetric = vertexCount;
@@ -839,7 +966,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         const float windowTop = floorY + kFloorHeight * 0.8f;
         const float windowHeight = windowTop - windowBottom;
         const float windowCenterY = (windowBottom + windowTop) * 0.5f;
-        const float frameOuterHeight = windowHeight + frameWidth * 2.0f;
+        const float frameOuterHeight = windowHeight + kWindowFrameBorder * 2.0f;
 
         for (int side = 0; side < edgeCount; ++side) {
             const FootEdge& e = edges[static_cast<size_t>(side)];
@@ -858,8 +985,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                                                           floorY + doorHeight * 0.5f);
                         addPiece(building, damageSystem,
                                  PieceType::DoorFrame, f, dcenter,
-                                 Vector3{doorWidth + doorFrameWidth * 2.0f,
-                                         doorHeight + doorFrameWidth,
+                                 Vector3{doorWidth + kDoorFrameBorder * 2.0f,
+                                         doorHeight + kDoorFrameBorder,
                                          kFrameDepth * 1.5f},
                                  sideYaw, ColorHex(kColFrame),
                                  floorSeed ^ (0x500u + static_cast<uint32_t>(side)));
@@ -903,8 +1030,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                                                           floorY + doorHeight * 0.5f);
                         addPiece(building, damageSystem,
                                  PieceType::DoorFrame, f, dcenter,
-                                 Vector3{doorWidth + doorFrameWidth * 2.0f,
-                                         doorHeight + doorFrameWidth,
+                                 Vector3{doorWidth + kDoorFrameBorder * 2.0f,
+                                         doorHeight + kDoorFrameBorder,
                                          kFrameDepth * 1.5f},
                                  sideYaw, ColorHex(kColFrame),
                                  floorSeed ^ (0x500u + static_cast<uint32_t>(side)));
@@ -934,7 +1061,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     }
 
                     if (!skipWindow) {
-                        const float glassWidth = lay.winW - frameWidth * 2.0f;
+                        // Window frames only: buildings carry open frames with
+                        // no glass panes, so every window is a real opening.
                         const Vector3 fcenter =
                             edgePoint(e, cxAlong, kFrameDepth * 0.5f, windowCenterY);
                         addPiece(building, damageSystem,
@@ -942,23 +1070,6 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                                  Vector3{lay.winW, frameOuterHeight, kFrameDepth},
                                  sideYaw, ColorHex(kColFrame),
                                  floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
-
-                        const bool skipGlass =
-                            decayed && metricBudget > 0 &&
-                            rand01FromSeed(wearSeed ^ 0x47u) < 0.32f * wearBoost;
-                        if (skipGlass) {
-                            --metricBudget;
-                        } else {
-                            const Vector3 gcenter = edgePoint(
-                                e, cxAlong, kFrameDepth * 0.5f + kGlassInset,
-                                windowCenterY);
-                            addPiece(building, damageSystem,
-                                     PieceType::WindowGlass, f, gcenter,
-                                     Vector3{std::max(0.2f, glassWidth), windowHeight,
-                                             kFrameDepth * 0.5f},
-                                     sideYaw, ColorHex(kColGlass, 89),
-                                     floorSeed ^ (0x300u + static_cast<uint32_t>(side * 11 + seg)));
-                        }
 
                         if (randBoolFromSeed(floorSeed ^ (side * 7 + seg * 3), 0.5f)) {
                             const bool skipLight =

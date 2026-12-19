@@ -13,6 +13,7 @@
 
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
+#include "robot/RobotFactory.hpp"
 
 class BuildingPiece;
 class CityLayout;
@@ -40,34 +41,64 @@ public:
     void configureLayout(const CityLayout& layout);
 
     /**
-     * Register building pieces as movement obstacles. Only pieces that stand
-     * on the ground (foundation, pillars, ground-floor panels) block a walking
-     * robot. Footprints are captured once at registration — buildings never move.
+     * Register building pieces for movement and floor support. Ground-standing
+     * pieces (foundation, pillars, ground rubble) block bodies; every
+     * FloorPanel is registered as an elevated slab that can be stood on,
+     * landed on, rammed from the side, or jumped through from below; upright
+     * facade pieces (walls, glass, frames, doors) block bodies over their own
+     * vertical span and can be rammed/destroyed to open a real gap.
+     * Footprints are captured once at registration — buildings never move.
      */
     void addBuildingPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces);
 
     /**
      * Resolve a body (circle of `radius` on x/z) against walls and standing
-     * building pieces. Walls clamp; pieces push out along the local axis of
-     * least penetration. Mutates position.
+     * building pieces. Walls clamp; ground pieces push out along the local
+     * axis of least penetration. Elevated FloorPanel slabs only push a body
+     * that vertically overlaps them while standing outside their footprint
+     * (side contact); standing/landing on top and passing underneath are left
+     * to the surface queries. Upright facade pieces push while the body's
+     * vertical span overlaps them. Mutates position.
      * @returns the live standing piece the push-out contacted (null when the
      * body touched nothing or only walls) — callers use it for ram damage.
+     * @param bodyTop height of the body's top above its feet (robot class).
      */
-    [[nodiscard]] BuildingPiece* collide(Vector3& position, float radius) const;
+    [[nodiscard]] BuildingPiece* collide(Vector3& position, float radius,
+                                         float bodyTop = kRobotTopHeight) const;
 
     /**
-     * True when a circle at `position` would overlap a boundary wall or a
-     * standing building piece (including nav-only ramps). Pure query.
+     * Highest Standing FloorPanel top at (x,z) at or below bodyY + stepUp
+     * (0 when no slab supports the body). The body stays supported within a
+     * small margin past the slab edge. Pure query; never damages pieces.
      */
-    [[nodiscard]] bool isBlockedXZ(const Vector3& position, float radius) const;
+    [[nodiscard]] float floorGroundHeight(const Vector3& pos, float bodyY,
+                                          float stepUp) const;
+
+    /**
+     * Lowest Standing FloorPanel underside above fromY at (x,z) within a
+     * small footprint margin (1e30f when clear). `pieceOut` receives the slab
+     * to break, or null when clear.
+     */
+    [[nodiscard]] float floorUndersideAbove(const Vector3& pos, float fromY,
+                                             BuildingPiece** pieceOut = nullptr) const;
+
+    /**
+     * True when a ground-level body circle at `position` would overlap a
+     * boundary wall, a standing ground piece, or a standing upright facade
+     * piece overlapping the body's vertical span (nav-only ramps included).
+     * Pure query.
+     */
+    [[nodiscard]] bool isBlockedXZ(const Vector3& position, float radius,
+                                   float bodyTop = kRobotTopHeight) const;
 
     /**
      * Level-aware variant for elevated navigation: ignores nav-only pieces
      * (ramps are the walkable surface at their own level) and pieces whose
-     * top is at/below `levelY` (e.g. pillars under the highway deck).
+     * vertical span does not overlap the body standing at `levelY` (e.g.
+     * pillars under the highway deck, or ground-floor walls below the deck).
      */
     [[nodiscard]] bool isBlockedXZAt(const Vector3& position, float radius,
-                                     float levelY) const;
+                                     float levelY, float bodyTop = kRobotTopHeight) const;
 
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
@@ -98,8 +129,11 @@ private:
         float yaw = 0.0f;
         float cosYaw = 1.0f;
         float sinYaw = 0.0f;
-        float top = 0.0f;      // piece top (y) at registration
-        bool navOnly = false;  // blocks nav only; bodies pass (walkable via ground height)
+        float top = 0.0f;       // piece top (y) at registration
+        float bottom = 0.0f;    // piece bottom (y) at registration
+        bool navOnly = false;   // blocks nav only; bodies pass (walkable via ground height)
+        bool floorSlab = false; // elevated FloorPanel: support/side only, never a ground wall
+        bool sideSolid = false; // upright facade piece: blocks bodies over its y span
     };
 
     static constexpr float kGridCellSize = 24.0f;

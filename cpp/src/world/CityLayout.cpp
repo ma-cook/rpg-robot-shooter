@@ -273,6 +273,9 @@ CityLayout makeCityLayout() {
     // close-and-engage timing comfortable.
     layout.duelPlayerSpawn = Vector3{0.0f, 0.0f, -70.0f};
     layout.duelOpponentSpawn = Vector3{0.0f, 0.0f, 70.0f};
+    // The second new-game opponent backs up the heavy robot along the same
+    // avenue sightline (shared with the team-match north row).
+    layout.duelOpponentSpawn2 = Vector3{0.0f, 0.0f, 110.0f};
 
     static constexpr float kOffsets[7] = {0.0f, -20.0f, 20.0f, -40.0f,
                                           40.0f, -60.0f, 60.0f};

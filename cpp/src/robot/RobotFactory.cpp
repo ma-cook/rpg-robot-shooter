@@ -2,9 +2,68 @@
 
 #include "math/Geom.hpp"
 
-RobotRig::RobotRig(const RobotColors& colors) {
-    baseBody_ = ColorHex(colors.body);
-    baseAccent_ = ColorHex(colors.accent);
+RobotBuild standardBuild() { return RobotBuild{}; }
+
+RobotBuild heavyBuild() {
+    RobotBuild build;
+    build.colors.body = 0x6e5a3f;    // dusty bronze
+    build.colors.accent = 0xff7a2f;  // ember orange
+
+    // 30% more health/shield, 30% less speed.
+    build.speed = kRobotBaseSpeed * 0.7f;
+    build.torsoHealth = kRobotTorsoHealth * 1.3f;
+    build.headHealth = robotVitals::kHeadHealth * 1.3f;
+    build.armHealth = robotVitals::kArmHealth * 1.3f;
+    build.legHealth = robotVitals::kLegHealth * 1.3f;
+    build.shield = kRobotShield * 1.3f;
+
+    // Squat bird skeleton: 1.3x bulk (radius ~0.91), short thick legs, broad
+    // low torso, stubby arms, oversized beaked head.
+    build.legHeight = 1.05f;
+    build.legOffsetX = 0.55f;
+    build.thighLen = 0.55f;
+    build.thighWidth = 0.62f;
+    build.shinLen = 0.50f;
+    build.shinWidth = 0.50f;
+    build.footWidth = 0.55f;
+    build.footHeight = 0.26f;
+    build.footLength = 0.95f;
+    build.footForward = 0.16f;
+    build.torsoBottomHeight = 0.5f;
+    build.torsoTopHeight = 0.85f;
+    build.torsoWidth = 1.65f;
+    build.torsoDepth = 1.0f;
+    build.torsoTopWidth = 1.5f;
+    build.torsoTopDepth = 0.9f;
+    build.shoulderX = 0.95f;
+    build.shoulderY = 2.05f;
+    build.shoulderZ = 0.18f;
+    build.upperArmLen = 0.50f;
+    build.upperArmWidth = 0.42f;
+    build.lowerArmLen = 0.45f;
+    build.lowerArmWidth = 0.36f;
+    build.barrelLength = 0.22f;
+    build.headWidth = 0.75f;
+    build.headHeight = 0.55f;
+    build.headDepth = 0.78f;
+    build.bird = true;
+
+    // Derived frame: total height ~3.3 (squat vs the 3.0 humanoid), head sits
+    // above the broad upper torso on a short neck gap.
+    build.radius = kRobotRadius * 1.3f;
+    build.torsoBottomY = build.legHeight + build.torsoBottomHeight * 0.5f;
+    build.torsoTopY = build.legHeight + build.torsoBottomHeight +
+                      build.torsoTopHeight * 0.5f;
+    build.headY = build.legHeight + build.torsoBottomHeight + build.torsoTopHeight +
+                  0.06f + build.headHeight * 0.5f;
+    build.eyeHeight = build.headY;
+    build.topHeight = build.headY + build.headHeight * 0.5f + 0.30f;  // crest
+    return build;
+}
+
+RobotRig::RobotRig(const RobotBuild& build) : build_(build) {
+    baseBody_ = ColorHex(build_.colors.body);
+    baseAccent_ = ColorHex(build_.colors.accent);
     bodyMaterial_ = LoadMaterialDefault();
     defaultShader_ = bodyMaterial_.shader;
     accentMaterial_ = LoadMaterialDefault();
@@ -14,116 +73,142 @@ RobotRig::RobotRig(const RobotColors& colors) {
     shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = Color{0, 255, 100, 180};
     shieldMaterialLoaded_ = true;
 
-    // Core body parts with new proportions
-    thigh_ = GenMeshCube(kThighWidth, kThighLen, kThighWidth);
-    shin_ = GenMeshCube(kShinWidth, kShinLen, kShinWidth);
-    foot_ = GenMeshCube(kFootWidth, kFootHeight, kFootLength);
-    joint_ = GenMeshCube(0.38f, 0.32f, 0.38f);  // larger joint
-    torsoBottom_ = GenMeshCube(kTorsoWidth, kTorsoBottomHeight, kTorsoDepth);
-    torsoTop_ = GenMeshCube(kTorsoTopWidth, kTorsoTopHeight, kTorsoTopDepth);
-    head_ = GenMeshCube(0.55f, 0.55f, 0.55f);  // slightly smaller head
-    visor_ = GenMeshCube(0.38f, 0.12f, 0.05f);  // more helmet-like visor
-    chest_ = GenMeshCube(0.65f, 0.45f, 0.05f);  // chest display panel
-    pad_ = GenMeshCube(0.45f, 0.16f, 0.45f);    // shoulder pads
-    upperArm_ = GenMeshCube(kUpperArmWidth, kUpperArmWidth, kUpperArmLen);
-    lowerArm_ = GenMeshCube(kLowerArmWidth, kLowerArmWidth, kLowerArmLen);
-    gunMount_ = GenMeshCube(0.32f, 0.26f, 0.26f);
-    barrel_ = GenMeshCylinder(0.075f, kBarrelLength, 10);
+    // Core body parts, sized from the build profile (standard or heavy bird).
+    thigh_ = GenMeshCube(build_.thighWidth, build_.thighLen, build_.thighWidth);
+    shin_ = GenMeshCube(build_.shinWidth, build_.shinLen, build_.shinWidth);
+    foot_ = GenMeshCube(build_.footWidth, build_.footHeight, build_.footLength);
+    joint_ = GenMeshCube(build_.thighWidth * 0.865f, build_.thighWidth * 0.73f,
+                         build_.thighWidth * 0.865f);
+    torsoBottom_ = GenMeshCube(build_.torsoWidth, build_.torsoBottomHeight, build_.torsoDepth);
+    torsoTop_ = GenMeshCube(build_.torsoTopWidth, build_.torsoTopHeight, build_.torsoTopDepth);
+    head_ = GenMeshCube(build_.headWidth, build_.headHeight, build_.headDepth);
+    visor_ = GenMeshCube(build_.headWidth * 0.69f, build_.headHeight * 0.22f, 0.05f);
+    chest_ = GenMeshCube(build_.torsoWidth * 0.65f, build_.torsoTopHeight * 0.64f, 0.05f);
+    pad_ = GenMeshCube(build_.shoulderX * 0.7f, build_.torsoTopHeight * 0.23f,
+                       build_.shoulderX * 0.7f);
+    upperArm_ = GenMeshCube(build_.upperArmWidth, build_.upperArmWidth, build_.upperArmLen);
+    lowerArm_ = GenMeshCube(build_.lowerArmWidth, build_.lowerArmWidth, build_.lowerArmLen);
+    gunMount_ = GenMeshCube(build_.lowerArmWidth * 1.14f, build_.lowerArmWidth * 0.93f,
+                            build_.lowerArmWidth * 0.93f);
+    barrel_ = GenMeshCylinder(build_.upperArmWidth * 0.234f, build_.barrelLength, 10);
     // raylib's cylinder pivot is at its base and the mesh is uploaded during
     // generation; center it on the wrist..muzzle span and refresh the GPU copy.
     for (int i = 0; i < barrel_.vertexCount; i++) {
-        barrel_.vertices[i * 3 + 1] -= kBarrelLength * 0.5f;
+        barrel_.vertices[i * 3 + 1] -= build_.barrelLength * 0.5f;
     }
     if (barrel_.vboId != nullptr) {
         UpdateMeshBuffer(barrel_, 0, barrel_.vertices,
                          barrel_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
     }
 
+    if (build_.bird) {
+        // Bird-class head: 4-sided pyramid beak (upper + lower mandible),
+        // glowing eyes and a swept-back crest fin.
+        beak_ = GenMeshCone(build_.headWidth * 0.24f, build_.headDepth * 0.67f, 4);
+        beakLower_ = GenMeshCone(build_.headWidth * 0.17f, build_.headDepth * 0.50f, 4);
+        eye_ = GenMeshCube(build_.headWidth * 0.14f, build_.headWidth * 0.14f, 0.05f);
+        crest_ = GenMeshCube(0.06f, build_.headHeight * 0.55f, build_.headDepth * 0.67f);
+    }
+
     // --- Detail meshes for industrial/mech aesthetic ---
     // Torso panel lines (horizontal recessed panels)
-    torsoPanel1_ = GenMeshCube(kTorsoWidth * 0.95f, 0.03f, kTorsoDepth * 1.02f);
-    torsoPanel2_ = GenMeshCube(kTorsoWidth * 0.95f, 0.03f, kTorsoDepth * 1.02f);
-    torsoPanel3_ = GenMeshCube(kTorsoWidth * 0.95f, 0.03f, kTorsoDepth * 1.02f);
-    torsoPanel4_ = GenMeshCube(kTorsoTopWidth * 0.95f, 0.03f, kTorsoTopDepth * 1.02f);
-    torsoPanel5_ = GenMeshCube(kTorsoTopWidth * 0.95f, 0.03f, kTorsoTopDepth * 1.02f);
-    torsoPanel6_ = GenMeshCube(kTorsoTopWidth * 0.95f, 0.03f, kTorsoTopDepth * 1.02f);
+    torsoPanel1_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.03f, build_.torsoDepth * 1.02f);
+    torsoPanel2_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.03f, build_.torsoDepth * 1.02f);
+    torsoPanel3_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.03f, build_.torsoDepth * 1.02f);
+    torsoPanel4_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.03f, build_.torsoTopDepth * 1.02f);
+    torsoPanel5_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.03f, build_.torsoTopDepth * 1.02f);
+    torsoPanel6_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.03f, build_.torsoTopDepth * 1.02f);
 
     // Abdominal vents (front of lower torso)
-    vent1_ = GenMeshCube(0.08f, 0.08f, 0.04f);
-    vent2_ = GenMeshCube(0.08f, 0.08f, 0.04f);
-    vent3_ = GenMeshCube(0.08f, 0.08f, 0.04f);
-    vent4_ = GenMeshCube(0.08f, 0.08f, 0.04f);
-    vent5_ = GenMeshCube(0.08f, 0.08f, 0.04f);
-    vent6_ = GenMeshCube(0.08f, 0.08f, 0.04f);
+    const float ventSize = build_.torsoWidth * 0.08f;
+    vent1_ = GenMeshCube(ventSize, ventSize, 0.04f);
+    vent2_ = GenMeshCube(ventSize, ventSize, 0.04f);
+    vent3_ = GenMeshCube(ventSize, ventSize, 0.04f);
+    vent4_ = GenMeshCube(ventSize, ventSize, 0.04f);
+    vent5_ = GenMeshCube(ventSize, ventSize, 0.04f);
+    vent6_ = GenMeshCube(ventSize, ventSize, 0.04f);
 
     // Shoulder armor plates
-    shoulderPlateL_ = GenMeshCube(0.12f, 0.35f, 0.45f);
-    shoulderPlateR_ = GenMeshCube(0.12f, 0.35f, 0.45f);
+    shoulderPlateL_ = GenMeshCube(build_.shoulderX * 0.185f, build_.torsoTopHeight * 0.5f,
+                                  build_.shoulderX * 0.69f);
+    shoulderPlateR_ = GenMeshCube(build_.shoulderX * 0.185f, build_.torsoTopHeight * 0.5f,
+                                  build_.shoulderX * 0.69f);
 
     // Elbow joint details (hydraulic pistons)
-    elbowPiston1_ = GenMeshCylinder(0.025f, 0.18f, 8);
-    elbowPiston2_ = GenMeshCylinder(0.025f, 0.18f, 8);
-    elbowJoint_ = GenMeshCube(0.34f, 0.12f, 0.34f);
+    const float elbowPistonRadius = build_.upperArmWidth * 0.078f;
+    const float elbowPistonLen = build_.upperArmWidth * 0.56f;
+    elbowPiston1_ = GenMeshCylinder(elbowPistonRadius, elbowPistonLen, 8);
+    elbowPiston2_ = GenMeshCylinder(elbowPistonRadius, elbowPistonLen, 8);
+    elbowJoint_ = GenMeshCube(build_.upperArmWidth * 1.06f, build_.upperArmWidth * 0.375f,
+                              build_.upperArmWidth * 1.06f);
 
     // Knee joint details (articulated armor + pistons)
-    kneePiston1_ = GenMeshCylinder(0.03f, 0.22f, 8);
-    kneePiston2_ = GenMeshCylinder(0.03f, 0.22f, 8);
-    kneeArmor_ = GenMeshCube(0.40f, 0.18f, 0.38f);
+    const float kneePistonRadius = build_.thighWidth * 0.068f;
+    const float kneePistonLen = build_.thighWidth * 0.5f;
+    kneePiston1_ = GenMeshCylinder(kneePistonRadius, kneePistonLen, 8);
+    kneePiston2_ = GenMeshCylinder(kneePistonRadius, kneePistonLen, 8);
+    kneeArmor_ = GenMeshCube(build_.thighWidth * 0.91f, build_.thighWidth * 0.41f,
+                             build_.thighWidth * 0.86f);
 
     // Ankle actuators
-    ankleActuator_ = GenMeshCube(0.12f, 0.15f, 0.10f);
+    ankleActuator_ = GenMeshCube(build_.footWidth * 0.3f, 0.15f, build_.footWidth * 0.25f);
 
     // Hip servos
-    hipServo_ = GenMeshCube(0.15f, 0.12f, 0.15f);
+    hipServo_ = GenMeshCube(build_.legOffsetX * 0.375f, build_.legOffsetX * 0.3f,
+                            build_.legOffsetX * 0.375f);
 
     // Cable bundles (inner thighs/arms)
-    cableThigh_ = GenMeshCylinder(0.018f, kThighLen * 0.8f, 6);
-    cableShin_ = GenMeshCylinder(0.015f, kShinLen * 0.8f, 6);
-    cableUpperArm_ = GenMeshCylinder(0.018f, kUpperArmLen * 0.8f, 6);
-    cableLowerArm_ = GenMeshCylinder(0.015f, kLowerArmLen * 0.8f, 6);
+    cableThigh_ = GenMeshCylinder(build_.thighWidth * 0.041f, build_.thighLen * 0.8f, 6);
+    cableShin_ = GenMeshCylinder(build_.shinWidth * 0.042f, build_.shinLen * 0.8f, 6);
+    cableUpperArm_ =
+        GenMeshCylinder(build_.upperArmWidth * 0.056f, build_.upperArmLen * 0.8f, 6);
+    cableLowerArm_ =
+        GenMeshCylinder(build_.lowerArmWidth * 0.054f, build_.lowerArmLen * 0.8f, 6);
 
     // Chest display panel
-    chestDisplay_ = GenMeshCube(0.25f, 0.15f, 0.03f);
+    chestDisplay_ = GenMeshCube(build_.torsoWidth * 0.25f, build_.torsoTopHeight * 0.21f, 0.03f);
 
     // Backpack unit
-    backpack_ = GenMeshCube(0.45f, 0.35f, 0.20f);
+    backpack_ = GenMeshCube(build_.torsoWidth * 0.45f, build_.torsoTopHeight * 0.5f,
+                            build_.torsoDepth * 0.33f);
 
     // Head helmet details - side vents
-    helmetVentL_ = GenMeshCube(0.04f, 0.25f, 0.03f);
-    helmetVentR_ = GenMeshCube(0.04f, 0.25f, 0.03f);
+    helmetVentL_ = GenMeshCube(0.04f, build_.headHeight * 0.45f, 0.03f);
+    helmetVentR_ = GenMeshCube(0.04f, build_.headHeight * 0.45f, 0.03f);
 
     // Center visor strips (vertical)
-    visorStrip1_ = GenMeshCube(0.02f, 0.40f, 0.02f);
-    visorStrip2_ = GenMeshCube(0.02f, 0.40f, 0.02f);
+    visorStrip1_ = GenMeshCube(0.02f, build_.headHeight * 0.727f, 0.02f);
+    visorStrip2_ = GenMeshCube(0.02f, build_.headHeight * 0.727f, 0.02f);
 
     // Center visor strips (horizontal)
-    visorStrip3_ = GenMeshCube(0.30f, 0.02f, 0.02f);
+    visorStrip3_ = GenMeshCube(build_.headWidth * 0.545f, 0.02f, 0.02f);
 
     // Center torso vertical seam
-    torsoSeam_ = GenMeshCube(0.02f, kTorsoTopHeight * 0.9f, 0.03f);
+    torsoSeam_ = GenMeshCube(0.02f, build_.torsoTopHeight * 0.9f, 0.03f);
 
     // Barrel vents
-    barrelVent1_ = GenMeshCylinder(0.03f, 0.04f, 8);
-    barrelVent2_ = GenMeshCylinder(0.03f, 0.04f, 8);
+    barrelVent1_ = GenMeshCylinder(build_.upperArmWidth * 0.094f, 0.04f, 8);
+    barrelVent2_ = GenMeshCylinder(build_.upperArmWidth * 0.094f, 0.04f, 8);
 
     // Center torso panels (vertical)
-    torsoSidePanel1_ = GenMeshCube(0.025f, kTorsoTopHeight * 0.7f, kTorsoTopDepth * 1.02f);
-    torsoSidePanel2_ = GenMeshCube(0.025f, kTorsoBottomHeight * 0.7f, kTorsoDepth * 1.02f);
+    torsoSidePanel1_ = GenMeshCube(0.025f, build_.torsoTopHeight * 0.7f, build_.torsoTopDepth * 1.02f);
+    torsoSidePanel2_ = GenMeshCube(0.025f, build_.torsoBottomHeight * 0.7f, build_.torsoDepth * 1.02f);
 
     // Center torso panels (horizontal)
-    torsoHPanel1_ = GenMeshCube(kTorsoTopWidth * 0.95f, 0.025f, kTorsoTopDepth * 1.02f);
-    torsoHPanel2_ = GenMeshCube(kTorsoWidth * 0.95f, 0.025f, kTorsoDepth * 1.02f);
+    torsoHPanel1_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.025f, build_.torsoTopDepth * 1.02f);
+    torsoHPanel2_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.025f, build_.torsoDepth * 1.02f);
 
     // Center torso bottom vent row
-    torsoBottomVent1_ = GenMeshCube(0.06f, 0.06f, 0.03f);
-    torsoBottomVent2_ = GenMeshCube(0.06f, 0.06f, 0.03f);
-    torsoBottomVent3_ = GenMeshCube(0.06f, 0.06f, 0.03f);
-    torsoBottomVent4_ = GenMeshCube(0.06f, 0.06f, 0.03f);
+    const float torsoVent = build_.torsoWidth * 0.06f;
+    torsoBottomVent1_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
+    torsoBottomVent2_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
+    torsoBottomVent3_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
+    torsoBottomVent4_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
 
     // Cylinder vents (rotate to horizontal)
     for (int i = 0; i < elbowPiston1_.vertexCount; i++) {
-        elbowPiston1_.vertices[i * 3 + 1] -= 0.18f * 0.5f;
-        elbowPiston2_.vertices[i * 3 + 1] -= 0.18f * 0.5f;
+        elbowPiston1_.vertices[i * 3 + 1] -= elbowPistonLen * 0.5f;
+        elbowPiston2_.vertices[i * 3 + 1] -= elbowPistonLen * 0.5f;
     }
     if (elbowPiston1_.vboId != nullptr) {
         UpdateMeshBuffer(elbowPiston1_, 0, elbowPiston1_.vertices,
@@ -133,8 +218,8 @@ RobotRig::RobotRig(const RobotColors& colors) {
     }
 
     for (int i = 0; i < kneePiston1_.vertexCount; i++) {
-        kneePiston1_.vertices[i * 3 + 1] -= 0.22f * 0.5f;
-        kneePiston2_.vertices[i * 3 + 1] -= 0.22f * 0.5f;
+        kneePiston1_.vertices[i * 3 + 1] -= kneePistonLen * 0.5f;
+        kneePiston2_.vertices[i * 3 + 1] -= kneePistonLen * 0.5f;
     }
     if (kneePiston1_.vboId != nullptr) {
         UpdateMeshBuffer(kneePiston1_, 0, kneePiston1_.vertices,
@@ -144,7 +229,7 @@ RobotRig::RobotRig(const RobotColors& colors) {
     }
 
     for (int i = 0; i < cableThigh_.vertexCount; i++) {
-        cableThigh_.vertices[i * 3 + 1] -= kThighLen * 0.8f * 0.5f;
+        cableThigh_.vertices[i * 3 + 1] -= build_.thighLen * 0.8f * 0.5f;
     }
     if (cableThigh_.vboId != nullptr) {
         UpdateMeshBuffer(cableThigh_, 0, cableThigh_.vertices,
@@ -152,7 +237,7 @@ RobotRig::RobotRig(const RobotColors& colors) {
     }
 
     for (int i = 0; i < cableShin_.vertexCount; i++) {
-        cableShin_.vertices[i * 3 + 1] -= kShinLen * 0.8f * 0.5f;
+        cableShin_.vertices[i * 3 + 1] -= build_.shinLen * 0.8f * 0.5f;
     }
     if (cableShin_.vboId != nullptr) {
         UpdateMeshBuffer(cableShin_, 0, cableShin_.vertices,
@@ -160,7 +245,7 @@ RobotRig::RobotRig(const RobotColors& colors) {
     }
 
     for (int i = 0; i < cableUpperArm_.vertexCount; i++) {
-        cableUpperArm_.vertices[i * 3 + 1] -= kUpperArmLen * 0.8f * 0.5f;
+        cableUpperArm_.vertices[i * 3 + 1] -= build_.upperArmLen * 0.8f * 0.5f;
     }
     if (cableUpperArm_.vboId != nullptr) {
         UpdateMeshBuffer(cableUpperArm_, 0, cableUpperArm_.vertices,
@@ -168,7 +253,7 @@ RobotRig::RobotRig(const RobotColors& colors) {
     }
 
     for (int i = 0; i < cableLowerArm_.vertexCount; i++) {
-        cableLowerArm_.vertices[i * 3 + 1] -= kLowerArmLen * 0.8f * 0.5f;
+        cableLowerArm_.vertices[i * 3 + 1] -= build_.lowerArmLen * 0.8f * 0.5f;
     }
     if (cableLowerArm_.vboId != nullptr) {
         UpdateMeshBuffer(cableLowerArm_, 0, cableLowerArm_.vertices,
@@ -182,6 +267,12 @@ void RobotRig::setShader(const Shader& shader) {
     bodyMaterial_.shader = shader;
     accentMaterial_.shader = shader;
     shieldMaterial_.shader = shader;
+}
+
+void RobotRig::setMetalTexture(const Texture2D& texture) {
+    if (texture.id == 0) return;
+    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = texture;
+    accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = texture;
 }
 
 void RobotRig::unload() {
@@ -199,6 +290,12 @@ void RobotRig::unload() {
     UnloadMesh(lowerArm_);
     UnloadMesh(gunMount_);
     UnloadMesh(barrel_);
+    if (build_.bird) {
+        UnloadMesh(beak_);
+        UnloadMesh(beakLower_);
+        UnloadMesh(eye_);
+        UnloadMesh(crest_);
+    }
 
     // Detail meshes (unload each exactly once)
     UnloadMesh(torsoPanel1_); UnloadMesh(torsoPanel2_); UnloadMesh(torsoPanel3_);
@@ -219,11 +316,14 @@ void RobotRig::unload() {
     UnloadMesh(torsoBottomVent1_); UnloadMesh(torsoBottomVent2_);
     UnloadMesh(torsoBottomVent3_); UnloadMesh(torsoBottomVent4_);
 
-    // All rig materials may reference a shared external lighting shader.
-    // Restore raylib's default shader so UnloadMaterial does not unload the
-    // shared lighting shader several times.
+    // All rig materials may reference a shared external lighting shader and
+    // shared metal texture. Restore defaults so UnloadMaterial does not unload
+    // either shared resource.
     bodyMaterial_.shader = defaultShader_;
     accentMaterial_.shader = defaultShader_;
+    const unsigned int defaultTextureId = rlGetTextureIdDefault();
+    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = defaultTextureId;
+    accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = defaultTextureId;
     UnloadMaterial(bodyMaterial_);
     UnloadMaterial(accentMaterial_);
     if (shieldMaterialLoaded_) {
@@ -405,13 +505,13 @@ RobotRig::LegPose RobotRig::legPose(bool left) const {
     // sideways, and the knee flex lifts the stepping foot.
     pose.abduct = left ? legLeftZ : legRightZ;
 
-    pose.hip = Vector3{side * kLegOffsetX, kLegHeight, 0.0f};
+    pose.hip = Vector3{side * build_.legOffsetX, build_.legHeight, 0.0f};
     const Vector3 thighDir = Vector3RotateByAxisAngle(
         Vector3RotateByAxisAngle(down, xAxis, pose.thighPitch), zAxis, pose.abduct);
     const Vector3 shinDir = Vector3RotateByAxisAngle(
         Vector3RotateByAxisAngle(down, xAxis, pose.shinPitch), zAxis, pose.abduct);
-    pose.knee = Vector3Add(pose.hip, Vector3Scale(thighDir, kThighLen));
-    pose.ankle = Vector3Add(pose.knee, Vector3Scale(shinDir, kShinLen));
+    pose.knee = Vector3Add(pose.hip, Vector3Scale(thighDir, build_.thighLen));
+    pose.ankle = Vector3Add(pose.knee, Vector3Scale(shinDir, build_.shinLen));
 
     // The foot stays level (parallel to the ground) regardless of leg bend,
     // but the dash trails the back foot with the toe angled to the ground.
@@ -420,7 +520,7 @@ RobotRig::LegPose RobotRig::legPose(bool left) const {
         pose.footPitch = kDashBackFootPitch * dashBlend;
     }
     pose.footCenter = Vector3Add(
-        pose.ankle, Vector3RotateByAxisAngle(Vector3{0.0f, -kFootHeight * 0.5f, kFootForward},
+        pose.ankle, Vector3RotateByAxisAngle(Vector3{0.0f, -build_.footHeight * 0.5f, build_.footForward},
                                              zAxis, pose.abduct));
     return pose;
 }
@@ -430,14 +530,14 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
     const float side = left ? -1.0f : 1.0f;
     const float shoulderElev = shoulderElevation();
 
-    pose.shoulder = Vector3{side * kShoulderX, kShoulderY, kShoulderZ};
+    pose.shoulder = Vector3{side * build_.shoulderX, build_.shoulderY, build_.shoulderZ};
     const Vector3 upperDir{
         0.0f, std::sin(shoulderElev), std::cos(shoulderElev)};
     const Vector3 lowerDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
 
-    pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, kUpperArmLen));
-    pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, kLowerArmLen));
-    pose.muzzle = Vector3Add(pose.wrist, Vector3Scale(lowerDir, kBarrelLength));
+    pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, build_.upperArmLen));
+    pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
+    pose.muzzle = Vector3Add(pose.wrist, Vector3Scale(lowerDir, build_.barrelLength));
     pose.upperPitch = -shoulderElev;
     pose.lowerPitch = -armAimPitch;
     return pose;
@@ -462,9 +562,9 @@ RobotRig::ArmPose RobotRig::fpArmPose(bool left) const {
     const Vector3 upperDir{yawSin * upperCos, std::sin(shoulderElev), yawCos * upperCos};
     const Vector3 lowerDir{yawSin * lowerCos, std::sin(forearmPitch), yawCos * lowerCos};
 
-    pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, kUpperArmLen));
-    pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, kLowerArmLen));
-    pose.muzzle = Vector3Add(pose.wrist, Vector3Scale(lowerDir, kBarrelLength));
+    pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, build_.upperArmLen));
+    pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
+    pose.muzzle = Vector3Add(pose.wrist, Vector3Scale(lowerDir, build_.barrelLength));
     pose.upperPitch = -shoulderElev;
     pose.lowerPitch = -forearmPitch;
     pose.upperYaw = yaw;
@@ -547,7 +647,7 @@ void RobotRig::settleWalk(float dt) {
 
 void RobotRig::startJumpCrouch() {
     jumpCrouch = 1.0f;
-    visualYOffset = -kLegHeight * (1.0f - std::cos(kJumpCrouchBend));
+    visualYOffset = -build_.legHeight * (1.0f - std::cos(kJumpCrouchBend));
 }
 
 void RobotRig::setJumpAirborne(bool airborne) { airborneTarget_ = airborne; }
@@ -564,7 +664,7 @@ void RobotRig::triggerLanding() {
     jumpjetBlend = 0.0f;
     airborneTarget_ = false;
     jumpjetTarget_ = false;
-    visualYOffset = -kLegHeight * (1.0f - std::cos(kJumpCrouchBend));
+    visualYOffset = -build_.legHeight * (1.0f - std::cos(kJumpCrouchBend));
 }
 
 void RobotRig::updateJumpAnimation(float dt) {
@@ -585,14 +685,14 @@ void RobotRig::updateJumpAnimation(float dt) {
     // Grounded crouch only: both the Space launch crouch and the held C stance
     // fade out as the robot leaves the ground, so mid-air jet input never
     // produces a crouch pose. Bending the knees shortens both legs by
-    // kLegHeight * (1 - cos(angle)); lowering the rig by the same amount
+    // build_.legHeight * (1 - cos(angle)); lowering the rig by the same amount
     // keeps the feet planted while the torso and camera drop. The dash lunge
     // adds the same style of small dip, grounded only (an airborne dash keeps
     // the lunge in the legs without lowering the rig).
     const float crouchAngle = kJumpCrouchBend * crouchPoseAmount();
     const float dashAngle = kDashCrouchBend * dashBlend * (1.0f - jumpAirborne);
-    visualYOffset = -kLegHeight * (1.0f - std::cos(crouchAngle)) -
-                    kLegHeight * (1.0f - std::cos(dashAngle));
+    visualYOffset = -build_.legHeight * (1.0f - std::cos(crouchAngle)) -
+                    build_.legHeight * (1.0f - std::cos(dashAngle));
 }
 
 void RobotRig::poseJump() {
@@ -630,7 +730,8 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
 
     // Detail material (darker accent for mechanical details)
     Material detailMat = accentMaterial_;
-    detailMat.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x3a4560);  // darker steel blue
+    detailMat.maps[MATERIAL_MAP_DIFFUSE].color =
+        build_.bird ? ColorHex(0x4a3a2a) : ColorHex(0x3a4560);  // warm bronze / steel blue
 
     // Vent material (dark grey for vents)
     Material ventMat = accentMaterial_;
@@ -638,11 +739,13 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
 
     // Cable material (accent color)
     Material cableMat = accentMaterial_;
-    cableMat.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x4da3ff);
+    cableMat.maps[MATERIAL_MAP_DIFFUSE].color =
+        build_.bird ? ColorHex(0xff7a2f) : ColorHex(0x4da3ff);
 
     // Hydraulic piston material (metallic)
     Material pistonMat = accentMaterial_;
-    pistonMat.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x7a8a9a);
+    pistonMat.maps[MATERIAL_MAP_DIFFUSE].color =
+        build_.bird ? ColorHex(0x9a7a5a) : ColorHex(0x7a8a9a);
 
     // --- Legs (pelvis space): hip -> thigh -> knee -> shin -> level foot ------
     for (const int side : {-1, 1}) {
@@ -665,14 +768,14 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                  pelvis);
 
         // Thigh cable
-        const Vector3 thighCableCenter{sideF * (kLegOffsetX - 0.08f), thighCenter.y,
-                                       thighCenter.z};
+        const Vector3 thighCableCenter{sideF * (build_.legOffsetX - build_.thighWidth * 0.18f),
+                                       thighCenter.y, thighCenter.z};
         drawPart(*this, cableThigh_, cableMat,
                  part(thighCableCenter, leg.thighPitch, leg.abduct), pelvis);
 
         // Shin cable
-        const Vector3 shinCableCenter{sideF * (kLegOffsetX - 0.06f), shinCenter.y,
-                                      shinCenter.z};
+        const Vector3 shinCableCenter{sideF * (build_.legOffsetX - build_.shinWidth * 0.17f),
+                                      shinCenter.y, shinCenter.z};
         drawPart(*this, cableShin_, cableMat,
                  part(shinCableCenter, leg.shinPitch, leg.abduct), pelvis);
 
@@ -684,36 +787,41 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, kneePiston1_, pistonMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                               MatrixTranslate(kneePos.x - 0.08f, kneePos.y + 0.10f, kneePos.z))),
+                                               MatrixTranslate(kneePos.x - build_.thighWidth * 0.18f,
+                                                               kneePos.y + build_.thighWidth * 0.23f,
+                                                               kneePos.z))),
                  pelvis);
         drawPart(*this, kneePiston2_, pistonMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                               MatrixTranslate(kneePos.x + 0.08f, kneePos.y + 0.10f, kneePos.z))),
+                                               MatrixTranslate(kneePos.x + build_.thighWidth * 0.18f,
+                                                               kneePos.y + build_.thighWidth * 0.23f,
+                                                               kneePos.z))),
                  pelvis);
 
         // Ankle actuator
         drawPart(*this, ankleActuator_, detailMat,
                  MatrixMultiply(partScale,
-                                MatrixTranslate(leg.footCenter.x, leg.footCenter.y - 0.05f, leg.footCenter.z + 0.20f)),
+                                MatrixTranslate(leg.footCenter.x, leg.footCenter.y - 0.05f,
+                                                leg.footCenter.z + build_.footLength * 0.29f)),
                  pelvis);
     }
 
     // --- Lower torso (pelvis space) -------------------------------------------
-    drawPart(*this, torsoBottom_, bodyMat, placed(Vector3{0.0f, kTorsoBottomY, 0.0f}), pelvis);
+    drawPart(*this, torsoBottom_, bodyMat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
 
     // Torso bottom panel lines
     for (int i = 0; i < 3; i++) {
-        float py = kTorsoBottomY - kTorsoBottomHeight * 0.5f + (i + 1) * (kTorsoBottomHeight * 0.25f);
+        float py = build_.torsoBottomY - build_.torsoBottomHeight * 0.5f + (i + 1) * (build_.torsoBottomHeight * 0.25f);
         const Mesh* panel = (i == 0) ? &torsoPanel1_ : (i == 1 ? &torsoPanel2_ : &torsoPanel3_);
         drawPart(*this, *panel, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, py, kTorsoDepth * 0.5f + 0.02f)), pelvis);
+                 MatrixMultiply(partScale, MatrixTranslate(0.0f, py, build_.torsoDepth * 0.5f + 0.02f)), pelvis);
     }
 
     // Torso bottom vents (front)
-    float ventY = kTorsoBottomY + kTorsoBottomHeight * 0.3f;
-    float ventZ = kTorsoDepth * 0.5f + 0.03f;
-    float ventXPos[3] = {-kTorsoWidth * 0.25f, 0.0f, kTorsoWidth * 0.25f};
+    float ventY = build_.torsoBottomY + build_.torsoBottomHeight * 0.3f;
+    float ventZ = build_.torsoDepth * 0.5f + 0.03f;
+    float ventXPos[3] = {-build_.torsoWidth * 0.25f, 0.0f, build_.torsoWidth * 0.25f};
     const Mesh* vents[6] = {&vent1_, &vent2_, &vent3_, &vent4_, &vent5_, &vent6_};
     for (int row = 0; row < 2; row++) {
         for (int col = 0; col < 3; col++) {
@@ -728,14 +836,14 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
 
     // Torso bottom side panels (vertical)
     drawPart(*this, torsoSidePanel2_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(-kTorsoWidth * 0.5f - 0.02f, kTorsoBottomY, 0.0f)), pelvis);
+             MatrixMultiply(partScale, MatrixTranslate(-build_.torsoWidth * 0.5f - 0.02f, build_.torsoBottomY, 0.0f)), pelvis);
 
     // Torso bottom horizontal panels
     drawPart(*this, torsoHPanel2_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, kTorsoBottomY - 0.08f, kTorsoDepth * 0.5f + 0.02f)), pelvis);
+             MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoBottomY - 0.08f, build_.torsoDepth * 0.5f + 0.02f)), pelvis);
 
     // Torso bottom vent row (front)
-    float tbVentY = kTorsoBottomY - kTorsoBottomHeight * 0.5f + 0.05f;
+    float tbVentY = build_.torsoBottomY - build_.torsoBottomHeight * 0.5f + 0.05f;
     drawPart(*this, torsoBottomVent1_, ventMat,
              MatrixMultiply(partScale, MatrixTranslate(-0.35f, tbVentY, ventZ)), pelvis);
     drawPart(*this, torsoBottomVent2_, ventMat,
@@ -746,79 +854,128 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
              MatrixMultiply(partScale, MatrixTranslate(0.35f, tbVentY - 0.12f, ventZ)), pelvis);
 
     // --- Upper torso / chest / head / visor (body space) ----------------------
-    drawPart(*this, torsoTop_, bodyMat, placed(Vector3{0.0f, kTorsoTopY, 0.0f}), body);
+    drawPart(*this, torsoTop_, bodyMat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
 
     // Torso top panel lines (horizontal)
     for (int i = 0; i < 3; i++) {
-        float py = kTorsoTopY - kTorsoTopHeight * 0.5f + (i + 1) * (kTorsoTopHeight * 0.25f);
+        float py = build_.torsoTopY - build_.torsoTopHeight * 0.5f + (i + 1) * (build_.torsoTopHeight * 0.25f);
         const Mesh* panel = (i == 0) ? &torsoPanel4_ : (i == 1 ? &torsoPanel5_ : &torsoPanel6_);
         drawPart(*this, *panel, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, py, kTorsoTopDepth * 0.5f + 0.02f)), body);
+                 MatrixMultiply(partScale, MatrixTranslate(0.0f, py, build_.torsoTopDepth * 0.5f + 0.02f)), body);
     }
 
     // Torso top side panels (vertical)
     drawPart(*this, torsoSidePanel1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(-kTorsoTopWidth * 0.5f - 0.02f, kTorsoTopY, 0.0f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(-build_.torsoTopWidth * 0.5f - 0.02f, build_.torsoTopY, 0.0f)), body);
     drawPart(*this, torsoSidePanel1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(kTorsoTopWidth * 0.5f + 0.02f, kTorsoTopY, 0.0f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(build_.torsoTopWidth * 0.5f + 0.02f, build_.torsoTopY, 0.0f)), body);
 
     // Torso top horizontal panels
     drawPart(*this, torsoHPanel1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, kTorsoTopY - 0.08f, kTorsoTopDepth * 0.5f + 0.02f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoTopY - 0.08f, build_.torsoTopDepth * 0.5f + 0.02f)), body);
     drawPart(*this, torsoHPanel1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, kTorsoTopY + 0.08f, kTorsoTopDepth * 0.5f + 0.02f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoTopY + 0.08f, build_.torsoTopDepth * 0.5f + 0.02f)), body);
 
     // Torso vertical seam (center)
     drawPart(*this, torsoSeam_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, kTorsoTopY, kTorsoTopDepth * 0.5f + 0.02f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoTopY, build_.torsoTopDepth * 0.5f + 0.02f)), body);
 
     // Torso side panels (vertical on upper torso)
     drawPart(*this, torsoSidePanel1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(-kTorsoTopWidth * 0.5f - 0.02f, kTorsoTopY, 0.0f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(-build_.torsoTopWidth * 0.5f - 0.02f, build_.torsoTopY, 0.0f)), body);
     drawPart(*this, torsoSidePanel1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(kTorsoTopWidth * 0.5f + 0.02f, kTorsoTopY, 0.0f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(build_.torsoTopWidth * 0.5f + 0.02f, build_.torsoTopY, 0.0f)), body);
 
     // Chest display panel
+    const float chestY = build_.torsoTopY - build_.torsoTopHeight * 0.07f;
+    const float chestZ = build_.torsoTopDepth * 0.5f + 0.155f;
     drawPart(*this, chest_, accentMat,
-             placed(Vector3{0.0f, kLegHeight + kTorsoBottomHeight + 0.3f, 0.4f + 0.03f}), body);
+             placed(Vector3{0.0f, chestY, chestZ}), body);
     drawPart(*this, chestDisplay_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, kLegHeight + kTorsoBottomHeight + 0.3f, 0.4f + 0.06f)), body);
+             MatrixMultiply(partScale, MatrixTranslate(0.0f, chestY, chestZ + 0.03f)), body);
 
-    const float headY = kLegHeight + 1.2f + 0.3f;  // == kRobotEyeHeight
+    const float headY = build_.headY;
     drawPart(*this, head_, bodyMat, placed(Vector3{0.0f, headY, 0.0f}), body);
-    drawPart(*this, visor_, accentMat, placed(Vector3{0.0f, headY + 0.02f, 0.33f}), body);
 
-    // Helmet vents
-    drawPart(*this, helmetVentL_, ventMat,
-             MatrixMultiply(partScale, MatrixTranslate(-0.28f, headY + 0.05f, 0.28f)), body);
-    drawPart(*this, helmetVentR_, ventMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.28f, headY + 0.05f, 0.28f)), body);
+    if (build_.bird) {
+        // Bird head: stacked 4-sided pyramid beak pointing forward (+Z), two
+        // glowing eyes on the face, and a swept-back crest fin on the skull.
+        const float faceZ = build_.headDepth * 0.5f - 0.05f;
+        drawPart(*this, beak_, accentMat,
+                 part(Vector3{0.0f, headY + build_.headHeight * 0.12f, faceZ}, PI * 0.5f), body);
+        drawPart(*this, beakLower_, bodyMat,
+                 part(Vector3{0.0f, headY - build_.headHeight * 0.18f, faceZ}, PI * 0.5f),
+                 body);
+        for (const int side : {-1, 1}) {
+            drawPart(*this, eye_, accentMat,
+                     placed(Vector3{side * build_.headWidth * 0.28f,
+                                    headY + build_.headHeight * 0.18f,
+                                    build_.headDepth * 0.5f + 0.01f}),
+                     body);
+        }
+        drawPart(*this, crest_, accentMat,
+                 part(Vector3{0.0f, headY + build_.headHeight * 0.5f + 0.10f,
+                              -build_.headDepth * 0.10f},
+                      -0.30f),
+                 body);
+    } else {
+        const float headZ = build_.headDepth * 0.5f + 0.055f;
+        drawPart(*this, visor_, accentMat,
+                 placed(Vector3{0.0f, headY + build_.headHeight * 0.036f, headZ}), body);
 
-    // Visor strips
-    drawPart(*this, visorStrip1_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(-0.15f, headY, 0.33f)), body);
-    drawPart(*this, visorStrip2_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.15f, headY, 0.33f)), body);
-    drawPart(*this, visorStrip3_, detailMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, headY, 0.33f)), body);
+        // Helmet vents
+        drawPart(*this, helmetVentL_, ventMat,
+                 MatrixMultiply(partScale,
+                                MatrixTranslate(-build_.headWidth * 0.51f,
+                                                headY + build_.headHeight * 0.09f,
+                                                build_.headDepth * 0.5f + 0.005f)),
+                 body);
+        drawPart(*this, helmetVentR_, ventMat,
+                 MatrixMultiply(partScale,
+                                MatrixTranslate(build_.headWidth * 0.51f,
+                                                headY + build_.headHeight * 0.09f,
+                                                build_.headDepth * 0.5f + 0.005f)),
+                 body);
+
+        // Visor strips
+        drawPart(*this, visorStrip1_, detailMat,
+                 MatrixMultiply(partScale,
+                                MatrixTranslate(-build_.headWidth * 0.273f, headY, headZ)),
+                 body);
+        drawPart(*this, visorStrip2_, detailMat,
+                 MatrixMultiply(partScale,
+                                MatrixTranslate(build_.headWidth * 0.273f, headY, headZ)),
+                 body);
+        drawPart(*this, visorStrip3_, detailMat,
+                 MatrixMultiply(partScale, MatrixTranslate(0.0f, headY, headZ)), body);
+    }
 
     // --- Shoulder pads + armor plates ---
     for (const int side : {-1, 1}) {
         const float sideF = side < 0 ? -1.0f : 1.0f;
         drawPart(*this, pad_, bodyMat,
-                 placed(Vector3{sideF * kShoulderX, kShoulderY + 0.18f, kShoulderZ}),
+                 placed(Vector3{sideF * build_.shoulderX,
+                                build_.shoulderY + build_.torsoTopHeight * 0.26f,
+                                build_.shoulderZ}),
                  body);
 
         // Shoulder armor plates
         drawPart(*this, (side < 0 ? shoulderPlateL_ : shoulderPlateR_), detailMat,
                  MatrixMultiply(partScale,
-                                MatrixTranslate(sideF * (kShoulderX + 0.12f), kShoulderY + 0.10f, kShoulderZ - 0.02f)),
+                                MatrixTranslate(sideF * (build_.shoulderX + build_.shoulderX * 0.185f),
+                                                build_.shoulderY + build_.torsoTopHeight * 0.14f,
+                                                build_.shoulderZ - 0.02f)),
                  body);
     }
 
     // Backpack unit
     drawPart(*this, backpack_, bodyMat,
-             MatrixMultiply(partScale, MatrixTranslate(0.0f, kTorsoTopY + 0.30f, -kTorsoTopDepth * 0.5f - 0.12f)), body);
+             MatrixMultiply(partScale,
+                            MatrixTranslate(0.0f,
+                                            build_.torsoTopY + build_.torsoTopHeight * 0.43f,
+                                            -build_.torsoTopDepth * 0.5f -
+                                                build_.torsoDepth * 0.2f)),
+             body);
 
     // --- Arms (body space): shoulder -> upper arm -> elbow -> lower arm -------
     for (const int side : {-1, 1}) {
@@ -834,8 +991,9 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, cableUpperArm_, cableMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateZ(0.0f),
-                                               MatrixTranslate(sideF * (kShoulderX + 0.05f),
-                                                               kShoulderY - kUpperArmLen * 0.4f, kShoulderZ))),
+                                               MatrixTranslate(sideF * (build_.shoulderX + build_.shoulderX * 0.077f),
+                                                               build_.shoulderY - build_.upperArmLen * 0.4f,
+                                                               build_.shoulderZ))),
                  body);
 
         // Elbow joint + pistons
@@ -845,14 +1003,16 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, elbowPiston1_, pistonMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                               MatrixTranslate(arm.elbow.x - sideF * 0.10f,
-                                                               arm.elbow.y + 0.12f, arm.elbow.z))),
+                                               MatrixTranslate(arm.elbow.x - sideF * build_.upperArmWidth * 0.31f,
+                                                               arm.elbow.y + build_.upperArmWidth * 0.375f,
+                                                               arm.elbow.z))),
                  body);
         drawPart(*this, elbowPiston2_, pistonMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                               MatrixTranslate(arm.elbow.x + sideF * 0.10f,
-                                                               arm.elbow.y + 0.12f, arm.elbow.z))),
+                                               MatrixTranslate(arm.elbow.x + sideF * build_.upperArmWidth * 0.31f,
+                                                               arm.elbow.y + build_.upperArmWidth * 0.375f,
+                                                               arm.elbow.z))),
                  body);
 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
@@ -862,8 +1022,9 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, cableLowerArm_, cableMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateZ(0.0f),
-                                               MatrixTranslate(sideF * (kShoulderX + 0.05f),
-                                                               arm.wrist.y + 0.15f, arm.wrist.z))),
+                                               MatrixTranslate(sideF * (build_.shoulderX + build_.shoulderX * 0.077f),
+                                                               arm.wrist.y + build_.lowerArmLen * 0.27f,
+                                                               arm.wrist.z))),
                  body);
 
         drawPart(*this, gunMount_, accentMat, part(arm.wrist, arm.lowerPitch), body);
@@ -874,12 +1035,14 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, barrelVent1_, ventMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                               MatrixTranslate(barrelCenter.x, barrelCenter.y, barrelCenter.z - 0.10f))),
+                                               MatrixTranslate(barrelCenter.x, barrelCenter.y,
+                                                               barrelCenter.z - build_.upperArmWidth * 0.31f))),
                  body);
         drawPart(*this, barrelVent2_, ventMat,
                  MatrixMultiply(partScale,
                                 MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                               MatrixTranslate(barrelCenter.x, barrelCenter.y, barrelCenter.z + 0.10f))),
+                                               MatrixTranslate(barrelCenter.x, barrelCenter.y,
+                                                               barrelCenter.z + build_.upperArmWidth * 0.31f))),
                  body);
     }
 }
@@ -969,7 +1132,7 @@ Vector3 RobotRig::muzzleWorld(bool left) const {
 Vector3 RobotRig::footWorld(bool left) const {
     const LegPose leg = legPose(left);
     return localToWorldPelvis(
-        Vector3{leg.footCenter.x, leg.footCenter.y + kFootHeight * 0.5f, leg.footCenter.z});
+        Vector3{leg.footCenter.x, leg.footCenter.y + build_.footHeight * 0.5f, leg.footCenter.z});
 }
 
 Vector3 RobotRig::armBurstPoint(bool left) const {
@@ -1020,14 +1183,15 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
     // pelvis space so it tracks the pelvis twist; the upper half carries the
     // walk-swagger roll (its center comes from localToWorld, which also bakes
     // in the sway/bob offset).
-    testObb(Vector3{0.0f, kTorsoTopY, 0.0f},
-            Vector3{kTorsoTopWidth * 0.5f, kTorsoTopHeight * 0.5f, kTorsoTopDepth * 0.5f}, 0.0f,
+    testObb(Vector3{0.0f, build_.torsoTopY, 0.0f},
+            Vector3{build_.torsoTopWidth * 0.5f, build_.torsoTopHeight * 0.5f, build_.torsoTopDepth * 0.5f}, 0.0f,
             RobotPart::Torso, false, swaggerRoll);
-    testObb(Vector3{0.0f, kTorsoBottomY, 0.0f},
-            Vector3{kTorsoWidth * 0.5f, kTorsoBottomHeight * 0.5f, kTorsoDepth * 0.5f}, 0.0f,
+    testObb(Vector3{0.0f, build_.torsoBottomY, 0.0f},
+            Vector3{build_.torsoWidth * 0.5f, build_.torsoBottomHeight * 0.5f, build_.torsoDepth * 0.5f}, 0.0f,
             RobotPart::Torso, true);
-    testObb(Vector3{0.0f, kLegHeight + 1.2f + 0.3f, 0.0f},
-            Vector3{0.275f, 0.275f, 0.275f}, 0.0f, RobotPart::Head, false, swaggerRoll);
+    testObb(Vector3{0.0f, build_.headY, 0.0f},
+            Vector3{build_.headWidth * 0.5f, build_.headHeight * 0.5f, build_.headDepth * 0.5f},
+            0.0f, RobotPart::Head, false, swaggerRoll);
 
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
@@ -1039,13 +1203,13 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
         testObb(thighCenter,
-                Vector3{kThighWidth * 0.5f, kThighLen * 0.5f, kThighWidth * 0.5f},
+                Vector3{build_.thighWidth * 0.5f, build_.thighLen * 0.5f, build_.thighWidth * 0.5f},
                 leg.thighPitch, legPart, true, leg.abduct);
         testObb(shinCenter,
-                Vector3{kShinWidth * 0.5f, kShinLen * 0.5f, kShinWidth * 0.5f},
+                Vector3{build_.shinWidth * 0.5f, build_.shinLen * 0.5f, build_.shinWidth * 0.5f},
                 leg.shinPitch, legPart, true, leg.abduct);
         testObb(leg.footCenter,
-                Vector3{kFootWidth * 0.5f, kFootHeight * 0.5f, kFootLength * 0.5f},
+                Vector3{build_.footWidth * 0.5f, build_.footHeight * 0.5f, build_.footLength * 0.5f},
                 leg.footPitch, legPart, true, leg.abduct);
 
         // Upper arm / lower arm / weapon mount (body space). Destroyed arms
@@ -1057,13 +1221,15 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
         testObb(upperCenter,
-                Vector3{kUpperArmWidth * 0.5f, kUpperArmWidth * 0.5f, kUpperArmLen * 0.5f},
+                Vector3{build_.upperArmWidth * 0.5f, build_.upperArmWidth * 0.5f, build_.upperArmLen * 0.5f},
                 arm.upperPitch, armPart, false, swaggerRoll);
         testObb(lowerCenter,
-                Vector3{kLowerArmWidth * 0.5f, kLowerArmWidth * 0.5f, kLowerArmLen * 0.5f},
+                Vector3{build_.lowerArmWidth * 0.5f, build_.lowerArmWidth * 0.5f, build_.lowerArmLen * 0.5f},
                 arm.lowerPitch, armPart, false, swaggerRoll);
-        testObb(arm.wrist, Vector3{0.16f, 0.13f, 0.13f}, arm.lowerPitch, armPart, false,
-                swaggerRoll);
+        testObb(arm.wrist,
+                Vector3{build_.lowerArmWidth * 0.5714f, build_.lowerArmWidth * 0.4643f,
+                        build_.lowerArmWidth * 0.4643f},
+                arm.lowerPitch, armPart, false, swaggerRoll);
     }
 
     if (hit && partOut != nullptr) *partOut = hitPart;

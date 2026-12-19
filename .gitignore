@@ -1,1 +1,9 @@
-node_modules
+# Build artifacts
+cpp/build/
+
+# Third-party downloads (build.ps1 fetches raylib automatically)
+cpp/third_party/raylib/
+cpp/third_party/*.zip
+
+# Smoke-test screenshots
+cpp/smoke-*.png

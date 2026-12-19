@@ -37,17 +37,16 @@ struct Building;
 
 class AIRobot : public Damageable {
 public:
-    /** AI torso (overall) starting health, matching the player. */
-    static constexpr float kAiHealth = kRobotTorsoHealth;
-    /** Starting shield capacity, matching the player. */
-    static constexpr float kAiShield = kRobotShield;
-    /** Movement speed in world units per second, matching the player. */
-    static constexpr float kAiSpeed = kRobotBaseSpeed;
     /** Shield flash duration when hit (seconds). */
     static constexpr float kShieldFlashTime = RobotRig::kShieldFlashDuration;
 
-    AIRobot(DamageSystem& damageSystem, DebrisSystem* debris);
+    /** Build the AI robot from a class profile (heavy leads the new game). */
+    AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
+            RobotClass robotClass = RobotClass::Standard);
     ~AIRobot() override = default;
+
+    /** Active build profile (stats + skeleton) carried by the rig. */
+    [[nodiscard]] const RobotBuild& build() const { return rig.build(); }
 
     /** Supply the static world and shared tactical map. */
     void setWorld(const Arena* arena, TacticalMap* map);

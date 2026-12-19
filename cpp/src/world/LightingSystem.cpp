@@ -3,6 +3,7 @@
 #include "rlgl.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 
@@ -46,6 +47,7 @@ LightingSystem::LightingSystem() {
 }
 
 LightingSystem::~LightingSystem() {
+    surfaceTextures_.shutdown();
     UnloadShader(shader_);
 }
 
@@ -56,6 +58,7 @@ void LightingSystem::init() {
         return;
     }
 
+    surfaceTextures_.init();
     ready_ = true;
     cacheUniformLocations();
 
@@ -94,6 +97,11 @@ void LightingSystem::cacheUniformLocations() {
     useVertexColorLoc_ = GetShaderLocation(shader_, "useVertexColor");
     ambientLoc_ = GetShaderLocation(shader_, "ambientColor");
     ambientIntensityLoc_ = GetShaderLocation(shader_, "ambientIntensity");
+    metallicLoc_ = GetShaderLocation(shader_, "metallic");
+    roughnessLoc_ = GetShaderLocation(shader_, "roughness");
+    aoLoc_ = GetShaderLocation(shader_, "ao");
+    diffuseMapLoc_ = GetShaderLocation(shader_, "texture0");
+    if (diffuseMapLoc_ != -1) shader_.locs[SHADER_LOC_MAP_DIFFUSE] = diffuseMapLoc_;
 }
 
 void LightingSystem::beginLighting(const Camera3D& camera) const {
@@ -101,8 +109,17 @@ void LightingSystem::beginLighting(const Camera3D& camera) const {
 
     lastCameraPos_ = camera.position;
     cubesDrawn_ = 0;
+    lastFlushedSurfaceGroups_ = 0;
+    lastFlushedConcreteCubes_ = 0;
+    lastFlushedMetalCubes_ = 0;
+    pendingCubes_.clear();
 
     rlEnableShader(shader_.id);
+
+    if (diffuseMapLoc_ != -1) {
+        const int textureUnit = 0;
+        SetShaderValue(shader_, diffuseMapLoc_, &textureUnit, SHADER_UNIFORM_INT);
+    }
 
     const float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
     SetShaderValue(shader_, viewPosLoc_, viewPos, SHADER_UNIFORM_VEC3);
@@ -143,10 +160,12 @@ void LightingSystem::beginLighting(const Camera3D& camera) const {
 void LightingSystem::endWorldPass() const {
     if (!ready_) return;
 
+    flushWorldDraws();
     rlDrawRenderBatchActive();
+    rlActiveTextureSlot(0);
+    rlSetTexture(rlGetTextureIdDefault());
     const int useVertexColor = 0;
-    SetShaderValue(shader_, GetShaderLocation(shader_, "useVertexColor"), &useVertexColor,
-                   SHADER_UNIFORM_INT);
+    SetShaderValue(shader_, useVertexColorLoc_, &useVertexColor, SHADER_UNIFORM_INT);
 }
 
 void LightingSystem::endLighting() const {
@@ -244,7 +263,7 @@ int LightingSystem::dynamicLightCount() const {
 
 void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color color,
                               float yaw, bool emissive, float emissiveIntensity, float pitch,
-                              float roll) const {
+                              float roll, SurfaceKind surface) const {
     ++cubesDrawn_;
     if (!ready_) {
         DrawCube(center, size.x, size.y, size.z, color);
@@ -263,14 +282,30 @@ void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color 
         color.b = channel(color.b);
         alpha = 0;  // shader marker for unlit emissive geometry
     }
+    color.a = alpha;
 
-    const float cosYaw = std::cos(yaw);
-    const float sinYaw = std::sin(yaw);
-    const float cosPitch = std::cos(pitch);
-    const float sinPitch = std::sin(pitch);
-    const float cosRoll = std::cos(roll);
-    const float sinRoll = std::sin(roll);
-    const Vector3 half = Vector3Scale(size, 0.5f);
+    PendingCube cube;
+    cube.center = center;
+    cube.size = size;
+    cube.color = color;
+    cube.yaw = yaw;
+    cube.pitch = pitch;
+    cube.roll = roll;
+    cube.surface = surface;
+    pendingCubes_.push_back(cube);
+}
+
+void LightingSystem::emitCube(const PendingCube& cube) const {
+    const float cosYaw = std::cos(cube.yaw);
+    const float sinYaw = std::sin(cube.yaw);
+    const float cosPitch = std::cos(cube.pitch);
+    const float sinPitch = std::sin(cube.pitch);
+    const float cosRoll = std::cos(cube.roll);
+    const float sinRoll = std::sin(cube.roll);
+    const Vector3 half = Vector3Scale(cube.size, 0.5f);
+    const float tileSize = cube.surface == SurfaceKind::Concrete ? 2.0f
+                           : cube.surface == SurfaceKind::Metal ? 1.5f
+                                                                : 1.0f;
 
     // local->world orientation yaw(Y) * roll(Z) * pitch(X) — the inverse of
     // geom::rayObb's world->local order. With pitch/roll = 0 this reduces to
@@ -285,44 +320,117 @@ void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color 
         y = rolledY;
         return Vector3{x * cosYaw + z * sinYaw, y, -x * sinYaw + z * cosYaw};  // yaw about Y
     };
-    const auto point = [&](float x, float y, float z) {
-        const Vector3 rotated = rotate(Vector3{x * half.x, y * half.y, z * half.z});
-        return Vector3{center.x + rotated.x, center.y + rotated.y, center.z + rotated.z};
-    };
-    const auto emitFace = [&](float nx, float ny, float nz, const Vector3& a,
-                              const Vector3& b, const Vector3& c, const Vector3& d) {
+    const auto emitFace = [&](float nx, float ny, float nz,
+                              const std::array<Vector3, 4>& localCorners) {
         const Vector3 n = rotate(Vector3{nx, ny, nz});
-        const Vector3 corners[4] = {a, b, c, d};
-        for (const Vector3& corner : corners) {
+        for (const Vector3& local : localCorners) {
+            const Vector3 rotated =
+                rotate(Vector3{local.x * half.x, local.y * half.y, local.z * half.z});
+            const Vector3 point{cube.center.x + rotated.x, cube.center.y + rotated.y,
+                                cube.center.z + rotated.z};
+            float u = 0.0f;
+            float v = 0.0f;
+            if (nx != 0.0f) {
+                u = (cube.center.z + local.z * half.z) / tileSize;
+                v = (cube.center.y + local.y * half.y) / tileSize;
+            } else if (ny != 0.0f) {
+                u = (cube.center.x + local.x * half.x) / tileSize;
+                v = (cube.center.z + local.z * half.z) / tileSize;
+            } else {
+                u = (cube.center.x + local.x * half.x) / tileSize;
+                v = (cube.center.y + local.y * half.y) / tileSize;
+            }
             rlNormal3f(n.x, n.y, n.z);
-            rlTexCoord2f(0.0f, 0.0f);
-            rlVertex3f(corner.x, corner.y, corner.z);
+            rlTexCoord2f(u, v);
+            rlVertex3f(point.x, point.y, point.z);
         }
     };
 
-    rlColor4ub(color.r, color.g, color.b, alpha);
+    rlColor4ub(cube.color.r, cube.color.g, cube.color.b, cube.color.a);
     rlBegin(RL_QUADS);
-    emitFace(0.0f, 0.0f, 1.0f, point(-1, -1, 1), point(1, -1, 1),
-             point(1, 1, 1), point(-1, 1, 1));
-    emitFace(0.0f, 0.0f, -1.0f, point(1, -1, -1), point(-1, -1, -1),
-             point(-1, 1, -1), point(1, 1, -1));
-    emitFace(1.0f, 0.0f, 0.0f, point(1, -1, 1), point(1, -1, -1),
-             point(1, 1, -1), point(1, 1, 1));
-    emitFace(-1.0f, 0.0f, 0.0f, point(-1, -1, -1), point(-1, -1, 1),
-             point(-1, 1, 1), point(-1, 1, -1));
-    emitFace(0.0f, 1.0f, 0.0f, point(-1, 1, 1), point(1, 1, 1),
-             point(1, 1, -1), point(-1, 1, -1));
-    emitFace(0.0f, -1.0f, 0.0f, point(-1, -1, -1), point(1, -1, -1),
-             point(1, -1, 1), point(-1, -1, 1));
+    emitFace(0.0f, 0.0f, 1.0f,
+             {Vector3{-1, -1, 1}, Vector3{1, -1, 1}, Vector3{1, 1, 1},
+              Vector3{-1, 1, 1}});
+    emitFace(0.0f, 0.0f, -1.0f,
+             {Vector3{1, -1, -1}, Vector3{-1, -1, -1}, Vector3{-1, 1, -1},
+              Vector3{1, 1, -1}});
+    emitFace(1.0f, 0.0f, 0.0f,
+             {Vector3{1, -1, 1}, Vector3{1, -1, -1}, Vector3{1, 1, -1},
+              Vector3{1, 1, 1}});
+    emitFace(-1.0f, 0.0f, 0.0f,
+             {Vector3{-1, -1, -1}, Vector3{-1, -1, 1}, Vector3{-1, 1, 1},
+              Vector3{-1, 1, -1}});
+    emitFace(0.0f, 1.0f, 0.0f,
+             {Vector3{-1, 1, 1}, Vector3{1, 1, 1}, Vector3{1, 1, -1},
+              Vector3{-1, 1, -1}});
+    emitFace(0.0f, -1.0f, 0.0f,
+             {Vector3{-1, -1, -1}, Vector3{1, -1, -1}, Vector3{1, -1, 1},
+              Vector3{-1, -1, 1}});
     rlEnd();
+}
+
+void LightingSystem::flushWorldDraws() const {
+    const SurfaceKind order[] = {SurfaceKind::Concrete, SurfaceKind::Metal,
+                                 SurfaceKind::Default};
+    int surfaceGroups = 0;
+    int concreteCubes = 0;
+    int metalCubes = 0;
+    for (const SurfaceKind surface : order) {
+        int cubeCount = 0;
+        for (const PendingCube& cube : pendingCubes_) {
+            if (cube.surface == surface) ++cubeCount;
+        }
+        if (cubeCount == 0) continue;
+        ++surfaceGroups;
+        if (surface == SurfaceKind::Concrete) concreteCubes = cubeCount;
+        if (surface == SurfaceKind::Metal) metalCubes = cubeCount;
+
+        float metallic = 0.0f;
+        float roughness = 0.9f;
+        if (surface == SurfaceKind::Concrete) {
+            roughness = 0.94f;
+        } else if (surface == SurfaceKind::Metal) {
+            metallic = 0.62f;
+            roughness = 0.45f;
+        }
+        if (metallicLoc_ != -1) {
+            SetShaderValue(shader_, metallicLoc_, &metallic, SHADER_UNIFORM_FLOAT);
+        }
+        if (roughnessLoc_ != -1) {
+            SetShaderValue(shader_, roughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
+        }
+        float ao = 1.0f;
+        if (aoLoc_ != -1) SetShaderValue(shader_, aoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+
+        const Texture2D& texture = surfaceTextures_.textureFor(surface);
+        const unsigned int textureId =
+            texture.id != 0 ? texture.id : rlGetTextureIdDefault();
+        rlActiveTextureSlot(0);
+        rlSetTexture(textureId);
+
+        for (const PendingCube& cube : pendingCubes_) {
+            if (cube.surface == surface) emitCube(cube);
+        }
+        rlDrawRenderBatchActive();
+    }
+
+    lastFlushedSurfaceGroups_ = surfaceGroups;
+    lastFlushedConcreteCubes_ = concreteCubes;
+    lastFlushedMetalCubes_ = metalCubes;
+    pendingCubes_.clear();
+    rlActiveTextureSlot(0);
+    rlSetTexture(rlGetTextureIdDefault());
+    setMaterial(0.0f, 0.9f, 1.0f);
 }
 
 void LightingSystem::setMaterial(float metallic, float roughness, float ao) const {
     if (!ready_) return;
 
-    SetShaderValue(shader_, GetShaderLocation(shader_, "metallic"), &metallic,
-                   SHADER_UNIFORM_FLOAT);
-    SetShaderValue(shader_, GetShaderLocation(shader_, "roughness"), &roughness,
-                   SHADER_UNIFORM_FLOAT);
-    SetShaderValue(shader_, GetShaderLocation(shader_, "ao"), &ao, SHADER_UNIFORM_FLOAT);
+    if (metallicLoc_ != -1) {
+        SetShaderValue(shader_, metallicLoc_, &metallic, SHADER_UNIFORM_FLOAT);
+    }
+    if (roughnessLoc_ != -1) {
+        SetShaderValue(shader_, roughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
+    }
+    if (aoLoc_ != -1) SetShaderValue(shader_, aoLoc_, &ao, SHADER_UNIFORM_FLOAT);
 }

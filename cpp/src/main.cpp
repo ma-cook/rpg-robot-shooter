@@ -52,6 +52,9 @@ constexpr int kShotBeamFrame = kSmokeFrames - 1080;
 
 constexpr Color kSkyColor{0x00, 0x00, 0x00, 255};
 
+constexpr float kRobotSurfaceMetallic = 0.35f;
+constexpr float kRobotSurfaceRoughness = 0.52f;
+
 struct SpawnPoint {
     Vector3 position{};
     int team = kNeutralTeam;
@@ -66,6 +69,19 @@ float distanceXz(const Vector3& a, const Vector3& b) {
 
 Vector3 toward(const Vector3& from, const Vector3& to) {
     return Vector3{to.x - from.x, 0.0f, to.z - from.z};
+}
+
+bool surfaceTexturesValid(const LightingSystem& lighting, const RobotRig& rig) {
+    const Texture2D& concrete = lighting.concreteTexture();
+    const Texture2D& pillar = lighting.pillarMetalTexture();
+    const Texture2D& robot = lighting.robotMetalTexture();
+    const int size = 256;
+    return lighting.surfaceTexturesReady() &&
+           concrete.id != 0 && concrete.width == size && concrete.height == size &&
+           pillar.id != 0 && pillar.width == size && pillar.height == size &&
+           robot.id != 0 && robot.width == size && robot.height == size &&
+           concrete.id != pillar.id && concrete.id != robot.id &&
+           pillar.id != robot.id && rig.usesMetalTexture(robot);
 }
 
 /** --smoke-city first-person vantage points for the city showcase captures. */
@@ -147,6 +163,7 @@ struct Game {
         lighting.init();
 
         player.rig.setShader(lighting.getShader());
+        player.rig.setMetalTexture(lighting.robotMetalTexture());
         debrisSystem.setShader(lighting.getShader());
 
         // 100 mixed-shape buildings from the deterministic city layout.
@@ -195,7 +212,12 @@ struct Game {
         aiRobots.reserve(static_cast<size_t>(config.aiCount()));
         aiTargets.reserve(static_cast<size_t>(config.aiCount()));
         for (int i = 0; i < config.aiCount(); ++i) {
-            auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem);
+            // A new game fields the heavy bird-class robot backed by a smaller
+            // standard humanoid; skirmish modes (team/FFA) keep the standard
+            // humanoid opponents.
+            const RobotClass robotClass =
+                config.isDuel() && i == 0 ? RobotClass::Heavy : RobotClass::Standard;
+            auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem, robotClass);
             const Vector3 spawn = aiSpawns[static_cast<size_t>(i)];
             robot->teamId = config.aiTeam(i);
             robot->position = spawn;
@@ -203,6 +225,7 @@ struct Game {
             robot->rig.yaw = robot->yaw;
             robot->rig.pelvisYaw = robot->yaw;
             robot->rig.setShader(lighting.getShader());
+            robot->rig.setMetalTexture(lighting.robotMetalTexture());
 
             Vector3 nearest{};
             float nearestDistance = 1e30f;
@@ -300,6 +323,7 @@ struct Game {
         if (config.isDuel()) {
             playerSpawn = cityLayout.duelPlayerSpawn;
             aiSpawns.push_back(cityLayout.duelOpponentSpawn);
+            aiSpawns.push_back(cityLayout.duelOpponentSpawn2);
             return;
         }
 
@@ -477,8 +501,11 @@ struct Game {
         if (!playerDied && !aiDied) return;
 
         if (config.isDuel()) {
-            if (playerDied) endMatch("AI WINS");
-            else endMatch("YOU WIN");
+            if (playerDied) {
+                endMatch("AI WINS");
+            } else if (totalAliveAi() == 0) {
+                endMatch("YOU WIN");  // both the heavy bird robot and the smaller robot are down
+            }
             return;
         }
 
@@ -751,13 +778,18 @@ struct Game {
         drawPlayerJumpjet();
         lighting.endWorldPass();
 
+        lighting.setMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness, 1.0f);
         player.draw();
         for (const auto& robot : aiRobots) robot->draw();
 
+        lighting.setMaterial();
         debrisSystem.draw();
         laserSystem.draw();
 
-        if (cameraController.firstPerson) player.rig.drawFirstPerson(camera);
+        if (cameraController.firstPerson) {
+            lighting.setMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness, 1.0f);
+            player.rig.drawFirstPerson(camera);
+        }
         if (aiDebug) {
             for (const auto& robot : aiRobots) robot->drawDebug3D();
         }
@@ -1305,6 +1337,515 @@ bool runCombatSmokeTests() {
         ramOpensLaserGap = ramTrace.entity == nullptr && ramTrace.distance > 30.0f;
     }
 
+    // --- Walkable building floors --------------------------------------------
+    // FloorPanels act as elevated slabs: bodies stand/land on their tops
+    // without damaging them, walk off edges and fall, side-ram/dash them as
+    // obstacles, and break them at once when jumping into the underside from
+    // below (continuing the climb / jumpjets). A real 2-floor building's roof
+    // is landable at its slab top.
+    bool floorStandLand = false;
+    bool floorTopWalk = false;
+    bool floorTopJumpSafe = false;
+    bool floorWalkOffFalls = false;
+    bool floorSideRam = false;
+    bool floorDashBreak = false;
+    bool floorJumpBreak = false;
+    bool floorJumpJetPass = false;
+    bool floorBuildRoofLand = false;
+    {
+        const Vector3 aim{0.0f, kRobotShoulderHeight, 10.0f};
+        const auto makeSlab = [](const Vector3& center, const Vector3& half) {
+            auto piece = std::make_unique<BuildingPiece>();
+            piece->type = PieceType::FloorPanel;
+            piece->floorIndex = 0;
+            piece->center = center;
+            piece->half = half;
+            piece->health = piece->maxHealth = 60.0f;
+            piece->baseColor = ColorHex(0x43464a);
+            piece->scorch = 1.0f;
+            return piece;
+        };
+
+        // Landing and standing on a slab top never damages it.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 4.0f, 30.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot lander{damage, &arena, nullptr};
+            lander.position = Vector3{0.0f, 8.0f, 30.0f};
+            lander.rig.position = lander.position;
+            InputManager input;
+            for (int i = 0; i < 120; ++i) {
+                lander.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            const float top = 4.0f + 0.125f;
+            floorStandLand =
+                lander.grounded() && std::abs(lander.position.y - top) < 0.01f &&
+                std::abs(slab->health - slab->maxHealth) < 1e-4f;
+        }
+
+        // Walking across a slab top stays supported and leaves it intact.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 3.0f, 30.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            const float top = 3.0f + 0.125f;
+            PlayerRobot walker{damage, &arena, nullptr};
+            walker.position = Vector3{0.0f, top, 28.0f};
+            walker.rig.position = walker.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            for (int i = 0; i < 15; ++i) {
+                walker.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            floorTopWalk =
+                walker.grounded() && std::abs(walker.position.y - top) < 0.01f &&
+                walker.position.z > 30.5f &&
+                std::abs(slab->health - slab->maxHealth) < 1e-4f;
+        }
+
+        // Jumping while standing on a slab lands back on it undamaged.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 3.0f, 30.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            const float top = 3.0f + 0.125f;
+            PlayerRobot jumper{damage, &arena, nullptr};
+            jumper.position = Vector3{0.0f, top, 30.0f};
+            jumper.rig.position = jumper.position;
+            InputManager input;
+            const auto step = [&](bool pressed, bool held) {
+                input.setJumpState(pressed, held);
+                jumper.update(kSmokeDelta, input, 0.0f, aim);
+            };
+            step(false, false);
+            step(true, true);
+            float peak = jumper.position.y;
+            for (int i = 0; i < 90; ++i) {
+                step(false, true);
+                peak = std::max(peak, jumper.position.y);
+            }
+            floorTopJumpSafe =
+                peak > top + 1.0f && jumper.grounded() &&
+                std::abs(jumper.position.y - top) < 0.01f &&
+                std::abs(slab->health - slab->maxHealth) < 1e-4f;
+        }
+
+        // Walking off a slab edge drops the robot back to the arena floor.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 3.0f, 30.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            const float top = 3.0f + 0.125f;
+            PlayerRobot walker{damage, &arena, nullptr};
+            walker.position = Vector3{0.0f, top, 31.5f};
+            walker.rig.position = walker.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            floorWalkOffFalls =
+                walker.grounded() && std::abs(walker.position.y) < 0.01f &&
+                walker.position.z > 33.5f &&
+                std::abs(slab->health - slab->maxHealth) < 1e-4f;
+        }
+
+        // Side contact rams the slab edge: walking grinds it without killing
+        // the robot through it.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 2.875f, 20.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot walker{damage, &arena, nullptr};
+            walker.position = Vector3{0.0f, 0.0f, 14.0f};
+            walker.rig.position = walker.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            floorSideRam = slab->health > 0.0f && slab->health < 55.0f &&
+                           walker.position.z > 15.5f &&
+                           walker.position.z < 17.0f &&
+                           std::abs(walker.position.y) < 1e-4f;
+        }
+
+        // Dash side contact obliterates the slab on the first contact frame.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 2.875f, 20.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot dasher{damage, &arena, nullptr};
+            dasher.position = Vector3{0.0f, 0.0f, 12.0f};
+            dasher.rig.position = dasher.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            input.setDashState(true);
+            for (int i = 0; i < 60; ++i) {
+                if (i > 0) input.setDashState(false);
+                dasher.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            floorDashBreak =
+                slab->health <= 0.0f && dasher.position.z > 23.0f;
+        }
+
+        // Jumping into a slab underside breaks it at once and does not clamp
+        // the jump; a mid-air jumpjet press then carries the robot past the
+        // old slab top through the opening.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeSlab(Vector3{0.0f, 3.725f, 40.0f},
+                                  Vector3{3.0f, 0.125f, 3.0f});
+            BuildingPiece* slab = piece.get();
+            bool died = false;
+            damage.addDeathListener(
+                [&](Damageable& entity) {
+                    if (&entity == slab) died = true;
+                });
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot robot{damage, &arena, nullptr};
+            robot.position = Vector3{0.0f, 0.0f, 40.0f};
+            robot.rig.position = robot.position;
+            InputManager input;
+            const auto step = [&](bool pressed, bool held) {
+                input.setJumpState(pressed, held);
+                robot.update(kSmokeDelta, input, 0.0f, aim);
+            };
+            step(true, true);
+            for (int i = 0; i < 10; ++i) step(false, true);
+            floorJumpBreak = died && slab->health <= 0.0f && !robot.grounded() &&
+                             robot.position.y > 0.75f;
+
+            step(true, true);  // mid-air press ignites the jumpjets
+            const bool jetOn = robot.jumpjetActive();
+            float peak = robot.position.y;
+            for (int i = 0; i < 60; ++i) {
+                step(false, true);
+                peak = std::max(peak, robot.position.y);
+            }
+            floorJumpJetPass = jetOn && peak > 4.2f;
+        }
+
+        // A real 2-floor building's roof slab (top 0.6 + 2*3 + 0.25 = 6.85)
+        // is landable and stays undamaged.
+        {
+            DamageSystem damage;
+            Arena arena;
+            BuildingSpec spec;
+            spec.position = Vector3{0.0f, 0.0f, 0.0f};
+            spec.seed = 5;
+            spec.floorsOverride = 2;
+            Building building = createBuilding(spec, damage);
+            arena.addBuildingPieces(building.pieces);
+
+            const float roofTop = 0.6f + 2.0f * kFloorHeight + 0.25f;
+            PlayerRobot lander{damage, &arena, nullptr};
+            lander.position = Vector3{0.0f, roofTop + 3.0f, 0.0f};
+            lander.rig.position = lander.position;
+            InputManager input;
+            for (int i = 0; i < 120; ++i) {
+                lander.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            bool roofSlabFound = false;
+            bool roofIntact = true;
+            for (const auto& piece : building.pieces) {
+                if (!piece || piece->type != PieceType::FloorPanel ||
+                    piece->floorIndex != 1) {
+                    continue;
+                }
+                roofSlabFound = true;
+                if (std::abs(piece->health - piece->maxHealth) > 1e-4f) {
+                    roofIntact = false;
+                }
+            }
+            floorBuildRoofLand =
+                roofSlabFound && roofIntact && lander.grounded() &&
+                std::abs(lander.position.y - roofTop) < 0.01f;
+        }
+    }
+
+    // --- Ramming upright facade pieces --------------------------------------
+    // Walls, glass and frames are vertical side obstacles: walking into one
+    // grinds it while blocking the robot, dashing obliterates it and passes
+    // through the opening, and ground-floor pieces block ground nav only when
+    // Standing within the body's vertical span.
+    bool facadeWallRam = false;
+    bool facadeDashBreak = false;
+    bool facadeCladding = false;
+    bool facadeGlassFrame = false;
+    bool facadeUpperClear = false;
+    bool facadeNavRefresh = false;
+    bool facadeBuildingRam = false;
+    {
+        const Vector3 aim{0.0f, kRobotShoulderHeight, 10.0f};
+        const auto makeFacade = [](PieceType type, int floor, const Vector3& center,
+                                   const Vector3& half, float health) {
+            auto piece = std::make_unique<BuildingPiece>();
+            piece->type = type;
+            piece->floorIndex = floor;
+            piece->center = center;
+            piece->half = half;
+            piece->health = piece->maxHealth = health;
+            piece->baseColor = ColorHex(0x565c60);
+            piece->scorch = 1.0f;
+            return piece;
+        };
+
+        // Walking into a ground-floor wall grinds it yet stays blocked.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeFacade(PieceType::WallPanel, 0,
+                                    Vector3{0.0f, 2.1f, 20.0f},
+                                    Vector3{1.0f, 1.5f, 0.1f}, 50.0f);
+            BuildingPiece* wall = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot walker{damage, &arena, nullptr};
+            walker.position = Vector3{0.0f, 0.0f, 14.0f};
+            walker.rig.position = walker.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            facadeWallRam = wall->health > 0.0f && wall->health < 45.0f &&
+                            std::abs(walker.position.z - 19.2f) < 0.2f &&
+                            std::abs(walker.position.y) < 1e-4f;
+        }
+
+        // Dashing through the wall destroys it and clears the nav footprint.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeFacade(PieceType::WallPanel, 0,
+                                    Vector3{0.0f, 2.1f, 20.0f},
+                                    Vector3{1.0f, 1.5f, 0.1f}, 50.0f);
+            BuildingPiece* wall = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            const Vector3 probe{0.0f, 0.0f, 20.0f};
+            const bool blockedBefore = arena.isBlockedXZ(probe, kRobotRadius);
+            PlayerRobot dasher{damage, &arena, nullptr};
+            dasher.position = Vector3{0.0f, 0.0f, 14.0f};
+            dasher.rig.position = dasher.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            input.setDashState(true);
+            for (int i = 0; i < 60; ++i) {
+                if (i > 0) input.setDashState(false);
+                dasher.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            facadeDashBreak = wall->health <= 0.0f && dasher.position.z > 23.0f;
+            facadeNavRefresh =
+                blockedBefore && !arena.isBlockedXZ(probe, kRobotRadius);
+        }
+
+        // Cladding behind a wall is registered too: a dash breaks the wall and
+        // the exposed cladding sheet, while walking grinds through the sheet.
+        {
+            auto makeCladTest = [&](bool layered) {
+                DamageSystem damage;
+                Arena arena;
+                std::vector<std::unique_ptr<BuildingPiece>> pieces;
+                BuildingPiece* wall = nullptr;
+                if (layered) {
+                    auto wallPiece = makeFacade(PieceType::WallPanel, 0,
+                                                Vector3{0.0f, 2.1f, 20.0f},
+                                                Vector3{1.0f, 1.5f, 0.1f}, 50.0f);
+                    wall = wallPiece.get();
+                    damage.registerEntity(*wallPiece);
+                    pieces.push_back(std::move(wallPiece));
+                }
+                auto cladPiece = makeFacade(PieceType::Cladding, 0,
+                                            Vector3{0.0f, 1.95f, 19.96f},
+                                            Vector3{3.0f, 1.35f, 0.04f}, 25.0f);
+                BuildingPiece* cladding = cladPiece.get();
+                damage.registerEntity(*cladPiece);
+                pieces.push_back(std::move(cladPiece));
+                arena.addBuildingPieces(pieces);
+
+                const Vector3 probe{0.0f, 0.0f, 19.96f};
+                const bool blockedBefore = arena.isBlockedXZ(probe, kRobotRadius);
+                PlayerRobot robot{damage, &arena, nullptr};
+                robot.position = Vector3{0.0f, 0.0f, 14.0f};
+                robot.rig.position = robot.position;
+                InputManager input;
+                input.setMoveState(true, false, false, false);
+                if (layered) input.setDashState(true);
+                const int frames = layered ? 60 : 105;
+                for (int i = 0; i < frames; ++i) {
+                    if (i > 0) input.setDashState(false);
+                    robot.update(kSmokeDelta, input, 0.0f, aim);
+                }
+                const bool wallGone = !layered || wall->health <= 0.0f;
+                return blockedBefore && wallGone && cladding->health <= 0.0f &&
+                       robot.position.z > 23.0f &&
+                       !arena.isBlockedXZ(probe, kRobotRadius);
+            };
+            facadeCladding = makeCladTest(true) && makeCladTest(false);
+        }
+
+        // Glass on the outside of a window frame shatters first; the frame
+        // then grinds and keeps the robot from passing.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto framePiece = makeFacade(PieceType::WindowFrame, 0,
+                                         Vector3{0.0f, 2.1f, 20.0f},
+                                         Vector3{1.0f, 1.2f, 0.075f}, 30.0f);
+            auto glassPiece = makeFacade(PieceType::WindowGlass, 0,
+                                         Vector3{0.0f, 2.1f, 19.88f},
+                                         Vector3{0.85f, 0.9f, 0.0375f}, 10.0f);
+            BuildingPiece* frame = framePiece.get();
+            BuildingPiece* glass = glassPiece.get();
+            damage.registerEntity(*framePiece);
+            damage.registerEntity(*glassPiece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(framePiece));
+            pieces.push_back(std::move(glassPiece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot walker{damage, &arena, nullptr};
+            walker.position = Vector3{0.0f, 0.0f, 14.0f};
+            walker.rig.position = walker.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            facadeGlassFrame =
+                glass->health <= 0.0f && frame->health > 0.0f &&
+                frame->health < 28.0f && walker.position.z > 19.0f &&
+                walker.position.z < 19.35f;
+        }
+
+        // An upper-floor wall does not block a ground-level body or ground nav.
+        {
+            DamageSystem damage;
+            Arena arena;
+            auto piece = makeFacade(PieceType::WallPanel, 1,
+                                    Vector3{0.0f, 5.1f, 20.0f},
+                                    Vector3{1.0f, 1.5f, 0.1f}, 50.0f);
+            BuildingPiece* wall = piece.get();
+            damage.registerEntity(*piece);
+            std::vector<std::unique_ptr<BuildingPiece>> pieces;
+            pieces.push_back(std::move(piece));
+            arena.addBuildingPieces(pieces);
+
+            PlayerRobot walker{damage, &arena, nullptr};
+            walker.position = Vector3{0.0f, 0.0f, 14.0f};
+            walker.rig.position = walker.position;
+            InputManager input;
+            input.setMoveState(true, false, false, false);
+            for (int i = 0; i < 60; ++i) {
+                walker.update(kSmokeDelta, input, 0.0f, aim);
+            }
+            facadeUpperClear =
+                wall->health == wall->maxHealth && walker.position.z > 25.0f &&
+                !arena.isBlockedXZ(Vector3{0.0f, 0.0f, 20.0f}, kRobotRadius);
+        }
+
+        // A real generated building's ground-floor facade is registered: after
+        // clearing the foundation, walking into a south wall grinds it and is
+        // held outside the building.
+        {
+            DamageSystem damage;
+            Arena arena;
+            BuildingSpec spec;
+            spec.position = Vector3{0.0f, 0.0f, 0.0f};
+            spec.seed = 5;
+            spec.floorsOverride = 2;
+            Building building = createBuilding(spec, damage);
+            arena.addBuildingPieces(building.pieces);
+
+            for (const auto& p : building.pieces) {
+                if (p && (p->type == PieceType::Foundation ||
+                          p->type == PieceType::FoundationStep)) {
+                    damage.applyDamage(*p, 1.0e6f, p->center, RobotPart::None);
+                }
+            }
+            BuildingPiece* target = nullptr;
+            for (const auto& p : building.pieces) {
+                if (p && p->type == PieceType::WallPanel && p->floorIndex == 0 &&
+                    p->center.z < -4.0f && p->health > 0.0f) {
+                    target = p.get();
+                    break;
+                }
+            }
+            if (target != nullptr) {
+                PlayerRobot walker{damage, &arena, nullptr};
+                walker.position =
+                    Vector3{target->center.x, 0.0f, target->center.z - 2.5f};
+                walker.rig.position = walker.position;
+                InputManager input;
+                input.setMoveState(true, false, false, false);
+                for (int i = 0; i < 60; ++i) {
+                    walker.update(kSmokeDelta, input, 0.0f, aim);
+                }
+                facadeBuildingRam =
+                    target->health > 0.0f && target->health < 45.0f &&
+                    walker.position.z > target->center.z - 1.3f &&
+                    walker.position.z < target->center.z - 0.4f &&
+                    std::abs(walker.position.y) < 1e-4f;
+            }
+        }
+    }
+
     // Reticle sway pixels: hip-fire walking drifts the crosshair by several
     // pixels; aiming settles it back onto the view center.
     bool reticleHipSway = false;
@@ -1621,10 +2162,11 @@ bool runCombatSmokeTests() {
         };
         const auto floorWearOk = [&](const Building& b) {
             for (int f = 0; f < b.floors; ++f) {
-                // Upper storeys carry 8 windows (door-side walls included) so a
-                // full floor is 32 metric pieces, 30 on the door storey.
+                // Upper storeys carry 8 open window frames (door-side walls
+                // included) so a full floor is 24 metric pieces, 23 on the
+                // door storey; wear budgets remove up to 7 of them.
                 const int metric = metricCount(b, f);
-                if (metric < 24 || metric > 32) return false;
+                if (metric < 17 || metric > 24) return false;
                 if (b.structuralRatio(f) >= 0.25f) return false;
             }
             return true;
@@ -1738,11 +2280,11 @@ bool runCombatSmokeTests() {
         decayWeathered =
             worn.decay == BuildingDecay::Weathered &&
             worn.floors == worn.plannedFloors &&
-            intact.floors == worn.plannedFloors && metricCount(intact, 0) == 30 &&
+            intact.floors == worn.plannedFloors && metricCount(intact, 0) == 23 &&
             wornBaseRubble >= 16 && wornBaseMinY >= 0.0f && wornBaseMaxY < 3.0f &&
             wornUpperRubble == 0 &&
             totalMetric(worn) < totalMetric(intact) &&
-            totalMetric(worn) >= worn.floors * 23 &&
+            totalMetric(worn) >= worn.floors * 18 &&
             floorWearOk(worn) && floorWearOk(intact);
 
         // Flicker pattern: mostly steady, occasional short dim/bright bursts.
@@ -2215,9 +2757,11 @@ bool runCombatSmokeTests() {
         {
             Game game(MatchConfig::duel());
             game.smokeMode = true;
+            for (const auto& pinned : game.aiRobots) {
+                pinned->takePartDamage(RobotPart::LegL, 1.0e6f, {});
+                pinned->takePartDamage(RobotPart::LegR, 1.0e6f, {});  // never moves
+            }
             AIRobot* bot = game.aiRobots.front().get();
-            bot->takePartDamage(RobotPart::LegL, 1.0e6f, {});
-            bot->takePartDamage(RobotPart::LegR, 1.0e6f, {});  // pinned: never moves
             game.frame(kSmokeDelta);                           // seed the diff
             const Vector3 start = bot->position;
             bot->position = Vector3{start.x + 2.0f, 0.0f, start.z};
@@ -2376,8 +2920,9 @@ bool runCombatSmokeTests() {
     bool frustumCulling = false;
     bool lodTiers = false;
     bool lodSilhouette = false;
-    bool lodDetailKeepsSilhouette = false;
+    bool lodDetailFallback = false;
     bool lodDamagedFallback = false;
+    bool lodFrameHollow = false;
     bool lodCollapseFallback = false;
     bool lodDecayFallback = false;
     bool lodHighwayFallback = false;
@@ -2426,9 +2971,17 @@ bool runCombatSmokeTests() {
         const int farCount = lodBuilding.draw(nullptr, nullptr, &farPos);
         lodSilhouette = nearCount > 100 && farCount == 1;
 
-        // 3b. Damage-aware silhouette: detail loss keeps the one-box fast path,
-        //     structural loss opens holes via Far-tier geometry, collapse also
-        //     drops the box, and decayed layouts never use it.
+        // 3b. Damage-aware silhouette: ANY facade loss (window frames, walls)
+        //     drops the one-box fast path and renders full Near-tier geometry
+        //     so the destroyed pieces are visibly missing. Pre-decayed layouts
+        //     keep the cheaper Far fallback, and collapse also drops the box.
+        const auto alivePieces = [](const Building& building) {
+            int count = 0;
+            for (const auto& piece : building.pieces) {
+                if (piece && piece->health > 0.0f) ++count;
+            }
+            return count;
+        };
         const auto farVisibleAlive = [](const Building& building) {
             int count = 0;
             for (const auto& piece : building.pieces) {
@@ -2438,30 +2991,30 @@ bool runCombatSmokeTests() {
             }
             return count;
         };
-        BuildingPiece* lodGlass = nullptr;
+        BuildingPiece* lodFrame = nullptr;
         BuildingPiece* lodWall = nullptr;
         for (const auto& piece : lodBuilding.pieces) {
             if (!piece) continue;
-            if (lodGlass == nullptr && piece->type == PieceType::WindowGlass) {
-                lodGlass = piece.get();
+            if (lodFrame == nullptr && piece->type == PieceType::WindowFrame) {
+                lodFrame = piece.get();
             }
             if (lodWall == nullptr && piece->type == PieceType::WallPanel) {
                 lodWall = piece.get();
             }
         }
-        if (lodGlass != nullptr && lodWall != nullptr) {
-            const int farVisibleBefore = farVisibleAlive(lodBuilding);
-            lodDamage.applyDamage(*lodGlass, 1.0e6f, lodGlass->center, RobotPart::None);
+        if (lodFrame != nullptr && lodWall != nullptr) {
+            lodDamage.applyDamage(*lodFrame, 1.0e6f, lodFrame->center, RobotPart::None);
             const int detailFarCount = lodBuilding.draw(nullptr, nullptr, &farPos);
-            lodDetailKeepsSilhouette =
-                lodGlass->health <= 0.0f && detailFarCount == 1;
+            lodDetailFallback = lodFrame->health <= 0.0f &&
+                                !lodBuilding.silhouetteValid &&
+                                detailFarCount > 1 &&
+                                detailFarCount == alivePieces(lodBuilding);
 
             lodDamage.applyDamage(*lodWall, 1.0e6f, lodWall->center, RobotPart::None);
             const int damagedFarCount = lodBuilding.draw(nullptr, nullptr, &farPos);
-            lodDamagedFallback =
-                lodWall->health <= 0.0f && farVisibleBefore > 1 &&
-                damagedFarCount == farVisibleAlive(lodBuilding) &&
-                damagedFarCount == farVisibleBefore - 1;
+            lodDamagedFallback = lodWall->health <= 0.0f &&
+                                 damagedFarCount == alivePieces(lodBuilding) &&
+                                 damagedFarCount == detailFarCount - 1;
         }
 
         // Collapse moves pieces while they stay alive: the box must still go.
@@ -2496,6 +3049,22 @@ bool runCombatSmokeTests() {
             const int farDrawn = oval.building.draw(nullptr, nullptr, &highwayFar);
             lodHighwayFallback =
                 farDrawn > 1 && farDrawn == farVisibleAlive(oval.building);
+        }
+
+        // Window/door frames are hollow: rays through the opening pass, rays
+        // at the border bars still hit. This keeps window openings passable.
+        {
+            BuildingPiece frame;
+            frame.type = PieceType::WindowFrame;
+            frame.center = Vector3{0.0f, 2.0f, 0.0f};
+            frame.half = Vector3{1.4f, 1.5f, 0.075f};
+            frame.health = frame.maxHealth = 30.0f;
+            frame.baseColor = pieceColor(PieceType::WindowFrame);
+            frame.scorch = 1.0f;
+            const Ray through{{0.0f, 2.0f, -10.0f}, {0.0f, 0.0f, 1.0f}};
+            const Ray border{{1.25f, 2.0f, -10.0f}, {0.0f, 0.0f, 1.0f}};
+            lodFrameHollow = frame.rayHit(through, 100.0f, nullptr) < 0.0f &&
+                             frame.rayHit(border, 100.0f, nullptr) >= 0.0f;
         }
 
         // 4. Lamp light pool: only the nearest budget lamps stay registered.
@@ -2642,6 +3211,24 @@ bool runCombatSmokeTests() {
         octagonFloorNoZFight = allDistinct;
     }
 
+    bool surfaceTextures = false;
+    bool surfaceBatching = false;
+    {
+        Game game(MatchConfig::duel());
+        game.smokeMode = true;
+        surfaceTextures = surfaceTexturesValid(game.lighting, game.player.rig);
+        for (const auto& robot : game.aiRobots) {
+            surfaceTextures =
+                surfaceTextures &&
+                robot->rig.usesMetalTexture(game.lighting.robotMetalTexture());
+        }
+        game.frame(kSmokeDelta);
+        game.draw();
+        surfaceBatching = game.lighting.lastFlushedSurfaceGroups() >= 2 &&
+                          game.lighting.lastFlushedConcreteCubes() > 0 &&
+                          game.lighting.lastFlushedMetalCubes() > 0;
+    }
+
     passed = glassBlocked && destroyedGlassOpen && aiReposition && guardBlocked &&
              allyUnharmed && allyCleared && enemyHit && jumpArc && jumpjetThrust &&
              jumpjetFuelDelay && oneLegJump && oneLegNoJet && noLegsNoJump &&
@@ -2666,10 +3253,21 @@ bool runCombatSmokeTests() {
                aiChasesElevatedPlayer && minimapMovingOnly && minimapMapping &&
                aiSensorMoving && aiSensorStill && aiSensorRange && aiSensorLos &&
                aiSearchWander && aiTeamRelocation && frustumCulling && lodTiers &&
-               lodSilhouette && lodDetailKeepsSilhouette && lodDamagedFallback &&
-               lodCollapseFallback && lodDecayFallback && lodHighwayFallback &&
+               lodSilhouette && lodDetailFallback && lodDamagedFallback &&
+               lodFrameHollow && lodCollapseFallback && lodDecayFallback &&
+               lodHighwayFallback &&
                lightLodPool && lightEviction && octagonCornerFit &&
-               octagonFloorNoZFight;
+               octagonFloorNoZFight && floorStandLand && floorTopWalk &&
+               floorTopJumpSafe && floorWalkOffFalls && floorSideRam &&
+               floorDashBreak && floorJumpBreak && floorJumpJetPass &&
+               floorBuildRoofLand && facadeWallRam && facadeDashBreak &&
+               facadeCladding && facadeGlassFrame && facadeUpperClear &&
+               facadeNavRefresh && facadeBuildingRam && surfaceTextures &&
+               surfaceBatching;
+
+    TraceLog(LOG_INFO,
+             "surface-smoke: ready=%d textures=%d batching=%d",
+             surfaceTextures, surfaceTextures, surfaceBatching);
 
     TraceLog(LOG_INFO,
              "combat-smoke: glassBlocked=%d destroyedGlassOpen=%d aiReposition=%d "
@@ -2714,13 +3312,24 @@ bool runCombatSmokeTests() {
              minimapMovingOnly, minimapMapping, aiSensorMoving, aiSensorStill,
              aiSensorRange, aiSensorLos, aiSearchWander, aiTeamRelocation);
     TraceLog(LOG_INFO,
-             "lod-smoke: frustum=%d tiers=%d silhouette=%d detailKeep=%d damaged=%d "
-             "collapse=%d decay=%d highway=%d lampPool=%d eviction=%d",
-             frustumCulling, lodTiers, lodSilhouette, lodDetailKeepsSilhouette,
-             lodDamagedFallback, lodCollapseFallback, lodDecayFallback,
-             lodHighwayFallback, lightLodPool, lightEviction);
+             "lod-smoke: frustum=%d tiers=%d silhouette=%d detailFallback=%d damaged=%d "
+             "frameHollow=%d collapse=%d decay=%d highway=%d lampPool=%d eviction=%d",
+             frustumCulling, lodTiers, lodSilhouette, lodDetailFallback,
+             lodDamagedFallback, lodFrameHollow, lodCollapseFallback,
+             lodDecayFallback, lodHighwayFallback, lightLodPool, lightEviction);
     TraceLog(LOG_INFO, "octagon-smoke: cornerFit=%d floorNoZFight=%d",
              octagonCornerFit, octagonFloorNoZFight);
+    TraceLog(LOG_INFO,
+             "floor-smoke: standLand=%d topWalk=%d topJumpSafe=%d walkOff=%d "
+             "sideRam=%d dashBreak=%d jumpBreak=%d jumpJetPass=%d buildRoof=%d",
+             floorStandLand, floorTopWalk, floorTopJumpSafe, floorWalkOffFalls,
+             floorSideRam, floorDashBreak, floorJumpBreak, floorJumpJetPass,
+             floorBuildRoofLand);
+    TraceLog(LOG_INFO,
+             "facade-smoke: wallRam=%d dashBreak=%d cladding=%d glassFrame=%d "
+             "upperClear=%d navRefresh=%d building=%d",
+             facadeWallRam, facadeDashBreak, facadeCladding, facadeGlassFrame,
+             facadeUpperClear, facadeNavRefresh, facadeBuildingRam);
     TraceLog(LOG_INFO,
              "jump-smoke: arc=%d jumpjetThrust=%d fuelDelay=%d oneLegJump=%d "
              "oneLegNoJet=%d noLegsNoJump=%d",
@@ -3102,6 +3711,14 @@ int main(int argc, char** argv) {
                 ? distanceXz(primary->position, game->player.position)
                 : 0.0f;
 
+        const bool surfaceTextures = surfaceTexturesValid(game->lighting, game->player.rig);
+        bool robotTexturesBound = surfaceTextures;
+        for (const auto& robot : game->aiRobots) {
+            robotTexturesBound =
+                robotTexturesBound &&
+                robot->rig.usesMetalTexture(game->lighting.robotMetalTexture());
+        }
+
         bool passed = false;
         if (jumpSmokeArg) {
             passed = jumpSmokePeak > 1.30f && jumpSmokePeak < 1.60f &&
@@ -3125,6 +3742,9 @@ int main(int argc, char** argv) {
         } else {
             passed = anyMoved;
         }
+        passed = passed && robotTexturesBound;
+        TraceLog(LOG_INFO, "smoke: surfaceTextures=%d robotTexturesBound=%d",
+                 surfaceTextures, robotTexturesBound);
 
         TraceLog(LOG_INFO,
                  "smoke: mode=%d ai=%d anyMoved=%d friendlyFire=%d spectator=%d "

@@ -28,23 +28,24 @@ constexpr float kArmDebrisSize = 0.55f;
 float wrapAngle(float angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 }  // namespace
 
-AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris)
-    : debris_(debris), damageSystem_(damageSystem), rig({}) {
+AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
+                 RobotClass robotClass)
+    : debris_(debris), damageSystem_(damageSystem), rig(buildForClass(robotClass)) {
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
-    health = kAiHealth;
-    shield = maxShield = kAiShield;
+    const RobotBuild& profile = build();
+    health = profile.torsoHealth;
+    shield = maxShield = profile.shield;
 
-    // Sectional health: torso matches the player; the rest is shared.
+    // Sectional health from the class profile (heavy has +30% on each part).
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
-    parts[static_cast<int>(RobotPart::Head)] = {robotVitals::kHeadHealth,
-                                                robotVitals::kHeadHealth, false};
+    parts[static_cast<int>(RobotPart::Head)] = {profile.headHealth, profile.headHealth, false};
     for (const RobotPart part : {RobotPart::ArmL, RobotPart::ArmR}) {
-        parts[static_cast<int>(part)] = {robotVitals::kArmHealth, robotVitals::kArmHealth, false};
+        parts[static_cast<int>(part)] = {profile.armHealth, profile.armHealth, false};
     }
     for (const RobotPart part : {RobotPart::LegL, RobotPart::LegR}) {
-        parts[static_cast<int>(part)] = {robotVitals::kLegHealth, robotVitals::kLegHealth, false};
+        parts[static_cast<int>(part)] = {profile.legHealth, profile.legHealth, false};
     }
 
     damageSystem.registerEntity(*this);
@@ -89,6 +90,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         position.y > 0.5f,
         dashFuel_,
         jumpjetFuel_,
+        build().radius,
     };
     const AiIntent intent = tactics_.update(dt, self, targets);
     applyIntent(intent, dt);
@@ -128,11 +130,11 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     const float prevZ = position.z;
     float intendedSpeed = 0.0f;
     if (dashing_ && speedScale() > 0.0f) {
-        intendedSpeed = kAiSpeed * robotMove::kDashSpeedScale * speedScale();
+        intendedSpeed = build().speed * robotMove::kDashSpeedScale * speedScale();
         position.x += dashDir_.x * intendedSpeed * dt;
         position.z += dashDir_.z * intendedSpeed * dt;
     } else if (speedScale() > 0.0f && Vector3LengthSqr(move) > 1e-6f) {
-        float speed = kAiSpeed * speedScale();
+        float speed = build().speed * speedScale();
         if (crouching_) speed *= robotMove::kCrouchSpeedScale;
         intendedSpeed = speed;
         position.x += move.x * intendedSpeed * dt;
@@ -196,7 +198,8 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     updateDashFuel(dt);
     updateVerticalMotion(dt);
     if (arena_) {
-        if (BuildingPiece* contacted = arena_->collide(position, kRobotRadius);
+        if (BuildingPiece* contacted = arena_->collide(position, build().radius,
+                                                       build().topHeight);
             contacted != nullptr && intendedSpeed > 0.0f) {
             if (dashing_) {
                 damageSystem_.applyDamage(*contacted, 1.0e6f, position);
@@ -223,9 +226,9 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     const float horiz = std::sqrt(aimFlat.x * aimFlat.x + aimFlat.z * aimFlat.z);
     float pitch;
     if (horiz > 0.05f) {
-        pitch = std::atan2(aimTarget_.y - kRobotShoulderHeight, horiz);
+        pitch = std::atan2(aimTarget_.y - rig.shoulderHeight(), horiz);
     } else {
-        pitch = aimTarget_.y >= kRobotShoulderHeight ? RobotRig::kMaxArmPitch
+        pitch = aimTarget_.y >= rig.shoulderHeight() ? RobotRig::kMaxArmPitch
                                                      : -RobotRig::kMaxArmPitch;
     }
     // Shoulder-aim pose while firing windows are open (raise blend, as if
@@ -274,12 +277,17 @@ bool AIRobot::tryActivateJumpjet() {
 }
 
 void AIRobot::updateVerticalMotion(float dt) {
-    // Ground under the feet: the highway's walkable surface when attached,
-    // otherwise the flat arena floor.
-    const float ground =
-        highway_ != nullptr
-            ? highway_->groundHeight(position, position.y, robotMove::kMaxStepUp, nullptr)
-            : 0.0f;
+    // Ground under the feet: the highway's walkable surface when attached plus
+    // any Standing FloorPanel top within step range (same as the player).
+    float ground = 0.0f;
+    if (highway_ != nullptr) {
+        ground = highway_->groundHeight(position, position.y, robotMove::kMaxStepUp,
+                                        nullptr);
+    }
+    if (arena_ != nullptr) {
+        ground = std::max(ground, arena_->floorGroundHeight(position, position.y,
+                                                            robotMove::kMaxStepUp));
+    }
 
     if (grounded_) {
         if (position.y - ground > robotMove::kMaxStepUp) {
@@ -301,6 +309,17 @@ void AIRobot::updateVerticalMotion(float dt) {
 
     const float previousY = position.y;
     position.y += verticalVelocity_ * dt;
+
+    // Jump-through: rising into a FloorPanel slab from below breaks it at
+    // once and keeps the climb going (same as the player).
+    if (arena_ != nullptr && verticalVelocity_ > 0.0f) {
+        BuildingPiece* slab = nullptr;
+        const float underside =
+            arena_->floorUndersideAbove(position, previousY, &slab);
+        if (slab != nullptr && position.y + build().topHeight >= underside - 0.05f) {
+            damageSystem_.applyDamage(*slab, 1.0e6f, position);
+        }
+    }
 
     // Ceiling bonk: rising into the deck underside stops the climb.
     if (highway_ != nullptr && verticalVelocity_ > 0.0f) {
@@ -389,8 +408,9 @@ void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitP
             const bool left = part == RobotPart::ArmL;
             rig.armDestroyed[left ? 0 : 1] = true;
             if (debris_ != nullptr) {
-                debris_->spawnBurst(rig.armBurstPoint(left), kArmDebrisSize, kArmDebrisCount,
-                                    PieceType::Count);
+                debris_->spawnBurst(rig.armBurstPoint(left),
+                                    kArmDebrisSize * (build().radius / kRobotRadius),
+                                    kArmDebrisCount, PieceType::Count);
             }
             break;
         }

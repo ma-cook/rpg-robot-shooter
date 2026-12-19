@@ -1,6 +1,7 @@
 #include "world/Arena.hpp"
 
 #include "math/Geom.hpp"
+#include "robot/RobotFactory.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/CityLayout.hpp"
 #include "world/LightingSystem.hpp"
@@ -10,6 +11,8 @@
 
 namespace {
 constexpr float kMinObstacleFootprint = 0.5f;
+/** Edge slack for slab support/underside queries (matches Highway surfaces). */
+constexpr float kFloorSurfaceMargin = 0.25f;
 
 // Colors
 constexpr unsigned int kColRoad  = 0x2a2a2a;  // dark grey
@@ -134,15 +137,24 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
             piece->type == PieceType::Rubble && piece->center.y - piece->half.y < 2.0f;
         const bool standsOnGround = piece->type == PieceType::Foundation ||
                                     piece->type == PieceType::FoundationStep ||
-                                    piece->type == PieceType::Pillar ||
-                                    (piece->type == PieceType::FloorPanel && piece->floorIndex == 0) ||
-                                    groundRubble;
+                                    piece->type == PieceType::Pillar || groundRubble;
+        // FloorPanels are elevated slabs: registered for support/underside
+        // queries and side collision instead of acting as ground walls.
+        const bool isFloorSlab = piece->type == PieceType::FloorPanel;
+        // Upright facade pieces (walls, glass, frames, doors, cladding and roof
+        // parapets) are vertical side obstacles over their own y span so
+        // robots must break them to pass (and their death leaves a visible gap
+        // in the building).
+        const bool isSideSolid = isUprightFacadePiece(piece->type);
         // Highway ramps register nav-only: AI pathing avoids them, while the
         // player climbs their slope via the ground-height system.
         const bool isRamp = piece->type == PieceType::HighwayRamp;
-        if (!standsOnGround && !isRamp) continue;
+        if (!standsOnGround && !isRamp && !isFloorSlab && !isSideSolid) continue;
 
-        if (std::min(piece->half.x, piece->half.z) * 2.0f < kMinObstacleFootprint) continue;
+        if (!isSideSolid &&
+            std::min(piece->half.x, piece->half.z) * 2.0f < kMinObstacleFootprint) {
+            continue;
+        }
 
         PieceBox box;
         box.piece = piece.get();
@@ -152,13 +164,16 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
         box.cosYaw = std::cos(piece->yaw);
         box.sinYaw = std::sin(piece->yaw);
         box.top = piece->center.y + piece->half.y;
+        box.bottom = piece->center.y - piece->half.y;
         box.navOnly = isRamp;
+        box.floorSlab = isFloorSlab;
+        box.sideSolid = isSideSolid;
         buildingBoxes_.push_back(box);
         registerBoxInGrid(buildingBoxes_.size() - 1);
     }
 }
 
-BuildingPiece* Arena::collide(Vector3& position, float radius) const {
+BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) const {
     const float half = kArenaSize * 0.5f;
 
     // 1. Boundary walls: clamp inside the inner faces.
@@ -170,23 +185,107 @@ BuildingPiece* Arena::collide(Vector3& position, float radius) const {
     //    local frame. Dead pieces are skipped lazily. The last piece that
     //    actually pushed the body out is reported for ram damage. Pieces
     //    entirely below the body's feet are stepped over (e.g. pillars under
-    //    the highway deck) and nav-only ramps never push.
+    //    the highway deck) and nav-only ramps never push; facade pieces are
+    //    handled over their own y span in step 4.
     BuildingPiece* contacted = nullptr;
     const std::vector<size_t>& candidates = queryCandidates(position, radius);
     for (size_t index : candidates) {
         const PieceBox& entry = buildingBoxes_[index];
         if (entry.piece->health <= 0.0f) continue;
-        if (entry.navOnly) continue;
+        if (entry.navOnly || entry.floorSlab || entry.sideSolid) continue;
         if (entry.top <= position.y + 0.1f) continue;
         if (geom::pushOutCircleObbXz(position, radius, entry.center,
                                      Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
             contacted = entry.piece;
         }
     }
+
+    // 3. Elevated FloorPanel slabs: side contact only. The body must overlap
+    //    the slab's vertical span while standing outside its footprint; being
+    //    on top, underneath, or inside the footprint is not a side push (the
+    //    support/underside queries handle those and a jump breaks the slab).
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
+        if (!entry.floorSlab) continue;
+        BuildingPiece& piece = *entry.piece;
+        if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
+        const float bottom = piece.center.y - piece.half.y;
+        const float top = piece.center.y + piece.half.y;
+        if (position.y >= top - 0.05f) continue;
+        if (position.y + bodyTop <= bottom + 0.05f) continue;
+        if (geom::pointNearObbXz(position, 0.0f, entry.center, entry.half, entry.yaw)) {
+            continue;  // above/below interior, not against an edge
+        }
+        if (geom::pushOutCircleObbXz(position, radius, entry.center,
+                                     Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
+            contacted = &piece;
+        }
+    }
+
+    // 4. Upright facade pieces (walls, glass, frames, doors): side contact
+    //    while the body's vertical span overlaps the piece. Only Standing
+    //    pieces block; walking under an upper-floor piece stays clear.
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
+        if (!entry.sideSolid) continue;
+        BuildingPiece& piece = *entry.piece;
+        if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
+        if (entry.top <= position.y + 0.1f) continue;
+        if (entry.bottom >= position.y + bodyTop - 0.05f) continue;
+        if (geom::pushOutCircleObbXz(position, radius, entry.center,
+                                     Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
+            contacted = &piece;
+        }
+    }
     return contacted;
 }
 
-bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
+float Arena::floorGroundHeight(const Vector3& pos, float bodyY, float stepUp) const {
+    float ground = 0.0f;
+    const float reach = bodyY + stepUp;
+    const std::vector<size_t>& candidates = queryCandidates(pos, kFloorSurfaceMargin);
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
+        if (!entry.floorSlab) continue;
+        const BuildingPiece& piece = *entry.piece;
+        if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
+        const float top = piece.center.y + piece.half.y;
+        if (top > reach + 1.0e-4f) continue;
+        if (!geom::pointNearObbXz(pos, kFloorSurfaceMargin, entry.center, entry.half,
+                                  entry.yaw)) {
+            continue;
+        }
+        ground = std::max(ground, top);
+    }
+    return ground;
+}
+
+float Arena::floorUndersideAbove(const Vector3& pos, float fromY,
+                                 BuildingPiece** pieceOut) const {
+    float best = 1.0e30f;
+    BuildingPiece* bestPiece = nullptr;
+    const std::vector<size_t>& candidates = queryCandidates(pos, kFloorSurfaceMargin);
+    for (size_t index : candidates) {
+        const PieceBox& entry = buildingBoxes_[index];
+        if (!entry.floorSlab) continue;
+        BuildingPiece& piece = *entry.piece;
+        if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
+        const float underside = piece.center.y - piece.half.y;
+        if (underside <= fromY + 1.0e-4f) continue;
+        if (!geom::pointNearObbXz(pos, kFloorSurfaceMargin, entry.center, entry.half,
+                                  entry.yaw)) {
+            continue;
+        }
+        if (underside < best) {
+            best = underside;
+            bestPiece = &piece;
+        }
+    }
+    if (pieceOut != nullptr) *pieceOut = bestPiece;
+    return best;
+}
+
+bool Arena::isBlockedXZ(const Vector3& position, float radius, float bodyTop) const {
     const float half = kArenaSize * 0.5f;
     const float limit = half - kWallThickness * 0.5f - radius;
     if (position.x < -limit || position.x > limit || position.z < -limit ||
@@ -198,12 +297,18 @@ bool Arena::isBlockedXZ(const Vector3& position, float radius) const {
     for (size_t index : candidates) {
         const PieceBox& entry = buildingBoxes_[index];
         if (entry.piece->health <= 0.0f) continue;
+        if (entry.floorSlab) continue;  // slabs support/side-collide, never block nav
+        if (entry.sideSolid) {
+            if (entry.piece->state != PieceState::Standing) continue;
+            if (entry.top <= 0.1f || entry.bottom >= bodyTop - 0.05f) continue;
+        }
         if (circleTouchesObb(position, radius, entry)) return true;
     }
     return false;
 }
 
-bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY) const {
+bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY,
+                          float bodyTop) const {
     const float half = kArenaSize * 0.5f;
     const float limit = half - kWallThickness * 0.5f - radius;
     if (position.x < -limit || position.x > limit || position.z < -limit ||
@@ -216,7 +321,14 @@ bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY) c
         const PieceBox& entry = buildingBoxes_[index];
         if (entry.piece->health <= 0.0f) continue;
         if (entry.navOnly) continue;            // ramps are the walkable surface there
-        if (entry.top <= levelY + 0.1f) continue;  // piece is below this level
+        if (entry.floorSlab) continue;          // slabs are not nav obstacles
+        if (entry.sideSolid) {
+            if (entry.piece->state != PieceState::Standing) continue;
+            if (entry.top <= levelY + 0.1f) continue;
+            if (entry.bottom >= levelY + bodyTop - 0.05f) continue;
+        } else if (entry.top <= levelY + 0.1f) {
+            continue;  // piece is below this level
+        }
         if (circleTouchesObb(position, radius, entry)) return true;
     }
     return false;

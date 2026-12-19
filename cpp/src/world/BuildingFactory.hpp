@@ -7,8 +7,7 @@
  *   - Pillars: continuous corner columns (single piece per corner, full height)
  *   - FloorPanels: 2x2 grid per floor, edges touch exactly
  *   - WallPanels: solid wall sections between window frames
- *   - WindowFrames: frames around window openings (cladding)
- *   - WindowGlass: glass panes inset within frames
+ *   - WindowFrames: frames around window openings (open, with no glass panes)
  *   - DoorFrames/Doors: entryways on ground floor
  *   - Cladding: vertical facade strips
  *   - RoofEdge: parapet/cornice
@@ -124,6 +123,9 @@ struct BuildingPiece : Damageable {
 /** Small/thin decorations skipped at mid distance. */
 [[nodiscard]] bool isDetailPiece(PieceType type);
 
+/** Upright wall-like facade pieces that block bodies over their own y span. */
+[[nodiscard]] bool isUprightFacadePiece(PieceType type);
+
 /** Everything skipped at far distance (detail pieces + frames/doors). */
 [[nodiscard]] bool isFarDetailPiece(PieceType type);
 
@@ -181,14 +183,24 @@ struct Building {
     /**
      * Silhouette-tier optimization state. While `allowSilhouette` and
      * `silhouetteValid` are both true, far (> kLodFarDistance) buildings draw
-     * as a single precomputed bounds box. Losing a piece that the Far tier
-     * would have drawn (or a collapse/pre-decay missing pieces) invalidates
-     * it so the surviving Far-tier pieces draw with the gaps visible.
+     * as a single precomputed bounds box. Losing any facade piece, a collapse
+     * or a pre-decayed layout invalidates it so the real pieces draw with the
+     * gaps visible.
+     *
+     * `runtimeDamage` separates in-game destruction from pre-decayed layouts:
+     * a damaged building falls back to full Near-tier geometry (so destroyed
+     * frames/walls are actually missing), while pre-decayed layouts only need
+     * the cheaper Far tier for their missing structural pieces.
      */
     bool allowSilhouette = true;
     bool silhouetteValid = true;
+    bool runtimeDamage = false;
 
-    /** Invalidate the silhouette if the lost piece is visible at Far tier. */
+    /**
+     * Mark a piece as destroyed. Lights and ground rubble do not change the
+     * facade silhouette; every other piece drops the box and switches the
+     * building to full-detail fallback rendering.
+     */
     void markPieceLost(const BuildingPiece& piece);
     /** Invalidate the silhouette unconditionally (collapse). */
     void invalidateSilhouette() { silhouetteValid = false; }

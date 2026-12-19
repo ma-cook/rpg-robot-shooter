@@ -282,13 +282,18 @@ bool PlayerRobot::canActivateJumpjet() const {
 }
 
 void PlayerRobot::updateVerticalMotion(float dt) {
-    // Ground under the feet: the highway's walkable surface when attached,
-    // otherwise the flat arena floor. `blocked` is irrelevant here (the
-    // horizontal gate already kept the body off walls).
-    const float ground =
-        highway_ != nullptr
-            ? highway_->groundHeight(position, position.y, kMaxStepUp, nullptr)
-            : 0.0f;
+    // Ground under the feet: the highway's walkable surface when attached plus
+    // any Standing FloorPanel top within step range (walkable building floors).
+    // `blocked` is irrelevant here (the horizontal gate already kept the body
+    // off walls).
+    float ground = 0.0f;
+    if (highway_ != nullptr) {
+        ground = highway_->groundHeight(position, position.y, kMaxStepUp, nullptr);
+    }
+    if (arena_ != nullptr) {
+        ground = std::max(ground,
+                          arena_->floorGroundHeight(position, position.y, kMaxStepUp));
+    }
 
     if (grounded_) {
         if (position.y - ground > kMaxStepUp) {
@@ -310,6 +315,18 @@ void PlayerRobot::updateVerticalMotion(float dt) {
 
     const float previousY = position.y;
     position.y += verticalVelocity_ * dt;
+
+    // Jump-through: rising into a FloorPanel slab from below breaks it at
+    // once (death listeners fire for debris/collapse) and keeps the climb
+    // going — the slab never bonks the jump.
+    if (arena_ != nullptr && verticalVelocity_ > 0.0f) {
+        BuildingPiece* slab = nullptr;
+        const float underside =
+            arena_->floorUndersideAbove(position, previousY, &slab);
+        if (slab != nullptr && position.y + kRobotTopHeight >= underside - 0.05f) {
+            damageSystem_.applyDamage(*slab, 1.0e6f, position);
+        }
+    }
 
     // Ceiling bonk: rising into the deck underside stops the climb.
     if (highway_ != nullptr && verticalVelocity_ > 0.0f) {

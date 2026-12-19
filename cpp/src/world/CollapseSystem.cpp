@@ -37,8 +37,8 @@ void CollapseSystem::onPieceDeath(Damageable& entity) {
     }
     if (owner == nullptr) return;
 
-    // A missing Far-visible piece invalidates the far silhouette box so the
-    // gap (or collapse) renders with real geometry.
+    // A missing facade piece invalidates the far silhouette box so the gap
+    // (or collapse) renders with real, full-detail geometry.
     owner->markPieceLost(*piece);
 
     // Pillars are shared full-height pieces: their loss stresses every floor.
