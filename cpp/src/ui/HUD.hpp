@@ -38,11 +38,15 @@ public:
     void update(const PartVitals* playerParts, float playerShield, float playerMaxShield,
                 const HudTarget& target);
 
+
     void setMatchStatus(bool visible, bool teamMode, int alliesAlive, int alliesTotal,
                         int enemiesAlive, int enemiesTotal, int ffaAlive, int ffaTotal);
     void setSpectator(bool active, int allyNumber);
     void setJumpjetFuel(float fuel, float maxFuel, bool regenerating);
     void setDashFuel(float fuel, float maxFuel, bool regenerating);
+    void setEnergy(float energy, float maxEnergy);
+    /** Rocket pod readiness 0..1 (1 = ready); < 0 hides the row. */
+    void setRocketReady(float ready);
 
     /** Static world features shown on the minimap (set once after spawn). */
     void setMinimapWorld(const std::vector<MinimapRect>& rects);
@@ -88,6 +92,9 @@ private:
     float dashFuel_ = 0.0f;
     float dashMaxFuel_ = 0.0f;
     bool dashRegenerating_ = false;
+    float energy_ = 0.0f;
+    float maxEnergy_ = 0.0f;
+    float rocketReady_ = -1.0f;  // < 0 hides the rocket row
     bool pointerLocked_ = false;
     bool gameOver_ = false;
     const char* winnerText_ = "";

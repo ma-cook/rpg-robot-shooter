@@ -69,8 +69,9 @@ constexpr float kRobotRadius = 0.7f;
 /** Height of the head/eyes above the group origin (first-person camera height). */
 constexpr float kRobotEyeHeight = 2.9f;
 
-/** Approximate full body height above the feet (floor underside/side tests). */
-constexpr float kRobotTopHeight = 3.0f;
+/** Max full body height across classes (giant heavy ~9.9u + crest margin):
+ *  the conservative body-band cap for arena/collapse broad-phase tests. */
+constexpr float kRobotTopHeight = 10.6f;
 
 /** Distance from a shoulder pivot to the muzzle tip, along the arm. */
 constexpr float kRobotMuzzleReach = 1.18f;
@@ -202,12 +203,34 @@ struct RobotBuild {
     return robotClass == RobotClass::Heavy ? heavyBuild() : standardBuild();
 }
 
+/**
+ * Render LOD for one rig (see rigLodTier). A full rig issues ~87 individual
+ * mesh draws, so distant robots drop detail: Core keeps the skeleton silhouette
+ * (~25 draws), Box hands rendering to the caller, which emits a single batched
+ * cube through the world pass instead.
+ */
+enum class RigLod {
+    Full,  // every part (< kRigLodMidDistance)
+    Core,  // core skeleton only (< kRigLodFarDistance)
+    Box,   // no rig draws; caller renders a stand-in cube
+};
+
+constexpr float kRigLodMidDistance = 60.0f;   // full detail below this
+constexpr float kRigLodFarDistance = 150.0f;  // core detail below this, box above
+
+/** Render tier for a camera-space distance. */
+[[nodiscard]] inline RigLod rigLodTier(float distance) {
+    if (distance < kRigLodMidDistance) return RigLod::Full;
+    if (distance < kRigLodFarDistance) return RigLod::Core;
+    return RigLod::Box;
+}
+
 class RobotRig {
 public:
     /** Clamp for the arm aim pitch (positive = up), so arms never fold in. */
     static constexpr float kMaxArmPitch = 1.25f;
 
-    explicit RobotRig(const RobotBuild& build = {});
+    explicit RobotRig(const RobotBuild& build = standardBuild());
     ~RobotRig();
 
     /** The skeleton/stat profile this rig was built from. */
@@ -224,6 +247,15 @@ public:
 
     /** Bind a shared, externally owned detail texture to the body/accent materials. */
     void setMetalTexture(const Texture2D& texture);
+
+    /**
+     * Repaint this rig (body + accent) — per-robot variation. Updates the
+     * build profile copy and both live materials.
+     */
+    void setColors(unsigned int body, unsigned int accent);
+
+    /** Override the visor/eye glow color (e.g. AI red). Default: accent. */
+    void setVisorColor(Color color);
 
     /** True when both body and accent diffuse maps reference this shared texture. */
     [[nodiscard]] bool usesMetalTexture(const Texture2D& texture) const {
@@ -304,8 +336,15 @@ public:
     mutable Material shieldMaterial_;
     mutable bool shieldMaterialLoaded_ = false;
 
-    /** Draw the full rig at the current pose (third person / AI). */
-    void draw() const;
+    /**
+     * Draw the rig at the current pose (third person / AI) at the given
+     * render tier. Box draws nothing: the caller renders a single batched
+     * stand-in cube through the world pass instead.
+     */
+    void draw(RigLod lod = RigLod::Full) const;
+
+    /** Base body colour (used by the far-distance stand-in cube). */
+    [[nodiscard]] Color baseColor() const { return baseBody_; }
 
     /**
      * Draw a camera-space first-person viewmodel of the arm/weapon chain.
@@ -323,9 +362,11 @@ public:
 
     /**
      * Draw the robot pieces (body, legs, torso, arms, etc.) using the given
-     * body and pelvis matrices. Extracted from draw() for reuse.
+     * body and pelvis matrices. Extracted from draw() for reuse. `lod`
+     * selects the full detail set or the core skeleton subset.
      */
-    void drawRobotPieces(const Matrix& body, const Matrix& pelvis) const;
+    void drawRobotPieces(const Matrix& body, const Matrix& pelvis,
+                         RigLod lod = RigLod::Full) const;
 
     /**
      * Draw a translucent green shield overlay on all robot pieces. The
@@ -361,6 +402,9 @@ public:
 
     /** World-space muzzle tip for `left` (true) or right arm (body rig). */
     [[nodiscard]] Vector3 muzzleWorld(bool left) const;
+
+    /** World-space shoulder-rocket pod muzzle (above the right shoulder). */
+    [[nodiscard]] Vector3 rocketMuzzleWorld() const;
 
     /** World-space thruster nozzle above the sole of `left`/right foot. */
     [[nodiscard]] Vector3 footWorld(bool left) const;
@@ -413,7 +457,7 @@ private:
      * depth test against the base geometry.
      */
     void drawParts(const Matrix& body, const Matrix& pelvis, const Material* overrideMaterial,
-                   float scale) const;
+                   float scale, RigLod lod = RigLod::Full) const;
 
     void unload();
 
@@ -511,9 +555,11 @@ private:
 
     Color baseBody_{};
     Color baseAccent_{};
+    Color visorColor_{};
     Shader defaultShader_{};
     Material bodyMaterial_{};
     Material accentMaterial_{};
+    Material visorMaterial_{};  // visor_/eye_ glow (setVisorColor)
 
     // Shared part meshes (sized at construction, transformed per frame).
     Mesh thigh_{}, shin_{}, foot_{}, joint_{}, torsoBottom_{}, torsoTop_{}, head_{}, visor_{},

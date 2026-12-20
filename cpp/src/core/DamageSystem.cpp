@@ -10,16 +10,41 @@ void DamageSystem::registerEntity(Damageable& entity) {
         entity.maxHealth = entity.health;
     }
     entities_.push_back(&entity);
+    if (entity.maxShield > 0.0f) shieldedEntities_.push_back(&entity);
+    raycastEntitiesDirty_ = true;
 }
 
 void DamageSystem::unregister(Damageable& entity) {
     registered_.erase(&entity);
     std::erase(entities_, &entity);
+    std::erase(shieldedEntities_, &entity);
+    std::erase(raycastEntities_, &entity);
+    raycastEntitiesDirty_ = true;
+}
+
+void DamageSystem::markRaySpatiallyIndexed(Damageable& entity) {
+    entity.raySpatiallyIndexed = true;
+    raycastEntitiesDirty_ = true;
+}
+
+const std::vector<Damageable*>& DamageSystem::raycastEntities() const {
+    if (raycastEntitiesDirty_) {
+        raycastEntities_.clear();
+        raycastEntities_.reserve(entities_.size());
+        for (Damageable* entity : entities_) {
+            if (entity != nullptr && !entity->raySpatiallyIndexed) {
+                raycastEntities_.push_back(entity);
+            }
+        }
+        raycastEntitiesDirty_ = false;
+    }
+    return raycastEntities_;
 }
 
 bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& hitPoint,
                                RobotPart part) {
     if (!isAlive(entity)) return false;
+    const float healthBefore = entity.health;
 
     const float dmg = std::max(0.0f, amount);
     if (dmg <= 0.0f) return false;
@@ -53,6 +78,7 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
     }
 
     if (entity.health <= 0.0f) {
+        if (healthBefore > 0.0f && entity.affectsNavigation) ++navigationRevision_;
         for (auto& listener : deathListeners_) {
             listener(entity);
         }
@@ -63,17 +89,24 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
 void DamageSystem::update(float dt) {
     if (dt <= 0.0f) return;
 
-    for (Damageable* entity : entities_) {
-        if (entity == nullptr || entity->maxShield <= 0.0f || entity->health <= 0.0f) {
-            continue;
+    for (Damageable* entity : shieldedEntities_) {
+        if (entity == nullptr || entity->health <= 0.0f) continue;
+
+        // Shield recharge: delayed until the no-damage window elapses.
+        if (entity->maxShield > 0.0f) {
+            entity->shieldRechargeTimer += dt;
+            if (entity->shieldRechargeTimer >= entity->shieldRechargeDelay &&
+                entity->shield < entity->maxShield) {
+                entity->shield = std::min(entity->maxShield,
+                                          entity->shield + entity->shieldRechargeRate * dt);
+            }
         }
-        entity->shieldRechargeTimer += dt;
-        if (entity->shieldRechargeTimer < entity->shieldRechargeDelay ||
-            entity->shield >= entity->maxShield) {
-            continue;
+
+        // Laser energy: regenerates immediately, no delay.
+        if (entity->maxEnergy > 0.0f && entity->energy < entity->maxEnergy) {
+            entity->energy = std::min(entity->maxEnergy,
+                                      entity->energy + entity->energyRegenRate * dt);
         }
-        entity->shield = std::min(entity->maxShield,
-                                  entity->shield + entity->shieldRechargeRate * dt);
     }
 }
 
@@ -87,6 +120,17 @@ float DamageSystem::getHealth(const Damageable& entity) const {
 
 float DamageSystem::getShield(const Damageable& entity) const {
     return isAlive(entity) ? entity.shield : 0.0f;
+}
+
+float DamageSystem::getEnergy(const Damageable& entity) const {
+    return isAlive(entity) ? entity.energy : 0.0f;
+}
+
+bool DamageSystem::spendEnergy(Damageable& entity, float amount) {
+    if (!isAlive(entity) || entity.maxEnergy <= 0.0f) return false;
+    if (entity.energy < amount) return false;
+    entity.energy -= amount;
+    return true;
 }
 
 void DamageSystem::addDeathListener(std::function<void(Damageable&)> listener) {

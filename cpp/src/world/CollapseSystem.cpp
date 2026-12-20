@@ -6,35 +6,76 @@
 
 #include <algorithm>
 
+namespace {
+/** How often the active-piece list is re-synced with the full piece set. */
+constexpr float kActiveRescanInterval = 0.5f;
+}  // namespace
+
 CollapseSystem::CollapseSystem(std::vector<Building>* buildings, DamageSystem& damageSystem)
     : buildings_(buildings), damageSystem_(damageSystem) {
     damageSystem_.addDeathListener([this](Damageable& entity) { onPieceDeath(entity); });
 }
 
-bool CollapseSystem::containsPiece(const Building& building, const BuildingPiece* piece) {
-    for (const auto& candidate : building.pieces) {
-        if (candidate.get() == piece) return true;
+void CollapseSystem::setHighway(Highway* highway) {
+    highway_ = highway;
+    ownerMapDirty_ = true;
+}
+
+void CollapseSystem::rebuildOwnerMap() {
+    ownerOfPiece_.clear();
+    if (buildings_ != nullptr) {
+        for (size_t b = 0; b < buildings_->size(); ++b) {
+            for (const auto& piece : (*buildings_)[b].pieces) {
+                if (piece) ownerOfPiece_.emplace(piece.get(), static_cast<int>(b));
+            }
+        }
     }
-    return false;
+    if (highway_ != nullptr) {
+        for (const auto& piece : highway_->building.pieces) {
+            if (piece) ownerOfPiece_.emplace(piece.get(), -1);
+        }
+    }
+}
+
+Building* CollapseSystem::findOwner(const BuildingPiece* piece) {
+    if (ownerMapDirty_) {
+        rebuildOwnerMap();
+        ownerMapDirty_ = false;
+    }
+    const auto it = ownerOfPiece_.find(piece);
+    if (it != ownerOfPiece_.end()) {
+        if (it->second < 0) return highway_ != nullptr ? &highway_->building : nullptr;
+        return &(*buildings_)[static_cast<size_t>(it->second)];
+    }
+    // Fallback for pieces created after the map was built (e.g. test
+    // fixtures that append buildings later): scan, then cache the hit.
+    if (buildings_ != nullptr) {
+        for (size_t b = 0; b < buildings_->size(); ++b) {
+            for (const auto& candidate : (*buildings_)[b].pieces) {
+                if (candidate.get() == piece) {
+                    ownerOfPiece_.emplace(piece, static_cast<int>(b));
+                    return &(*buildings_)[b];
+                }
+            }
+        }
+    }
+    if (highway_ != nullptr) {
+        for (const auto& candidate : highway_->building.pieces) {
+            if (candidate.get() == piece) {
+                ownerOfPiece_.emplace(piece, -1);
+                return &highway_->building;
+            }
+        }
+    }
+    return nullptr;
 }
 
 void CollapseSystem::onPieceDeath(Damageable& entity) {
     auto* piece = dynamic_cast<BuildingPiece*>(&entity);
     if (piece == nullptr) return;
+    if (piece->affectsNavigation) damageSystem_.notifyNavigationChanged();
 
-    Building* owner = nullptr;
-    if (buildings_ != nullptr) {
-        for (Building& building : *buildings_) {
-            if (containsPiece(building, piece)) {
-                owner = &building;
-                break;
-            }
-        }
-    }
-    if (owner == nullptr && highway_ != nullptr &&
-        containsPiece(highway_->building, piece)) {
-        owner = &highway_->building;
-    }
+    Building* owner = findOwner(piece);
     if (owner == nullptr) return;
 
     // A missing facade piece invalidates the far silhouette box so the gap
@@ -57,7 +98,9 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
     if (building.collapsedFloors[index] != 0) return;
     if (building.structuralRatio(floor) <= kCollapseRatio) return;
     building.collapsedFloors[index] = 1;
+    damageSystem_.notifyNavigationChanged();
     building.triggerCollapse(floor);
+    activeDirty_ = true;  // newly falling pieces must join the work list
 }
 
 float CollapseSystem::fallDamage(const BuildingPiece& piece) const {
@@ -103,55 +146,83 @@ void CollapseSystem::crumbleIfSteppedOn(BuildingPiece& piece,
     }
 }
 
-void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
-    if (dt <= 0.0f) return;
+void CollapseSystem::rebuildActivePieces() {
+    activePieces_.clear();
+    const auto collect = [this](Building& building) {
+        for (auto& piece : building.pieces) {
+            if (piece && piece->health > 0.0f && piece->state != PieceState::Standing) {
+                activePieces_.push_back(piece.get());
+            }
+        }
+    };
     if (buildings_ != nullptr) {
-        for (Building& building : *buildings_) updateStructure(building, dt, robots);
+        for (Building& building : *buildings_) collect(building);
     }
-    if (highway_ != nullptr) updateStructure(highway_->building, dt, robots);
+    if (highway_ != nullptr) collect(highway_->building);
 }
 
-void CollapseSystem::updateStructure(Building& building, float dt,
-                                     const std::vector<RobotTarget>& robots) {
-    {
-        for (auto& piece : building.pieces) {
-            if (!piece || piece->health <= 0.0f) continue;
-            if (piece->state == PieceState::Standing) continue;
+void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
+    if (dt <= 0.0f) return;
 
-            if (piece->state == PieceState::Falling) {
-                if (piece->fallDelay > 0.0f) {
-                    piece->fallDelay -= dt;
+    // The active list never scans the full ~100k-piece world per frame: it is
+    // rebuilt when a collapse is triggered internally, plus a slow periodic
+    // rescan that catches pieces collapsed from outside the system (tests).
+    rescanTimer_ -= dt;
+    if (activeDirty_ || rescanTimer_ <= 0.0f) {
+        rebuildActivePieces();
+        activeDirty_ = false;
+        rescanTimer_ = kActiveRescanInterval;
+    }
+
+    for (size_t i = 0; i < activePieces_.size();) {
+        BuildingPiece& piece = *activePieces_[i];
+        bool keep = true;
+
+        if (piece.health <= 0.0f) {
+            keep = false;  // died (shot / stepped on / failsafe): listeners ran
+        } else if (piece.state == PieceState::Falling) {
+            if (piece.fallDelay > 0.0f) {
+                piece.fallDelay -= dt;
+            } else {
+                piece.velocity.y -= kGravity * dt;
+                piece.center = Vector3Add(piece.center,
+                                           Vector3Scale(piece.velocity, dt));
+                piece.fallPitch += piece.spin.x * dt;
+                piece.fallRoll += piece.spin.z * dt;
+
+                // Settle flat on the ground: rest on the thinnest half-extent.
+                const float restY =
+                    std::min(std::min(piece.half.x, piece.half.y), piece.half.z) +
+                    kRestMargin;
+                if (piece.center.y <= restY) {
+                    piece.center.y = restY;
+                    piece.velocity = Vector3{};
+                    piece.spin = Vector3{};
+                    piece.state = PieceState::Fallen;
                 } else {
-                    piece->velocity.y -= kGravity * dt;
-                    piece->center = Vector3Add(piece->center,
-                                               Vector3Scale(piece->velocity, dt));
-                    piece->fallPitch += piece->spin.x * dt;
-                    piece->fallRoll += piece->spin.z * dt;
+                    damageRobotsUnder(piece, robots);
+                }
 
-                    // Settle flat on the ground: rest on the thinnest half-extent.
-                    const float restY =
-                        std::min(std::min(piece->half.x, piece->half.y), piece->half.z) +
-                        kRestMargin;
-                    if (piece->center.y <= restY) {
-                        piece->center.y = restY;
-                        piece->velocity = Vector3{};
-                        piece->spin = Vector3{};
-                        piece->state = PieceState::Fallen;
-                    } else {
-                        damageRobotsUnder(*piece, robots);
+                if (piece.center.y < kKillY) {
+                    piece.health = 0.0f;  // failsafe: fell out of the world
+                    if (Building* owner = findOwner(&piece)) {
+                        owner->markPieceLost(piece);
                     }
-
-                    if (piece->center.y < kKillY) {
-                        piece->health = 0.0f;  // failsafe: fell out of the world
-                        building.markPieceLost(*piece);
-                        continue;
-                    }
+                    keep = false;
                 }
             }
+        } else if (piece.state == PieceState::Fallen) {
+            crumbleIfSteppedOn(piece, robots);
+            if (piece.health <= 0.0f) keep = false;
+        } else {
+            keep = false;  // returned to Standing (not expected): drop it
+        }
 
-            if (piece->state == PieceState::Fallen) {
-                crumbleIfSteppedOn(*piece, robots);
-            }
+        if (keep) {
+            ++i;
+        } else {
+            activePieces_[i] = activePieces_.back();
+            activePieces_.pop_back();
         }
     }
 }

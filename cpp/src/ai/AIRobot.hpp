@@ -61,6 +61,9 @@ public:
     void setSearchCenter(const Vector3& center) { tactics_.setSearchCenter(center); }
     [[nodiscard]] const Vector3& searchCenter() const { return tactics_.searchCenter(); }
 
+    /** Narrow the wander radius around the search center (sentry-style AI). */
+    void setSearchRadius(float radius) { tactics_.setSearchRadius(radius); }
+
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
 
@@ -76,9 +79,19 @@ public:
      * @param targets read-only robot states for perception and targeting
      */
     void update(float dt, const std::vector<AiTargetSnapshot>& targets);
+    /** Spread tactical decision work across frames while retaining full-rate physics. */
+    void setThinkPhase(float phase);
 
-    /** Draw the rig. */
-    void draw() const;
+    /**
+     * Spatial simulation tier (see AiLod): recomputed each update from the
+     * distance to the player. Far robots think slowly, run sensor-only
+     * perception and skip heavy machinery; combat (damage, heard shots,
+     * non-Search states) pins them to Active for a few seconds.
+     */
+    [[nodiscard]] AiLod lod() const { return lod_; }
+
+    /** Draw the rig at the given render tier (Box = caller draws a cube). */
+    void draw(RigLod lod = RigLod::Full) const;
 
     /** Hit-feedback hook for whole-body damage and fully absorbed shield hits. */
     void takeDamage(float amount, const Vector3& hitPoint) override;
@@ -94,6 +107,9 @@ public:
         return rig.rayHit(ray, maxDist, partOut);
     }
 
+    /** Body center for radial damage queries (rocket splash). */
+    [[nodiscard]] Vector3 worldCenter() const override { return position; }
+
     /**
      * Movement multiplier from leg damage: 1.0 healthy, 0.5 with one
      * destroyed leg, 0.0 when both are destroyed (immobilized).
@@ -103,6 +119,8 @@ public:
     // Mobility state (player parity; used by the tactics triggers and tests).
     [[nodiscard]] bool grounded() const { return grounded_; }
     [[nodiscard]] bool dashing() const { return dashing_; }
+    /** Ignition direction while dashing, zero otherwise (effects hooks). */
+    [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
     [[nodiscard]] float dashFuel() const { return dashFuel_; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
@@ -130,6 +148,9 @@ private:
     /** Apply a movement/aim/fire intent produced by AiTactics. */
     void applyIntent(const AiIntent& intent, float dt);
 
+    /** Recompute the spatial tier from the player's position + combat memory. */
+    void updateLod(const std::vector<AiTargetSnapshot>& targets, float dt);
+
     /** Invoke the registered onFire callbacks with a LaserShot. */
     void fire();
 
@@ -145,6 +166,13 @@ private:
     DebrisSystem* debris_ = nullptr;
     DamageSystem& damageSystem_;
     AiTactics tactics_;
+    AiIntent cachedIntent_{};
+    float thinkAccumulator_ = 0.0f;
+    bool hasThinkIntent_ = false;
+    bool phaseScheduled_ = false;
+    AiLod lod_ = AiLod::Active;
+    float activeTimer_ = 0.0f;  // combat memory: stay Active while > 0
+    float thinkPhase_ = 1.0f;   // normalized spawn stagger (0..1]
 
     Vector3 aimTarget_{0.0f, 2.0f, 0.0f};
     float pelvisYaw_ = -2.498f;

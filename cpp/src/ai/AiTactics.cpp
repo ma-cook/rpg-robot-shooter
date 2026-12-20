@@ -424,7 +424,8 @@ Vector3 AiTactics::followPath(const AiSelfSnapshot& self) const {
 }
 
 AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
-                           const std::vector<AiTargetSnapshot>& targets) {
+                           const std::vector<AiTargetSnapshot>& targets, AiLod lod) {
+    lod_ = lod;
     intent_ = AiIntent{};
     intent_.state = state_;
     debug_ = AiDebugInfo{};
@@ -471,7 +472,16 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         const float distance = distanceXz(self.position, candidate.position);
         const Vector3 targetChest =
             Vector3Add(candidate.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
-        const bool los = map_->lineOfSight(selfChest, targetChest);
+        // Detection envelope: both sight and the movement sensor reach exactly
+        // kSensorRange — nothing farther is noticed. The cheap distance test
+        // first also skips the LOS raycast for out-of-range candidates.
+        // Spatial LOD: Coarse/Dormant robots skip the LOS raycast entirely and
+        // rely on the movement sensor. By construction they sit beyond the
+        // sensor range of any fight, so this only removes wasted rays; a robot
+        // that closes in (or takes damage / hears shots) is promoted to Active
+        // and regains LOS perception.
+        const bool los = distance <= kSensorRange &&
+                         lod_ == AiLod::Active && map_->lineOfSight(selfChest, targetChest);
         // Movement sensor: a hostile moving inside kSensorRange is detected
         // even through walls (standing still keeps you hidden).
         const float candidateSpeed =
@@ -562,7 +572,12 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         playerVisible && (blockingAlly != nullptr || allyBlockedTimer_ > 0.0f);
 
     AiState desired = state_;
-    if (low) {
+    if (lod_ == AiLod::Dormant) {
+        // Far from the fight: wander only. No cover/flank/engage machinery and
+        // no pathfinding storms; promotion (approach, damage, heard shots)
+        // restores the full tactical state machine.
+        desired = AiState::Search;
+    } else if (low) {
         if (state_ == AiState::TakeCover || state_ == AiState::Peek) {
             desired = recovered ? AiState::Engage : state_;
         } else if (state_ == AiState::Recharge) {
@@ -606,8 +621,9 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         }
     }
 
-    if (shotBlocked && (desired == AiState::Advance || desired == AiState::Engage ||
-                        desired == AiState::Peek || desired == AiState::Flank)) {
+    if (shotBlocked && lod_ != AiLod::Dormant &&
+        (desired == AiState::Advance || desired == AiState::Engage ||
+         desired == AiState::Peek || desired == AiState::Flank)) {
         desired = AiState::Reposition;
     }
 
@@ -638,7 +654,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 break;
             }
 
-            // Wander: random moves and stops within kSensorRange of the
+            // Wander: random moves and stops within the search radius of the
             // search center (the shared team area in team matches).
             if (searchPauseTimer_ > 0.0f) {
                 searchPauseTimer_ -= dt;  // stand still and listen
@@ -651,7 +667,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                         static_cast<float>(GetRandomValue(0, 6283)) / 1000.0f;
                     const float dist = std::sqrt(
                         static_cast<float>(GetRandomValue(0, 10000)) / 10000.0f) *
-                        kSensorRange;
+                        searchRadius_;
                     const Vector3 candidate{
                         searchCenter_.x + std::sin(angle) * dist, 0.0f,
                         searchCenter_.z + std::cos(angle) * dist};
@@ -992,6 +1008,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     }
 
     debug_.state = state_;
+    debug_.lod = lod_;
     debug_.targetVisible = playerVisible;
     debug_.hasTarget = targetEntity_ != nullptr;
     debug_.targetIsPlayer = player.isPlayer;

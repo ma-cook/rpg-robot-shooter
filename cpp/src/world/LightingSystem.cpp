@@ -91,6 +91,12 @@ void LightingSystem::cacheUniformLocations() {
         lightLocs_[i][4] = GetShaderLocation(shader_, buffer);
         std::snprintf(buffer, sizeof(buffer), "pointLights[%d].active", i);
         lightLocs_[i][5] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].spotDirection", i);
+        lightLocs_[i][6] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].spotCosInner", i);
+        lightLocs_[i][7] = GetShaderLocation(shader_, buffer);
+        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].spotCosOuter", i);
+        lightLocs_[i][8] = GetShaderLocation(shader_, buffer);
     }
     viewPosLoc_ = GetShaderLocation(shader_, "viewPos");
     numLightsLoc_ = GetShaderLocation(shader_, "numPointLights");
@@ -145,6 +151,12 @@ void LightingSystem::beginLighting(const Camera3D& camera) const {
         const int active = 1;
         SetShaderValue(shader_, locs[5], &active, SHADER_UNIFORM_INT);
 
+        const float spotDir[3] = {light.spotDirection.x, light.spotDirection.y,
+                                  light.spotDirection.z};
+        SetShaderValue(shader_, locs[6], spotDir, SHADER_UNIFORM_VEC3);
+        SetShaderValue(shader_, locs[7], &light.spotCosInner, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(shader_, locs[8], &light.spotCosOuter, SHADER_UNIFORM_FLOAT);
+
         ++uniformIndex;
     }
 
@@ -179,7 +191,7 @@ void LightingSystem::drawSky() const {
 
 int LightingSystem::registerPointLight(const Vector3& position, const Vector3& color,
                                        float intensity, float radius, bool flickers,
-                                       uint32_t flickerSeed, bool managed) {
+                                       uint32_t flickerSeed, bool managed, float lifetime) {
     if (pointLights_.size() >= kMaxPointLights) {
         // Pool full: evict the dynamic light farthest from the camera so new
         // flashes always land. Lamp-managed lights are never evicted here.
@@ -206,15 +218,44 @@ int LightingSystem::registerPointLight(const Vector3& position, const Vector3& c
     light.color = color;
     light.intensity = intensity;
     light.radius = radius;
-    light.flickers = flickers;
-    light.flickerSeed = flickerSeed;
-    light.lifetime = 0.0f;
-    light.active = true;
+      light.flickers = flickers;
+      light.flickerSeed = flickerSeed;
+      light.lifetime = std::max(0.0f, lifetime);
+      light.active = true;
     light.id = nextLightId_++;
     light.managed = managed;
 
     pointLights_.push_back(light);
     return light.id;
+}
+
+int LightingSystem::registerSpotLight(const Vector3& position, const Vector3& direction,
+                                      const Vector3& color, float intensity, float radius,
+                                      float cosInner, float cosOuter, bool managed) {
+    const int id = registerPointLight(position, color, intensity, radius,
+                                      /*flickers=*/false, /*flickerSeed=*/0, managed);
+    if (id < 0) return id;
+    for (auto& light : pointLights_) {
+        if (light.id == id) {
+            light.spotDirection = Vector3Normalize(direction);
+            light.spotCosInner = cosInner;
+            light.spotCosOuter = cosOuter;
+            break;
+        }
+    }
+    return id;
+}
+
+bool LightingSystem::moveSpotLight(int lightId, const Vector3& position,
+                                   const Vector3& direction) {
+    for (auto& light : pointLights_) {
+        if (light.id != lightId) continue;
+        if (!light.active) return false;
+        light.position = position;
+        light.spotDirection = Vector3Normalize(direction);
+        return true;
+    }
+    return false;
 }
 
 void LightingSystem::unregisterPointLight(int lightId) {
@@ -263,7 +304,7 @@ int LightingSystem::dynamicLightCount() const {
 
 void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color color,
                               float yaw, bool emissive, float emissiveIntensity, float pitch,
-                              float roll, SurfaceKind surface) const {
+                              float roll, SurfaceKind surface, float taper) const {
     ++cubesDrawn_;
     if (!ready_) {
         DrawCube(center, size.x, size.y, size.z, color);
@@ -292,22 +333,25 @@ void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color 
     cube.pitch = pitch;
     cube.roll = roll;
     cube.surface = surface;
+    cube.taper = std::clamp(taper, 0.05f, 1.0f);
     pendingCubes_.push_back(cube);
 }
 
-void LightingSystem::emitCube(const PendingCube& cube) const {
-    const float cosYaw = std::cos(cube.yaw);
-    const float sinYaw = std::sin(cube.yaw);
-    const float cosPitch = std::cos(cube.pitch);
-    const float sinPitch = std::sin(cube.pitch);
-    const float cosRoll = std::cos(cube.roll);
-    const float sinRoll = std::sin(cube.roll);
-    const Vector3 half = Vector3Scale(cube.size, 0.5f);
-    const float tileSize = cube.surface == SurfaceKind::Concrete ? 2.0f
-                           : cube.surface == SurfaceKind::Metal ? 1.5f
-                                                                : 1.0f;
+void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& size,
+                                       float yaw, float pitch, float roll,
+                                       float tileSize, float taper,
+                                       Vector3 outPos[kCubeVertexCount],
+                                       Vector3 outNormal[kCubeVertexCount],
+                                       Vector2 outUv[kCubeVertexCount]) {
+    const float cosYaw = std::cos(yaw);
+    const float sinYaw = std::sin(yaw);
+    const float cosPitch = std::cos(pitch);
+    const float sinPitch = std::sin(pitch);
+    const float cosRoll = std::cos(roll);
+    const float sinRoll = std::sin(roll);
+    const Vector3 half = Vector3Scale(size, 0.5f);
 
-    // local->world orientation yaw(Y) * roll(Z) * pitch(X) — the inverse of
+    // local->world orientation yaw(Y) * roll(Z) * pitch(X) - the inverse of
     // geom::rayObb's world->local order. With pitch/roll = 0 this reduces to
     // the original yaw-only rotation.
     const auto rotate = [&](const Vector3& local) {
@@ -320,34 +364,36 @@ void LightingSystem::emitCube(const PendingCube& cube) const {
         y = rolledY;
         return Vector3{x * cosYaw + z * sinYaw, y, -x * sinYaw + z * cosYaw};  // yaw about Y
     };
+    int vertexIndex = 0;
     const auto emitFace = [&](float nx, float ny, float nz,
                               const std::array<Vector3, 4>& localCorners) {
         const Vector3 n = rotate(Vector3{nx, ny, nz});
         for (const Vector3& local : localCorners) {
-            const Vector3 rotated =
-                rotate(Vector3{local.x * half.x, local.y * half.y, local.z * half.z});
-            const Vector3 point{cube.center.x + rotated.x, cube.center.y + rotated.y,
-                                cube.center.z + rotated.z};
+            const float vy = local.y * half.y;
+            const float scaledX = local.x * half.x * (vy > 0.0f ? taper : 1.0f);
+            const float scaledZ = local.z * half.z * (vy > 0.0f ? taper : 1.0f);
+            const Vector3 rotated = rotate(Vector3{scaledX, vy, scaledZ});
+            const Vector3 point{center.x + rotated.x, center.y + rotated.y,
+                                center.z + rotated.z};
             float u = 0.0f;
             float v = 0.0f;
             if (nx != 0.0f) {
-                u = (cube.center.z + local.z * half.z) / tileSize;
-                v = (cube.center.y + local.y * half.y) / tileSize;
+                u = (center.z + local.z * half.z) / tileSize;
+                v = (center.y + local.y * half.y) / tileSize;
             } else if (ny != 0.0f) {
-                u = (cube.center.x + local.x * half.x) / tileSize;
-                v = (cube.center.z + local.z * half.z) / tileSize;
+                u = (center.x + local.x * half.x) / tileSize;
+                v = (center.z + local.z * half.z) / tileSize;
             } else {
-                u = (cube.center.x + local.x * half.x) / tileSize;
-                v = (cube.center.y + local.y * half.y) / tileSize;
+                u = (center.x + local.x * half.x) / tileSize;
+                v = (center.y + local.y * half.y) / tileSize;
             }
-            rlNormal3f(n.x, n.y, n.z);
-            rlTexCoord2f(u, v);
-            rlVertex3f(point.x, point.y, point.z);
+            outNormal[vertexIndex] = n;
+            outUv[vertexIndex] = Vector2{u, v};
+            outPos[vertexIndex] = point;
+            ++vertexIndex;
         }
     };
 
-    rlColor4ub(cube.color.r, cube.color.g, cube.color.b, cube.color.a);
-    rlBegin(RL_QUADS);
     emitFace(0.0f, 0.0f, 1.0f,
              {Vector3{-1, -1, 1}, Vector3{1, -1, 1}, Vector3{1, 1, 1},
               Vector3{-1, 1, 1}});
@@ -364,11 +410,63 @@ void LightingSystem::emitCube(const PendingCube& cube) const {
              {Vector3{-1, 1, 1}, Vector3{1, 1, 1}, Vector3{1, 1, -1},
               Vector3{-1, 1, -1}});
     emitFace(0.0f, -1.0f, 0.0f,
-             {Vector3{-1, -1, -1}, Vector3{1, -1, -1}, Vector3{1, -1, 1},
-              Vector3{-1, -1, 1}});
+             {Vector3{-1, -1, -1}, Vector3{1, -1, -1}, Vector3{-1, -1, 1},
+              Vector3{1, -1, 1}});
+}
+
+void LightingSystem::emitCube(const PendingCube& cube) const {
+    const float tileSize = cube.surface == SurfaceKind::Concrete ? 2.0f
+                           : cube.surface == SurfaceKind::Metal ? 1.5f
+                                                                : 1.0f;
+    Vector3 pos[kCubeVertexCount];
+    Vector3 normal[kCubeVertexCount];
+    Vector2 uv[kCubeVertexCount];
+    writeCubeVertices(cube.center, cube.size, cube.yaw, cube.pitch, cube.roll,
+                      tileSize, cube.taper, pos, normal, uv);
+
+    rlColor4ub(cube.color.r, cube.color.g, cube.color.b, cube.color.a);
+    rlBegin(RL_QUADS);
+    for (int i = 0; i < kCubeVertexCount; ++i) {
+        rlNormal3f(normal[i].x, normal[i].y, normal[i].z);
+        rlTexCoord2f(uv[i].x, uv[i].y);
+        rlVertex3f(pos[i].x, pos[i].y, pos[i].z);
+    }
     rlEnd();
 }
 
+void LightingSystem::ensureStaticMaterials() const {
+    if (staticMaterialsReady_) return;
+    for (int i = 0; i < 3; ++i) {
+        staticMaterials_[i] = LoadMaterialDefault();
+        staticMaterials_[i].shader = shader_;
+        staticMaterials_[i].maps[MATERIAL_MAP_DIFFUSE].texture =
+            surfaceTextures_.textureFor(static_cast<SurfaceKind>(i));
+    }
+    staticMaterialsReady_ = true;
+}
+
+void LightingSystem::drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const {
+    if (!ready_ || mesh.vertexCount == 0) return;
+    ensureStaticMaterials();
+
+    // Same per-surface PBR values the batched world pass sets per group.
+    float metallic = 0.0f;
+    float roughness = 0.9f;
+    if (surface == SurfaceKind::Concrete) {
+        roughness = 0.94f;
+    } else if (surface == SurfaceKind::Metal) {
+        metallic = 0.62f;
+        roughness = 0.45f;
+    }
+    setMaterial(metallic, roughness, 1.0f);
+    DrawMesh(mesh, staticMaterials_[static_cast<int>(surface)], MatrixIdentity());
+}
+
+StaticCubeMeshCache::~StaticCubeMeshCache() {
+    for (Mesh& mesh : meshes) {
+        if (mesh.vertexCount > 0) UnloadMesh(mesh);
+    }
+}
 void LightingSystem::flushWorldDraws() const {
     const SurfaceKind order[] = {SurfaceKind::Concrete, SurfaceKind::Metal,
                                  SurfaceKind::Default};

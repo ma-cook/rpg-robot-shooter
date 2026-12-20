@@ -98,6 +98,8 @@ private:
 
         float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
         bool rayBounds(Vector3& minOut, Vector3& maxOut) const override;
+        /** Chunk center for radial damage queries (rocket splash). */
+        [[nodiscard]] Vector3 worldCenter() const override { return position; }
     };
 
     /**

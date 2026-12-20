@@ -18,6 +18,17 @@ constexpr float kCrouchWalkCycleScale = 0.5f;
 constexpr float kRaiseBlendRate = 12.0f;
 /** Per-frame movement below this counts as standing still. */
 constexpr float kWalkMoveEpsilon = 0.001f;
+constexpr float kAiThinkInterval = 0.10f;
+
+// Spatial activation tiers: distance to the player at which a robot's
+// simulation is reduced. Combat (damage taken, heard shots, non-Search
+// tactical states) pins a robot to Active for kLodCombatMemory seconds, so
+// only genuinely idle robots run the cheap tier.
+constexpr float kLodActiveDistance = 200.0f;
+constexpr float kLodCoarseDistance = 380.0f;
+constexpr float kLodCombatMemory = 5.0f;
+constexpr float kLodCoarseThinkScale = 3.0f;   // 10 Hz -> ~3.3 Hz
+constexpr float kLodDormantThinkScale = 10.0f; // 10 Hz -> 1 Hz
 
 /** How long the hit flash lasts (seconds). */
 constexpr float kDamageFlashTime = 0.12f;
@@ -37,6 +48,8 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
     const RobotBuild& profile = build();
     health = profile.torsoHealth;
     shield = maxShield = profile.shield;
+    energy = maxEnergy = kLaserEnergyMax;
+    energyRegenRate = kLaserEnergyRegen;
 
     // Sectional health from the class profile (heavy has +30% on each part).
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
@@ -65,35 +78,94 @@ void AIRobot::onFire(std::function<void(const LaserShot&)> callback) {
 }
 
 void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
-    constexpr float kHearingRange = 120.0f;
+    // Gunfire is audible across the shared detection distance (kSensorRange).
     if (sourceTeam == teamId) return;
-    if (Vector3Distance(shotPosition, position) <= kHearingRange) {
+    if (Vector3Distance(shotPosition, position) <= kSensorRange) {
         tactics_.noteHostileShot(shotPosition);
+    }
+}
+
+namespace {
+/** Think interval (seconds) for a spatial tier. */
+float thinkIntervalFor(AiLod lod) {
+    switch (lod) {
+        case AiLod::Coarse: return kAiThinkInterval * kLodCoarseThinkScale;
+        case AiLod::Dormant: return kAiThinkInterval * kLodDormantThinkScale;
+        case AiLod::Active: break;
+    }
+    return kAiThinkInterval;
+}
+}  // namespace
+
+void AIRobot::updateLod(const std::vector<AiTargetSnapshot>& targets, float dt) {
+    activeTimer_ = std::max(0.0f, activeTimer_ - dt);
+    const AiTargetSnapshot* playerTarget = nullptr;
+    for (const AiTargetSnapshot& candidate : targets) {
+        if (candidate.isPlayer && !candidate.dead) {
+            playerTarget = &candidate;
+            break;
+        }
+    }
+    if (playerTarget == nullptr) {
+        lod_ = AiLod::Active;  // no player in this mode: run the full sim
+        return;
+    }
+    const float dx = position.x - playerTarget->position.x;
+    const float dz = position.z - playerTarget->position.z;
+    const float distance = std::sqrt(dx * dx + dz * dz);
+    AiLod next = AiLod::Dormant;
+    if (activeTimer_ > 0.0f || distance < kLodActiveDistance) {
+        next = AiLod::Active;
+    } else if (distance < kLodCoarseDistance) {
+        next = AiLod::Coarse;
+    }
+    if (next != lod_) {
+        lod_ = next;
+        // Re-seed the accumulator from the normalized spawn phase so robots
+        // stay staggered under the new (longer) think interval instead of
+        // re-synchronizing on one frame.
+        thinkAccumulator_ = thinkPhase_ * thinkIntervalFor(lod_);
     }
 }
 
 void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     if (dt <= 0.0f) return;
+    updateLod(targets, dt);
+    const float thinkInterval = thinkIntervalFor(lod_);
+    thinkAccumulator_ += dt;
+    if ((!phaseScheduled_ && !hasThinkIntent_) ||
+        thinkAccumulator_ >= thinkInterval) {
+        const float thinkDt = hasThinkIntent_ ? thinkAccumulator_ : dt;
+        // Carry the remainder instead of zeroing: the spawn-time think phase
+        // stays staggered even when the tier changes the think interval.
+        thinkAccumulator_ -= thinkInterval;
+        if (thinkAccumulator_ < 0.0f) thinkAccumulator_ = 0.0f;
+        const AiSelfSnapshot self{
+            position, yaw, health, maxHealth, shield, maxShield, speedScale(), teamId,
+            this, grounded_, dashing_, position.y > 0.5f, dashFuel_, jumpjetFuel_,
+            build().radius,
+        };
+        cachedIntent_ = tactics_.update(thinkDt, self, targets, lod_);
+        hasThinkIntent_ = true;
+        // Any combat state (or an actual volley) means the robot is in the
+        // fight: hold Active for a while regardless of distance.
+        if (cachedIntent_.state != AiState::Search) activeTimer_ = kLodCombatMemory;
+    }
+    applyIntent(cachedIntent_, dt);
+    // These commands are edge/pulse intents. Movement, aim, jet sustain and
+    // stance remain cached until the next tactical think.
+    cachedIntent_.fire = false;
+    cachedIntent_.dash = false;
+    cachedIntent_.jump = false;
+}
 
-    const AiSelfSnapshot self{
-        position,
-        yaw,
-        health,
-        maxHealth,
-        shield,
-        maxShield,
-        speedScale(),
-        teamId,
-        this,
-        grounded_,
-        dashing_,
-        position.y > 0.5f,
-        dashFuel_,
-        jumpjetFuel_,
-        build().radius,
-    };
-    const AiIntent intent = tactics_.update(dt, self, targets);
-    applyIntent(intent, dt);
+void AIRobot::setThinkPhase(float phase) {
+    // Normalized wait fraction in (0.01, 1]: 0 waits a full interval, 0.99
+    // thinks almost immediately. Kept so tier changes can re-seed the
+    // accumulator while preserving the per-robot stagger.
+    thinkPhase_ = 1.0f - std::clamp(phase, 0.0f, 0.99f);
+    thinkAccumulator_ = kAiThinkInterval * thinkPhase_;
+    phaseScheduled_ = true;
 }
 
 void AIRobot::applyIntent(const AiIntent& intent, float dt) {
@@ -212,38 +284,42 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     }
 
     // 6. Sync the rig and animate: dash lunge / crouch / air poses layer on
-    //    top of the walk cycle exactly like the player rig.
+    //    top of the walk cycle exactly like the player rig. Dormant robots
+    //    skip the pose work entirely — they render as simple boxes at that
+    //    distance, so the animation is invisible anyway.
     crouching_ = intent.crouch && grounded_ && !dashing_;
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = pelvisYaw_;
-    rig.setJumpAirborne(!grounded_);
-    rig.setJumpjetActive(jumpjetActive_);
-    rig.setCrouched(crouching_);
-    rig.setDashing(dashing_);
-    rig.updateJumpAnimation(dt);
+    if (lod_ != AiLod::Dormant) {
+        rig.setJumpAirborne(!grounded_);
+        rig.setJumpjetActive(jumpjetActive_);
+        rig.setCrouched(crouching_);
+        rig.setDashing(dashing_);
+        rig.updateJumpAnimation(dt);
 
-    const float horiz = std::sqrt(aimFlat.x * aimFlat.x + aimFlat.z * aimFlat.z);
-    float pitch;
-    if (horiz > 0.05f) {
-        pitch = std::atan2(aimTarget_.y - rig.shoulderHeight(), horiz);
-    } else {
-        pitch = aimTarget_.y >= rig.shoulderHeight() ? RobotRig::kMaxArmPitch
-                                                     : -RobotRig::kMaxArmPitch;
-    }
-    // Shoulder-aim pose while firing windows are open (raise blend, as if
-    // the AI were holding Shift).
-    const float raiseTarget = intent.armRaise;
-    raiseBlend_ += (raiseTarget - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
-    rig.aimArms(pitch, raiseBlend_);
+        const float horiz = std::sqrt(aimFlat.x * aimFlat.x + aimFlat.z * aimFlat.z);
+        float pitch;
+        if (horiz > 0.05f) {
+            pitch = std::atan2(aimTarget_.y - rig.shoulderHeight(), horiz);
+        } else {
+            pitch = aimTarget_.y >= rig.shoulderHeight() ? RobotRig::kMaxArmPitch
+                                                         : -RobotRig::kMaxArmPitch;
+        }
+        // Shoulder-aim pose while firing windows are open (raise blend, as if
+        // the AI were holding Shift).
+        const float raiseTarget = intent.armRaise;
+        raiseBlend_ += (raiseTarget - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
+        rig.aimArms(pitch, raiseBlend_);
 
-    const float moved = Vector3Distance(previous, position);
-    if (moved > kWalkMoveEpsilon) {
-        walkPhase_ += dt * kWalkCycleSpeed *
-                      (crouching_ ? kCrouchWalkCycleScale : 1.0f);
-        rig.poseWalk(walkPhase_, dt);
-    } else {
-        rig.settleWalk(dt);
+        const float moved = Vector3Distance(previous, position);
+        if (moved > kWalkMoveEpsilon) {
+            walkPhase_ += dt * kWalkCycleSpeed *
+                          (crouching_ ? kCrouchWalkCycleScale : 1.0f);
+            rig.poseWalk(walkPhase_, dt);
+        } else {
+            rig.settleWalk(dt);
+        }
     }
 
     if (rig.flashTimer > 0.0f) rig.flashTimer = std::max(0.0f, rig.flashTimer - dt);
@@ -284,10 +360,11 @@ void AIRobot::updateVerticalMotion(float dt) {
         ground = highway_->groundHeight(position, position.y, robotMove::kMaxStepUp,
                                         nullptr);
     }
-    if (arena_ != nullptr) {
-        ground = std::max(ground, arena_->floorGroundHeight(position, position.y,
-                                                            robotMove::kMaxStepUp));
-    }
+      if (arena_ != nullptr) {
+          ground = std::max(ground, arena_->floorGroundHeight(position, position.y,
+                                                              robotMove::kMaxStepUp));
+          ground = std::max(ground, arena_->hillGroundHeight(position));
+      }
 
     if (grounded_) {
         if (position.y - ground > robotMove::kMaxStepUp) {
@@ -369,23 +446,26 @@ void AIRobot::updateDashFuel(float dt) {
     }
 }
 
-void AIRobot::draw() const { rig.draw(); }
+void AIRobot::draw(RigLod lod) const { rig.draw(lod); }
 
 void AIRobot::noteAllyBlockedShot() { tactics_.noteAllyBlockedShot(); }
 
 void AIRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     if (amount > 0.0f && health > 0.0f) rig.flashTimer = kDamageFlashTime;
+    activeTimer_ = kLodCombatMemory;  // took a hit: full sim
     parts[static_cast<int>(RobotPart::Torso)].health = health;
     if (health <= 0.0f) parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
 }
 
 void AIRobot::takeShieldDamage(float /*absorbed*/, const Vector3& /*hitPoint*/) {
     if (health > 0.0f) rig.shieldFlashTimer = kShieldFlashTime;
+    activeTimer_ = kLodCombatMemory;  // shield absorbed a hit: full sim
 }
 
 void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitPoint*/) {
     // `amount` is the post-shield damage; the shield never removes section HP.
     if (health <= 0.0f || amount <= 0.0f) return;
+    activeTimer_ = kLodCombatMemory;  // took a hit: full sim
     PartVitals& vital = parts[static_cast<int>(part)];
     if (vital.destroyed) return;
 
@@ -503,7 +583,8 @@ void AIRobot::drawDebugHud() const {
         y += 18;
     };
 
-    line(TextFormat("AI TEAM %d: %s", teamId, aiStateName(info.state)),
+    line(TextFormat("AI TEAM %d: %s [%s]", teamId, aiStateName(info.state),
+                    aiLodName(info.lod)),
          ColorHex(0xffd23f));
     line(TextFormat("target: %s%s   visible: %s", info.hasTarget ? "yes" : "no",
                     info.targetIsPlayer ? " (player)" : "", info.targetVisible ? "yes" : "no"));

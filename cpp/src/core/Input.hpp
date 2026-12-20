@@ -53,6 +53,8 @@ public:
     [[nodiscard]] bool crouchHeld() const { return crouchHeld_; }
     /** One-frame edge: Ctrl was pressed this frame (dash trigger). */
     [[nodiscard]] bool dashPressed() const { return dashPressed_; }
+    /** One-frame edge: right-click while pointer-locked (rocket trigger). */
+    [[nodiscard]] bool rocketPressed() const { return rocketPressed_; }
 
     /** Smoke-test hook for scripted jump input. */
     void setJumpState(bool pressed, bool held) {
@@ -65,6 +67,9 @@ public:
 
     /** Smoke-test hook for scripted dash (Ctrl) input. */
     void setDashState(bool pressed) { dashPressed_ = pressed; }
+
+    /** Smoke-test hook for scripted right-click (rocket) input. */
+    void setRocketState(bool pressed) { rocketPressed_ = pressed; }
 
     /** Smoke-test hook for scripted WASD input. */
     void setMoveState(bool forward, bool back, bool left, bool right) {
@@ -91,6 +96,7 @@ private:
     bool dashPressed_ = false;
     bool fire_ = false;
     bool firePressed_ = false;
+    bool rocketPressed_ = false;
     bool pointerLocked_ = false;
 
     mutable float dx_ = 0.0f;

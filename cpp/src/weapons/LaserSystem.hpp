@@ -34,6 +34,8 @@
 #include "core/LaserShot.hpp"
 #include "world/Arena.hpp"
 
+class LightingSystem;
+
 class LaserSystem {
 public:
     /** Bolt flight speed (units/second). */
@@ -42,8 +44,11 @@ public:
     static constexpr float kBoltLength = 1.2f;
     /** Damage dealt per shot that hits the opposing robot. */
     static constexpr float kBeamDamage = 5.0f;
-    /** Max raycast distance (spans the 600x600 city's main sightlines). */
-    static constexpr float kBeamRange = 600.0f;
+    /**
+     * Max raycast distance: the beam (and its bolt visual) stops here — bolts
+     * that reach it without a hit simply vanish, costing no impact burst.
+     */
+    static constexpr float kBeamRange = 150.0f;
     /** Bolt visuals: outer coloured glow and its bright inner core. */
     static constexpr float kBoltGlowRadius = 0.075f;
     static constexpr float kBoltCoreRadius = 0.026f;
@@ -54,7 +59,8 @@ public:
     static constexpr float kMuzzleFlashLifetime = 0.07f;
     static constexpr float kMuzzleFlashRadius = 0.20f;
 
-    LaserSystem(DamageSystem& damageSystem, const Arena* arena);
+    LaserSystem(DamageSystem& damageSystem, const Arena* arena,
+                LightingSystem* lighting = nullptr);
     ~LaserSystem();
 
     LaserSystem(const LaserSystem&) = delete;
@@ -87,6 +93,10 @@ public:
      * Fire one shot per arm. Each runs muzzle -> aimPoint, clipped to the
      * first obstacle or opposing-entity intersection; damage is applied
      * immediately (hitscan) and the bolt is the shot's traveling visual.
+     *
+     * Energy: each bolt spends kLaserCostPerBolt from the source's pool. Arms
+     * the source cannot afford are skipped (partial volleys); sources with
+     * no energy pool (maxEnergy <= 0, e.g. test fixtures) fire free.
      * @returns total damage actually dealt to the opposing robot
      */
     float fire(const LaserShot& shot);
@@ -134,6 +144,8 @@ private:
 
     DamageSystem& damageSystem_;
     const Arena* arena_;
+    LightingSystem* lighting_ = nullptr;  // muzzle/impact flash lights (may be null)
+    float beamRange_ = kBeamRange;
     std::vector<Bolt> bolts_;
     std::vector<Flash> flashes_;
 

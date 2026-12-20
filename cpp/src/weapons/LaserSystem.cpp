@@ -2,6 +2,7 @@
 
 #include "core/MatchConfig.hpp"
 #include "math/Geom.hpp"
+#include "world/BuildingFactory.hpp"
 
 namespace {
 constexpr Color kPlayerBoltColor = ColorHex(0x4da3ff);
@@ -20,8 +21,10 @@ Material makeBeamMaterial(Color color, unsigned char alpha) {
 }
 }  // namespace
 
-LaserSystem::LaserSystem(DamageSystem& damageSystem, const Arena* arena)
-    : damageSystem_(damageSystem), arena_(arena) {
+LaserSystem::LaserSystem(DamageSystem& damageSystem, const Arena* arena,
+                         LightingSystem* lighting)
+    : damageSystem_(damageSystem), arena_(arena), lighting_(lighting),
+      beamRange_(kBeamRange) {
     cylinder_ = GenMeshCylinder(1.0f, 1.0f, 6);
     // raylib's GenMeshCylinder pivots at its base (y in [0,1]) and uploads the
     // mesh immediately, so shift the vertices down by half a unit and refresh
@@ -53,11 +56,31 @@ LaserSystem::~LaserSystem() {
 
 float LaserSystem::fire(const LaserShot& shot) {
     float totalDamage = 0.0f;
-    // One shot per surviving arm; each runs muzzle -> aimPoint.
-    if (shot.fireLeft) {
+
+    // Energy transaction: each bolt costs kLaserCostPerBolt from the source's
+    // pool. Sources without a pool (maxEnergy <= 0) fire free. Arms the
+    // source cannot afford are skipped — a partial volley beats no volley.
+    bool fireLeft = shot.fireLeft;
+    bool fireRight = shot.fireRight;
+    if (shot.source != nullptr && shot.source->maxEnergy > 0.0f) {
+        int affordable = static_cast<int>(
+            shot.source->energy / kLaserCostPerBolt + 1.0e-4f);
+        fireLeft = fireLeft && affordable > 0;
+        if (fireLeft) --affordable;
+        fireRight = fireRight && affordable > 0;
+        if (fireLeft) {
+            damageSystem_.spendEnergy(*shot.source, kLaserCostPerBolt);
+        }
+        if (fireRight) {
+            damageSystem_.spendEnergy(*shot.source, kLaserCostPerBolt);
+        }
+    }
+
+    // One shot per surviving, affordable arm; each runs muzzle -> aimPoint.
+    if (fireLeft) {
         totalDamage += fireBolt(shot.muzzleLeft, shot.aimPoint, shot.source);
     }
-    if (shot.fireRight) {
+    if (fireRight) {
         totalDamage += fireBolt(shot.muzzleRight, shot.aimPoint, shot.source);
     }
     return totalDamage;
@@ -82,8 +105,8 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
     // shots the moment it dies. The ray also reports which robot body section
     // (torso/head/arm/leg) it struck so damage can be routed there.
     const Ray ray{muzzle, direction};
-    float bestT = kBeamRange;
-    for (Damageable* entity : damageSystem_.entities()) {
+    float bestT = beamRange_;
+    for (Damageable* entity : damageSystem_.raycastEntities()) {
         if (entity == source || !damageSystem_.isAlive(*entity)) continue;
         // Broadphase: entities that publish a conservative AABB are skipped
         // entirely when the (shrinking) ray misses their bounds — this keeps
@@ -103,6 +126,16 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
         }
     }
     if (arena_) {
+        for (BuildingPiece* piece : arena_->rayCandidates(muzzle, direction, bestT)) {
+            if (piece == nullptr || piece == source || !damageSystem_.isAlive(*piece)) continue;
+            RobotPart part = RobotPart::None;
+            const float t = piece->rayHit(ray, bestT, &part);
+            if (t >= 0.0f && t < bestT) {
+                bestT = t;
+                trace.entity = piece;
+                trace.part = part;
+            }
+        }
         for (const BoundingBox& box : arena_->obstacles()) {
             const float t = geom::rayAabb(muzzle, direction, box, bestT);
             if (t >= 0.0f && t < bestT) {
@@ -162,27 +195,42 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
         bolt.friendly = friendly;
         // Anything closer than max range clipped the ray (robot, building
         // piece, arena wall) — burst there when the bolt arrives.
-        bolt.impact = trace.distance < kBeamRange - 0.5f;
+        bolt.impact = trace.distance < beamRange_ - 0.5f;
         bolts_.push_back(bolt);
 
-        // Muzzle flash exactly at the barrel tip.
-        flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
-    }
+          // Muzzle flash exactly at the barrel tip.
+          flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
+          // Matching flash light: the shot illuminates its surroundings.
+          if (lighting_ != nullptr) {
+              const Vector3 flashColor = friendly ? Vector3{0.35f, 0.62f, 1.0f}
+                                                  : Vector3{1.0f, 0.3f, 0.25f};
+              lighting_->registerPointLight(muzzle, flashColor, 3.5f, 6.0f, false, 0,
+                                            false, kMuzzleFlashLifetime);
+          }
+      }
 
-    return damageDealt;
-}
+      return damageDealt;
+  }
 
 void LaserSystem::update(float dt) {
-    for (size_t i = bolts_.size(); i-- > 0;) {
-        Bolt& bolt = bolts_[i];
-        bolt.traveled += kBoltSpeed * dt;
-        if (bolt.traveled >= bolt.distance) {
-            if (bolt.impact) {
-                flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f});
-            }
-            bolts_.erase(bolts_.begin() + static_cast<long>(i));
-        }
-    }
+      for (size_t i = bolts_.size(); i-- > 0;) {
+          Bolt& bolt = bolts_[i];
+          bolt.traveled += kBoltSpeed * dt;
+          if (bolt.traveled >= bolt.distance) {
+              if (bolt.impact) {
+                  flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f});
+                  // Impact flash light where the bolt detonates.
+                  if (lighting_ != nullptr) {
+                      const Vector3 flashColor = bolt.friendly
+                                                     ? Vector3{0.35f, 0.62f, 1.0f}
+                                                     : Vector3{1.0f, 0.3f, 0.25f};
+                      lighting_->registerPointLight(bolt.end, flashColor, 5.0f, 8.0f,
+                                                    false, 0, false, kImpactLifetime);
+                  }
+              }
+              bolts_.erase(bolts_.begin() + static_cast<long>(i));
+          }
+      }
     for (size_t i = flashes_.size(); i-- > 0;) {
         Flash& flash = flashes_[i];
         flash.age += dt;

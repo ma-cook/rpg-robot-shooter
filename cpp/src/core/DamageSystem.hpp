@@ -84,6 +84,13 @@ struct Damageable {
         return false;
     }
 
+    /**
+     * Representative world-space center used by radial damage queries
+     * (e.g. rocket splash). Robots return their body position, building
+     * pieces their box center, debris chunks their chunk position.
+     */
+    [[nodiscard]] virtual Vector3 worldCenter() const { return Vector3{}; }
+
     float health = 0.0f;
     float maxHealth = 0.0f;
 
@@ -99,6 +106,20 @@ struct Damageable {
     float shieldRechargeDelay = 10.0f;
     /** Shield points restored per second once recharging. */
     float shieldRechargeRate = 10.0f;
+
+    /**
+     * Laser energy: each bolt fired spends kLaserCostPerBolt from this pool;
+     * it regenerates at energyRegenRate per second with no delay. 0 max =
+     * unenergy-ed (buildings, debris, test fixtures fire free).
+     */
+    float energy = 0.0f;
+    float maxEnergy = 0.0f;
+    float energyRegenRate = 0.0f;
+
+    /** Set by world registration for entities whose destruction changes nav. */
+    bool affectsNavigation = false;
+    /** True when Arena's static-geometry XZ grid supplies ray candidates. */
+    bool raySpatiallyIndexed = false;
 };
 
 class DamageSystem {
@@ -130,7 +151,7 @@ public:
     bool applyDamage(Damageable& entity, float amount, const Vector3& hitPoint = Vector3{},
                      RobotPart part = RobotPart::None);
 
-    /** Advance shield recharge timers/refill. Call once per simulated frame. */
+    /** Advance shield + energy recharge. Call once per simulated frame. */
     void update(float dt);
 
     /** True while the entity is registered and still has health remaining. */
@@ -142,14 +163,33 @@ public:
     /** Current shield of a registered entity (0 for unknown/dead entities). */
     [[nodiscard]] float getShield(const Damageable& entity) const;
 
+    /** Current laser energy of a registered entity (0 for unknown entities). */
+    [[nodiscard]] float getEnergy(const Damageable& entity) const;
+
+    /**
+     * Spend laser energy from a registered, living entity.
+     * @returns true when the entity had at least `amount` energy (spent here)
+     */
+    bool spendEnergy(Damageable& entity, float amount);
+
     /** Register a callback fired when an entity's health reaches zero. */
     void addDeathListener(std::function<void(Damageable&)> listener);
 
     /** Registered entities in registration order (laser raycast targets). */
     [[nodiscard]] const std::vector<Damageable*>& entities() const { return entities_; }
+    /** Registered ray targets excluding static geometry indexed by Arena. */
+    [[nodiscard]] const std::vector<Damageable*>& raycastEntities() const;
+    void markRaySpatiallyIndexed(Damageable& entity);
+    [[nodiscard]] uint64_t navigationRevision() const { return navigationRevision_; }
+    void notifyNavigationChanged() { ++navigationRevision_; }
 
 private:
     std::vector<Damageable*> entities_;
+    /** Only robots currently have shields; do not scan world pieces per frame. */
+    std::vector<Damageable*> shieldedEntities_;
+    mutable std::vector<Damageable*> raycastEntities_;
+    mutable bool raycastEntitiesDirty_ = true;
     std::unordered_set<const Damageable*> registered_;
     std::vector<std::function<void(Damageable&)>> deathListeners_;
+    uint64_t navigationRevision_ = 0;
 };

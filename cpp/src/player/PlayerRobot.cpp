@@ -21,12 +21,14 @@ constexpr float kArmDebrisSize = 0.55f;
 }  // namespace
 
 PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris)
-    : arena_(arena), debris_(debris), damageSystem_(damageSystem), rig({}) {
+    : arena_(arena), debris_(debris), damageSystem_(damageSystem), rig(standardBuild()) {
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
     health = kPlayerHealth;
     shield = maxShield = kPlayerShield;
+    energy = maxEnergy = kLaserEnergyMax;
+    energyRegenRate = kLaserEnergyRegen;
 
     // Sectional health: torso (mirrors Damageable::health), head, arms, legs.
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
@@ -191,7 +193,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     updateDashFuel(dt);
     updateVerticalMotion(dt);
     if (arena_) {
-        if (BuildingPiece* contacted = arena_->collide(position, kRobotRadius);
+        if (BuildingPiece* contacted =
+                arena_->collide(position, rig.build().radius, rig.build().topHeight);
             contacted != nullptr && intendedSpeed > 0.0f) {
             if (dashing_) {
                 damageSystem_.applyDamage(*contacted, 1.0e6f, position);
@@ -223,7 +226,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     const float dx = aimPoint.x - position.x;
     const float dz = aimPoint.z - position.z;
     const float horiz = std::sqrt(dx * dx + dz * dz);
-    const float shoulderY = position.y + rig.visualYOffset + kRobotShoulderHeight;
+    const float shoulderY = position.y + rig.visualYOffset + rig.build().shoulderY;
     float pitch;
     if (horiz > 0.05f) {
         pitch = std::atan2(aimPoint.y - shoulderY, horiz);
@@ -286,14 +289,15 @@ void PlayerRobot::updateVerticalMotion(float dt) {
     // any Standing FloorPanel top within step range (walkable building floors).
     // `blocked` is irrelevant here (the horizontal gate already kept the body
     // off walls).
-    float ground = 0.0f;
-    if (highway_ != nullptr) {
-        ground = highway_->groundHeight(position, position.y, kMaxStepUp, nullptr);
-    }
-    if (arena_ != nullptr) {
-        ground = std::max(ground,
-                          arena_->floorGroundHeight(position, position.y, kMaxStepUp));
-    }
+      float ground = 0.0f;
+      if (highway_ != nullptr) {
+          ground = highway_->groundHeight(position, position.y, kMaxStepUp, nullptr);
+      }
+      if (arena_ != nullptr) {
+          ground = std::max(ground,
+                            arena_->floorGroundHeight(position, position.y, kMaxStepUp));
+          ground = std::max(ground, arena_->hillGroundHeight(position));
+      }
 
     if (grounded_) {
         if (position.y - ground > kMaxStepUp) {
@@ -323,7 +327,7 @@ void PlayerRobot::updateVerticalMotion(float dt) {
         BuildingPiece* slab = nullptr;
         const float underside =
             arena_->floorUndersideAbove(position, previousY, &slab);
-        if (slab != nullptr && position.y + kRobotTopHeight >= underside - 0.05f) {
+        if (slab != nullptr && position.y + rig.build().topHeight >= underside - 0.05f) {
             damageSystem_.applyDamage(*slab, 1.0e6f, position);
         }
     }

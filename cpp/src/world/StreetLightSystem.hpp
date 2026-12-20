@@ -17,7 +17,7 @@ class LightingSystem;
 class StreetLightSystem {
 public:
     /** Lamps kept lit at once (the rest are unregistered until close). */
-    static constexpr int kActiveLampBudget = 16;
+    static constexpr int kActiveLampBudget = 12;
 
     explicit StreetLightSystem(LightingSystem* lighting);
     ~StreetLightSystem();

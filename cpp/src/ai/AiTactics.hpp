@@ -42,10 +42,20 @@ public:
 
     /**
      * Set the area the AI wanders while searching: it randomly moves and
-     * stops within kSensorRange of this center (the team shares one).
+     * stops within the search radius of this center (the team shares one).
      */
     void setSearchCenter(const Vector3& center);
     [[nodiscard]] const Vector3& searchCenter() const { return searchCenter_; }
+
+    /**
+     * Wander radius around the search center. Defaults to
+     * kDefaultSearchRadius, which is independent of the kSensorRange
+     * detection distance; modes that want localized sentries can narrow it.
+     */
+    void setSearchRadius(float radius) { searchRadius_ = std::max(1.0f, radius); }
+
+    /** Default search-wander radius (kept independent of kSensorRange). */
+    static constexpr float kDefaultSearchRadius = 150.0f;
 
     /**
      * The authoritative muzzle raycast found an ally in the firing line even
@@ -54,8 +64,15 @@ public:
      */
     void noteAllyBlockedShot();
 
+    /**
+     * Advance the brain one step. `lod` is the robot's spatial activity tier:
+     * Coarse/Dormant robots run sensor-only perception (no LOS raycasts) and
+     * Dormant robots reduce to Search wander, skipping all cover/flank/engage
+     * machinery and its A* storms (see AiLod).
+     */
     AiIntent update(float dt, const AiSelfSnapshot& self,
-                    const std::vector<AiTargetSnapshot>& targets);
+                    const std::vector<AiTargetSnapshot>& targets,
+                    AiLod lod = AiLod::Active);
 
     [[nodiscard]] const AiDebugInfo& debug() const { return debug_; }
     [[nodiscard]] const std::vector<Vector3>& path() const { return path_; }
@@ -86,6 +103,7 @@ private:
 
     TacticalMap* map_ = nullptr;
     AiState state_ = AiState::Search;
+    AiLod lod_ = AiLod::Active;
     AiIntent intent_{};
     AiDebugInfo debug_{};
     const Damageable* targetEntity_ = nullptr;
@@ -95,8 +113,9 @@ private:
     bool hasLastKnown_ = false;
     float timeSinceSeen_ = 999.0f;
 
-    // Search wander: random moves and stops within kSensorRange of the center.
+    // Search wander: random moves and stops within searchRadius_ of the center.
     Vector3 searchCenter_{};
+    float searchRadius_ = kDefaultSearchRadius;
     bool hasSearchCenter_ = false;
     float searchPauseTimer_ = 0.0f;
     float investigateTimer_ = 0.0f;  // path to lastKnown before wandering

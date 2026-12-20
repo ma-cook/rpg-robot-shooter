@@ -6,18 +6,22 @@ enum class MatchMode {
     Duel,
     FFA,
     Team,
+    Survival,
 };
 
 inline constexpr int kPlayerTeam = 0;
 inline constexpr int kEnemyTeam = 1;
 inline constexpr int kNeutralTeam = -1;
+/** Skirmish configuration cap. The dedicated New Game mode has its own cap. */
 inline constexpr int kMaxAiRobots = 7;
+inline constexpr int kMaxSurvivalAiRobots = 30;
 
 struct MatchConfig {
     MatchMode mode = MatchMode::Duel;
     int ffaAiCount = 3;
     int alliedAiCount = 1;
     int enemyAiCount = 2;
+    int survivalAiCount = kMaxSurvivalAiRobots;
 
     [[nodiscard]] static MatchConfig duel() {
         MatchConfig config;
@@ -40,9 +44,18 @@ struct MatchConfig {
         return config.normalized();
     }
 
+    [[nodiscard]] static MatchConfig survival(int aiCount = kMaxSurvivalAiRobots) {
+        MatchConfig config;
+        config.mode = MatchMode::Survival;
+        config.survivalAiCount = aiCount;
+        return config.normalized();
+    }
+
     [[nodiscard]] MatchConfig normalized() const {
         MatchConfig result = *this;
         result.ffaAiCount = std::clamp(result.ffaAiCount, 1, kMaxAiRobots);
+        result.survivalAiCount =
+            std::clamp(result.survivalAiCount, 1, kMaxSurvivalAiRobots);
         result.enemyAiCount = std::clamp(result.enemyAiCount, 1, kMaxAiRobots);
         if (result.mode == MatchMode::Team) {
             result.alliedAiCount =
@@ -58,6 +71,7 @@ struct MatchConfig {
             case MatchMode::Duel: return 2;  // heavy bird robot + smaller robot
             case MatchMode::FFA: return ffaAiCount;
             case MatchMode::Team: return alliedAiCount + enemyAiCount;
+            case MatchMode::Survival: return survivalAiCount;
         }
         return 1;
     }
@@ -67,6 +81,7 @@ struct MatchConfig {
             case MatchMode::Duel: return kEnemyTeam;
             case MatchMode::FFA: return index + 1;
             case MatchMode::Team: return index < alliedAiCount ? kPlayerTeam : kEnemyTeam;
+            case MatchMode::Survival: return kEnemyTeam;
         }
         return kEnemyTeam;
     }
@@ -74,4 +89,5 @@ struct MatchConfig {
     [[nodiscard]] bool isTeamMode() const { return mode == MatchMode::Team; }
     [[nodiscard]] bool isFfa() const { return mode == MatchMode::FFA; }
     [[nodiscard]] bool isDuel() const { return mode == MatchMode::Duel; }
+    [[nodiscard]] bool isSurvival() const { return mode == MatchMode::Survival; }
 };

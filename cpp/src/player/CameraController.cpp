@@ -124,19 +124,13 @@ void CameraController::updateAim() {
             hitRobot_ = nullptr;
         }
     }
-    if (buildings_) {
-        for (const Building& building : *buildings_) {
-            for (const auto& piece : building.pieces) {
-                if (!piece || piece->health <= 0.0f) continue;
-                // Use the piece's own hit test so hollow window/door frames
-                // let the aim ray through their opening.
-                const float t =
-                    piece->rayHit(ray, bestT < 0.0f ? 1000.0f : bestT, nullptr);
-                if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
-                    bestT = t;
-                    hitRobot_ = nullptr;
-                }
-            }
+    for (BuildingPiece* piece : arena_.rayCandidates(ray.position, ray.direction, 1000.0f)) {
+        if (piece == nullptr || piece->health <= 0.0f) continue;
+        // Use the piece's own hit test so hollow frames preserve their openings.
+        const float t = piece->rayHit(ray, bestT < 0.0f ? 1000.0f : bestT, nullptr);
+        if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
+            bestT = t;
+            hitRobot_ = nullptr;
         }
     }
     if (targets_) {

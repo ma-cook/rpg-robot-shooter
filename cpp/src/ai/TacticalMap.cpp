@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <queue>
 
 #include "math/Geom.hpp"
 #include "robot/RobotFactory.hpp"
@@ -13,16 +12,6 @@
 namespace {
 constexpr float kSqrt2 = 1.41421356f;
 constexpr int kGridSearchRadius = 7;
-constexpr float kGroundBlockerEpsilon = 1e-3f;
-
-struct OpenNode {
-    float f;
-    int cell;
-};
-
-struct OpenNodeGreater {
-    bool operator()(const OpenNode& a, const OpenNode& b) const { return a.f > b.f; }
-};
 }  // namespace
 
 void TacticalMap::configure(const Arena* arena, const std::vector<Building>* buildings,
@@ -30,10 +19,15 @@ void TacticalMap::configure(const Arena* arena, const std::vector<Building>* bui
     arena_ = arena;
     buildings_ = buildings;
     highway_ = highway;
+    navHalfExtent_ = arena != nullptr ? arena->size() * 0.5f : 300.0f;
+    // Keep about 400 nav cells per side at all world sizes. The large world
+    // uses 3 m cells; physical collision remains at full precision.
+    cellSize_ = arena != nullptr ? std::max(kCellSize, arena->size() / 400.0f)
+                                 : kCellSize;
     ready_ = false;
-    groundBlockerCount_ = -1;
+    navigationRevision_ = std::numeric_limits<uint64_t>::max();
     coverPoints_.clear();
-    refreshIfNeeded();
+    refreshIfNeeded(0);
 }
 
 bool TacticalMap::inBounds(int cx, int cz) const {
@@ -49,14 +43,14 @@ bool TacticalMap::deckWalkableCell(int cx, int cz) const {
 }
 
 Vector3 TacticalMap::cellCenter(int cx, int cz) const {
-    return Vector3{-kNavHalfExtent + (static_cast<float>(cx) + 0.5f) * kCellSize, 0.0f,
-                   -kNavHalfExtent + (static_cast<float>(cz) + 0.5f) * kCellSize};
+    return Vector3{-navHalfExtent_ + (static_cast<float>(cx) + 0.5f) * cellSize_, 0.0f,
+                   -navHalfExtent_ + (static_cast<float>(cz) + 0.5f) * cellSize_};
 }
 
 bool TacticalMap::isWalkable(const Vector3& point) const {
     if (!ready_ || !arena_) return false;
-    const int cx = static_cast<int>(std::floor((point.x + kNavHalfExtent) / kCellSize));
-    const int cz = static_cast<int>(std::floor((point.z + kNavHalfExtent) / kCellSize));
+    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cz = static_cast<int>(std::floor((point.z + navHalfExtent_) / cellSize_));
     if (!walkableCell(cx, cz)) return false;
     return !arena_->isBlockedXZ(point, kAgentRadius);
 }
@@ -67,8 +61,8 @@ bool TacticalMap::isElevatedPosition(const Vector3& point) const {
 
 bool TacticalMap::isWalkableElevated(const Vector3& point) const {
     if (!ready_ || !arena_ || !hasElevated_) return false;
-    const int cx = static_cast<int>(std::floor((point.x + kNavHalfExtent) / kCellSize));
-    const int cz = static_cast<int>(std::floor((point.z + kNavHalfExtent) / kCellSize));
+    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cz = static_cast<int>(std::floor((point.z + navHalfExtent_) / cellSize_));
     if (!deckWalkableCell(cx, cz)) return false;
     const float surface = cellHeight_[static_cast<size_t>(index(cx, cz))];
     return !arena_->isBlockedXZAt(point, kAgentRadius, surface);
@@ -76,8 +70,8 @@ bool TacticalMap::isWalkableElevated(const Vector3& point) const {
 
 std::optional<Vector3> TacticalMap::snapToWalkable(const Vector3& point) const {
     if (!ready_) return std::nullopt;
-    const int cx = static_cast<int>(std::floor((point.x + kNavHalfExtent) / kCellSize));
-    const int cz = static_cast<int>(std::floor((point.z + kNavHalfExtent) / kCellSize));
+    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cz = static_cast<int>(std::floor((point.z + navHalfExtent_) / cellSize_));
     const auto cell = nearestWalkableCell(cx, cz, kGridSearchRadius);
     if (!cell) return std::nullopt;
     return cellCenter(*cell % cellsX_, *cell / cellsX_);
@@ -85,8 +79,8 @@ std::optional<Vector3> TacticalMap::snapToWalkable(const Vector3& point) const {
 
 std::optional<Vector3> TacticalMap::snapToWalkableElevated(const Vector3& point) const {
     if (!ready_ || !hasElevated_) return std::nullopt;
-    const int cx = static_cast<int>(std::floor((point.x + kNavHalfExtent) / kCellSize));
-    const int cz = static_cast<int>(std::floor((point.z + kNavHalfExtent) / kCellSize));
+    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cz = static_cast<int>(std::floor((point.z + navHalfExtent_) / cellSize_));
     const auto cell = nearestDeckCell(cx, cz, kGridSearchRadius);
     if (!cell) return std::nullopt;
     Vector3 center = cellCenter(*cell % cellsX_, *cell / cellsX_);
@@ -100,31 +94,21 @@ std::optional<Vector3> TacticalMap::deckPointNear(const Vector3& position) const
     // limited nav edges then route the path up the nearest ramp base.
     int best = -1;
     float bestScore = 1e30f;
-    for (int cz = 0; cz < cellsZ_; ++cz) {
-        for (int cx = 0; cx < cellsX_; ++cx) {
-            const size_t idx = static_cast<size_t>(index(cx, cz));
-            if (deckWalkable_[idx] == 0) continue;
-            if (cellHeight_[idx] < 3.0f) continue;
-            const Vector3 center = cellCenter(cx, cz);
-            const float dx = center.x - position.x;
-            const float dz = center.z - position.z;
-            const float score = std::sqrt(dx * dx + dz * dz);
-            if (score < bestScore) {
-                bestScore = score;
-                best = static_cast<int>(idx);
-            }
+    for (const int idx : elevatedCells_) {
+        if (cellHeight_[static_cast<size_t>(idx)] < 3.0f) continue;
+        const Vector3 center = cellCenter(idx % cellsX_, idx / cellsX_);
+        const float dx = center.x - position.x;
+        const float dz = center.z - position.z;
+        const float score = dx * dx + dz * dz;
+        if (score < bestScore) {
+            bestScore = score;
+            best = idx;
         }
     }
     if (best < 0) return std::nullopt;
     Vector3 center = cellCenter(best % cellsX_, best / cellsX_);
     center.y = cellHeight_[static_cast<size_t>(best)];
     return center;
-}
-
-bool TacticalMap::buildingBoundsHit(const BoundingBox& bounds, const Vector3& from,
-                                    const Vector3& dir, float maxDist) const {
-    const float t = geom::rayAabb(from, dir, bounds, maxDist);
-    return t >= 0.0f && t < maxDist;
 }
 
 bool TacticalMap::lineOfSight(const Vector3& from, const Vector3& to) const {
@@ -141,42 +125,17 @@ bool TacticalMap::lineOfSight(const Vector3& from, const Vector3& to) const {
         }
     }
 
-    if (!buildings_ && !highway_) return true;
-
-    const auto pieceBlocks = [&](const std::unique_ptr<BuildingPiece>& piece) {
-        if (!piece || piece->health <= 0.0f) return false;
+    if (arena_ == nullptr) return true;
+    const auto pieceBlocks = [&](const BuildingPiece* piece) {
+        if (piece == nullptr || piece->health <= 0.0f) return false;
         // Hollow window/door frames only block on their border bars, matching
         // what the player sees and shoots through.
         const float t = piece->rayHit(Ray{from, dir}, distance, nullptr);
         return t >= 0.0f && t < distance - kEps;
     };
 
-    if (buildings_) {
-        for (const Building& building : *buildings_) {
-            // Building AABB broadphase (fallback: no bounds -> test all pieces).
-            const bool hasBounds = building.boundsMax.x > building.boundsMin.x;
-            if (hasBounds &&
-                !buildingBoundsHit(BoundingBox{building.boundsMin, building.boundsMax},
-                                   from, dir, distance)) {
-                continue;
-            }
-            for (const auto& piece : building.pieces) {
-                if (pieceBlocks(piece)) return false;
-            }
-        }
-    }
-
-    if (highway_ != nullptr) {
-        const Building& highwayBuilding = highway_->building;
-        const bool hasBounds = highwayBuilding.boundsMax.x > highwayBuilding.boundsMin.x;
-        if (!hasBounds ||
-            buildingBoundsHit(
-                BoundingBox{highwayBuilding.boundsMin, highwayBuilding.boundsMax}, from,
-                dir, distance)) {
-            for (const auto& piece : highwayBuilding.pieces) {
-                if (pieceBlocks(piece)) return false;
-            }
-        }
+    for (BuildingPiece* piece : arena_->rayCandidates(from, dir, distance)) {
+        if (pieceBlocks(piece)) return false;
     }
     return true;
 }
@@ -234,10 +193,10 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
     pathOut.clear();
     if (!ready_) return false;
 
-    const int startCx = static_cast<int>(std::floor((from.x + kNavHalfExtent) / kCellSize));
-    const int startCz = static_cast<int>(std::floor((from.z + kNavHalfExtent) / kCellSize));
-    const int goalCx = static_cast<int>(std::floor((to.x + kNavHalfExtent) / kCellSize));
-    const int goalCz = static_cast<int>(std::floor((to.z + kNavHalfExtent) / kCellSize));
+    const int startCx = static_cast<int>(std::floor((from.x + navHalfExtent_) / cellSize_));
+    const int startCz = static_cast<int>(std::floor((from.z + navHalfExtent_) / cellSize_));
+    const int goalCx = static_cast<int>(std::floor((to.x + navHalfExtent_) / cellSize_));
+    const int goalCz = static_cast<int>(std::floor((to.z + navHalfExtent_) / cellSize_));
 
     // Layer selection: a body on the highway (y above the step limit) paths
     // through the elevated layer; ground positions through the ground layer.
@@ -254,9 +213,21 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
     const int cellCount = cellsX_ * cellsZ_;
     const int nodeCount = cellCount * 2;
     const float inf = std::numeric_limits<float>::infinity();
-    std::vector<float> gScore(static_cast<size_t>(nodeCount), inf);
-    std::vector<int> parent(static_cast<size_t>(nodeCount), -1);
-    std::vector<uint8_t> closed(static_cast<size_t>(nodeCount), 0);
+    if (pathGScore_.size() < static_cast<size_t>(nodeCount)) {
+        pathGScore_.resize(static_cast<size_t>(nodeCount), inf);
+        pathParent_.resize(static_cast<size_t>(nodeCount), -1);
+        pathSeenStamp_.resize(static_cast<size_t>(nodeCount), 0);
+        pathClosedStamp_.resize(static_cast<size_t>(nodeCount), 0);
+    }
+    if (++pathGeneration_ == 0) {
+        std::fill(pathSeenStamp_.begin(), pathSeenStamp_.end(), 0);
+        std::fill(pathClosedStamp_.begin(), pathClosedStamp_.end(), 0);
+        pathGeneration_ = 1;
+    }
+    pathOpenHeap_.clear();
+    if (pathOpenHeap_.capacity() < static_cast<size_t>(std::min(nodeCount, 8192))) {
+        pathOpenHeap_.reserve(static_cast<size_t>(std::min(nodeCount, 8192)));
+    }
 
     const int goalNode = *goal + (toElevated ? cellCount : 0);
 
@@ -271,25 +242,43 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
         return static_cast<float>(dx + dz) + (kSqrt2 - 2.0f) * static_cast<float>(diagonal);
     };
 
-    std::priority_queue<OpenNode, std::vector<OpenNode>, OpenNodeGreater> open;
     const int startNode = *start + (fromElevated ? cellCount : 0);
-    gScore[static_cast<size_t>(startNode)] = 0.0f;
-    open.push(OpenNode{heuristic(startNode), startNode});
+    const auto scoreOf = [&](int node) {
+        return pathSeenStamp_[static_cast<size_t>(node)] == pathGeneration_
+                   ? pathGScore_[static_cast<size_t>(node)]
+                   : inf;
+    };
+    const auto setScore = [&](int node, float score, int parent) {
+        const size_t idx = static_cast<size_t>(node);
+        pathSeenStamp_[idx] = pathGeneration_;
+        pathGScore_[idx] = score;
+        pathParent_[idx] = parent;
+    };
+    const auto openGreater = [](const OpenNode& a, const OpenNode& b) {
+        return a.f > b.f;
+    };
+    const auto enqueue = [&](int node, float score) {
+        pathOpenHeap_.push_back(OpenNode{score, node});
+        std::push_heap(pathOpenHeap_.begin(), pathOpenHeap_.end(), openGreater);
+    };
+    setScore(startNode, 0.0f, -1);
+    enqueue(startNode, heuristic(startNode));
 
     static constexpr int kDirs[8][2] = {
         {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
     };
 
     bool found = false;
-    while (!open.empty()) {
-        const OpenNode current = open.top();
-        open.pop();
-        if (closed[static_cast<size_t>(current.cell)]) continue;
+    while (!pathOpenHeap_.empty()) {
+        std::pop_heap(pathOpenHeap_.begin(), pathOpenHeap_.end(), openGreater);
+        const OpenNode current = pathOpenHeap_.back();
+        pathOpenHeap_.pop_back();
+        if (pathClosedStamp_[static_cast<size_t>(current.cell)] == pathGeneration_) continue;
         if (current.cell == goalNode) {
             found = true;
             break;
         }
-        closed[static_cast<size_t>(current.cell)] = 1;
+        pathClosedStamp_[static_cast<size_t>(current.cell)] = pathGeneration_;
 
         const int layer = current.cell / cellCount;
         const int cell = current.cell % cellCount;
@@ -313,19 +302,17 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
                 const int crossNode = index(nx, nz) + (layer == 0 ? cellCount : 0);
                 const bool crossWalkable =
                     layer == 0 ? deckWalkableCell(nx, nz) : walkableCell(nx, nz);
-                if (crossWalkable && closed[static_cast<size_t>(crossNode)] == 0) {
+                if (crossWalkable &&
+                    pathClosedStamp_[static_cast<size_t>(crossNode)] != pathGeneration_) {
                     const float crossHeight =
                         layer == 0
                             ? cellHeight_[static_cast<size_t>(index(nx, nz))]
                             : 0.0f;
                     if (std::fabs(crossHeight - currentHeight) <= kNavMaxStep) {
-                        const float crossCandidate =
-                            gScore[static_cast<size_t>(current.cell)] + 1.0f;
-                        if (crossCandidate < gScore[static_cast<size_t>(crossNode)]) {
-                            gScore[static_cast<size_t>(crossNode)] = crossCandidate;
-                            parent[static_cast<size_t>(crossNode)] = current.cell;
-                            open.push(OpenNode{crossCandidate + heuristic(crossNode),
-                                               crossNode});
+                        const float crossCandidate = scoreOf(current.cell) + 1.0f;
+                        if (crossCandidate < scoreOf(crossNode)) {
+                            setScore(crossNode, crossCandidate, current.cell);
+                            enqueue(crossNode, crossCandidate + heuristic(crossNode));
                         }
                     }
                 }
@@ -350,20 +337,20 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
                 }
             }
             const int next = index(nx, nz) + layer * cellCount;
-            if (closed[static_cast<size_t>(next)]) continue;
-            const float candidate = gScore[static_cast<size_t>(current.cell)] + cost;
-            if (candidate >= gScore[static_cast<size_t>(next)]) continue;
-            gScore[static_cast<size_t>(next)] = candidate;
-            parent[static_cast<size_t>(next)] = current.cell;
-            open.push(OpenNode{candidate + heuristic(next), next});
+            if (pathClosedStamp_[static_cast<size_t>(next)] == pathGeneration_) continue;
+            const float candidate = scoreOf(current.cell) + cost;
+            if (candidate >= scoreOf(next)) continue;
+            setScore(next, candidate, current.cell);
+            enqueue(next, candidate + heuristic(next));
         }
     }
 
     if (!found) return false;
 
-    std::vector<Vector3> raw;
+    pathRaw_.clear();
+    std::vector<Vector3>& raw = pathRaw_;
     bool anyElevated = false;
-    for (int node = goalNode; node != -1; node = parent[static_cast<size_t>(node)]) {
+    for (int node = goalNode; node != -1; node = pathParent_[static_cast<size_t>(node)]) {
         const int c = node % cellCount;
         raw.push_back(cellCenter(c % cellsX_, c / cellsX_));
         if (node >= cellCount) {
@@ -402,7 +389,7 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
 
 bool TacticalMap::walkableLine(const Vector3& a, const Vector3& b) const {
     const float distance = Vector3Distance(a, b);
-    const int steps = std::max(1, static_cast<int>(std::ceil(distance / (kCellSize * 0.5f))));
+    const int steps = std::max(1, static_cast<int>(std::ceil(distance / (cellSize_ * 0.5f))));
     for (int i = 1; i < steps; ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(steps);
         if (!isWalkable(Vector3{Lerp(a.x, b.x, t), 0.0f, Lerp(a.z, b.z, t)})) return false;
@@ -410,74 +397,71 @@ bool TacticalMap::walkableLine(const Vector3& a, const Vector3& b) const {
     return true;
 }
 
-int TacticalMap::countGroundBlockers() const {
-    int count = 0;
-    if (buildings_) {
-        for (const Building& building : *buildings_) {
-            for (const auto& piece : building.pieces) {
-                if (!piece || piece->health <= kGroundBlockerEpsilon) continue;
-                if (isUprightFacadePiece(piece->type)) {
-                    if (piece->state != PieceState::Standing) continue;
-                    const float bottom = piece->center.y - piece->half.y;
-                    const float top = piece->center.y + piece->half.y;
-                    if (top <= 0.1f || bottom >= kRobotTopHeight - 0.05f) continue;
-                    ++count;
-                    continue;
-                }
-                if (piece->type == PieceType::Foundation ||
-                    piece->type == PieceType::FoundationStep ||
-                    piece->type == PieceType::Pillar ||
-                    piece->type == PieceType::Rubble) {
-                    ++count;
-                }
-            }
-        }
-    }
-    // Highway ground blockers: pillars and rubble affect the ground layer and
-    // ramps block ground pathing (nav-only), so their deaths must refresh.
-    if (highway_ != nullptr) {
-        for (const auto& piece : highway_->building.pieces) {
-            if (!piece || piece->health <= kGroundBlockerEpsilon) continue;
-            if (piece->type == PieceType::Pillar || piece->type == PieceType::Rubble ||
-                piece->type == PieceType::HighwayRamp) {
-                ++count;
-            }
-        }
-    }
-    return count;
-}
-
-int TacticalMap::countHighwayStructure() const {
-    if (highway_ == nullptr) return 0;
-    int count = 0;
-    for (const auto& piece : highway_->building.pieces) {
-        if (!piece || piece->health <= 0.0f) continue;
-        if (piece->type == PieceType::HighwayDeck ||
-            piece->type == PieceType::HighwayRamp ||
-            piece->type == PieceType::HighwayRail) {
-            if (piece->state == PieceState::Standing) ++count;
-        }
-    }
-    return count;
-}
-
-void TacticalMap::refreshIfNeeded() {
+void TacticalMap::refreshIfNeeded(uint64_t navigationRevision) {
     if (!arena_ || !buildings_) return;
-    const int count = countGroundBlockers() + countHighwayStructure();
-    if (ready_ && count == groundBlockerCount_) return;
-    rebuildGrid();
-    // Cover generation probes walkability, so mark the fresh grid usable first.
-    ready_ = true;
-    rebuildCoverPoints();
-    groundBlockerCount_ = count;
+    if (!ready_) {
+        // Initial build (startup): full synchronous pass.
+        rebuildGrid();
+        // Cover generation probes walkability, so mark the fresh grid usable first.
+        ready_ = true;
+        rebuildCoverPoints();
+        navigationRevision_ = navigationRevision;
+        rebuildPhase_ = RebuildPhase::Idle;
+        return;
+    }
+    if (navigationRevision == navigationRevision_) return;  // up to date
+    if (rebuildPhase_ == RebuildPhase::Idle) {
+        // A blocker changed: start an incremental rebuild of the grid and the
+        // cover set instead of freezing this frame with the full pass.
+        rebuildPhase_ = RebuildPhase::GridRows;
+        rebuildRow_ = 0;
+        rebuildBuilding_ = 0;
+        coverStaging_.clear();
+    }
+    stepRebuild(navigationRevision);
+}
+
+void TacticalMap::stepRebuild(uint64_t navigationRevision) {
+    if (rebuildPhase_ == RebuildPhase::GridRows) {
+        const int endRow = std::min(cellsZ_, rebuildRow_ + kGridRowsPerStep);
+        for (int cz = rebuildRow_; cz < endRow; ++cz) {
+            for (int cx = 0; cx < cellsX_; ++cx) {
+                const Vector3 center = cellCenter(cx, cz);
+                walkable_[static_cast<size_t>(index(cx, cz))] =
+                    arena_->isBlockedXZ(center, kAgentRadius) ? 0 : 1;
+            }
+        }
+        rebuildRow_ = endRow;
+        if (rebuildRow_ >= cellsZ_) {
+            rebuildElevatedLayer();
+            rebuildPhase_ = RebuildPhase::Cover;
+        }
+        return;
+    }
+
+    // Cover phase: sample buildings in chunks into a staging vector, then swap
+    // so findCover never sees a half-built set.
+    const auto& buildings = *buildings_;
+    const size_t end = std::min(buildings.size(), rebuildBuilding_ + kCoverBuildingsPerStep);
+    for (size_t b = rebuildBuilding_; b < end; ++b) {
+        appendCoverPoints(buildings[b], coverStaging_);
+    }
+    rebuildBuilding_ = end;
+    if (rebuildBuilding_ >= buildings.size()) {
+        coverPoints_.swap(coverStaging_);
+        coverStaging_.clear();
+        rebuildPhase_ = RebuildPhase::Idle;
+        navigationRevision_ = navigationRevision;
+    }
 }
 
 void TacticalMap::rebuildGrid() {
-    cellsX_ = std::max(1, static_cast<int>(std::ceil((kNavHalfExtent * 2.0f) / kCellSize)));
+    cellsX_ = std::max(1, static_cast<int>(std::ceil((navHalfExtent_ * 2.0f) / cellSize_)));
     cellsZ_ = cellsX_;
     walkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
     deckWalkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
     cellHeight_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0.0f);
+    elevatedCells_.clear();
     hasElevated_ = false;
 
     // --- Ground layer: walls + ground blockers via the arena's grid query ---
@@ -491,6 +475,15 @@ void TacticalMap::rebuildGrid() {
     }
 
     if (highway_ == nullptr) return;
+    rebuildElevatedLayer();
+}
+
+void TacticalMap::rebuildElevatedLayer() {
+    deckWalkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
+    cellHeight_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0.0f);
+    elevatedCells_.clear();
+    hasElevated_ = false;
+    if (highway_ == nullptr) return;
 
     // --- Elevated layer: rasterize live highway surfaces directly -----------
     // Sampling groundHeight() per cell would be O(cells x pieces); instead
@@ -502,7 +495,7 @@ void TacticalMap::rebuildGrid() {
     constexpr float kSurfaceMargin = 0.25f;
     constexpr float kMinElevatedSurface = 0.15f;
     const auto cellOf = [&](float v) {
-        return static_cast<int>(std::floor((v + kNavHalfExtent) / kCellSize));
+        return static_cast<int>(std::floor((v + navHalfExtent_) / cellSize_));
     };
 
     for (const auto& piece : highway_->building.pieces) {
@@ -592,6 +585,7 @@ void TacticalMap::rebuildGrid() {
                 continue;
             }
             deckWalkable_[idx] = 1;
+            elevatedCells_.push_back(static_cast<int>(idx));
             hasElevated_ = true;
         }
     }
@@ -600,6 +594,14 @@ void TacticalMap::rebuildGrid() {
 void TacticalMap::rebuildCoverPoints() {
     coverPoints_.clear();
     if (!buildings_ || !arena_) return;
+    for (const Building& building : *buildings_) {
+        appendCoverPoints(building, coverPoints_);
+    }
+}
+
+void TacticalMap::appendCoverPoints(const Building& building,
+                                    std::vector<CoverPoint>& out) {
+    if (!arena_) return;
 
     auto weightFor = [](PieceType type) {
         switch (type) {
@@ -618,7 +620,7 @@ void TacticalMap::rebuildCoverPoints() {
         }
     };
 
-    for (const Building& building : *buildings_) {
+    {
         bool hasLivePiece = false;
         for (const auto& piece : building.pieces) {
             if (piece && piece->health > 0.0f) {
@@ -626,7 +628,7 @@ void TacticalMap::rebuildCoverPoints() {
                 break;
             }
         }
-        if (!hasLivePiece) continue;
+        if (!hasLivePiece) return;
 
         // Sample along the building's actual footprint edges (world x/z CCW
         // polygon, Vector2.y = world z), offset outward past the foundation
@@ -666,7 +668,7 @@ void TacticalMap::rebuildCoverPoints() {
                     bestWeight = std::max(bestWeight, weightFor(piece->type) * healthRatio);
                 }
                 if (bestWeight <= 0.0f) continue;
-                coverPoints_.push_back(CoverPoint{candidate, bestWeight});
+                out.push_back(CoverPoint{candidate, bestWeight});
             }
         }
     }

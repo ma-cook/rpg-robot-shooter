@@ -34,7 +34,7 @@ MainMenu::MainMenu() {
     float y = subtitleArea_.y + subtitleArea_.height + 14.0f;
     for (int i = 0; i < 3; i++) {
         buttons_[i] = Button{Rectangle{cx - kButtonWidth * 0.5f, y, kButtonWidth, kButtonHeight},
-                             i == 0 ? "New Game" : (i == 1 ? "Skirmish" : "Options")};
+                             i == 0 ? "New Game (30 AI)" : (i == 1 ? "Skirmish" : "Options")};
         y += kButtonHeight + kGap;
     }
     (void)columnW;

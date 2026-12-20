@@ -28,7 +28,6 @@ class TacticalMap {
 public:
     static constexpr float kCellSize = 1.5f;
     static constexpr float kAgentRadius = 0.75f;
-    static constexpr float kNavHalfExtent = 300.0f;  // matches the 600x600 arena
     static constexpr float kChestHeight = 1.9f;
     /** Max surface-height step between connected nav nodes (matches the
      *  robots' climb gate with margin; ramp cells rise 0.36 per cell). */
@@ -43,7 +42,7 @@ public:
                    const Highway* highway = nullptr);
 
     /** Rebuild only when the set of live ground blockers changes. */
-    void refreshIfNeeded();
+    void refreshIfNeeded(uint64_t navigationRevision = 0);
 
     [[nodiscard]] bool ready() const { return ready_; }
 
@@ -89,6 +88,10 @@ public:
                                                        const Vector3& playerPosition) const;
 
 private:
+    struct OpenNode {
+        float f = 0.0f;
+        int cell = -1;
+    };
     [[nodiscard]] bool inBounds(int cx, int cz) const;
     [[nodiscard]] int index(int cx, int cz) const { return cz * cellsX_ + cx; }
     [[nodiscard]] bool walkableCell(int cx, int cz) const;
@@ -101,18 +104,34 @@ private:
     [[nodiscard]] bool walkableLine(const Vector3& a, const Vector3& b) const;
 
     void rebuildGrid();
+    /** Rasterize the highway deck/ramp surfaces into the elevated layer. */
+    void rebuildElevatedLayer();
     void rebuildCoverPoints();
-    [[nodiscard]] int countGroundBlockers() const;
-    [[nodiscard]] int countHighwayStructure() const;
-    [[nodiscard]] bool buildingBoundsHit(const BoundingBox& bounds, const Vector3& from,
-                                         const Vector3& dir, float maxDist) const;
-
+    /** Per-building cover sampling shared by the full and incremental paths. */
+    void appendCoverPoints(const Building& building, std::vector<CoverPoint>& out);
+    /** Advance the in-progress incremental rebuild by one budgeted step. */
+    void stepRebuild(uint64_t navigationRevision);
     const Arena* arena_ = nullptr;
     const std::vector<Building>* buildings_ = nullptr;
     const Highway* highway_ = nullptr;
+    float navHalfExtent_ = 300.0f;
+    float cellSize_ = kCellSize;
+    uint64_t navigationRevision_ = 0;
+
+    // Incremental rebuild state. A full grid rebuild costs ~160k blocked-space
+    // queries (a multi-ms frame spike under fire), so a navigation change
+    // refreshes the grid rows and the cover set across several frames while
+    // the previous data stays valid and self-corrects via the exact
+    // arena queries inside isWalkable/lineOfSight.
+    enum class RebuildPhase { Idle, GridRows, Cover };
+    RebuildPhase rebuildPhase_ = RebuildPhase::Idle;
+    int rebuildRow_ = 0;
+    size_t rebuildBuilding_ = 0;
+    std::vector<CoverPoint> coverStaging_;
+    static constexpr int kGridRowsPerStep = 40;                    // of ~400 rows
+    static constexpr size_t kCoverBuildingsPerStep = 24;
 
     bool ready_ = false;
-    int groundBlockerCount_ = -1;
     int cellsX_ = 0;
     int cellsZ_ = 0;
     std::vector<uint8_t> walkable_;
@@ -120,6 +139,16 @@ private:
     std::vector<uint8_t> deckWalkable_;
     /** Surface height per cell for the elevated layer (0 = none). */
     std::vector<float> cellHeight_;
+    std::vector<int> elevatedCells_;
     bool hasElevated_ = false;
     std::vector<CoverPoint> coverPoints_;
+    // Reused A* work buffers avoid allocating several map-sized arrays for
+    // each AI route request. Searches are serialized on the game thread.
+    mutable std::vector<float> pathGScore_;
+    mutable std::vector<int> pathParent_;
+    mutable std::vector<uint32_t> pathSeenStamp_;
+    mutable std::vector<uint32_t> pathClosedStamp_;
+    mutable uint32_t pathGeneration_ = 0;
+    mutable std::vector<OpenNode> pathOpenHeap_;
+    mutable std::vector<Vector3> pathRaw_;
 };

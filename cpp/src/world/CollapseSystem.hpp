@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <unordered_map>
+
 #include "common.hpp"
 #include "world/BuildingFactory.hpp"
 
@@ -54,8 +56,11 @@ public:
      */
     CollapseSystem(std::vector<Building>* buildings, DamageSystem& damageSystem);
 
-    /** Optional elevated structure (highway) simulated alongside the buildings. */
-    void setHighway(Highway* highway) { highway_ = highway; }
+    /**
+     * Optional elevated structure (highway) simulated alongside the buildings.
+     * Invalidates the piece→owner map; it rebuilds lazily on the next death.
+     */
+    void setHighway(Highway* highway);
 
     /** Death-listener hook: evaluate the 40% rule for the floor that lost a piece. */
     void onPieceDeath(Damageable& entity);
@@ -63,19 +68,39 @@ public:
     /**
      * Integrate falling pieces, damage robots under falling pieces, and
      * crumble resting rubble that gets stepped on. Call once per frame.
+     *
+     * Only pieces that already left the Standing state are simulated, from a
+     * maintained active list — the ~100k-piece world is never scanned per
+     * frame (a slow periodic rescan catches pieces collapsed externally,
+     * e.g. by tests).
      */
     void update(float dt, const std::vector<RobotTarget>& robots);
 
 private:
     void evaluateFloor(Building& building, int floor);
-    void updateStructure(Building& building, float dt, const std::vector<RobotTarget>& robots);
+    /** Collect every alive non-Standing piece into activePieces_. */
+    void rebuildActivePieces();
     void damageRobotsUnder(BuildingPiece& piece, const std::vector<RobotTarget>& robots);
     void crumbleIfSteppedOn(BuildingPiece& piece, const std::vector<RobotTarget>& robots);
     [[nodiscard]] float fallDamage(const BuildingPiece& piece) const;
-    [[nodiscard]] static bool containsPiece(const Building& building,
-                                            const BuildingPiece* piece);
+    /**
+     * Building that owns `piece` (O(1) via the piece→index map, linear
+     * fallback for pieces created after the map was built), or nullptr.
+     * Index -1 in the map means the highway building.
+     */
+    [[nodiscard]] Building* findOwner(const BuildingPiece* piece);
+    void rebuildOwnerMap();
 
     std::vector<Building>* buildings_ = nullptr;
     Highway* highway_ = nullptr;
     DamageSystem& damageSystem_;
+
+    /** Piece → building index in *buildings_ (or -1 for the highway). */
+    std::unordered_map<const BuildingPiece*, int> ownerOfPiece_;
+    bool ownerMapDirty_ = true;
+
+    /** Alive pieces in the Falling/Fallen states (the per-frame work list). */
+    std::vector<BuildingPiece*> activePieces_;
+    bool activeDirty_ = true;
+    float rescanTimer_ = 0.0f;
 };

@@ -2,6 +2,7 @@
 
 void InputManager::update() {
     firePressed_ = false;
+    rocketPressed_ = false;
 
     // Window lost focus: clear every pressed key/button and pending mouse
     // movement (the JS original resets on the window blur event).
@@ -40,6 +41,9 @@ void InputManager::update() {
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
             fire_ = false;
         }
+        // Right-click launches the shoulder rocket (edge-triggered; the
+        // button is otherwise unused while the pointer is locked).
+        rocketPressed_ = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
     }
 
     // Accumulate mouse movement while the pointer is locked.
@@ -80,6 +84,7 @@ void InputManager::reset() {
     dashPressed_ = false;
     fire_ = false;
     firePressed_ = false;
+    rocketPressed_ = false;
     dx_ = 0.0f;
     dy_ = 0.0f;
 }

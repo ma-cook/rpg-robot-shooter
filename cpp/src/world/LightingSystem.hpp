@@ -65,7 +65,23 @@ public:
     int registerPointLight(const Vector3& position, const Vector3& color = {1.0f, 0.91f, 0.63f},
                            float intensity = 0.8f, float radius = 8.0f,
                            bool flickers = false, uint32_t flickerSeed = 0,
-                           bool managed = false);
+                           bool managed = false, float lifetime = 0.0f);
+
+    /**
+     * Register a cone spot light (robot headlights) sharing the point-light
+     * pool. The cone shines from `position` along `direction` with a hot core
+     * at acos(cosInner) easing out to acos(cosOuter).
+     * @returns light ID, or -1 when even eviction fails
+     */
+    int registerSpotLight(const Vector3& position, const Vector3& direction,
+                          const Vector3& color, float intensity, float radius,
+                          float cosInner, float cosOuter, bool managed);
+
+    /**
+     * Move/aim a registered light in place (headlights follow the look
+     * direction every frame). Returns false when the id is unknown/inactive.
+     */
+    bool moveSpotLight(int lightId, const Vector3& position, const Vector3& direction);
 
     /**
      * Deterministic "occasional failure" brightness multiplier: 1.0 for long
@@ -98,7 +114,31 @@ public:
                   float yaw = 0.0f, bool emissive = false,
                   float emissiveIntensity = 1.0f, float pitch = 0.0f,
                   float roll = 0.0f,
-                  SurfaceKind surface = SurfaceKind::Default) const;
+                  SurfaceKind surface = SurfaceKind::Default,
+                  float taper = 1.0f) const;
+
+    /** Vertices written by writeCubeVertices (6 quads, one per cube face). */
+    static constexpr int kCubeVertexCount = 24;
+
+    /**
+     * Generate the 24 vertices of one oriented cube exactly as the world pass
+     * renders it (world-space UVs tiled by `tileSize`, local->world order
+     * yaw(Y) * roll(Z) * pitch(X)). `taper` scales the top face inward (1.0 =
+     * square). Shared by the batched immediate path and the static render
+     * cache so baked geometry stays identical.
+     */
+    static void writeCubeVertices(const Vector3& center, const Vector3& size,
+                                  float yaw, float pitch, float roll, float tileSize,
+                                  float taper, Vector3 outPos[kCubeVertexCount],
+                                  Vector3 outNormal[kCubeVertexCount],
+                                  Vector2 outUv[kCubeVertexCount]);
+
+    /**
+     * Draw a pre-baked world-space cube mesh (Building render cache) with the
+     * same surface material/uniforms the batched world pass would use. The
+     * mesh is drawn immediately (DrawMesh); queued batch cubes are unaffected.
+     */
+    void drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const;
 
     /**
      * Set physical material properties for the next drawing pass.
@@ -136,17 +176,21 @@ public:
 
 private:
     struct PointLight {
-        Vector3 position;
-        Vector3 color;
-        float intensity;
-        float radius;
-        bool flickers = false;
-        uint32_t flickerSeed = 0;
-        float lifetime;        // 0 = infinite, >0 = time remaining
-        bool active;
-        int id;
-        bool managed = false;  // lamp LOD pool: never evicted by registerPointLight
-    };
+          Vector3 position;
+          Vector3 color;
+          float intensity;
+          float radius;
+          bool flickers = false;
+          uint32_t flickerSeed = 0;
+          float lifetime;        // 0 = infinite, >0 = time remaining
+          bool active;
+          int id;
+          bool managed = false;  // lamp LOD pool: never evicted by registerPointLight
+          // Spot cone (headlights). spotCosOuter <= -1.5 = omni sentinel.
+          Vector3 spotDirection{0.0f, 0.0f, 1.0f};
+          float spotCosInner = 0.0f;
+          float spotCosOuter = -2.0f;
+      };
 
     struct PendingCube {
         Vector3 center{};
@@ -156,11 +200,14 @@ private:
         float pitch = 0.0f;
         float roll = 0.0f;
         SurfaceKind surface = SurfaceKind::Default;
+        float taper = 1.0f;  // top-face scale (1.0 = square box)
     };
 
     void cacheUniformLocations();
     void flushWorldDraws() const;
     void emitCube(const PendingCube& cube) const;
+    /** Lazily build the per-surface materials used by drawStaticCubeMesh. */
+    void ensureStaticMaterials() const;
 
     Shader shader_;
     SurfaceTextures surfaceTextures_;
@@ -168,14 +215,17 @@ private:
     std::vector<PointLight> pointLights_;
     float time_ = 0.0f;
 
-    // Near-black night fill; point lights provide almost all illumination.
-    Vector3 ambientColor_ = {0.012f, 0.015f, 0.025f};
+    // Zero ambient: point lights (street lamps, building fixtures) are the
+    // only illumination — unlit geometry reads as pure silhouette.
+    Vector3 ambientColor_ = {0.0f, 0.0f, 0.0f};
     float ambientIntensity_ = 1.0f;
 
     bool ready_ = false;
 
     // Cached uniform locations (resolved once; beginLighting uploads only).
-    int lightLocs_[kMaxPointLights][6]{};
+    // Slots: 0 position, 1 color, 2 intensity, 3 radius, 4 flicker, 5 active,
+    // 6 spotDirection, 7 spotCosInner, 8 spotCosOuter.
+    int lightLocs_[kMaxPointLights][9]{};
     int viewPosLoc_ = -1;
     int numLightsLoc_ = -1;
     int useVertexColorLoc_ = -1;
@@ -191,4 +241,18 @@ private:
     mutable int lastFlushedConcreteCubes_ = 0;
     mutable int lastFlushedMetalCubes_ = 0;
     mutable std::vector<PendingCube> pendingCubes_;
+    /** Per-SurfaceKind materials for pre-baked static meshes (lazy). */
+    mutable Material staticMaterials_[3]{};
+    mutable bool staticMaterialsReady_ = false;
+};
+
+/**
+ * Baked world-space cube geometry shared by static-world render caches
+ * (Building render cache, Arena ground cache). One mesh per SurfaceKind,
+ * mirroring the batched world pass exactly. The destructor frees the GPU
+ * buffers — build/destroy only while the GL context is live.
+ */
+struct StaticCubeMeshCache {
+    Mesh meshes[3]{};  // [SurfaceKind] Default / Concrete / Metal
+    ~StaticCubeMeshCache();
 };

@@ -152,6 +152,9 @@ public:
         return rig.rayHit(ray, maxDist, partOut);
     }
 
+    /** Body center for radial damage queries (rocket splash). */
+    [[nodiscard]] Vector3 worldCenter() const override { return position; }
+
     /**
      * Movement multiplier from leg damage: 1.0 healthy, 0.5 with one
      * destroyed leg, 0.0 when both are destroyed (immobilized).
@@ -170,6 +173,8 @@ public:
                jumpjetRegenTimer_ > 0.0f;
     }
     [[nodiscard]] bool dashing() const { return dashing_; }
+    /** Ignition direction while dashing, zero otherwise (effects/nav hooks). */
+    [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
     [[nodiscard]] float dashFuel() const { return dashFuel_; }
     [[nodiscard]] bool dashRegenerating() const {
         return !dashing_ && dashFuel_ < kDashFuelMax && dashRegenTimer_ > 0.0f;

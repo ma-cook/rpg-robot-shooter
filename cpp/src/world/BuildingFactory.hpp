@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
 #include "math/Geom.hpp"
@@ -45,6 +47,9 @@ enum class PieceState {
     Falling,
     Fallen,
 };
+
+/** Reset the per-frame render-cache bake budget (call once per draw frame). */
+void beginBuildingCacheFrame();
 
 /** Render LOD tiers by camera distance (see buildingLodTier). */
 enum class BuildingLodTier {
@@ -79,7 +84,34 @@ enum class PieceType {
     HighwayDeck,
     HighwayRamp,
     HighwayRail,
+    // Street props (ground detail; big ones block movement and are damageable)
+    Footpath,
+    RoadMarking,
+    Crater,
+    Rock,
+    DeadTree,
+    CarWreck,
     Count
+};
+
+/** Street-prop descriptor produced by the CityLayout, baked into a
+ *  destructible props Building (see makePropsBuilding). */
+struct PropSpec {
+    enum class Kind {
+        Footpath = 0,
+        RoadMarking,
+        Crater,
+        Rock,
+        DeadTree,
+        CarWreck,
+    };
+    Kind kind = Kind::Rock;
+    Vector3 position{};
+    float yaw = 0.0f;
+    float pitch = 0.0f;  // lean / overturn
+    float roll = 0.0f;
+    float scale = 1.0f;  // size multiplier for the kind's base dimensions
+    unsigned int seed = 0;
 };
 
 /** One damageable building piece. */
@@ -96,6 +128,13 @@ struct BuildingPiece : Damageable {
     Color baseColor{};
     /** Running scorch multiplier (darkens a little on every hit). */
     float scorch = 1.0f;
+    /**
+     * Scorch at creation: weathered rubble is born dark, so damage detection
+     * compares against this baseline instead of an absolute value.
+     */
+    float baseScorch = 1.0f;
+    /** Top-face inward scale (1.0 = square box) for tapered roof/trim pieces. */
+    float taper = 1.0f;
     /** LightFixture only: part of the failing half that flickers occasionally. */
     bool flickers = false;
     uint32_t flickerSeed = 0;
@@ -115,6 +154,8 @@ struct BuildingPiece : Damageable {
     void takeDamage(float amount, const Vector3& hitPoint) override;
     float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
     bool rayBounds(Vector3& minOut, Vector3& maxOut) const override;
+    /** Box center for radial damage queries (rocket splash). */
+    [[nodiscard]] Vector3 worldCenter() const override { return center; }
 };
 
 /** Tier for a piece's distance from the camera. */
@@ -181,6 +222,28 @@ struct Building {
     std::vector<char> collapsedFloors;
 
     /**
+     * Static render cache: the intact Standing pieces merged into per-surface
+     * GPU meshes (lazily baked, budgeted, freed when the building leaves the
+     * silhouette range or takes damage). Any damage/death/collapse drops it
+     * and the exact per-piece path takes over, preserving destructibility.
+     */
+    mutable std::unique_ptr<StaticCubeMeshCache> renderCache;
+    /** Alive pieces at bake time (stale-cache detection) and diagnostics. */
+    mutable int renderCacheAliveCount_ = 0;
+    mutable int renderCachePieceCount_ = 0;
+
+    /**
+     * True when the current piece set can be baked: every alive piece is
+     * Standing and not visibly scorched. Dead pieces are allowed (they bake
+     * as gaps); a changed alive set re-bakes.
+     */
+    [[nodiscard]] bool renderCacheBakeable() const;
+    /** True when an existing renderCache no longer matches the piece set. */
+    [[nodiscard]] bool renderCacheStale() const;
+    /** Merge the intact Standing pieces into renderCache (budgeted caller). */
+    void bakeRenderCache() const;
+
+    /**
      * Silhouette-tier optimization state. While `allowSilhouette` and
      * `silhouetteValid` are both true, far (> kLodFarDistance) buildings draw
      * as a single precomputed bounds box. Losing any facade piece, a collapse
@@ -238,6 +301,16 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
 
 /** Create a building from a full layout spec (shape, yaw, low-rise override). */
 Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem);
+
+/**
+ * Build one district's street props (footpaths, road markings, craters, rocks,
+ * dead trees, wrecked cars) as a single destructible Building. Pieces register
+ * with the DamageSystem and the arena like any building piece; large props
+ * (cars, trees, big rocks) block movement and navigation. The building spans
+ * the whole district: it never uses the silhouette box and relies on the
+ * static render cache for cheap drawing.
+ */
+Building makePropsBuilding(const std::vector<PropSpec>& props, DamageSystem& damageSystem);
 
 /** Local-space footprint polygon for a shape variant (x/z, CCW, origin-centered). */
 std::vector<Vector2> buildingFootprintLocal(BuildingShape shape, int variant);

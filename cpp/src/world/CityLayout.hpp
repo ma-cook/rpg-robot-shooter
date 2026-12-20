@@ -1,5 +1,5 @@
 /**
- * CityLayout — deterministic description of the 600x600 city battlefield.
+ * CityLayout — deterministic description of a configurable city battlefield.
  *
  * Shared by the arena (roads/grass), main (building creation + spawns) and
  * the raised highway builder. Keeping the layout data in one place means
@@ -23,6 +23,13 @@ struct CityRoad {
 struct CityGrassPatch {
     Vector3 center{};
     Vector3 half{};
+};
+
+/** Traversable terrain hill: a smooth cos² bell on the open ground. */
+struct HillSpec {
+    Vector3 position{};
+    float radius = 18.0f;
+    float height = 2.6f;
 };
 
 /** One on/off ramp attached to the oval highway. */
@@ -66,23 +73,37 @@ struct HighwaySpec {
 
 /** Complete deterministic city description. */
 struct CityLayout {
-    static constexpr float kArenaSize = 600.0f;
+    static constexpr float kDefaultArenaSize = 600.0f;
+    static constexpr float kSurvivalArenaSize = 1200.0f;
+
+    float arenaSize = kDefaultArenaSize;
 
     std::vector<BuildingSpec> buildings;
     std::vector<CityRoad> roads;
     std::vector<CityGrassPatch> grass;
     HighwaySpec highway;
+    /**
+     * Street props per district (footpaths, road markings, craters, rocks,
+     * dead trees, wrecked cars). One group per district — each group bakes
+     * into its own destructible props Building (see makePropsBuilding).
+     */
+    std::vector<std::vector<PropSpec>> props;
+    /** Traversable terrain hills in building-free pockets (see HillSpec). */
+    std::vector<HillSpec> hills;
 
     Vector3 duelPlayerSpawn{};
     Vector3 duelOpponentSpawn{};
     /** Second new-game opponent (heavy bird robot + smaller standard robot). */
     Vector3 duelOpponentSpawn2{};
-    /** Up to 7 south-team positions (index 0 = player). */
+    /** South-team positions (index 0 = player). */
     std::vector<Vector3> teamSouthSpawns;
-    /** Up to 7 north-team positions (index 0 = first enemy). */
+    /** North-team positions (index 0 = first enemy). */
     std::vector<Vector3> teamNorthSpawns;
-    /** 8 FFA ring positions (index 0 = player). */
+    /** Legacy 8-point FFA ring positions (index 0 = player). */
     std::vector<Vector3> ffaSpawns;
+    /** Survival player starting position and hostile spawn ring. */
+    Vector3 survivalPlayerSpawn{};
+    std::vector<Vector3> survivalAiSpawns;
 };
 
 /** Destroyed segment indices: four cardinal clusters totaling ~20% of the ring. */
@@ -93,3 +114,21 @@ HighwaySpec makeOvalHighwaySpec();
 
 /** Build the full deterministic city layout. */
 CityLayout makeCityLayout();
+/** New Game survival city: 1200x1200 with approximately four times the buildings. */
+CityLayout makeSurvivalCityLayout();
+
+/** Deterministic street-prop placement for one district (positions local to
+ *  `offset`; the caller re-seeds per district for variation). */
+std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
+                                         const std::vector<BuildingSpec>& buildings,
+                                         const Vector3& offset, unsigned int seed,
+                                         float arenaSize,
+                                         const std::vector<HillSpec>& hills = {});
+
+/** Deterministic terrain hills: smooth bells in building-free/road-free
+ *  pockets near the map center. Heights keep the per-2u-cell rise under the
+ *  robots' 0.5 step gate. */
+std::vector<HillSpec> buildHills(const std::vector<CityRoad>& roads,
+                                 const std::vector<BuildingSpec>& buildings,
+                                 float arenaSize, unsigned int seed,
+                                 int targetCount);

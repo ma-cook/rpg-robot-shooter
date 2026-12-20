@@ -14,6 +14,8 @@
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
 #include "robot/RobotFactory.hpp"
+#include "world/CityLayout.hpp"
+#include "world/LightingSystem.hpp"
 
 class BuildingPiece;
 class CityLayout;
@@ -21,15 +23,17 @@ class LightingSystem;
 
 class Arena {
 public:
-    /** Full side length of the square arena (extends from -300 to +300 on x/z). */
+    /** Default full side length retained by skirmish and isolated tests. */
     static constexpr float kArenaSize = 600.0f;
     /** Height of the four boundary walls. */
     static constexpr float kWallHeight = 8.0f;
     /** Thickness of the four boundary walls. */
     static constexpr float kWallThickness = 1.5f;
 
-    Arena();
+    explicit Arena(float arenaSize = kArenaSize);
     ~Arena();
+
+    [[nodiscard]] float size() const { return arenaSize_; }
 
     /**
      * Initialize arena geometry and register with LightingSystem.
@@ -41,6 +45,13 @@ public:
     void configureLayout(const CityLayout& layout);
 
     /**
+     * Terrain height of the traversable hills at `pos` (0 away from hills).
+     * Piecewise-constant over a 2 m cell grid sampled at cell centers — the
+     * exact surface the baked terrain cubes render.
+     */
+    [[nodiscard]] float hillGroundHeight(const Vector3& pos) const;
+
+    /**
      * Register building pieces for movement and floor support. Ground-standing
      * pieces (foundation, pillars, ground rubble) block bodies; every
      * FloorPanel is registered as an elevated slab that can be stood on,
@@ -50,6 +61,13 @@ public:
      * Footprints are captured once at registration — buildings never move.
      */
     void addBuildingPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces);
+    /** Overload taking the DamageSystem for call-site symmetry with markRaySpatiallyIndexed. */
+    void addBuildingPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces,
+                           DamageSystem& damageSystem);
+
+    /** Static geometry candidates along a ray; exact hits remain caller-owned. */
+    [[nodiscard]] const std::vector<BuildingPiece*>& rayCandidates(
+        const Vector3& origin, const Vector3& direction, float maxDistance) const;
 
     /**
      * Resolve a body (circle of `radius` on x/z) against walls and standing
@@ -137,7 +155,6 @@ private:
     };
 
     static constexpr float kGridCellSize = 24.0f;
-    static constexpr int kGridDim = 25;  // 25 * 24 = 600
 
     void rebuildGrid();
     void registerBoxInGrid(size_t index);
@@ -148,11 +165,31 @@ private:
 
     std::vector<BoundingBox> obstacles_;  // boundary walls, for raycasts
     std::vector<PieceBox> buildingBoxes_;  // standing building pieces
+    float arenaSize_ = kArenaSize;
+    int gridDim_ = 25;
     std::vector<std::vector<size_t>> grid_;
+    std::vector<BuildingPiece*> rayPieces_;
+    std::vector<std::vector<size_t>> rayGrid_;
+    mutable std::vector<size_t> rayVisitStamp_;
+    mutable std::vector<BuildingPiece*> rayScratch_;
+    mutable uint32_t rayQueryStamp_ = 0;
     mutable std::vector<size_t> queryScratch_;
     mutable std::vector<int> visitStamp_;
     mutable int queryStamp_ = 0;
 
     std::vector<RoadSegment> roads_;
     std::vector<GrassPatch> grassPatches_;
+
+    /**
+     * Static ground cover (base slab, roads, grass grid, boundary walls) baked
+     * into one world-space mesh on the first lit draw — thousands of axis-
+     * aligned cubes on the big survival map collapse into a single DrawMesh.
+     * The ground never changes, so the cache lives for the arena's lifetime.
+     */
+    mutable std::unique_ptr<StaticCubeMeshCache> drawCache_;
+
+    /** Traversable terrain hills (from the city layout). */
+    std::vector<HillSpec> hills_;
+    /** Terrain cell size: physical ground and rendered cubes share it. */
+    static constexpr float kHillCellSize = 2.0f;
 };

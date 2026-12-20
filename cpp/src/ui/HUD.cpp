@@ -21,6 +21,8 @@ constexpr Color kAllyShield{90, 205, 255, 242};
 constexpr Color kEnemyShield{255, 190, 90, 242};
 constexpr Color kJumpjetFuel{255, 170, 60, 242};
 constexpr Color kDashFuel{90, 235, 200, 242};
+constexpr Color kEnergyBar{150, 200, 255, 242};
+constexpr Color kRocketBar{255, 120, 90, 242};
 constexpr Color kShieldTrackBg{0, 0, 0, 140};
 constexpr Color kStatusBg{0, 0, 0, 150};
 constexpr Color kStatusBorder{140, 235, 255, 76};
@@ -151,6 +153,13 @@ void HUD::setDashFuel(float fuel, float maxFuel, bool regenerating) {
     dashMaxFuel_ = maxFuel;
     dashRegenerating_ = regenerating;
 }
+
+void HUD::setEnergy(float energy, float maxEnergy) {
+    energy_ = energy;
+    maxEnergy_ = maxEnergy;
+}
+
+void HUD::setRocketReady(float ready) { rocketReady_ = ready; }
 
 void HUD::setPointerLocked(bool locked) { pointerLocked_ = locked; }
 
@@ -315,8 +324,10 @@ void HUD::draw() {
 
     {
         const float panelWidth = kDiagramWidth + 24.0f;
-        const int fuelRows = (jumpjetMaxFuel_ > 0.0f ? 1 : 0) +
-                             (dashMaxFuel_ > 0.0f ? 1 : 0);
+        const int fuelRows = (maxEnergy_ > 0.0f ? 1 : 0) +
+                             (jumpjetMaxFuel_ > 0.0f ? 1 : 0) +
+                             (dashMaxFuel_ > 0.0f ? 1 : 0) +
+                             (rocketReady_ >= 0.0f ? 1 : 0);
         const float panelHeight = kPanelHeaderHeight + kDiagramHeight +
                                   static_cast<float>(fuelRows) * kJumpjetRowHeight;
         const float x = static_cast<float>(GetScreenWidth()) - panelWidth -
@@ -351,16 +362,26 @@ void HUD::draw() {
             }
         };
 
+        if (maxEnergy_ > 0.0f) {
+            drawFuelRow(rowsY, energy_, maxEnergy_, kEnergyBar, "NRG");
+        }
         if (jumpjetMaxFuel_ > 0.0f) {
             const Color jetColor =
                 jumpjetRegenerating_ ? Fade(kJumpjetFuel, 0.42f) : kJumpjetFuel;
-            drawFuelRow(rowsY, jumpjetFuel_, jumpjetMaxFuel_, jetColor, "JET");
+            drawFuelRow(rowsY + kJumpjetRowHeight, jumpjetFuel_, jumpjetMaxFuel_,
+                        jetColor, "JET");
         }
         if (dashMaxFuel_ > 0.0f) {
             const Color dashColor =
                 dashRegenerating_ ? Fade(kDashFuel, 0.42f) : kDashFuel;
-            drawFuelRow(rowsY + kJumpjetRowHeight, dashFuel_, dashMaxFuel_, dashColor,
-                        "DASH");
+            drawFuelRow(rowsY + 2.0f * kJumpjetRowHeight, dashFuel_, dashMaxFuel_,
+                        dashColor, "DASH");
+        }
+        if (rocketReady_ >= 0.0f) {
+            const Color rocketColor =
+                rocketReady_ < 1.0f ? Fade(kRocketBar, 0.42f) : kRocketBar;
+            drawFuelRow(rowsY + 3.0f * kJumpjetRowHeight,
+                        rocketReady_ * 100.0f, 100.0f, rocketColor, "RKT");
         }
     }
 

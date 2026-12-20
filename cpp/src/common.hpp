@@ -52,8 +52,20 @@ struct PartVitals {
 };
 
 /**
- * Sensor/awareness tuning shared by the player HUD and the AI: both read the
- * world at this range, and both only register robots that are moving.
+ * Detection distance shared by the player HUD and the AI. Every AI perception
+ * channel reaches exactly this far: the through-wall movement sensor (moving
+ * robots only), direct line of sight, and gunshot hearing. The player's
+ * minimap sensor frame shows the same range. It is independent of the AI's
+ * search-wander radius (see AiTactics::kDefaultSearchRadius).
  */
-constexpr float kSensorRange = 150.0f;      // world units
+constexpr float kSensorRange = 75.0f;       // world units
 constexpr float kMovingThreshold = 0.5f;    // speed (u/s) that counts as moving
+
+/**
+ * Laser energy pool shared by every robot (see LaserSystem::fire): bolts cost
+ * kLaserCostPerBolt each, the pool regenerates at kLaserEnergyRegen per second
+ * with no delay, and kLaserEnergyMax caps it.
+ */
+constexpr float kLaserEnergyMax = 50.0f;
+constexpr float kLaserCostPerBolt = 2.0f;
+constexpr float kLaserEnergyRegen = 7.0f;

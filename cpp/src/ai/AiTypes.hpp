@@ -40,6 +40,31 @@ inline const char* aiStateName(AiState state) {
     return "Unknown";
 }
 
+/**
+ * Spatial activity tier for one AI robot — how much simulation it receives.
+ * Computed per frame from the distance to the player (plus a combat memory
+ * timer, see AIRobot::updateLod): far robots think rarely, skip LOS raycasts
+ * and heavy machinery (cover/flank searches, A* storms), and skip rig
+ * animation. Anything that drags a robot into a fight promotes it back to
+ * Active: approach, taking damage, hearing gunfire, or entering a combat
+ * state.
+ */
+enum class AiLod {
+    Active,   // full-rate think + full perception (close, or in combat)
+    Coarse,   // slow think, sensor-only perception (mid range)
+    Dormant,  // minimal think, wander-only (far away and idle)
+};
+
+/** Human-readable tier name for diagnostics and the debug overlay. */
+inline const char* aiLodName(AiLod lod) {
+    switch (lod) {
+        case AiLod::Active: return "Active";
+        case AiLod::Coarse: return "Coarse";
+        case AiLod::Dormant: return "Dormant";
+    }
+    return "Unknown";
+}
+
 /** Read-only AI self-state supplied by AIRobot each update. */
 struct AiSelfSnapshot {
     Vector3 position{};
@@ -94,6 +119,7 @@ struct AiIntent {
 /** Snapshot used by the F3 debug overlay. */
 struct AiDebugInfo {
     AiState state = AiState::Search;
+    AiLod lod = AiLod::Active;
     bool targetVisible = false;
     bool hasTarget = false;
     bool targetIsPlayer = false;

@@ -19,6 +19,11 @@ struct PointLight {
     float radius;
     float flicker;
     bool active;
+    // Spot cone (headlights). spotCosOuter <= -1.5 marks an omni light —
+    // every non-headlight light uses that sentinel and skips the cone test.
+    vec3 spotDirection;
+    float spotCosInner;
+    float spotCosOuter;
 };
 
 uniform PointLight pointLights[MAX_POINT_LIGHTS];
@@ -64,6 +69,14 @@ float pointLightAttenuation(float dist, float radius) {
     return attenuation;
 }
 
+// Cone falloff for spot lights: 1 inside the hot core (cosInner), easing to 0
+// at the soft outer edge (cosOuter). Omni lights (sentinel) pass through.
+float spotConeFactor(vec3 L, vec3 spotDirection, float cosInner, float cosOuter) {
+    if (cosOuter <= -1.5) return 1.0;
+    float cosTheta = dot(-L, normalize(spotDirection));
+    return smoothstep(cosOuter, cosInner, cosTheta);
+}
+
 void main() {
     vec4 baseColor = useVertexColor ? VertexColor : colDiffuse;
     vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
@@ -97,6 +110,9 @@ void main() {
 
         float attenuation =
             pointLightAttenuation(dist, pointLights[i].radius) * pointLights[i].flicker;
+        attenuation *= spotConeFactor(L, pointLights[i].spotDirection,
+                                      pointLights[i].spotCosInner,
+                                      pointLights[i].spotCosOuter);
         vec3 radiance = pointLights[i].color * pointLights[i].intensity * attenuation;
 
         vec3 H = normalize(V + L);

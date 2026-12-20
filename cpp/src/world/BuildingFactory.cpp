@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <random>
 
 // --- Building dimensions ------------------------------------------------------
@@ -43,6 +44,13 @@ constexpr unsigned int kColLight        = 0xffd98a;  // dim warm amber
 constexpr unsigned int kColHighwayDeck  = 0x565c64;  // asphalt grey
 constexpr unsigned int kColHighwayRamp  = 0x4c525a;  // darker asphalt
 constexpr unsigned int kColHighwayRail  = 0x7d848e;  // steel guardrail
+// Street props
+constexpr unsigned int kColFootpath     = 0x4a4238;  // packed dirt
+constexpr unsigned int kColRoadMarking  = 0x8a8578;  // sun-bleached paint
+constexpr unsigned int kColCrater       = 0x131315;  // scorched earth
+constexpr unsigned int kColRock         = 0x555a5e;  // weathered stone
+constexpr unsigned int kColDeadTree     = 0x3a3230;  // grey bark
+constexpr unsigned int kColCarWreck     = 0x5a4a42;  // burnt shell fallback
 
 // Health per piece type
 float healthByType(PieceType type) {
@@ -64,6 +72,13 @@ float healthByType(PieceType type) {
         case PieceType::HighwayDeck:    return 200.0f;
         case PieceType::HighwayRamp:    return 150.0f;
         case PieceType::HighwayRail:    return 60.0f;
+        // Street props
+        case PieceType::Footpath:       return 15.0f;
+        case PieceType::RoadMarking:    return 8.0f;
+        case PieceType::Crater:         return 30.0f;
+        case PieceType::Rock:           return 300.0f;
+        case PieceType::DeadTree:       return 90.0f;
+        case PieceType::CarWreck:       return 100.0f;
         default:                        return 30.0f;
     }
 }
@@ -103,6 +118,30 @@ float rand01FromSeed(uint32_t seed) {
     return randFromSeed(seed, 0.0f, 1.0f);
 }
 
+// --- Static render cache -------------------------------------------------------
+// Intact Standing buildings merge their per-piece cube emissions into one GPU
+// mesh per surface kind. Any piece death, collapse or heavy scorch (>~7 hits)
+// drops the cache and the exact per-piece path takes over, so destructibility
+// and damage feedback are preserved.
+
+/** Scorch below this (≈7 weapon hits) drops the cache for exact damage tints. */
+constexpr float kCacheScorchFloor = 0.9f;  // relative to the piece's creation scorch
+/** Bake budget per drawn frame: bounds upload hitches to ~2 buildings. */
+constexpr int kMaxCacheBakesPerFrame = 2;
+/** Bake meshes only this close to the camera; evict with hysteresis beyond. */
+constexpr float kCacheBakeDistance = 320.0f;
+constexpr float kCacheEvictDistance = 400.0f;
+/** Beyond this range even buildings with missing pieces render as their one
+ *  bounds box — per-piece detail is indistinguishable and unaffordable. */
+constexpr float kForcedBoxDistance = 360.0f;
+  int g_cacheBakesThisFrame = 0;
+
+}  // namespace
+
+void beginBuildingCacheFrame() { g_cacheBakesThisFrame = 0; }
+
+namespace {
+
 // --- Hollow frame helpers ------------------------------------------------------
 // Window/door frames are one damageable piece but render (and hit-test) as four
 // border bars, leaving a real opening for the door. Windows are built with the
@@ -120,6 +159,7 @@ SurfaceKind surfaceForPiece(PieceType type) {
         case PieceType::RoofEdge:
             return SurfaceKind::Concrete;
         case PieceType::Pillar:
+        case PieceType::CarWreck:
             return SurfaceKind::Metal;
         default:
             return SurfaceKind::Default;
@@ -200,6 +240,140 @@ Color rubbleColorFromSeed(uint32_t seed) {
     return ColorHex(hex);
 }
 }  // namespace
+
+bool Building::renderCacheStale() const {
+    if (renderCache == nullptr) return false;
+    int alive = 0;
+    for (const auto& piece : pieces) {
+        if (!piece || piece->health <= 0.0f) continue;
+        ++alive;
+        if (piece->state != PieceState::Standing) return true;
+        if (piece->scorch < piece->baseScorch * kCacheScorchFloor) return true;
+    }
+    return alive != renderCacheAliveCount_;
+}
+
+bool Building::renderCacheBakeable() const {
+    for (const auto& piece : pieces) {
+        if (!piece || piece->health <= 0.0f) continue;
+        if (piece->state != PieceState::Standing) return false;
+        if (piece->scorch < piece->baseScorch * kCacheScorchFloor) return false;
+    }
+    return true;
+}
+
+void Building::bakeRenderCache() const {
+    auto cache = std::make_unique<StaticCubeMeshCache>();
+
+    // Per-surface accumulation (indexed by SurfaceKind).
+    std::vector<float> pos[3];
+    std::vector<float> nrm[3];
+    std::vector<float> uv[3];
+    std::vector<unsigned char> col[3];
+    int faces[3] = {0, 0, 0};
+    int alive = 0;
+
+    const auto appendCube = [&](const Vector3& center, const Vector3& size,
+                                const Color& tint, float yaw, float pitch,
+                                float roll, SurfaceKind surface, float taper) {
+        const int si = static_cast<int>(surface);
+        const float tileSize = surface == SurfaceKind::Concrete ? 2.0f
+                               : surface == SurfaceKind::Metal  ? 1.5f
+                                                                : 1.0f;
+        Vector3 p[LightingSystem::kCubeVertexCount];
+        Vector3 n[LightingSystem::kCubeVertexCount];
+        Vector2 t[LightingSystem::kCubeVertexCount];
+        LightingSystem::writeCubeVertices(center, size, yaw, pitch, roll, tileSize,
+                                          taper, p, n, t);
+        for (int i = 0; i < LightingSystem::kCubeVertexCount; ++i) {
+            pos[si].push_back(p[i].x);
+            pos[si].push_back(p[i].y);
+            pos[si].push_back(p[i].z);
+            nrm[si].push_back(n[i].x);
+            nrm[si].push_back(n[i].y);
+            nrm[si].push_back(n[i].z);
+            uv[si].push_back(t[i].x);
+            uv[si].push_back(t[i].y);
+            col[si].push_back(tint.r);
+            col[si].push_back(tint.g);
+            col[si].push_back(tint.b);
+            col[si].push_back(tint.a);
+        }
+        faces[si] += 6;
+    };
+
+    for (const auto& piece : pieces) {
+        if (!piece || piece->health <= 0.0f) continue;
+        ++alive;
+        // Light fixtures stay dynamic: their flicker glow animates per frame.
+        if (piece->type == PieceType::LightFixture) continue;
+
+        const float ratio = std::max(0.0f, piece->health / piece->maxHealth);
+        Color tint = ColorLerp(piece->baseColor, Color{178, 45, 45, 255}, 0.35f * (1.0f - ratio));
+        tint = Color{static_cast<unsigned char>(tint.r * piece->scorch),
+                     static_cast<unsigned char>(tint.g * piece->scorch),
+                     static_cast<unsigned char>(tint.b * piece->scorch), tint.a};
+        const SurfaceKind surface = surfaceForPiece(piece->type);
+        const Vector3 size = Vector3Scale(piece->half, 2.0f);
+
+        FrameBar bars[4];
+        const int barCount = isFramePiece(piece->type) ? frameBars(*piece, bars) : 0;
+        if (barCount > 0) {
+            for (int i = 0; i < barCount; ++i) {
+                const Vector3 barCenter = Vector3Add(
+                    piece->center,
+                    rotatePieceOffset(bars[i].offset, piece->yaw, piece->fallPitch,
+                                      piece->fallRoll));
+                appendCube(barCenter, Vector3Scale(bars[i].half, 2.0f), tint,
+                           piece->yaw, piece->fallPitch, piece->fallRoll, surface,
+                           piece->taper);
+            }
+        } else {
+            appendCube(piece->center, size, tint, piece->yaw, piece->fallPitch,
+                       piece->fallRoll, surface, piece->taper);
+        }
+    }
+
+    for (int si = 0; si < 3; ++si) {
+        if (faces[si] == 0) continue;
+        const int vertices = faces[si] * 4;
+        Mesh mesh{};
+        mesh.vertexCount = vertices;
+        mesh.triangleCount = faces[si] * 2;
+        mesh.vertices = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 3 * sizeof(float)));
+        mesh.normals = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 3 * sizeof(float)));
+        mesh.texcoords = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 2 * sizeof(float)));
+        mesh.colors = static_cast<unsigned char*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 4 * sizeof(unsigned char)));
+        mesh.indices = static_cast<unsigned short*>(
+            RL_MALLOC(static_cast<size_t>(faces[si]) * 6 * sizeof(unsigned short)));
+        std::memcpy(mesh.vertices, pos[si].data(),
+                    static_cast<size_t>(vertices) * 3 * sizeof(float));
+        std::memcpy(mesh.normals, nrm[si].data(),
+                    static_cast<size_t>(vertices) * 3 * sizeof(float));
+        std::memcpy(mesh.texcoords, uv[si].data(),
+                    static_cast<size_t>(vertices) * 2 * sizeof(float));
+        std::memcpy(mesh.colors, col[si].data(),
+                    static_cast<size_t>(vertices) * 4 * sizeof(unsigned char));
+        for (int f = 0; f < faces[si]; ++f) {
+            const unsigned short base = static_cast<unsigned short>(f * 4);
+            mesh.indices[f * 6 + 0] = base;
+            mesh.indices[f * 6 + 1] = static_cast<unsigned short>(base + 1);
+            mesh.indices[f * 6 + 2] = static_cast<unsigned short>(base + 2);
+            mesh.indices[f * 6 + 3] = base;
+            mesh.indices[f * 6 + 4] = static_cast<unsigned short>(base + 2);
+            mesh.indices[f * 6 + 5] = static_cast<unsigned short>(base + 3);
+        }
+          UploadMesh(&mesh, false);
+        cache->meshes[si] = mesh;
+    }
+    renderCacheAliveCount_ = alive;
+    renderCachePieceCount_ = alive;
+    renderCache = std::move(cache);
+    }
 
 // --- BuildingPiece --------------------------------------------------------------
 
@@ -287,6 +461,11 @@ bool isDetailPiece(PieceType type) {
         case PieceType::LightFixture:
         case PieceType::Cladding:
         case PieceType::DoorFrame:
+        // Ground decal props vanish with the detail tiers (the static cache
+        // keeps them visible; this only trims the per-piece fallback).
+        case PieceType::Footpath:
+        case PieceType::RoadMarking:
+        case PieceType::Crater:
             return true;
         default:
             return false;
@@ -295,7 +474,9 @@ bool isDetailPiece(PieceType type) {
 
 bool isFarDetailPiece(PieceType type) {
     return isDetailPiece(type) || type == PieceType::WindowFrame ||
-           type == PieceType::Door;
+           type == PieceType::Door ||
+           type == PieceType::Rock || type == PieceType::DeadTree ||
+           type == PieceType::CarWreck;
 }
 
 bool pieceVisibleInTier(const BuildingPiece& piece, BuildingLodTier tier) {
@@ -313,11 +494,22 @@ bool pieceVisibleInTier(const BuildingPiece& piece, BuildingLodTier tier) {
 }
 
 void Building::markPieceLost(const BuildingPiece& piece) {
-    // Lights and ground rubble do not change the facade silhouette. Every
-    // other loss means real damage: drop the one-box fast path and remember
-    // it so the fallback renders full detail with the missing piece visible.
-    if (piece.type == PieceType::LightFixture || piece.type == PieceType::Rubble) {
-        return;
+    // Lights, ground rubble and street props do not change the facade
+    // silhouette. Every other loss means real damage: drop the one-box fast
+    // path and remember it so the fallback renders full detail with the
+    // missing piece visible.
+    switch (piece.type) {
+        case PieceType::LightFixture:
+        case PieceType::Rubble:
+        case PieceType::Footpath:
+        case PieceType::RoadMarking:
+        case PieceType::Crater:
+        case PieceType::Rock:
+        case PieceType::DeadTree:
+        case PieceType::CarWreck:
+            return;
+        default:
+            break;
     }
     silhouetteValid = false;
     runtimeDamage = true;
@@ -344,7 +536,13 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
       // visibly missing; pre-decayed layouts only need the cheaper Far tier
       // for their missing structural pieces.
       if (tier == BuildingLodTier::Silhouette) {
-          if (allowSilhouette && silhouetteValid) {
+          const bool boxUsable = allowSilhouette && silhouetteValid;
+          const bool boxForced =
+              cameraPos != nullptr &&
+              Vector3Distance(*cameraPos, boundsCenter) > kForcedBoxDistance;
+          if (boxUsable || boxForced) {
+              // The one-box silhouette replaces everything: reclaim the meshes.
+              renderCache.reset();
               const Vector3 size = Vector3Scale(boundsHalf, 2.0f);
               if (lighting != nullptr) {
                   lighting->drawCube(boundsCenter, size, pieceColor(PieceType::Foundation));
@@ -355,6 +553,55 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               return 1;
           }
           tier = runtimeDamage ? BuildingLodTier::Near : BuildingLodTier::Far;
+      }
+
+      // --- Static render cache ------------------------------------------------
+      // Intact buildings draw from merged per-surface meshes (one DrawMesh per
+      // non-empty surface) instead of emitting hundreds of batched cubes. Any
+      // piece death, collapse or heavy scorch drops the cache and the exact
+      // per-piece path below takes over, preserving destructibility. The
+      // lighting-free fallback (tests) never engages the cache. Baking is
+      // distance-gated with hysteresis so far buildings neither churn re-bakes
+      // nor hold GPU buffers forever.
+      if (lighting != nullptr && !pieces.empty()) {
+          const float cacheDistance = cameraPos != nullptr
+                                          ? Vector3Distance(*cameraPos, boundsCenter)
+                                          : 0.0f;
+          if (renderCache != nullptr &&
+              (renderCacheStale() || cacheDistance > kCacheEvictDistance)) {
+              renderCache.reset();
+          }
+          if (renderCache == nullptr && cacheDistance < kCacheBakeDistance &&
+              g_cacheBakesThisFrame < kMaxCacheBakesPerFrame && renderCacheBakeable()) {
+              bakeRenderCache();
+              ++g_cacheBakesThisFrame;
+          }
+          if (renderCache != nullptr) {
+              for (int si = 0; si < 3; ++si) {
+                  lighting->drawStaticCubeMesh(renderCache->meshes[si],
+                                               static_cast<SurfaceKind>(si));
+              }
+              // Flickering light fixtures stay dynamic (excluded from the bake).
+              int drawn = renderCachePieceCount_;
+              for (const auto& piece : pieces) {
+                  if (!piece || piece->health <= 0.0f) continue;
+                  if (piece->type != PieceType::LightFixture) continue;
+                  if (frustum != nullptr &&
+                      !frustum->intersectsSphere(piece->center,
+                                                 Vector3Length(piece->half))) {
+                      continue;
+                  }
+                  ++drawn;
+                  const float glow = piece->flickers
+                                         ? LightingSystem::flickerLevel(piece->flickerSeed,
+                                                                        lighting->time())
+                                         : 1.0f;
+                  lighting->drawCube(piece->center, Vector3Scale(piece->half, 2.0f),
+                                     piece->baseColor, piece->yaw, true, 3.0f * glow,
+                                     piece->fallPitch, piece->fallRoll);
+              }
+              return drawn;
+          }
       }
 
       int drawn = 0;
@@ -441,11 +688,17 @@ void Building::triggerCollapse(int floor) {
     for (auto& piece : pieces) {
         if (!piece || piece->health <= 0.0f) continue;
         if (piece->state != PieceState::Standing) continue;
-        if (piece->type == PieceType::Rubble ||
-            piece->type == PieceType::Foundation ||
-            piece->type == PieceType::FoundationStep) {
-            continue;
-        }
+          if (piece->type == PieceType::Rubble ||
+              piece->type == PieceType::Foundation ||
+              piece->type == PieceType::FoundationStep ||
+              piece->type == PieceType::Footpath ||
+              piece->type == PieceType::RoadMarking ||
+              piece->type == PieceType::Crater ||
+              piece->type == PieceType::Rock ||
+              piece->type == PieceType::DeadTree ||
+              piece->type == PieceType::CarWreck) {
+              continue;
+          }
         const bool highwayPiece =
             piece->type == PieceType::HighwayDeck ||
             piece->type == PieceType::HighwayRamp ||
@@ -503,10 +756,11 @@ BuildingPiece* addRubbleChunk(Building& building, DamageSystem& damageSystem,
         weatherColor(rubbleColorFromSeed(seed), seed ^ 0x3C3Cu, 0.8f);
     BuildingPiece* piece = addBuildingPiece(building, damageSystem, PieceType::Rubble,
                                             floorIndex, center, size, yaw, color);
-    piece->fallPitch = pitch;
-    piece->fallRoll = roll;
-    piece->scorch = 0.62f + 0.38f * rand01FromSeed(seed ^ 0x4D4Du);
-    return piece;
+      piece->fallPitch = pitch;
+      piece->fallRoll = roll;
+      piece->scorch = 0.62f + 0.38f * rand01FromSeed(seed ^ 0x4D4Du);
+      piece->baseScorch = piece->scorch;
+      return piece;
 }
 
 /**
@@ -1018,6 +1272,17 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                                      PieceType::WallPanel, f, center,
                                      Vector3{lay.wallW, kFloorHeight, kWallThickness},
                                      sideYaw, ColorHex(kColWall), wallSeed);
+                            // Pilaster strip between openings (visual rhythm).
+                            if (randBoolFromSeed(wallSeed ^ 0x3Cu, 0.55f)) {
+                                BuildingPiece* pilaster = addPiece(
+                                    building, damageSystem, PieceType::Cladding, f,
+                                    edgePoint(e, along + lay.wallW * 0.5f, 0.15f,
+                                              floorY + kFloorHeight * 0.5f),
+                                    Vector3{0.34f, kFloorHeight * 0.96f, 0.28f}, sideYaw,
+                                    weatherColor(ColorHex(0x43474b), wallSeed ^ 0x3u),
+                                    wallSeed ^ 0x3u);
+                                if (pilaster != nullptr) pilaster->taper = 0.8f;
+                            }
                         }
                     }
                 }
@@ -1071,6 +1336,28 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                                  sideYaw, ColorHex(kColFrame),
                                  floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
 
+                        // Trim: tapered sill below and lintel above the opening.
+                        const uint32_t trimSeed =
+                            floorSeed ^ (0xA00u + static_cast<uint32_t>(side * 11 + seg));
+                        const bool skipTrim =
+                            decayed && rand01FromSeed(trimSeed ^ 0x7Du) < 0.30f * wearBoost;
+                        if (!skipTrim) {
+                            const Color trim =
+                                weatherColor(ColorHex(0x4c5054), trimSeed);
+                            BuildingPiece* sill = addPiece(
+                                building, damageSystem, PieceType::Cladding, f,
+                                edgePoint(e, cxAlong, 0.13f, windowBottom - 0.1f),
+                                Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
+                                trimSeed);
+                            if (sill != nullptr) sill->taper = 0.55f;
+                            BuildingPiece* lintel = addPiece(
+                                building, damageSystem, PieceType::Cladding, f,
+                                edgePoint(e, cxAlong, 0.13f, windowTop + 0.1f),
+                                Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
+                                trimSeed ^ 0x9u);
+                            if (lintel != nullptr) lintel->taper = 0.55f;
+                        }
+
                         if (randBoolFromSeed(floorSeed ^ (side * 7 + seg * 3), 0.5f)) {
                             const bool skipLight =
                                 decayed && rand01FromSeed(wearSeed ^ 0x6Du) < 0.35f;
@@ -1090,6 +1377,23 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     along += lay.winW;
                 }
             }
+        }
+
+        // Floor line ledge bands: one tapered trim strip per edge, tying the
+        // storeys together visually.
+        for (int side = 0; side < edgeCount; ++side) {
+            const FootEdge& e = edges[static_cast<size_t>(side)];
+            const uint32_t ledgeSeed =
+                floorSeed ^ (0xB00u + static_cast<uint32_t>(side));
+            const bool skipLedge =
+                decayed && rand01FromSeed(ledgeSeed ^ 0x8Eu) < 0.30f * wearBoost;
+            if (skipLedge) continue;
+            BuildingPiece* ledge = addPiece(
+                building, damageSystem, PieceType::Cladding, f,
+                edgePoint(e, 0.0f, 0.17f, floorY + kFloorHeight - 0.1f),
+                Vector3{e.len - kPillarSize + 0.3f, 0.2f, 0.3f}, spec.yaw + e.yaw,
+                weatherColor(ColorHex(0x4a4e52), ledgeSeed), ledgeSeed);
+            if (ledge != nullptr) ledge->taper = 0.5f;
         }
 
         // Cladding strips (vertical facade details), one per edge.
@@ -1131,13 +1435,15 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 if (rand01FromSeed(edgeSeed ^ 0x91u) < 0.45f) continue;
                 edgeHeight = kRoofEdgeHeight * randFromSeed(edgeSeed ^ 0x92u, 0.35f, 1.0f);
             }
-            const Vector3 pcenter = edgePoint(
-                e, 0.0f, kRoofEdgeDepth * 0.5f, roofY + edgeHeight * 0.5f);
-            addPiece(building, damageSystem,
-                     PieceType::RoofEdge, -1, pcenter,
-                     Vector3{e.len + 0.05f, edgeHeight, kRoofEdgeDepth},
-                     spec.yaw + e.yaw, ColorHex(kColRoofEdge), edgeSeed);
-        }
+              const Vector3 pcenter = edgePoint(
+                  e, 0.0f, kRoofEdgeDepth * 0.5f, roofY + edgeHeight * 0.5f);
+              BuildingPiece* parapet = addPiece(
+                  building, damageSystem,
+                  PieceType::RoofEdge, -1, pcenter,
+                  Vector3{e.len + 0.05f, edgeHeight, kRoofEdgeDepth},
+                  spec.yaw + e.yaw, ColorHex(kColRoofEdge), edgeSeed);
+              if (parapet != nullptr) parapet->taper = 0.62f;
+          }
 
         // Roof features (HVAC, vents, antennae), sampled inside the footprint.
         for (int i = 0; i < roofFeatureCount; ++i) {
@@ -1334,6 +1640,214 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem, int
     return createBuilding(spec, damageSystem);
 }
 
+// --- Street props ----------------------------------------------------------------
+
+namespace {
+
+/** One wrecked-car paint job (some burnt out). */
+Color carPaintFromSeed(uint32_t seed) {
+    static constexpr unsigned int kPaints[6] = {
+        0x7a3b30,  // rust red
+        0x3f625f,  // faded teal
+        0x6a6d70,  // primer grey
+        0x8f8262,  // dusty sand
+        0x3a4a63,  // tired blue
+        0x26262a,  // burnt shell
+    };
+    return ColorHex(kPaints[hash32(seed) % 6u]);
+}
+
+/** Grey spread for rock chunks. */
+Color rockColorFromSeed(uint32_t seed) {
+    const unsigned int shades[3] = {0x555a5e, 0x494e52, 0x606569};
+    return ColorHex(shades[hash32(seed ^ 0x51u) % 3u]);
+}
+
+}  // namespace
+
+Building makePropsBuilding(const std::vector<PropSpec>& props,
+                           DamageSystem& damageSystem) {
+    Building building;
+    building.allowSilhouette = false;   // spans the district: never one box
+    building.silhouetteValid = false;
+
+    const auto add = [&](PieceType type, const Vector3& center, const Vector3& size,
+                         float yaw, float pitch, float roll, const Color& color,
+                         unsigned int seed) {
+        BuildingPiece* piece =
+            addBuildingPiece(building, damageSystem, type, -1, center, size, yaw, color);
+        if (piece != nullptr) {
+            piece->fallPitch = pitch;
+            piece->fallRoll = roll;
+        }
+        return piece;
+    };
+
+    for (const PropSpec& prop : props) {
+        const Vector3& at = prop.position;
+        const float s = std::max(0.3f, prop.scale);
+        const uint32_t seed = prop.seed != 0 ? prop.seed : 0x9e37u;
+
+        switch (prop.kind) {
+            case PropSpec::Kind::Footpath: {
+                add(PieceType::Footpath, Vector3{at.x, 0.035f, at.z},
+                    Vector3{4.0f * s, 0.06f, 1.15f}, prop.yaw, 0.0f, 0.0f,
+                    weatherColor(ColorHex(kColFootpath), seed), seed);
+                break;
+            }
+            case PropSpec::Kind::RoadMarking: {
+                add(PieceType::RoadMarking, Vector3{at.x, 0.045f, at.z},
+                    Vector3{2.6f * s, 0.04f, 0.28f}, prop.yaw, 0.0f, 0.0f,
+                    weatherColor(ColorHex(kColRoadMarking), seed, 0.6f), seed);
+                break;
+            }
+            case PropSpec::Kind::Crater: {
+                // Charred slab pair (offset rotations fake an irregular rim)
+                // plus a scatter of fused debris around the edge.
+                add(PieceType::Crater, Vector3{at.x, 0.04f, at.z},
+                    Vector3{3.4f * s, 0.05f, 3.0f * s}, prop.yaw, 0.0f, 0.0f,
+                    weatherColor(ColorHex(kColCrater), seed), seed);
+                add(PieceType::Crater, Vector3{at.x, 0.045f, at.z},
+                    Vector3{2.6f * s, 0.05f, 3.4f * s}, prop.yaw + 0.42f, 0.0f, 0.0f,
+                    weatherColor(ColorHex(kColCrater), seed ^ 0x7Au), seed ^ 0x7Au);
+                const int chunks = 5 + static_cast<int>(randFromSeed(seed, 0.0f, 3.9f));
+                for (int i = 0; i < chunks; ++i) {
+                    const uint32_t cs = hash32(seed ^ (0x51u + static_cast<uint32_t>(i) * 37u));
+                    const float angle = randFromSeed(cs, 0.0f, 2.0f * PI);
+                    const float radius = randFromSeed(cs ^ 0x11u, 1.6f, 2.3f) * s;
+                    const float size = randFromSeed(cs ^ 0x22u, 0.2f, 0.5f) * s;
+                    add(PieceType::Crater,
+                        Vector3{at.x + std::cos(angle) * radius, size * 0.4f,
+                                at.z + std::sin(angle) * radius},
+                        Vector3{size * 1.6f, size, size}, randFromSeed(cs, 0.0f, PI),
+                        randFromSeed(cs ^ 0x33u, -0.4f, 0.4f),
+                        randFromSeed(cs ^ 0x44u, -0.4f, 0.4f),
+                        weatherColor(ColorHex(0x2c2a28), cs), cs);
+                }
+                break;
+            }
+            case PropSpec::Kind::Rock: {
+                const Color rock = weatherColor(rockColorFromSeed(seed), seed);
+                const float w = (0.7f + randFromSeed(seed, 0.0f, 0.9f)) * s;
+                const float h = (0.45f + randFromSeed(seed ^ 0x21u, 0.0f, 0.7f)) * s;
+                const float d = (0.6f + randFromSeed(seed ^ 0x31u, 0.0f, 0.8f)) * s;
+                add(PieceType::Rock, Vector3{at.x, h * 0.5f + 0.02f, at.z},
+                    Vector3{w, h, d}, randFromSeed(seed, 0.0f, PI),
+                    randFromSeed(seed ^ 0x41u, -0.15f, 0.15f),
+                    randFromSeed(seed ^ 0x42u, -0.15f, 0.15f), rock, seed);
+                if (randBoolFromSeed(seed ^ 0x5u, 0.45f)) {
+                    // A smaller chunk resting against the main stone.
+                    const uint32_t cs = hash32(seed ^ 0x99u);
+                    const float sw = w * randFromSeed(cs, 0.35f, 0.55f);
+                    add(PieceType::Rock,
+                        Vector3{at.x + std::cos(prop.yaw + 1.1f) * w * 0.55f,
+                                h * 0.3f + 0.02f,
+                                at.z + std::sin(prop.yaw + 1.1f) * w * 0.55f},
+                        Vector3{sw, h * 0.6f, sw},
+                        randFromSeed(cs, 0.0f, PI), 0.0f,
+                        randFromSeed(cs ^ 0x7u, -0.2f, 0.2f),
+                        weatherColor(rockColorFromSeed(cs), cs), cs);
+                }
+                break;
+            }
+            case PropSpec::Kind::DeadTree: {
+                const Color bark = weatherColor(ColorHex(kColDeadTree), seed);
+                const float trunkH = (2.8f + randFromSeed(seed, 0.0f, 1.4f)) * s;
+                const float lean = randFromSeed(seed ^ 0x61u, -0.12f, 0.12f);
+                add(PieceType::DeadTree, Vector3{at.x, trunkH * 0.5f, at.z},
+                    Vector3{0.5f * s, trunkH, 0.5f * s}, prop.yaw, lean,
+                    randFromSeed(seed ^ 0x62u, -0.12f, 0.12f), bark, seed);
+                // Snapped branches around the upper trunk.
+                const int branches = 3 + static_cast<int>(randFromSeed(seed, 0.0f, 2.9f));
+                for (int i = 0; i < branches; ++i) {
+                    const uint32_t bs = hash32(seed ^ (0x71u + static_cast<uint32_t>(i) * 53u));
+                    const float angle = randFromSeed(bs, 0.0f, 2.0f * PI);
+                    const float height =
+                        trunkH * randFromSeed(bs ^ 0x11u, 0.45f, 0.85f);
+                    const float len = (0.9f + randFromSeed(bs ^ 0x22u, 0.0f, 1.0f)) * s;
+                    const float droop = randFromSeed(bs ^ 0x33u, 0.25f, 0.9f);
+                    add(PieceType::DeadTree,
+                        Vector3{at.x + std::sin(angle) * len * 0.42f * s, height,
+                                at.z + std::cos(angle) * len * 0.42f * s},
+                        Vector3{len, 0.13f * s, 0.13f * s}, angle, -droop, 0.0f,
+                        weatherColor(bark, bs), bs);
+                }
+                break;
+            }
+            case PropSpec::Kind::CarWreck: {
+                const Color paint = weatherColor(carPaintFromSeed(seed), seed, 0.5f);
+                const bool overturned = std::fabs(prop.pitch) > 1.0f;
+                const float bodyW = 4.3f * s;
+                const float bodyH = 1.0f * s;
+                const float bodyD = 1.8f * s;
+                const float bodyY = overturned ? bodyD * 0.5f + 0.06f : bodyH * 0.5f + 0.12f;
+                add(PieceType::CarWreck, Vector3{at.x, bodyY, at.z},
+                    Vector3{bodyW, bodyH, bodyD}, prop.yaw, prop.pitch, prop.roll,
+                    paint, seed);
+                if (randBoolFromSeed(seed ^ 0x9u, 0.65f)) {
+                    // Cabin: still on the car, or blasted loose beside it.
+                    const bool cabinLoose = randBoolFromSeed(seed ^ 0xAu, 0.35f);
+                    const Vector3 cabinSize{1.9f * s, 0.8f * s, 1.6f * s};
+                    if (overturned) {
+                        const float side = prop.pitch > 0.0f ? -1.0f : 1.0f;
+                        const Vector3 lateral{std::cos(prop.yaw) * 1.25f * s * side, 0.0f,
+                                              -std::sin(prop.yaw) * 1.25f * s * side};
+                        add(PieceType::CarWreck,
+                            Vector3{at.x + lateral.x, cabinSize.y * 0.5f + 0.06f,
+                                    at.z + lateral.z},
+                            cabinSize, prop.yaw + 0.3f, 0.0f,
+                            randFromSeed(seed ^ 0xBu, -0.2f, 0.2f),
+                            weatherColor(paint, seed ^ 0xCu), seed ^ 0xCu);
+                    } else if (cabinLoose) {
+                        add(PieceType::CarWreck,
+                            Vector3{at.x + std::sin(prop.yaw + 1.4f) * 2.2f * s,
+                                    cabinSize.y * 0.5f + 0.06f,
+                                    at.z + std::cos(prop.yaw + 1.4f) * 2.2f * s},
+                            cabinSize, prop.yaw + randFromSeed(seed, -0.8f, 0.8f), 0.0f,
+                            randFromSeed(seed ^ 0xDu, -0.25f, 0.25f),
+                            weatherColor(paint, seed ^ 0xEu), seed ^ 0xEu);
+                    } else {
+                        const Vector3 back = Vector3RotateByAxisAngle(
+                            Vector3{-0.5f * s, 0.0f, 0.0f}, Vector3{0.0f, 1.0f, 0.0f},
+                            prop.yaw);
+                        add(PieceType::CarWreck,
+                            Vector3{at.x + back.x, bodyH + cabinSize.y * 0.5f + 0.1f,
+                                    at.z + back.z},
+                            cabinSize, prop.yaw, prop.pitch * 0.4f, prop.roll * 0.4f,
+                            weatherColor(paint, seed ^ 0xEu), seed ^ 0xEu);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // World-space AABB (padded), matching createBuilding's pass — draw()
+    // needs it for frustum culling and the LOD tier.
+    float bMinX = 1e30f, bMaxX = -1e30f, bMinY = 0.0f, bMaxY = 0.0f;
+    float bMinZ = 1e30f, bMaxZ = -1e30f;
+    for (const auto& piece : building.pieces) {
+        if (!piece) continue;
+        const float c = std::fabs(std::cos(piece->yaw));
+        const float sn = std::fabs(std::sin(piece->yaw));
+        const float hx = c * piece->half.x + sn * piece->half.z;
+        const float hz = sn * piece->half.x + c * piece->half.z;
+        const float cp = std::fabs(std::cos(piece->fallPitch));
+        const float sp = std::fabs(std::sin(piece->fallPitch));
+        const float hy = cp * piece->half.y + sp * piece->half.z;
+        bMinX = std::min(bMinX, piece->center.x - hx);
+        bMaxX = std::max(bMaxX, piece->center.x + hx);
+        bMinY = std::min(bMinY, piece->center.y - hy);
+        bMaxY = std::max(bMaxY, piece->center.y + hy);
+        bMinZ = std::min(bMinZ, piece->center.z - hz);
+        bMaxZ = std::max(bMaxZ, piece->center.z + hz);
+    }
+    building.boundsMin = Vector3{bMinX - 0.5f, std::max(0.0f, bMinY - 0.5f), bMinZ - 0.5f};
+    building.boundsMax = Vector3{bMaxX + 0.5f, bMaxY + 0.5f, bMaxZ + 0.5f};
+    building.origin = Vector3Scale(Vector3Add(building.boundsMin, building.boundsMax), 0.5f);
+    return building;
+}
+
 // --- Piece colors ---------------------------------------------------------------
 
 Color pieceColor(PieceType type) {
@@ -1352,9 +1866,15 @@ Color pieceColor(PieceType type) {
         case PieceType::RoofFeature:    return ColorHex(kColRoofFeature);
         case PieceType::LightFixture:   return ColorHex(kColLight);
         case PieceType::Rubble:         return ColorHex(kColRubble);
-        case PieceType::HighwayDeck:    return ColorHex(kColHighwayDeck);
-        case PieceType::HighwayRamp:    return ColorHex(kColHighwayRamp);
-        case PieceType::HighwayRail:    return ColorHex(kColHighwayRail);
-        default:                        return ColorHex(0x565f6e);
+          case PieceType::HighwayDeck:    return ColorHex(kColHighwayDeck);
+          case PieceType::HighwayRamp:    return ColorHex(kColHighwayRamp);
+          case PieceType::HighwayRail:    return ColorHex(kColHighwayRail);
+          case PieceType::Footpath:       return ColorHex(kColFootpath);
+          case PieceType::RoadMarking:    return ColorHex(kColRoadMarking);
+          case PieceType::Crater:         return ColorHex(kColCrater);
+          case PieceType::Rock:           return ColorHex(kColRock);
+          case PieceType::DeadTree:       return ColorHex(kColDeadTree);
+          case PieceType::CarWreck:       return ColorHex(kColCarWreck);
+          default:                        return ColorHex(0x565f6e);
     }
 }
