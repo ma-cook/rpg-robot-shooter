@@ -19,6 +19,12 @@ class LightingSystem {
 public:
     static constexpr int kMaxPointLights = 64;
 
+    /** Distance fog band (world units): clear at kFogStart, opaque at
+     *  kFogEnd. The fog color is the black sky, so geometry at kFogEnd is
+     *  fully invisible — draw culls use this as the draw-distance limit. */
+    static constexpr float kFogStart = 60.0f;
+    static constexpr float kFogEnd = 300.0f;
+
     LightingSystem();
     ~LightingSystem();
 
@@ -141,6 +147,19 @@ public:
     void drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const;
 
     /**
+     * Emissive wall-light: a bright additive glow sprite pinned to the wall
+     * (a tight core quad plus a wider, dimmer halo quad sharing one radial
+     * gradient texture). `normal` is the facade's outward direction: the
+     * quads are aligned to the wall and depth-tested, so the glow can never
+     * bleed through to the other side. Without a normal (zero vector) the
+     * sprite billboards toward the camera. Unlit emissive via the world
+     * pass's vertex-color path — call inside BeginMode3D before
+     * endWorldPass.
+     */
+    void drawLightOrb(const Vector3& position, float radius, bool oval,
+                      const Vector3& normal = Vector3{0.0f, 0.0f, 0.0f}) const;
+
+    /**
      * Set physical material properties for the next drawing pass.
      */
     void setMaterial(float metallic = 0.0f, float roughness = 0.7f, float ao = 1.0f) const;
@@ -235,6 +254,9 @@ private:
     int roughnessLoc_ = -1;
     int aoLoc_ = -1;
     int diffuseMapLoc_ = -1;
+    int fogColorLoc_ = -1;
+    int fogStartLoc_ = -1;
+    int fogEndLoc_ = -1;
     mutable Vector3 lastCameraPos_{};  // drives farthest-first eviction
     mutable int cubesDrawn_ = 0;
     mutable int lastFlushedSurfaceGroups_ = 0;
@@ -244,7 +266,14 @@ private:
     /** Per-SurfaceKind materials for pre-baked static meshes (lazy). */
     mutable Material staticMaterials_[3]{};
     mutable bool staticMaterialsReady_ = false;
-};
+    /** Shared emissive glow sprites (core + additive halo) for wall lights. */
+    mutable Mesh orbCoreMesh_{};
+    mutable Mesh orbHaloMesh_{};
+    mutable Texture2D orbGlowTexture_{};
+    mutable Material orbMaterial_{};
+    mutable bool orbAssetsReady_ = false;
+    void ensureOrbAssets() const;
+  };
 
 /**
  * Baked world-space cube geometry shared by static-world render caches

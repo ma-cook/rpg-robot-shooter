@@ -9,7 +9,7 @@
 namespace {
 // LightingSystem's shader caps point lights at 64; leave headroom below it.
 constexpr int kMaxStreetLights = 60;
-constexpr float kSpacing = 35.0f;
+constexpr float kSpacing = 30.4f;  // denser candidates: ~15% more posts placed
 constexpr float kPoleHeight = 6.4f;
 constexpr float kPoleHalfWidth = 0.09f;
 constexpr float kKerbMargin = 1.2f;  // pole setback beyond the road edge

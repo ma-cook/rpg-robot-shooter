@@ -53,21 +53,24 @@ constexpr float kBeamCorridorPadding = 1.25f;
 // Building light fixtures as point lights (like street lamps): the nearest
 // handful get managed lights with the piece's own flicker seed; the rest are
 // emissive-only. 16 lamps + 16 fixtures + 32 dynamic = kMaxPointLights.
-constexpr int kFixtureLightBudget = 16;
+constexpr int kFixtureLightBudget = 11;
 constexpr float kFixtureRefreshInterval = 0.25f;
 constexpr float kFixtureLightDistance = 90.0f;
 
-// Robot headlight spotlights: a cone from the visor along the look direction.
-// Player always lit; AI share a nearest-N budget so the 64-light pool keeps
-// slots for laser flashes. 16+16+1+12 managed leaves 19 dynamic slots.
-constexpr float kHeadlightRadius = 25.0f;
+// Robot headlight spotlights: player and allies are always lit; enemies share
+// a nearest-N budget so the 64-light pool keeps slots for laser flashes.
+// 16+16+1+6+12 managed lights leave 13 dynamic slots at the maximum team size.
+constexpr float kHeadlightRadius = 32.5f;  // 30% longer throw than the original 25
 constexpr float kHeadlightOffset = 0.6f;   // ahead of the face
 constexpr float kHeadlightCosInner = 0.956f;  // ~17 degree hot core
 constexpr float kHeadlightCosOuter = 0.883f;  // ~28 degree soft edge
-constexpr float kHeadlightIntensity = 6.5f;
+constexpr float kHeadlightIntensity = 7.5f;
 constexpr int kAiHeadlightBudget = 12;
 constexpr float kAiHeadlightRange = 60.0f;
 constexpr float kAiHeadlightRefresh = 0.15f;
+constexpr Color kAllyVisorColor = ColorHex(0x4da3ff);
+constexpr Color kEnemyVisorColor = ColorHex(0xff2a2a);
+constexpr Vector3 kAllyHeadlightColor{0.30f, 0.64f, 1.0f};
 /** Team matches relocate the shared AI search area this often. */
 constexpr float kSearchRelocateInterval = 30.0f;
 /** Survival hostiles are sentries: they wander only this far from home. */
@@ -212,8 +215,9 @@ struct Game {
     std::unordered_map<const BuildingPiece*, int> fixtureLightOf_;
     float fixtureRefreshTimer_ = 0.0f;
 
-    /** Robot headlight spotlights (player + nearest-N AI, see kHeadlight*). */
+    /** Player/allied headlights plus nearest-N enemy headlight spotlights. */
     int playerHeadlightId_ = -1;
+    std::unordered_map<AIRobot*, int> allyHeadlightIds_;
     std::unordered_map<AIRobot*, int> aiHeadlightIds_;
     float headlightRefreshTimer_ = 0.0f;
 
@@ -227,9 +231,8 @@ struct Game {
 
         player.rig.setShader(lighting.getShader());
         player.rig.setMetalTexture(lighting.robotMetalTexture());
-        // Player headlamp: visor glows lightpost amber (matches the point
-        // light; AI robots glow red via their own setVisorColor).
-        player.rig.setVisorColor(ColorHex(0xffc56a));
+        // Player and allied visors glow blue; hostile AI visors glow red.
+        player.rig.setVisorColor(kAllyVisorColor);
         debrisSystem.setShader(lighting.getShader());
 
         // Mixed-shape buildings from the deterministic mode-specific layout.
@@ -282,7 +285,7 @@ struct Game {
         aiRobots.reserve(static_cast<size_t>(config.aiCount()));
         aiTargets.reserve(static_cast<size_t>(config.aiCount()));
         // Military paint palette: AI robots stand apart from the grey/teal
-        // city and from the player's blue accents. Visors glow red.
+        // city and from the player's blue accents. Visor color identifies team.
         static constexpr unsigned int kAiBodyPalette[8] = {
             0x6b6b4a,  // olive drab
             0x8a4a3a,  // rust red
@@ -311,7 +314,8 @@ struct Game {
               robot->rig.setColors(
                   kAiBodyPalette[static_cast<size_t>(i) % 8u],
                   0xd88a3a);  // warm hazard accent, distinct per-robot body
-              robot->rig.setVisorColor(ColorHex(0xff2a2a));
+              robot->rig.setVisorColor(robot->teamId == kPlayerTeam ? kAllyVisorColor
+                                                                    : kEnemyVisorColor);
 
             Vector3 nearest{};
             float nearestDistance = 1e30f;
@@ -459,7 +463,7 @@ struct Game {
         for (const BuildingPiece* fixture : selected) {
             if (fixtureLightOf_.count(fixture) != 0) continue;
             const int id = lighting.registerPointLight(
-                fixture->center, Vector3{1.0f, 0.85f, 0.54f}, 0.8f, 7.5f,
+                fixture->center, Vector3{1.0f, 0.85f, 0.54f}, 1.15f, 8.5f,
                 fixture->flickers, fixture->flickerSeed, /*managed=*/true);
             if (id >= 0) fixtureLightOf_.emplace(fixture, id);
         }
@@ -469,23 +473,28 @@ struct Game {
     [[nodiscard]] bool headlightActive() const { return playerHeadlightId_ >= 0; }
 
     /**
-     * Robot headlight spotlights: the player always carries one aimed along
-     * the full 3D aim vector; AI share a nearest-N budget aimed along their
-     * facing. Managed lights, moved in place each frame.
+     * Player and allied headlight spotlights follow their full look direction
+     * every frame. Hostile AI share a nearest-N budget, refreshed periodically.
      */
     void updateHeadlights() {
         const Vector3 lampColor{1.0f, 0.78f, 0.46f};  // lightpost amber
         const Vector3 aiRed{1.0f, 0.23f, 0.18f};
+        const auto aiLookDirection = [](const AIRobot& robot) {
+            const float pitch = robot.rig.armAimPitch;
+            const float horizontal = std::cos(pitch);
+            return Vector3Normalize(Vector3{std::sin(robot.yaw) * horizontal,
+                                            std::sin(pitch),
+                                            std::cos(robot.yaw) * horizontal});
+        };
 
         // --- Player -------------------------------------------------------
         if (playerAlive()) {
-            const Vector3 head = Vector3Add(player.position,
-                                            Vector3{0.0f, player.rig.build().eyeHeight, 0.0f});
             const Vector3 aim = cameraController.aimDirection;
             const Vector3 dir = Vector3LengthSqr(aim) > 1e-6f
                                     ? Vector3Normalize(aim)
                                     : Vector3{std::sin(player.yaw), 0.0f, std::cos(player.yaw)};
-            const Vector3 pos = Vector3Add(head, Vector3Scale(dir, kHeadlightOffset));
+            const Vector3 pos = Vector3Add(player.rig.headCenterWorld(),
+                                           Vector3Scale(dir, kHeadlightOffset));
             if (playerHeadlightId_ < 0) {
                 playerHeadlightId_ = lighting.registerSpotLight(
                     pos, dir, lampColor, kHeadlightIntensity, kHeadlightRadius,
@@ -498,7 +507,33 @@ struct Game {
             playerHeadlightId_ = -1;
         }
 
-        // --- AI (throttled nearest-N pool) --------------------------------
+        // --- Allied AI: always-lit team lights, updated every frame --------
+        for (const auto& robot : aiRobots) {
+            AIRobot* ally = robot.get();
+            if (ally->teamId != kPlayerTeam) continue;
+            auto light = allyHeadlightIds_.find(ally);
+            if (!damageSystem.isAlive(*ally)) {
+                if (light != allyHeadlightIds_.end()) {
+                    lighting.unregisterPointLight(light->second);
+                    allyHeadlightIds_.erase(light);
+                }
+                continue;
+            }
+
+            const Vector3 dir = aiLookDirection(*ally);
+            const Vector3 pos = Vector3Add(ally->rig.headCenterWorld(),
+                                           Vector3Scale(dir, kHeadlightOffset));
+            if (light == allyHeadlightIds_.end()) {
+                const int id = lighting.registerSpotLight(
+                    pos, dir, kAllyHeadlightColor, kHeadlightIntensity, kHeadlightRadius,
+                    kHeadlightCosInner, kHeadlightCosOuter, /*managed=*/true);
+                if (id >= 0) allyHeadlightIds_.emplace(ally, id);
+            } else if (!lighting.moveSpotLight(light->second, pos, dir)) {
+                allyHeadlightIds_.erase(light);
+            }
+        }
+
+        // --- Hostile AI (throttled nearest-N pool) -------------------------
         headlightRefreshTimer_ -= lastFrameDt_;
         if (headlightRefreshTimer_ > 0.0f) return;
         headlightRefreshTimer_ = kAiHeadlightRefresh;
@@ -510,6 +545,7 @@ struct Game {
         std::vector<Ranked> ranked;
         ranked.reserve(aiRobots.size());
         for (const auto& robot : aiRobots) {
+            if (robot->teamId == kPlayerTeam) continue;
             if (!damageSystem.isAlive(*robot)) continue;
             const float d = distanceXz(robot->position, camera.position);
             const bool lit = aiHeadlightIds_.count(robot.get()) != 0;
@@ -534,39 +570,31 @@ struct Game {
             }
         }
         for (AIRobot* robot : selected) {
-            if (aiHeadlightIds_.count(robot) != 0) continue;
-            const Vector3 forward{std::sin(robot->yaw), 0.0f, std::cos(robot->yaw)};
-            const Vector3 head = Vector3Add(
-                robot->position, Vector3{0.0f, robot->rig.build().eyeHeight, 0.0f});
-            const int id = lighting.registerSpotLight(
-                Vector3Add(head, Vector3Scale(forward, kHeadlightOffset)), forward,
-                aiRed, kHeadlightIntensity, kHeadlightRadius, kHeadlightCosInner,
-                kHeadlightCosOuter, /*managed=*/true);
-            if (id >= 0) aiHeadlightIds_.emplace(robot, id);
+            const Vector3 dir = aiLookDirection(*robot);
+            const Vector3 pos = Vector3Add(robot->rig.headCenterWorld(),
+                                           Vector3Scale(dir, kHeadlightOffset));
+            const auto light = aiHeadlightIds_.find(robot);
+            if (light == aiHeadlightIds_.end()) {
+                const int id = lighting.registerSpotLight(
+                    pos, dir, aiRed, kHeadlightIntensity, kHeadlightRadius,
+                    kHeadlightCosInner, kHeadlightCosOuter, /*managed=*/true);
+                if (id >= 0) aiHeadlightIds_.emplace(robot, id);
+            } else if (!lighting.moveSpotLight(light->second, pos, dir)) {
+                aiHeadlightIds_.erase(light);
+            }
         }
     }
 
     /**
      * Slightly glowing visor cube on every robot's helmet face (emissive, so
-     * it reads in pitch dark; AI show a red dot at any distance). The
-     * player's is skipped in first person — the cube would fill the camera.
+     * it reads in pitch dark; team colors show at any distance). The player's
+     * is skipped in first person — the cube would fill the camera.
      */
     void drawVisorGlows() const {
         const float time = lighting.time();
         const float breathe = 0.85f + 0.15f * std::sin(time * 2.2f);
-        const auto glow = [&](const RobotRig& rig, const Vector3& position, float yaw,
-                              const Color& color) {
-            const Vector3 forward{std::sin(yaw), 0.0f, std::cos(yaw)};
-            // Sit the emissive bar clear of the meshes it overlays: past the
-            // humanoid visor's front face (headDepth*0.5 + 0.08) and past the
-            // bird beak tip (headDepth*1.17) — coplanar or intersecting
-            // geometry z-fights with the lit visor/eyes beneath it.
-            const float faceOffset = rig.build().bird
-                                         ? rig.build().headDepth * 1.22f
-                                         : rig.build().headDepth * 0.5f + 0.115f;
-            const Vector3 visor = Vector3Add(
-                Vector3Add(position, Vector3{0.0f, rig.build().eyeHeight, 0.0f}),
-                Vector3Scale(forward, faceOffset));
+        const auto glow = [&](const RobotRig& rig, float yaw, const Color& color) {
+            const Vector3 visor = rig.headFaceWorld();
             lighting.drawCube(
                 visor,
                 Vector3{rig.build().headWidth * 0.69f, rig.build().headHeight * 0.16f,
@@ -574,11 +602,18 @@ struct Game {
                 color, yaw, /*emissive=*/true, 1.4f * breathe);
         };
         if (!cameraController.firstPerson && playerAlive()) {
-            glow(player.rig, player.position, player.yaw, ColorHex(0xffc56a));
+            glow(player.rig, player.yaw, kAllyVisorColor);
         }
         for (const auto& robot : aiRobots) {
             if (!damageSystem.isAlive(*robot)) continue;
-            glow(robot->rig, robot->position, robot->yaw, ColorHex(0xff2a2a));
+            // Fog cull: the emissive visor would be fully fogged anyway.
+            if (Vector3Distance(camera.position, robot->position) >
+                LightingSystem::kFogEnd) {
+                continue;
+            }
+            const Color color = robot->teamId == kPlayerTeam ? kAllyVisorColor
+                                                             : kEnemyVisorColor;
+            glow(robot->rig, robot->yaw, color);
         }
     }
 
@@ -1082,7 +1117,6 @@ struct Game {
 
         reticle.update(cameraController.hitEnemy, cameraController.hitAlly,
                        cameraController.aimSwayPixels);
-        reticle.setFirstPerson(cameraController.firstPerson);
         hud.setPointerLocked(smokeMode || input.isPointerLocked());
         updateHud();
         jetFlamePhase_ += player.jumpjetActive() ? dt : 0.0f;
@@ -1212,6 +1246,11 @@ struct Game {
             const Vector3 center = Vector3Add(
                 robot->position, Vector3{0.0f, robot->build().topHeight * 0.5f, 0.0f});
             if (!frustum.intersectsSphere(center, robot->build().topHeight)) continue;
+            // Fog cull: fully fogged robots are invisible, so skip their
+            // stand-in cubes entirely.
+            if (Vector3Distance(camera.position, center) > LightingSystem::kFogEnd) {
+                continue;
+            }
             if (rigLodTier(Vector3Distance(camera.position, center)) != RigLod::Box) {
                 continue;
             }
@@ -1236,6 +1275,11 @@ struct Game {
             const Vector3 center = Vector3Add(
                 robot->position, Vector3{0.0f, robot->build().topHeight * 0.5f, 0.0f});
             if (!frustum.intersectsSphere(center, robot->build().topHeight)) continue;
+            // Fog cull: past the fog end a full rig would render as pure
+            // fog color, so skip the skeleton entirely.
+            if (Vector3Distance(camera.position, center) > LightingSystem::kFogEnd) {
+                continue;
+            }
             const RigLod lod = rigLodTier(Vector3Distance(camera.position, center));
             if (lod == RigLod::Box) continue;  // drawn as a cube in the world pass
             robot->draw(lod);
@@ -2852,10 +2896,11 @@ bool runCombatSmokeTests() {
         const auto floorWearOk = [&](const Building& b) {
             for (int f = 0; f < b.floors; ++f) {
                 // Upper storeys carry 8 open window frames (door-side walls
-                // included) so a full floor is 24 metric pieces, 23 on the
-                // door storey; wear budgets remove up to 7 of them.
-                const int metric = metricCount(b, f);
-                if (metric < 17 || metric > 24) return false;
+                  // included) so a full floor is 24 metric pieces, 23 on the
+                  // door storey; wear budgets remove up to 7, and missing
+                  // flanking walls drop their windows too.
+                  const int metric = metricCount(b, f);
+                  if (metric < 9 || metric > 24) return false;
                 if (b.structuralRatio(f) >= 0.25f) return false;
             }
             return true;
@@ -2973,7 +3018,7 @@ bool runCombatSmokeTests() {
             wornBaseRubble >= 16 && wornBaseMinY >= 0.0f && wornBaseMaxY < 3.0f &&
             wornUpperRubble == 0 &&
             totalMetric(worn) < totalMetric(intact) &&
-            totalMetric(worn) >= worn.floors * 18 &&
+            totalMetric(worn) >= worn.floors * 11 &&
             floorWearOk(worn) && floorWearOk(intact);
 
         // Flicker pattern: mostly steady, occasional short dim/bright bursts.
@@ -3059,7 +3104,7 @@ bool runCombatSmokeTests() {
             std::abs(lotWest.origin.x + 270.0f) < 1e-3f &&
             std::abs(lotWest.origin.z - 172.0f) < 1e-3f;
         flickerSelection = flickerSelection && fixtureHalvesOk && lamps > 0 &&
-                           flickerLamps == lamps / 2;
+                           flickerLamps == (lamps + 1) / 2;
     }
 
     // --- Raised highway -------------------------------------------------------
@@ -4515,10 +4560,10 @@ int main(int argc, char** argv) {
             }
             // Spatial LOD sanity: with every robot spawned 470-540u out, the
             // far tier must engage - most robots dormant (slow think,
-            // sensor-only) and the frustum-visible ones rendered as stand-in
-            // cubes (only ~1/3 of the ring falls inside the 70-degree FOV).
+            // sensor-only) and nothing drawn: past the fog end even the
+            // frustum-visible stand-in cubes are culled.
             const bool lodEngaged =
-                survivalRigBoxesEarly >= 3 && survivalDormantEarly > 10;
+                survivalRigBoxesEarly == 0 && survivalDormantEarly > 10;
             // Street props: all four district groups carry a healthy piece
             // count (paths, markings, rocks, trees, craters, wrecks) and the
             // AI robots wear the red visor paint.

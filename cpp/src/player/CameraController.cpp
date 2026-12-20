@@ -63,13 +63,18 @@ void CameraController::update(float /*dt*/) {
                                                          std::sin(pitch),
                                                          std::cos(yaw) * cosPitch});
     } else {
-        const Vector3 back{-std::sin(yaw) * std::cos(pitch), 0.0f,
-                           -std::cos(yaw) * std::cos(pitch)};
-        camera_.position = Vector3Add(eyePosition, Vector3Scale(back, kThirdPersonDistance));
-        camera_.position.y = eyePosition.y + kThirdPersonHeight;
-        camera_.target = Vector3Add(
-            focusPosition,
-            Vector3{0.0f, focusRig.shoulderHeight() + focusRig.visualYOffset, 0.0f});
+        // Orbit the eye point along the full yaw+pitch look direction and look
+        // along that same direction, so the crosshair (screen center) tracks
+        // the mouse exactly like first person and aiming works at any
+        // elevation. The boom height drops the robot below the crosshair.
+        const float cosPitch = std::cos(pitch);
+        const Vector3 forward{std::sin(yaw) * cosPitch, std::sin(pitch),
+                              std::cos(yaw) * cosPitch};
+        camera_.position =
+            Vector3Add(eyePosition, Vector3Scale(forward, -kThirdPersonDistance));
+        camera_.position.y += kThirdPersonHeight;
+        camera_.position.y = std::max(camera_.position.y, 0.35f);
+        camera_.target = Vector3Add(camera_.position, forward);
     }
 
     updateAim();

@@ -49,9 +49,9 @@ public:
     static constexpr float kLookSensitivity = 0.0022f;
     /** Clamp for pitch so the camera can never flip over. */
     static constexpr float kMaxPitch = PI / 2.0f - 0.05f;
-    /** Third-person orbit: distance behind the robot and height above it. */
+    /** Third-person orbit: distance behind the robot and boom height above it. */
     static constexpr float kThirdPersonDistance = 7.0f;
-    static constexpr float kThirdPersonHeight = 3.2f;
+    static constexpr float kThirdPersonHeight = 1.2f;
     /** Upward offset of the third-person look target from the robot origin. */
     static constexpr float kThirdPersonLookHeight = 2.4f;
 

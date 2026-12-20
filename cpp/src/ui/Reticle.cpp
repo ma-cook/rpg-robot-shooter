@@ -13,11 +13,7 @@ void Reticle::update(bool hitEnemy, bool hitAlly, Vector2 swayPixels) {
     swayPixels_ = swayPixels;
 }
 
-void Reticle::setFirstPerson(bool isFirstPerson) { firstPerson_ = isFirstPerson; }
-
 void Reticle::draw() const {
-    if (!firstPerson_) return;
-
     const Color color = hitEnemy_ ? kHitColor : (hitAlly_ ? kAllyColor : kDefaultColor);
     // The crosshair rides the walk-swagger aim drift (zero while aiming).
     const Vector2 center{static_cast<float>(GetScreenWidth()) * 0.5f + swayPixels_.x,

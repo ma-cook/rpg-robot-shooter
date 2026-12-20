@@ -403,6 +403,12 @@ public:
     /** World-space muzzle tip for `left` (true) or right arm (body rig). */
     [[nodiscard]] Vector3 muzzleWorld(bool left) const;
 
+    /** World-space head center, tracking swagger and crouch/jump/dash offsets. */
+    [[nodiscard]] Vector3 headCenterWorld() const;
+
+    /** World-space front-of-head anchor for visor glows and head-mounted lights. */
+    [[nodiscard]] Vector3 headFaceWorld() const;
+
     /** World-space shoulder-rocket pod muzzle (above the right shoulder). */
     [[nodiscard]] Vector3 rocketMuzzleWorld() const;
 
@@ -541,16 +547,17 @@ private:
     float poseKneeOffset_ = 0.0f;
 
     // First-person viewmodel framing: forearms enter from the lower screen
-    // corners, elbows just off-screen in hip-fire (so no shoulder/upper arm
-    // bulk is visible), muzzles converging toward the crosshair. Raising the
-    // arms with Shift lifts the elbows into view.
+    // corners and sit wide on the left/right screen sides (elbows just
+    // off-screen in hip-fire so no shoulder/upper arm bulk is visible),
+    // barrels angled slightly inward toward the crosshair. Raising the arms
+    // with Shift lifts the elbows into view.
     static constexpr float kFpScale = 0.55f;
     static constexpr float kFpForwardOffset = 0.55f;
     static constexpr float kFpShoulderDrop = 0.50f;  // slightly more drop for bigger arms
-    static constexpr float kFpShoulderX = 1.15f;    // wider for bigger arms
+    static constexpr float kFpShoulderX = 1.70f;    // wide stance: arms at the screen sides
     static constexpr float kFpHipDroop = 0.50f;
     // Inward yaw and fixed upward tilt so the foreshortened forearms read as guns.
-    static constexpr float kFpConverge = 0.25f;     // more convergence for longer arms
+    static constexpr float kFpConverge = 0.15f;     // mild convergence keeps the sides clear
     static constexpr float kFpForearmPitch = 0.12f; // slightly more pitch
 
     Color baseBody_{};

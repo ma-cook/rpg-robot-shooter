@@ -1,8 +1,8 @@
 # FPS Robot Duel (C++)
 
-A first-person robot arena shooter — native C++ build with [raylib](https://www.raylib.com). Fight 1v1 duels, free-for-alls, or team skirmishes with up to seven AI robots inside a destructible city arena, laser cannons included.
+A first-person robot arena shooter — native C++ build with [raylib](https://www.raylib.com). New Game is a 1200x1200 survival city with 30 hostile AI robots; Skirmish keeps the 600x600 city with FFA and team matches for up to seven AI robots.
 
-This is a native C++ port of the original Electron + Three.js version: same game, same systems, one standalone executable. AI robots run on the game thread as tactical state machines with navigation, line-of-sight perception, cover/peek behavior, flanking and anticipatory evasion.
+This is a native C++ port of the original Electron + Three.js version: same core systems, one standalone executable. AI robots use tactical state machines with navigation, line-of-sight perception, cover/peek behavior, flanking and anticipatory evasion.
 
 ## Prerequisites (Windows)
 
@@ -27,6 +27,7 @@ Other flags:
 ./build/robot-duel.exe --smoke       # 1v1 self-play verification (exit 0 = pass)
 ./build/robot-duel.exe --smoke-team  # team friendly-fire + spectator verification
 ./build/robot-duel.exe --smoke-ffa   # 7-AI free-for-all verification
+./build/robot-duel.exe --smoke-survival # 30-AI, 1200x1200 world verification
 ./build/robot-duel.exe --smoke-combat # building blocking, dash/ram, decay/rubble + flicker checks
 ./build/robot-duel.exe --smoke-jump  # jump/jumpjet physics + visual capture
 ./build/robot-duel.exe --smoke-aim   # hip/shoulder-aim gait + visual capture
@@ -49,7 +50,8 @@ A portable `CMakeLists.txt` is also included for toolchains with a full C++20 co
 | `Ctrl` | Dash along the held movement direction: 2.5x speed for 1s (ground or air), then a 3s cooldown |
 | Mouse | Aim (turn robot) |
 | `Shift` | Raise arms from hip-fire to shoulder aim |
-| Left Click | Hold to fire lasers (0.2s between volleys) |
+| Left Click | Hold to fire lasers (0.2s between volleys, 2 energy per bolt) |
+| Right Click | Launch the shoulder rocket (3s cooldown) |
 | `V` | Toggle first-person / third-person camera |
 | `F3` | Toggle the AI state/path/cover debug overlay |
 | Click on window | Acquire mouse lock (needed for mouse aim) |
@@ -70,7 +72,7 @@ cpp/src/
                            mouse deltas, cursor lock (pointer lock ≈ disabled
                            cursor)
     LaserShot.hpp          payload passed to LaserSystem::fire (per-arm fire flags)
-    MatchConfig.hpp        duel/FFA/team mode, AI counts, team assignment
+    MatchConfig.hpp        survival/duel/FFA/team modes, AI counts, team assignment
   math/Geom.*              ray/AABB + ray/OBB slab tests, circle/AABB + circle/OBB
                            push-out, footprint proximity helpers
   robot/RobotFactory.*     articulated box rig: split torso (pelvis twist),
@@ -86,14 +88,19 @@ cpp/src/
     AiTypes.hpp            state enum, self/hostile snapshots, intents, debug data
     AIRobot.*              physical AI: collision, aim/yaw, walk, team-aware fire
     AiTactics.*            game-thread tactical state machine, hostile selection
-    TacticalMap.*          1.5m A* grid over the 600x600 city (ground layer +
-                           elevated highway layer rasterized from deck/ramp
-                           surfaces), static LOS (incl. ground rubble and the
-                           highway), cover/peek candidates from building
-                           footprint edges
+    TacticalMap.*          shared two-layer A* navigation (1.5m cells in
+                           600x600 Skirmish, 3m cells in 1200x1200 Survival;
+                           ground layer + elevated highway layer rasterized
+                           from deck/ramp surfaces), static LOS (incl. ground
+                           rubble and the highway), cover/peek candidates
+                           from building footprint edges
   weapons/LaserSystem.*    hitscan-resolved laser bolts vs entities (AABB
                            broadphase) + arena, 5 dmg, routed into the struck
-                           body section
+                           body section; 150-unit beam range and a shared
+                           robot energy pool (2/bolt, 7/s regen)
+  weapons/RocketSystem.*   player shoulder rocket: right-click launch, 60 u/s
+                           cruise for 75 units then drag + gravity fall,
+                           30 direct / 10 splash in 7 units, 3s cooldown
   world/
     CityLayout.*           deterministic 600x600 city description shared by
                            arena/buildings/highway/spawns: 4 inner + 4 outer
@@ -140,8 +147,9 @@ cpp/src/
 
 ### Match modes
 
-**New Game** starts the 1v1 duel. **Skirmish** opens a setup screen with two
-modes:
+**New Game** starts a survival match against 30 hostile AIs in a 1200x1200 city
+with about 400 buildings. **Skirmish** retains the 600x600 city and opens a
+setup screen with two modes:
 
 - **FFA**: 1-7 AI robots, each on their own team. The human's death ends the
   match in defeat.
@@ -149,6 +157,10 @@ modes:
   7 AIs total. If the human dies while an ally is alive, the camera switches to
   spectator mode and follows the next surviving ally until the team wins, loses,
   or draws.
+
+The skirmish AI cap remains seven; the survival match uses a separate 30-hostile
+configuration. Shared collision, navigation, perception, raycast and rendering
+optimizations apply to both modes.
 
 Friendly fire is enabled in every mode. Player and allied bolts are blue;
 hostile bolts are red. AI target selection ignores teammates; before firing,
@@ -179,7 +191,7 @@ building floors yet.
 
 ### The city & oval highway
 
-The arena is a 600x600 walled square described entirely by `makeCityLayout()`
+The Skirmish arena is a 600x600 walled square described entirely by `makeCityLayout()`
 (`CityLayout.*`) so buildings, roads, grass, spawns, navigation and the highway
 all agree:
 
@@ -206,6 +218,15 @@ all agree:
 - **Navigation**: the AI runs a two-layer 1.5 m grid — ground plus an elevated
   layer rasterized from the standing deck/ramp surfaces, connected at ramp
   bases — so AI robots path up the ramps and fight from the ring.
+
+New Game uses `makeSurvivalCityLayout()`: four translated city districts on a
+1200x1200 arena, retaining the existing building density at 400 buildings. It
+uses the same destructible building, collision, raycast and AI systems; only
+the world configuration and survival match roster differ. Thirty hostile
+robots spawn around the perimeter as sentries: each wanders only within a
+150-unit radius of its own spawn until it sees or hears the player. The
+navigation cell size scales to 3 m to hold the grid near 400x400 cells;
+physical collision continues to use the normal fine-resolution spatial grid.
 
 ### Decayed city & flickering lights
 
@@ -273,6 +294,31 @@ flashes with a see-through green translucent overlay (not a surrounding
 sphere); overflow hits flash both the shield and the struck section. Buildings
 and debris are unshielded.
 
+### Laser energy
+
+Every robot also carries a laser energy pool: **max 50**, regenerating at
+**7 per second** with no delay. Each laser bolt fired spends **2 energy** — a
+full two-arm volley costs 4 — and a volley fires only the arms it can pay
+for (3 energy = one bolt; fewer than 2 = a dry click that spends nothing).
+Beams resolve and their bolts fly for at most **150 units**: a bolt that
+reaches that range without a hit simply vanishes. The HUD shows the pool as a
+cyan `NRG` bar under the shield readout.
+
+### Shoulder rocket
+
+The player carries a shoulder-mounted rocket pod (the AIs do not): a
+**right-click** launches a rocket from the pod above the right shoulder along
+the crosshair ray. The rocket cruises straight at 60 u/s for **75 units**
+(motor burn), then burns out — drag bleeds its momentum while gravity pulls it
+down, so it arcs into the ground. Striking a robot, building piece, boundary
+wall or the ground detonates it: the directly struck entity takes **30
+damage** at the impact point (routed into the struck body section; shields
+absorb first), and every *other* damageable within **7 units** of the blast
+takes **10** splash damage — the shooter is immune to their own splash. The
+pod recharges over **3 seconds** (shown as the `RKT` bar), so it cannot be
+spammed. Rocket blasts that destroy building pieces trigger the usual debris
+and collapse listeners.
+
 ### Jump jets
 
 `Space` is a two-stage movement input. Tapping it on the ground launches a
@@ -313,22 +359,26 @@ gap.
 
 ### Tactical AI
 
-`AiTactics` runs once per game frame with read-only snapshots of every robot.
+`AiTactics` runs on a staggered 10 Hz schedule with read-only snapshots of every robot.
 It ignores teammates and never reads a hostile through walls: exact target
 position/aim is used only while `TacticalMap` reports a clear line of sight;
 otherwise the AI navigates to the last-known position. Before any sighting or
 gunshot exists it heads for the nearest hostile spawn area, then sweeps around
-that point. Hostile gunfire is audible within 120 units and updates the
-last-known position, so hiding after shooting still draws an investigation.
-The current target is kept while it remains alive and visible, with closer
-hostiles preferred.
+that point. Every detection channel reaches exactly 75 units: direct line of
+sight, the through-wall movement sensor (moving hostiles only - standing
+still keeps you hidden), and hostile gunfire audible across the same
+distance, which updates the last-known position so hiding after shooting
+still draws an investigation. The player's minimap sensor frame shows the
+same range. The current target is kept while it remains alive and visible,
+with closer hostiles preferred.
 
 - **States**: `Search`, `Advance`, `Engage`, `TakeCover`, `Peek`, `Flank`,
   `Reposition`, `Recharge`.
-- **Navigation**: a two-layer 1.5 m A* grid (ground + elevated highway/ramp
-  surfaces) with diagonal corner-cutting prevention and line-of-sight path
-  smoothing. The grid rebuilds when a ground-level building blocker, a highway
-  pillar/stub or a ramp is destroyed.
+- **Navigation**: a two-layer A* grid (ground + elevated highway/ramp surfaces)
+  with diagonal corner-cutting prevention and line-of-sight path smoothing. The
+  600x600 city uses 1.5 m cells; the 1200x1200 world uses 3 m cells to keep the
+  grid near 400x400 cells. A* work buffers are reused, and the grid rebuilds
+  only when a navigation-affecting structure changes.
 - **Cover**: candidates are generated around each building perimeter, filtered
   by walkability, durability and a blocked target line of sight. At cover the AI
   alternates exposed `Peek` windows with hiding; it only fires from cover when
@@ -352,8 +402,10 @@ hostiles preferred.
 Each AI's physical body (`AIRobot`) still owns collision (including ram
 damage to building pieces), yaw/aim smoothing, walk animation, sectional
 health, shields, team ID and the fire callbacks.
-There is no AI worker thread and no shared-memory bridge in the current
-architecture.
+Tactical decisions are staggered at 10 Hz while movement and collision remain
+full-rate. There is no AI worker thread or shared-memory bridge. Static world
+raycasts use the arena spatial grid for AI LOS, camera aim and weapons, and
+off-frustum robot rigs are skipped during rendering.
 
 ## Porting notes (differences from the JS original)
 

@@ -47,6 +47,13 @@ LightingSystem::LightingSystem() {
 }
 
 LightingSystem::~LightingSystem() {
+    if (orbAssetsReady_) {
+        // UnloadMaterial frees the shared gradient texture bound in its maps;
+        // the quad meshes are owned directly.
+        UnloadMaterial(orbMaterial_);
+        UnloadMesh(orbCoreMesh_);
+        UnloadMesh(orbHaloMesh_);
+    }
     surfaceTextures_.shutdown();
     UnloadShader(shader_);
 }
@@ -70,6 +77,13 @@ void LightingSystem::init() {
                    &ambientColor_.x, SHADER_UNIFORM_VEC3);
     SetShaderValue(shader_, ambientIntensityLoc_, &ambientIntensity_,
                    SHADER_UNIFORM_FLOAT);
+
+    // Fog is static: black (the sky color), clear at kFogStart and fully
+    // opaque at kFogEnd. Set once; every pass shares this shader program.
+    const float fogColor[3] = {0.0f, 0.0f, 0.0f};
+    SetShaderValue(shader_, fogColorLoc_, fogColor, SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader_, fogStartLoc_, &kFogStart, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(shader_, fogEndLoc_, &kFogEnd, SHADER_UNIFORM_FLOAT);
 
     TraceLog(LOG_INFO,
              "LIGHTING: PBR point-light system initialized (max %d lights, dark ambient)",
@@ -108,6 +122,9 @@ void LightingSystem::cacheUniformLocations() {
     aoLoc_ = GetShaderLocation(shader_, "ao");
     diffuseMapLoc_ = GetShaderLocation(shader_, "texture0");
     if (diffuseMapLoc_ != -1) shader_.locs[SHADER_LOC_MAP_DIFFUSE] = diffuseMapLoc_;
+    fogColorLoc_ = GetShaderLocation(shader_, "fogColor");
+    fogStartLoc_ = GetShaderLocation(shader_, "fogStart");
+    fogEndLoc_ = GetShaderLocation(shader_, "fogEnd");
 }
 
 void LightingSystem::beginLighting(const Camera3D& camera) const {
@@ -466,6 +483,125 @@ StaticCubeMeshCache::~StaticCubeMeshCache() {
     for (Mesh& mesh : meshes) {
         if (mesh.vertexCount > 0) UnloadMesh(mesh);
     }
+}
+
+namespace {
+/** Basis-and-scale transform: local X/Y/Z axes map to x/y/z with the given
+ *  scales, positioned at pos (raylib's row-major Matrix layout). */
+Matrix BasisScaleMatrix(const Vector3& x, const Vector3& y, const Vector3& z,
+                        const Vector3& pos, float sx, float sy, float sz) {
+    return Matrix{x.x * sx, y.x * sy, z.x * sz, pos.x,
+                  x.y * sx, y.y * sy, z.y * sz, pos.y,
+                  x.z * sx, y.z * sy, z.z * sz, pos.z,
+                  0.0f,     0.0f,     0.0f,     1.0f};
+}
+
+/** Unit quad in local XY facing +Z (half-extent 1), scaled by the matrix. */
+Mesh MakeGlowQuadMesh(unsigned char r, unsigned char g, unsigned char b) {
+    Mesh mesh{};
+    mesh.vertexCount = 4;
+    mesh.triangleCount = 2;
+    mesh.vertices = static_cast<float*>(RL_MALLOC(4 * 3 * sizeof(float)));
+    mesh.normals = static_cast<float*>(RL_MALLOC(4 * 3 * sizeof(float)));
+    mesh.texcoords = static_cast<float*>(RL_MALLOC(4 * 2 * sizeof(float)));
+    mesh.colors = static_cast<unsigned char*>(RL_MALLOC(4 * 4 * sizeof(unsigned char)));
+    mesh.indices = static_cast<unsigned short*>(RL_MALLOC(6 * sizeof(unsigned short)));
+    const float verts[4][3] = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+    const float uvs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (int i = 0; i < 4; ++i) {
+        mesh.vertices[i * 3 + 0] = verts[i][0];
+        mesh.vertices[i * 3 + 1] = verts[i][1];
+        mesh.vertices[i * 3 + 2] = verts[i][2];
+        mesh.normals[i * 3 + 0] = 0.0f;
+        mesh.normals[i * 3 + 1] = 0.0f;
+        mesh.normals[i * 3 + 2] = 1.0f;
+        mesh.texcoords[i * 2 + 0] = uvs[i][0];
+        mesh.texcoords[i * 2 + 1] = uvs[i][1];
+        mesh.colors[i * 4 + 0] = r;
+        mesh.colors[i * 4 + 1] = g;
+        mesh.colors[i * 4 + 2] = b;
+        mesh.colors[i * 4 + 3] = 0;  // emissive marker (alpha 0)
+    }
+    mesh.indices[0] = 0;
+    mesh.indices[1] = 1;
+    mesh.indices[2] = 2;
+    mesh.indices[3] = 0;
+    mesh.indices[4] = 2;
+    mesh.indices[5] = 3;
+    UploadMesh(&mesh, false);
+    return mesh;
+}
+}  // namespace
+
+void LightingSystem::ensureOrbAssets() const {
+    if (orbAssetsReady_) return;
+    // One radial-gradient sprite: white-hot center falling smoothly to black.
+    // With additive blending black contributes nothing, so a single grayscale
+    // gradient serves both the tight lamp core and the wide soft halo. Two
+    // quads (8 triangles) replace the old 2x sphere shells (~320 triangles).
+    constexpr int kGlowSize = 64;
+    Image img = GenImageColor(kGlowSize, kGlowSize, Color{0, 0, 0, 255});
+    auto* pixels = static_cast<Color*>(img.data);
+    const float half = kGlowSize * 0.5f;
+    for (int y = 0; y < kGlowSize; ++y) {
+        for (int x = 0; x < kGlowSize; ++x) {
+            const float dx = (static_cast<float>(x) + 0.5f - half) / half;
+            const float dy = (static_cast<float>(y) + 0.5f - half) / half;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            float v = std::max(0.0f, 1.0f - d);
+            v = v * v * (3.0f - 2.0f * v);  // smooth falloff, hot center
+            const unsigned char level =
+                static_cast<unsigned char>(std::min(255.0f, v * 255.0f));
+            pixels[y * kGlowSize + x] = Color{level, level, level, 255};
+        }
+    }
+    orbGlowTexture_ = LoadTextureFromImage(img);
+    UnloadImage(img);
+
+    // Core: near-white hot lamp face. Halo: warm amber, well under half
+    // brightness so the glow reads as a haze around a defined light.
+    orbCoreMesh_ = MakeGlowQuadMesh(255, 244, 208);
+    orbHaloMesh_ = MakeGlowQuadMesh(97, 78, 48);
+
+    orbMaterial_ = LoadMaterialDefault();
+    orbMaterial_.shader = shader_;
+    orbMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = orbGlowTexture_;
+    orbAssetsReady_ = true;
+}
+
+void LightingSystem::drawLightOrb(const Vector3& position, float radius, bool oval,
+                                  const Vector3& normal) const {
+    if (!ready_ || !orbAssetsReady_) return;
+    ensureOrbAssets();
+
+    // Wall-aligned basis: local X/Y span the surface, local Z is the outward
+    // normal. The flat glow quads then hug the wall and depth testing hides
+    // them from behind — the glow cannot bleed through to the other side.
+    Vector3 n = normal;
+    if (Vector3LengthSqr(n) < 1e-6f) {
+        // No surface given: billboard toward the camera (legacy behavior).
+        n = Vector3Normalize(Vector3Subtract(lastCameraPos_, position));
+    }
+    n = Vector3Normalize(n);
+    const Vector3 t = std::fabs(n.y) > 0.99f
+                          ? Vector3{1.0f, 0.0f, 0.0f}
+                          : Vector3Normalize(Vector3CrossProduct(Vector3{0.0f, 1.0f, 0.0f}, n));
+    const Vector3 b = Vector3CrossProduct(n, t);
+
+    const float coreX = radius * (oval ? 1.25f : 1.0f);
+    const float coreY = radius * (oval ? 0.62f : 1.0f);
+    // Small outward offsets keep the quads clear of the wall surface (no
+    // z-fighting); the halo sits a touch closer so the core draws over it.
+    const Vector3 corePos = Vector3Add(position, Vector3Scale(n, 0.035f));
+    const Vector3 haloPos = Vector3Add(position, Vector3Scale(n, 0.015f));
+    const Matrix core =
+        BasisScaleMatrix(t, b, n, corePos, coreX, coreY, radius * 0.5f);
+    const Matrix halo = BasisScaleMatrix(t, b, n, haloPos, coreX * 2.2f, coreY * 2.2f,
+                                         radius * 0.5f);
+    BeginBlendMode(BLEND_ADDITIVE);
+    DrawMesh(orbHaloMesh_, orbMaterial_, halo);
+    DrawMesh(orbCoreMesh_, orbMaterial_, core);
+    EndBlendMode();
 }
 void LightingSystem::flushWorldDraws() const {
     const SurfaceKind order[] = {SurfaceKind::Concrete, SurfaceKind::Metal,

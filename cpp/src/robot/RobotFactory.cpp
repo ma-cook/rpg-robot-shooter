@@ -61,7 +61,8 @@ Mesh GenMeshChamferBox(float width, float height, float depth, float chamfer) {
     const float hy = height * 0.5f;
     const float hz = depth * 0.5f;
     const float cx = std::min(chamfer, std::min(hx, hz) * 0.9f);
-    // Octagonal footprint corners (CCW, local XZ at each y band).
+    // Octagonal footprint corners, local XZ at each y band (built
+    // per-quadrant; see the perimeter reorder below).
     std::array<Vector2, 8> ring{};
     const float signs[4][2] = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}};
     for (int i = 0; i < 4; ++i) {
@@ -70,6 +71,13 @@ Mesh GenMeshChamferBox(float width, float height, float depth, float chamfer) {
         ring[static_cast<size_t>(i * 2)] = Vector2{signs[i][0] * hx, z};      // edge mid
         ring[static_cast<size_t>(i * 2 + 1)] = Vector2{x, signs[i][1] * hz};  // chamfer
     }
+    // The per-quadrant order above is not the octagon's perimeter order (the
+    // -x and -z corner pairs come out swapped), so chaining it directly winds
+    // most walls inward and they get backface-culled — the box renders
+    // see-through. Reorder into true perimeter sequence so every wall and cap
+    // faces outward.
+    const std::array<Vector2, 8> perimeter = {ring[2], ring[3], ring[1], ring[0],
+                                              ring[6], ring[7], ring[5], ring[4]};
     std::vector<float> v;
     std::vector<float> n;
     std::vector<float> uv;
@@ -90,8 +98,8 @@ Mesh GenMeshChamferBox(float width, float height, float depth, float chamfer) {
     // Side quads around the ring.
     for (int i = 0; i < 8; ++i) {
         const int j = (i + 1) % 8;
-        const Vector2 mid{(ring[static_cast<size_t>(i)].x + ring[static_cast<size_t>(j)].x) * 0.5f,
-                          (ring[static_cast<size_t>(i)].y + ring[static_cast<size_t>(j)].y) * 0.5f};
+        const Vector2 mid{(perimeter[static_cast<size_t>(i)].x + perimeter[static_cast<size_t>(j)].x) * 0.5f,
+                          (perimeter[static_cast<size_t>(i)].y + perimeter[static_cast<size_t>(j)].y) * 0.5f};
         Vector3 normal{mid.x, 0.0f, mid.y};
         const float len = std::sqrt(normal.x * normal.x + normal.z * normal.z);
         if (len > 1e-5f) {
@@ -99,23 +107,30 @@ Mesh GenMeshChamferBox(float width, float height, float depth, float chamfer) {
             normal.z /= len;
         }
         const Vector3 quad[4] = {
-            {ring[static_cast<size_t>(i)].x, -hy, ring[static_cast<size_t>(i)].y},
-            {ring[static_cast<size_t>(j)].x, -hy, ring[static_cast<size_t>(j)].y},
-            {ring[static_cast<size_t>(j)].x, hy, ring[static_cast<size_t>(j)].y},
-            {ring[static_cast<size_t>(i)].x, hy, ring[static_cast<size_t>(i)].y}};
+            {perimeter[static_cast<size_t>(i)].x, -hy, perimeter[static_cast<size_t>(i)].y},
+            {perimeter[static_cast<size_t>(j)].x, -hy, perimeter[static_cast<size_t>(j)].y},
+            {perimeter[static_cast<size_t>(j)].x, hy, perimeter[static_cast<size_t>(j)].y},
+            {perimeter[static_cast<size_t>(i)].x, hy, perimeter[static_cast<size_t>(i)].y}};
         emitQuad(quad, normal);
     }
-    // Top and bottom caps (two quads each approximating the octagon ring).
+    // Top and bottom caps (two quads each approximating the octagon ring); the
+    // underside reverses the corner cycle so it stays front-facing downward.
     for (const float y : {-hy, hy}) {
-        const Vector3 normal{0.0f, y > 0.0f ? 1.0f : -1.0f, 0.0f};
-        const Vector3 quadA[4] = {
-            {ring[0].x, y, ring[0].y}, {ring[2].x, y, ring[2].y},
-            {ring[4].x, y, ring[4].y}, {ring[6].x, y, ring[6].y}};
-        emitQuad(quadA, normal);
-        const Vector3 quadB[4] = {
-            {ring[1].x, y, ring[1].y}, {ring[3].x, y, ring[3].y},
-            {ring[5].x, y, ring[5].y}, {ring[7].x, y, ring[7].y}};
-        emitQuad(quadB, normal);
+        const bool top = y > 0.0f;
+        const Vector3 normal{0.0f, top ? 1.0f : -1.0f, 0.0f};
+        for (int o = 0; o < 2; ++o) {
+            Vector3 quad[4] = {
+                {perimeter[static_cast<size_t>(o)].x, y, perimeter[static_cast<size_t>(o)].y},
+                {perimeter[static_cast<size_t>(o + 2)].x, y, perimeter[static_cast<size_t>(o + 2)].y},
+                {perimeter[static_cast<size_t>(o + 4)].x, y, perimeter[static_cast<size_t>(o + 4)].y},
+                {perimeter[static_cast<size_t>(o + 6)].x, y, perimeter[static_cast<size_t>(o + 6)].y}};
+            if (!top) {
+                const Vector3 tmp = quad[1];
+                quad[1] = quad[3];
+                quad[3] = tmp;
+            }
+            emitQuad(quad, normal);
+        }
     }
     return uploadQuadMesh(v, n, uv, quads);
 }
@@ -1395,6 +1410,18 @@ void RobotRig::drawFirstPerson(const Camera3D& camera) const {
 
 Vector3 RobotRig::muzzleWorld(bool left) const {
     return localToWorld(armPose(left).muzzle);
+}
+
+Vector3 RobotRig::headCenterWorld() const {
+    return localToWorld(Vector3{0.0f, build_.headY, 0.0f});
+}
+
+Vector3 RobotRig::headFaceWorld() const {
+    if (build_.bird) {
+        return localToWorld(Vector3{0.0f, build_.headY, build_.headDepth * 1.22f});
+    }
+    return localToWorld(Vector3{0.0f, build_.headY + build_.headHeight * 0.036f,
+                                build_.headDepth * 0.5f + 0.115f});
 }
 
 Vector3 RobotRig::rocketMuzzleWorld() const {

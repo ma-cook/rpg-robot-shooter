@@ -12,6 +12,13 @@ uniform vec3 ambientColor;
 uniform float ambientIntensity;
 uniform bool useVertexColor;
 
+// Distance fog: clear near, fully opaque at fogEnd (matching the black sky
+// so fully-fogged geometry reads as not drawn). Applies to lit AND emissive
+// fragments so distant windows/lamps fade out with their buildings.
+uniform vec3 fogColor;
+uniform float fogStart;
+uniform float fogEnd;
+
 struct PointLight {
     vec3 position;
     vec3 color;
@@ -82,12 +89,13 @@ void main() {
     vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
     vec3 N = normalize(Normal);
     vec3 V = normalize(viewPos - FragPos);
+    float fogFactor = smoothstep(fogStart, fogEnd, length(viewPos - FragPos));
 
     // Batched world cubes reserve alpha=0 for emissive surfaces. Material
     // meshes (robots, debris, beams) use useVertexColor=false and never take
     // this path.
     if (useVertexColor && baseColor.a < 0.001) {
-        gl_FragColor = vec4(albedo, 1.0);
+        gl_FragColor = vec4(mix(albedo, fogColor, fogFactor), 1.0);
         return;
     }
 
@@ -134,5 +142,5 @@ void main() {
     vec3 color = Lo;
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));
-    gl_FragColor = vec4(color * ao, 1.0);
+    gl_FragColor = vec4(mix(color * ao, fogColor, fogFactor), 1.0);
 }

@@ -526,6 +526,13 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
         !frustum->intersectsSphere(boundsCenter, Vector3Length(boundsHalf))) {
         return 0;
     }
+    // Fog cull: past the fog end even the nearest point of the building is
+    // fully fogged into the sky, so skip the whole piece list.
+    if (cameraPos != nullptr &&
+        Vector3Distance(*cameraPos, boundsCenter) - Vector3Length(boundsHalf) >
+            LightingSystem::kFogEnd) {
+        return 0;
+    }
     BuildingLodTier tier =
         lod ? buildingLodTier(Vector3Distance(*cameraPos, boundsCenter))
             : BuildingLodTier::Near;
@@ -537,8 +544,11 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
       // for their missing structural pieces.
       if (tier == BuildingLodTier::Silhouette) {
           const bool boxUsable = allowSilhouette && silhouetteValid;
+          // District-spanning buildings (street props, the highway) set
+          // allowSilhouette=false because their bounds are not a valid single
+          // box: the forced path must respect that opt-out too.
           const bool boxForced =
-              cameraPos != nullptr &&
+              allowSilhouette && cameraPos != nullptr &&
               Vector3Distance(*cameraPos, boundsCenter) > kForcedBoxDistance;
           if (boxUsable || boxForced) {
               // The one-box silhouette replaces everything: reclaim the meshes.
@@ -582,10 +592,16 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                                                static_cast<SurfaceKind>(si));
               }
               // Flickering light fixtures stay dynamic (excluded from the bake).
+            // A fixture whose support wall was destroyed goes dark with it.
               int drawn = renderCachePieceCount_;
               for (const auto& piece : pieces) {
                   if (!piece || piece->health <= 0.0f) continue;
                   if (piece->type != PieceType::LightFixture) continue;
+                  if (piece->supportIndex >= 0 &&
+                      piece->supportIndex < static_cast<int>(pieces.size())) {
+                      const auto& support = pieces[static_cast<size_t>(piece->supportIndex)];
+                      if (!support || support->health <= 0.0f) continue;
+                  }
                   if (frustum != nullptr &&
                       !frustum->intersectsSphere(piece->center,
                                                  Vector3Length(piece->half))) {
@@ -596,9 +612,11 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                                          ? LightingSystem::flickerLevel(piece->flickerSeed,
                                                                         lighting->time())
                                          : 1.0f;
-                  lighting->drawCube(piece->center, Vector3Scale(piece->half, 2.0f),
-                                     piece->baseColor, piece->yaw, true, 3.0f * glow,
-                                     piece->fallPitch, piece->fallRoll);
+                  const float size = piece->half.x * 2.0f;
+                  lighting->drawLightOrb(
+                      piece->center, size * 0.62f, piece->fixtureShape == 1,
+                      rotatePieceOffset(piece->orbNormal, 0.0f, piece->fallPitch,
+                                        piece->fallRoll));
               }
               return drawn;
           }
@@ -651,8 +669,17 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                 (emissive && piece->flickers)
                     ? LightingSystem::flickerLevel(piece->flickerSeed, lighting->time())
                     : 1.0f;
-            lighting->drawCube(piece->center, size, tint, piece->yaw, emissive, 3.0f * glow,
-                               piece->fallPitch, piece->fallRoll, surface);
+            if (emissive) {
+                // Wall lights render as glowing wall-mounted sprites (see
+                // drawLightOrb).
+                lighting->drawLightOrb(
+                    piece->center, size.x * 0.62f, piece->fixtureShape == 1,
+                    rotatePieceOffset(piece->orbNormal, 0.0f, piece->fallPitch,
+                                      piece->fallRoll));
+            } else {
+                lighting->drawCube(piece->center, size, tint, piece->yaw, false, 1.0f,
+                                   piece->fallPitch, piece->fallRoll, surface);
+            }
         } else {
             DrawCube(piece->center, size.x, size.y, size.z, tint);
         }
@@ -1227,156 +1254,204 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             const EdgeFacade& lay = facades[static_cast<size_t>(side)];
             const bool isDoorSide = (f == 0) && (side == doorSide);
             const float sideYaw = spec.yaw + e.yaw;
+            std::vector<char> wallSurvived(static_cast<size_t>(lay.windows) + 1, 0);
+            std::vector<char> wallIsDoor(static_cast<size_t>(lay.windows) + 1, 0);
+            std::vector<int> wallPieceIndex(static_cast<size_t>(lay.windows) + 1, -1);
 
-            float along = -lay.usable * 0.5f;
-            for (int seg = 0; seg <= lay.windows; ++seg) {
-                const bool doorReplacesOnlyWall =
-                    isDoorSide && !doorReplacesWindowSlot && seg == 0;
-                if (lay.wallW > 0.1f) {
-                    if (doorReplacesOnlyWall) {
-                        const float cxAlong = along + lay.wallW * 0.5f;
-                        const Vector3 dcenter = edgePoint(e, cxAlong, kFrameDepth,
-                                                          floorY + doorHeight * 0.5f);
+        // Facade layout, pass 1: walls (and doors). Window/opening placement
+        // runs in pass 2 - a window requires both flanking wall segments to
+        // have survived, so decayed buildings never show frames hanging in
+        // mid-air over a missing wall.
+        float along = -lay.usable * 0.5f;
+        for (int seg = 0; seg <= lay.windows; ++seg) {
+            const bool doorReplacesOnlyWall =
+                isDoorSide && !doorReplacesWindowSlot && seg == 0;
+            if (lay.wallW > 0.1f) {
+                if (doorReplacesOnlyWall) {
+                    const float cxAlong = along + lay.wallW * 0.5f;
+                    const Vector3 dcenter = edgePoint(e, cxAlong, kFrameDepth,
+                                                      floorY + doorHeight * 0.5f);
+                    addPiece(building, damageSystem,
+                             PieceType::DoorFrame, f, dcenter,
+                             Vector3{doorWidth + kDoorFrameBorder * 2.0f,
+                                     doorHeight + kDoorFrameBorder,
+                                     kFrameDepth * 1.5f},
+                             sideYaw, ColorHex(kColFrame),
+                             floorSeed ^ (0x500u + static_cast<uint32_t>(side)));
+                    const bool skipDoor =
+                        decayed && rand01FromSeed(floorSeed ^ (0x6A0u + side)) < 0.30f;
+                    if (!skipDoor) {
+                        const Vector3 doorCenter =
+                            edgePoint(e, cxAlong, kFrameDepth + kFrameDepth * 0.75f,
+                                      floorY + doorHeight * 0.5f);
                         addPiece(building, damageSystem,
-                                 PieceType::DoorFrame, f, dcenter,
-                                 Vector3{doorWidth + kDoorFrameBorder * 2.0f,
-                                         doorHeight + kDoorFrameBorder,
-                                         kFrameDepth * 1.5f},
-                                 sideYaw, ColorHex(kColFrame),
-                                 floorSeed ^ (0x500u + static_cast<uint32_t>(side)));
-                        const bool skipDoor =
-                            decayed && rand01FromSeed(floorSeed ^ (0x6A0u + side)) < 0.30f;
-                        if (!skipDoor) {
-                            const Vector3 doorCenter =
-                                edgePoint(e, cxAlong, kFrameDepth + kFrameDepth * 0.75f,
-                                          floorY + doorHeight * 0.5f);
-                            addPiece(building, damageSystem,
-                                     PieceType::Door, f, doorCenter,
-                                     Vector3{doorWidth, doorHeight, kFrameDepth},
-                                     sideYaw, ColorHex(kColWall),
-                                     floorSeed ^ (0x600u + static_cast<uint32_t>(side)));
-                        }
+                                 PieceType::Door, f, doorCenter,
+                                 Vector3{doorWidth, doorHeight, kFrameDepth},
+                                 sideYaw, ColorHex(kColWall),
+                                 floorSeed ^ (0x600u + static_cast<uint32_t>(side)));
+                    }
+                    wallSurvived[static_cast<size_t>(seg)] = 1;
+                    wallIsDoor[static_cast<size_t>(seg)] = 1;
+                } else {
+                    const uint32_t wallSeed =
+                        floorSeed ^ (0x100u + static_cast<uint32_t>(side * 31 + seg));
+                    const bool skipWall =
+                        decayed && metricBudget > 0 &&
+                        rand01FromSeed(wallSeed ^ 0x5Au) < 0.16f * wearBoost;
+                    if (skipWall) {
+                        --metricBudget;
                     } else {
-                        const uint32_t wallSeed =
-                            floorSeed ^ (0x100u + static_cast<uint32_t>(side * 31 + seg));
-                        const bool skipWall =
-                            decayed && metricBudget > 0 &&
-                            rand01FromSeed(wallSeed ^ 0x5Au) < 0.16f * wearBoost;
-                        if (skipWall) {
-                            --metricBudget;
-                        } else {
-                            const Vector3 center =
-                                edgePoint(e, along + lay.wallW * 0.5f, 0.0f,
-                                          floorY + kFloorHeight * 0.5f);
-                            addPiece(building, damageSystem,
-                                     PieceType::WallPanel, f, center,
-                                     Vector3{lay.wallW, kFloorHeight, kWallThickness},
-                                     sideYaw, ColorHex(kColWall), wallSeed);
-                            // Pilaster strip between openings (visual rhythm).
-                            if (randBoolFromSeed(wallSeed ^ 0x3Cu, 0.55f)) {
-                                BuildingPiece* pilaster = addPiece(
-                                    building, damageSystem, PieceType::Cladding, f,
-                                    edgePoint(e, along + lay.wallW * 0.5f, 0.15f,
-                                              floorY + kFloorHeight * 0.5f),
-                                    Vector3{0.34f, kFloorHeight * 0.96f, 0.28f}, sideYaw,
-                                    weatherColor(ColorHex(0x43474b), wallSeed ^ 0x3u),
-                                    wallSeed ^ 0x3u);
-                                if (pilaster != nullptr) pilaster->taper = 0.8f;
-                            }
+                        const Vector3 center =
+                            edgePoint(e, along + lay.wallW * 0.5f, 0.0f,
+                                      floorY + kFloorHeight * 0.5f);
+                        addPiece(building, damageSystem,
+                                 PieceType::WallPanel, f, center,
+                                 Vector3{lay.wallW, kFloorHeight, kWallThickness},
+                                 sideYaw, ColorHex(kColWall), wallSeed);
+                        wallSurvived[static_cast<size_t>(seg)] = 1;
+                        wallPieceIndex[static_cast<size_t>(seg)] =
+                            static_cast<int>(building.pieces.size()) - 1;
+                        // Pilaster strip between openings (visual rhythm).
+                        if (randBoolFromSeed(wallSeed ^ 0x3Cu, 0.55f)) {
+                            BuildingPiece* pilaster = addPiece(
+                                building, damageSystem, PieceType::Cladding, f,
+                                edgePoint(e, along + lay.wallW * 0.5f, 0.15f,
+                                          floorY + kFloorHeight * 0.5f),
+                                Vector3{0.34f, kFloorHeight * 0.96f, 0.28f}, sideYaw,
+                                weatherColor(ColorHex(0x43474b), wallSeed ^ 0x3u),
+                                wallSeed ^ 0x3u);
+                            if (pilaster != nullptr) pilaster->taper = 0.8f;
                         }
                     }
                 }
-                along += lay.wallW;
+            } else {
+                wallSurvived[static_cast<size_t>(seg)] = 1;
+            }
+            along += lay.wallW;
+        }  // wall segments done
 
-                if (seg < lay.windows) {
-                    const float cxAlong = along + lay.winW * 0.5f;
-                    if (isDoorSide && seg == 0) {
-                        const Vector3 dcenter = edgePoint(e, cxAlong, kFrameDepth,
-                                                          floorY + doorHeight * 0.5f);
-                        addPiece(building, damageSystem,
-                                 PieceType::DoorFrame, f, dcenter,
-                                 Vector3{doorWidth + kDoorFrameBorder * 2.0f,
-                                         doorHeight + kDoorFrameBorder,
-                                         kFrameDepth * 1.5f},
-                                 sideYaw, ColorHex(kColFrame),
-                                 floorSeed ^ (0x500u + static_cast<uint32_t>(side)));
-                        const bool skipDoor =
-                            decayed && rand01FromSeed(floorSeed ^ (0x6A0u + side)) < 0.30f;
-                        if (!skipDoor) {
-                            const Vector3 doorCenter =
-                                edgePoint(e, cxAlong, kFrameDepth + kFrameDepth * 0.75f,
-                                          floorY + doorHeight * 0.5f);
-                            addPiece(building, damageSystem,
-                                     PieceType::Door, f, doorCenter,
-                                     Vector3{doorWidth, doorHeight, kFrameDepth},
-                                     sideYaw, ColorHex(kColWall),
-                                     floorSeed ^ (0x600u + static_cast<uint32_t>(side)));
-                        }
-                        along += lay.winW;
-                        continue;
-                    }
+    // Facade layout, pass 2: window openings. A window requires both
+        // flanking wall segments to have survived, so decayed buildings never
+        // show frames hanging in mid-air over a missing wall.
+        along = -lay.usable * 0.5f;
+        for (int seg = 0; seg < lay.windows; ++seg) {
+            along += lay.wallW;
+            const float cxAlong = along + lay.winW * 0.5f;
+            if (isDoorSide && seg == 0) {
+                const Vector3 dcenter = edgePoint(e, cxAlong, kFrameDepth,
+                                                  floorY + doorHeight * 0.5f);
+                addPiece(building, damageSystem,
+                         PieceType::DoorFrame, f, dcenter,
+                         Vector3{doorWidth + kDoorFrameBorder * 2.0f,
+                                 doorHeight + kDoorFrameBorder,
+                                 kFrameDepth * 1.5f},
+                         sideYaw, ColorHex(kColFrame),
+                         floorSeed ^ (0x500u + static_cast<uint32_t>(side)));
+                const bool skipDoor =
+                    decayed && rand01FromSeed(floorSeed ^ (0x6A0u + side)) < 0.30f;
+                if (!skipDoor) {
+                    const Vector3 doorCenter =
+                        edgePoint(e, cxAlong, kFrameDepth + kFrameDepth * 0.75f,
+                                  floorY + doorHeight * 0.5f);
+                    addPiece(building, damageSystem,
+                             PieceType::Door, f, doorCenter,
+                             Vector3{doorWidth, doorHeight, kFrameDepth},
+                             sideYaw, ColorHex(kColWall),
+                             floorSeed ^ (0x600u + static_cast<uint32_t>(side)));
+                }
+                along += lay.winW;
+                continue;
+            }
 
-                    const uint32_t wearSeed =
-                        floorSeed ^ (0x850u + static_cast<uint32_t>(side * 31 + seg));
-                    bool skipWindow = false;
-                    if (decayed && metricBudget >= 2 &&
-                        rand01FromSeed(wearSeed ^ 0x31u) < 0.10f * wearBoost) {
-                        skipWindow = true;
-                        metricBudget -= 2;
-                    }
+            const uint32_t wearSeed =
+                floorSeed ^ (0x850u + static_cast<uint32_t>(side * 31 + seg));
+            bool skipWindow = false;
+            if (decayed && metricBudget >= 2 &&
+                rand01FromSeed(wearSeed ^ 0x31u) < 0.10f * wearBoost) {
+                skipWindow = true;
+                metricBudget -= 2;
+            }
+            // No flanking walls: the opening is gone - no frame, no trim.
+            const bool flanked = wallSurvived[static_cast<size_t>(seg)] != 0 &&
+                                 wallSurvived[static_cast<size_t>(seg) + 1] != 0;
+            if (!flanked) skipWindow = true;
 
-                    if (!skipWindow) {
-                        // Window frames only: buildings carry open frames with
-                        // no glass panes, so every window is a real opening.
-                        const Vector3 fcenter =
-                            edgePoint(e, cxAlong, kFrameDepth * 0.5f, windowCenterY);
-                        addPiece(building, damageSystem,
-                                 PieceType::WindowFrame, f, fcenter,
-                                 Vector3{lay.winW, frameOuterHeight, kFrameDepth},
-                                 sideYaw, ColorHex(kColFrame),
-                                 floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
+            if (!skipWindow) {
+                // Window frames only: buildings carry open frames with
+                // no glass panes, so every window is a real opening.
+                const Vector3 fcenter =
+                    edgePoint(e, cxAlong, kFrameDepth * 0.5f, windowCenterY);
+                addPiece(building, damageSystem,
+                         PieceType::WindowFrame, f, fcenter,
+                         Vector3{lay.winW, frameOuterHeight, kFrameDepth},
+                         sideYaw, ColorHex(kColFrame),
+                         floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
 
-                        // Trim: tapered sill below and lintel above the opening.
-                        const uint32_t trimSeed =
-                            floorSeed ^ (0xA00u + static_cast<uint32_t>(side * 11 + seg));
-                        const bool skipTrim =
-                            decayed && rand01FromSeed(trimSeed ^ 0x7Du) < 0.30f * wearBoost;
-                        if (!skipTrim) {
-                            const Color trim =
-                                weatherColor(ColorHex(0x4c5054), trimSeed);
-                            BuildingPiece* sill = addPiece(
-                                building, damageSystem, PieceType::Cladding, f,
-                                edgePoint(e, cxAlong, 0.13f, windowBottom - 0.1f),
-                                Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
-                                trimSeed);
-                            if (sill != nullptr) sill->taper = 0.55f;
-                            BuildingPiece* lintel = addPiece(
-                                building, damageSystem, PieceType::Cladding, f,
-                                edgePoint(e, cxAlong, 0.13f, windowTop + 0.1f),
-                                Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
-                                trimSeed ^ 0x9u);
-                            if (lintel != nullptr) lintel->taper = 0.55f;
-                        }
-
-                        if (randBoolFromSeed(floorSeed ^ (side * 7 + seg * 3), 0.5f)) {
-                            const bool skipLight =
-                                decayed && rand01FromSeed(wearSeed ^ 0x6Du) < 0.35f;
-                            if (!skipLight) {
-                                const Vector3 lcenter = edgePoint(
-                                    e, cxAlong, kFrameDepth * 0.5f,
-                                    windowCenterY + frameOuterHeight * 0.5f + kLightSize);
-                                registerFixture(addPiece(
-                                    building, damageSystem,
-                                    PieceType::LightFixture, f, lcenter,
-                                    Vector3{kLightSize, kLightSize, kLightSize},
-                                    0.0f, ColorHex(kColLight),
-                                    floorSeed ^ (0x400u + static_cast<uint32_t>(side * 11 + seg))));
-                            }
-                        }
-                    }
-                    along += lay.winW;
+                // Trim: tapered sill below and lintel above the opening.
+                const uint32_t trimSeed =
+                    floorSeed ^ (0xA00u + static_cast<uint32_t>(side * 11 + seg));
+                const bool skipTrim =
+                    decayed && rand01FromSeed(trimSeed ^ 0x7Du) < 0.30f * wearBoost;
+                if (!skipTrim) {
+                    const Color trim =
+                        weatherColor(ColorHex(0x4c5054), trimSeed);
+                    BuildingPiece* sill = addPiece(
+                        building, damageSystem, PieceType::Cladding, f,
+                        edgePoint(e, cxAlong, 0.13f, windowBottom - 0.1f),
+                        Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
+                        trimSeed);
+                    if (sill != nullptr) sill->taper = 0.55f;
+                    BuildingPiece* lintel = addPiece(
+                        building, damageSystem, PieceType::Cladding, f,
+                        edgePoint(e, cxAlong, 0.13f, windowTop + 0.1f),
+                        Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
+                        trimSeed ^ 0x9u);
+                    if (lintel != nullptr) lintel->taper = 0.55f;
                 }
             }
+            along += lay.winW;
+        }
+
+        // Wall-mounted light fixtures: only on surviving wall segments (never
+        // above windows), upper third of the wall, ~30% fewer than the old
+        // per-window placement. Each records its support wall so the light
+        // goes out when the wall is destroyed.
+        for (int seg = 0; seg <= lay.windows; ++seg) {
+            if (wallSurvived[static_cast<size_t>(seg)] == 0 ||
+                wallIsDoor[static_cast<size_t>(seg)] != 0) {
+                continue;
+            }
+            const uint32_t lightSeed =
+                floorSeed ^ (0x400u + static_cast<uint32_t>(side * 31 + seg));
+            if (!randBoolFromSeed(lightSeed, 0.32f)) continue;
+            const bool skipLight =
+                decayed && rand01FromSeed(lightSeed ^ 0x6Du) < 0.35f;
+            if (skipLight) continue;
+            const float segCenterAlong =
+                -lay.usable * 0.5f + static_cast<float>(seg) * (lay.wallW + lay.winW) +
+                lay.wallW * 0.5f;
+            const Vector3 lcenter = edgePoint(
+                e, segCenterAlong, kWallThickness * 0.5f + 0.12f,
+                floorY + kFloorHeight * 0.72f);
+            BuildingPiece* fixture = addPiece(
+                building, damageSystem,
+                PieceType::LightFixture, f, lcenter,
+                Vector3{kLightSize, kLightSize, kLightSize},
+                0.0f, ColorHex(kColLight), lightSeed);
+            if (fixture != nullptr) {
+                fixture->fixtureShape =
+                    randBoolFromSeed(lightSeed ^ 0x51u, 0.5f) ? 1 : 0;
+                fixture->supportIndex =
+                    wallPieceIndex[static_cast<size_t>(seg)];
+                // Facade outward normal: the footprint-local edge outward
+                // direction rotated into world space (same yaw the edge
+                // offset used via localWorldPoint).
+                fixture->orbNormal = Vector3Normalize(Vector3RotateByAxisAngle(
+                    Vector3{e.outward.x, 0.0f, e.outward.y},
+                    Vector3{0.0f, 1.0f, 0.0f}, spec.yaw));
+            }
+            registerFixture(fixture);
+        }
         }
 
         // Floor line ledge bands: one tapered trim strip per edge, tying the
@@ -1488,11 +1563,15 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     const Vector3 lcenter =
                         localWorldPoint(spec.position, spec.yaw, rx, rz,
                                         roofY + featHeight + kLightSize);
-                    registerFixture(addPiece(
+                    BuildingPiece* roofFixture = addPiece(
                         building, damageSystem,
                         PieceType::LightFixture, -1, lcenter,
                         Vector3{kLightSize, kLightSize, kLightSize},
-                        0.0f, ColorHex(kColLight), buildingSeed ^ (0x1100 + i)));
+                        0.0f, ColorHex(kColLight), buildingSeed ^ (0x1100 + i));
+                    if (roofFixture != nullptr) {
+                        roofFixture->orbNormal = Vector3{0.0f, 1.0f, 0.0f};
+                    }
+                    registerFixture(roofFixture);
                 }
             }
         }
@@ -1563,31 +1642,6 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                        randIntFromSeed(buildingSeed ^ 0xC2u, 78, 96), 0);
         addBaseDebris(building, damageSystem, buildingSeed ^ 0xF0000u, edges,
                       spec.position, spec.yaw, 2, 0.9f, 4);
-    }
-
-    // Additional light fixtures along walls (per floor).
-    for (int f = 0; f < floors; ++f) {
-        for (int l = 0; l < numLightsPerFloor; ++l) {
-            const uint32_t extraSeed =
-                buildingSeed ^ (0x5000u + static_cast<uint32_t>(f * 17 + l * 11));
-            if (decayed && rand01FromSeed(extraSeed ^ 0x9Du) < 0.35f) continue;
-            const int side =
-                randIntFromSeed(buildingSeed ^ (0x2000 + f * 7 + l * 3), 0, edgeCount - 1);
-            const FootEdge& e = edges[static_cast<size_t>(side)];
-            const float along =
-                randFromSeed(buildingSeed ^ (0x4000 + f * 13 + l * 7),
-                             -e.len * 0.35f, e.len * 0.35f);
-            const float ly =
-                kFoundationHeight + f * kFloorHeight +
-                randFromSeed(buildingSeed ^ (0x3000 + f * 11 + l * 5),
-                             kFloorHeight * 0.2f, kFloorHeight * 0.8f);
-            const Vector3 lcenter = edgePoint(e, along, 0.3f, ly);
-            registerFixture(addPiece(
-                building, damageSystem,
-                PieceType::LightFixture, f, lcenter,
-                Vector3{kLightSize, kLightSize, kLightSize},
-                0.0f, ColorHex(kColLight), extraSeed));
-        }
     }
 
     // Wire exactly half of the building's fixtures (alternating in creation

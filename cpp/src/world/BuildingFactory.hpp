@@ -135,9 +135,24 @@ struct BuildingPiece : Damageable {
     float baseScorch = 1.0f;
     /** Top-face inward scale (1.0 = square box) for tapered roof/trim pieces. */
     float taper = 1.0f;
+    /** LightFixture render shape: 0 = round orb, 1 = oval lens. */
+    int fixtureShape = 0;
+    /**
+     * LightFixture only: index of the wall piece this light mounts on (in the
+     * owning building's piece vector, -1 = free-standing). The light goes out
+     * when its wall is destroyed.
+     */
+    int supportIndex = -1;
     /** LightFixture only: part of the failing half that flickers occasionally. */
     bool flickers = false;
     uint32_t flickerSeed = 0;
+    /**
+     * LightFixture only: world-space outward normal of the surface the glow
+     * sprite mounts on (facade normal for wall lights, up for roof lights).
+     * Zero for pieces created before this field — drawLightOrb then falls
+     * back to a camera-facing sprite.
+     */
+    Vector3 orbNormal{0.0f, 0.0f, 0.0f};
 
     /** Collapse lifecycle (CollapseSystem drives Falling/Fallen). */
     PieceState state = PieceState::Standing;
