@@ -6,6 +6,7 @@ void DamageSystem::registerEntity(Damageable& entity) {
     if (!registered_.insert(&entity).second) {
         return;  // already registered
     }
+    entity.registered = true;
     if (entity.maxHealth <= 0.0f) {
         entity.maxHealth = entity.health;
     }
@@ -15,6 +16,7 @@ void DamageSystem::registerEntity(Damageable& entity) {
 }
 
 void DamageSystem::unregister(Damageable& entity) {
+    entity.registered = false;
     registered_.erase(&entity);
     std::erase(entities_, &entity);
     std::erase(shieldedEntities_, &entity);
@@ -111,7 +113,7 @@ void DamageSystem::update(float dt) {
 }
 
 bool DamageSystem::isAlive(const Damageable& entity) const {
-    return registered_.contains(&entity) && entity.health > 0.0f;
+    return entity.registered && entity.health > 0.0f;
 }
 
 float DamageSystem::getHealth(const Damageable& entity) const {

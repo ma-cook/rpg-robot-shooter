@@ -26,31 +26,35 @@ constexpr float kLightSize = 0.25f;          // Light fixture size
 constexpr float kWindowFrameBorder = 0.3f;   // Window frame bar thickness
 constexpr float kDoorFrameBorder = 0.25f;    // Door frame bar thickness
 
-// Color palette: weathered dystopian concrete and corroded steel, lit by dim
-// amber fixtures. (kColGlass survives only as an occasional rubble tint;
-// buildings are built with open window frames and no glass panes.)
-constexpr unsigned int kColFoundation   = 0x3a3d40;  // stained concrete
-constexpr unsigned int kColPillar       = 0x4c5257;  // corroded structural steel
-constexpr unsigned int kColFloor        = 0x43464a;  // dusty slab
-constexpr unsigned int kColWall         = 0x565c60;  // grimy panel
-constexpr unsigned int kColFrame        = 0x2b2f33;  // dark metal frame
-constexpr unsigned int kColGlass        = 0x2f6a78;  // dark teal glass
-constexpr unsigned int kColCladding     = 0x4b6360;  // oxidized teal strip
-constexpr unsigned int kColCladdingRust = 0x6b4636;  // rusted strip
-constexpr unsigned int kColRoofEdge     = 0x3d4145;
-constexpr unsigned int kColRoofFeature  = 0x2c3033;
-constexpr unsigned int kColRubble       = 0x4f4b47;  // dusty rubble
+// Color palette: weathered urban concrete, masonry, and corroded steel.
+// Tints are calibrated to multiply cleanly against full-color CC0 PBR diffuse
+// textures (concrete, brick, metal, asphalt, sidewalk) so real surface grime
+// and normal-map relief read richly under torch and street-lamp lighting.
+constexpr unsigned int kColFoundation   = 0x9aa0a6;  // poured concrete plinth
+constexpr unsigned int kColPillar       = 0x9ca4ac;  // structural steel / concrete pier
+constexpr unsigned int kColFloor        = 0xa4a8ad;  // dusty concrete slab
+constexpr unsigned int kColWall         = 0xb8bec2;  // weathered concrete panel
+constexpr unsigned int kColWallBrick    = 0xc8b4a8;  // weathered masonry brick facade
+constexpr unsigned int kColFrame        = 0x626870;  // dark industrial metal frame
+constexpr unsigned int kColGlass        = 0x3f7a88;  // dark teal glass
+constexpr unsigned int kColCladding     = 0x8ea4a0;  // oxidized teal architectural trim
+constexpr unsigned int kColCladdingRust = 0xa87c68;  // rusted steel cladding
+constexpr unsigned int kColRoofEdge     = 0x92989e;
+constexpr unsigned int kColRoofFeature  = 0x6c7278;
+constexpr unsigned int kColRubble       = 0x989088;  // dusty concrete rubble
 constexpr unsigned int kColLight        = 0xffd98a;  // dim warm amber
-constexpr unsigned int kColHighwayDeck  = 0x565c64;  // asphalt grey
-constexpr unsigned int kColHighwayRamp  = 0x4c525a;  // darker asphalt
-constexpr unsigned int kColHighwayRail  = 0x7d848e;  // steel guardrail
+constexpr unsigned int kColHighwayDeck  = 0xb2b6bc;  // weathered highway asphalt
+constexpr unsigned int kColHighwayRamp  = 0xa4a8b0;  // highway ramp asphalt
+constexpr unsigned int kColHighwayRail  = 0xb4bac2;  // concrete jersey barrier rail
 // Street props
-constexpr unsigned int kColFootpath     = 0x4a4238;  // packed dirt
-constexpr unsigned int kColRoadMarking  = 0x8a8578;  // sun-bleached paint
-constexpr unsigned int kColCrater       = 0x131315;  // scorched earth
-constexpr unsigned int kColRock         = 0x555a5e;  // weathered stone
-constexpr unsigned int kColDeadTree     = 0x3a3230;  // grey bark
-constexpr unsigned int kColCarWreck     = 0x5a4a42;  // burnt shell fallback
+constexpr unsigned int kColFootpath     = 0xb8b4ac;  // concrete sidewalk slab
+constexpr unsigned int kColRoadMarking  = 0xb8b09c;  // sun-bleached road paint
+constexpr unsigned int kColCrater       = 0x423c34;  // scorched sandy earth
+constexpr unsigned int kColRock         = 0x9c9284;  // dusty sandstone rock
+constexpr unsigned int kColDeadTree     = 0x5c4c40;  // weathered dry bark
+constexpr unsigned int kColCarWreck     = 0x8a7468;  // rusted shell fallback
+constexpr unsigned int kColContainer    = 0x90a0a8;  // weathered shipping container
+constexpr unsigned int kColBarrier      = 0xb0b4b8;  // concrete jersey barrier
 
 // Health per piece type
 float healthByType(PieceType type) {
@@ -79,6 +83,8 @@ float healthByType(PieceType type) {
         case PieceType::Rock:           return 300.0f;
         case PieceType::DeadTree:       return 90.0f;
         case PieceType::CarWreck:       return 100.0f;
+        case PieceType::Container:      return 160.0f;
+        case PieceType::Barrier:        return 120.0f;
         default:                        return 30.0f;
     }
 }
@@ -151,15 +157,34 @@ bool isFramePiece(PieceType type) {
     return type == PieceType::WindowFrame || type == PieceType::DoorFrame;
 }
 
-SurfaceKind surfaceForPiece(PieceType type) {
-    switch (type) {
+SurfaceKind surfaceForPiece(const BuildingPiece& piece) {
+    if (piece.surfaceOverride != SurfaceKind::Count) return piece.surfaceOverride;
+    switch (piece.type) {
         case PieceType::Foundation:
+        case PieceType::FoundationStep:
         case PieceType::FloorPanel:
         case PieceType::WallPanel:
         case PieceType::RoofEdge:
+        case PieceType::Rubble:
+        case PieceType::Rock:
+        case PieceType::HighwayRail:
+        case PieceType::Barrier:
             return SurfaceKind::Concrete;
+        case PieceType::HighwayDeck:
+        case PieceType::HighwayRamp:
+            return SurfaceKind::Asphalt;
+        case PieceType::Footpath:
+            return SurfaceKind::Sidewalk;
+        case PieceType::Crater:
+            return SurfaceKind::Sand;
         case PieceType::Pillar:
+        case PieceType::WindowFrame:
+        case PieceType::DoorFrame:
+        case PieceType::Door:
+        case PieceType::Cladding:
+        case PieceType::RoofFeature:
         case PieceType::CarWreck:
+        case PieceType::Container:
             return SurfaceKind::Metal;
         default:
             return SurfaceKind::Default;
@@ -186,6 +211,48 @@ Vector3 rotatePieceOffset(const Vector3& local, float yaw, float pitch, float ro
     const float rolledY = x * sinRoll + y * cosRoll;
     return Vector3{rolledX * cosYaw + z * sinYaw, rolledY,
                    -rolledX * sinYaw + z * cosYaw};
+}
+
+/** Housing color for the fixture mount (dark corroded steel). */
+constexpr unsigned int kColFixtureMount = 0x272b30;
+
+/**
+ * Minimum glow-orb radius per world unit of distance: at the 70-degree FOV /
+ * 720p window one pixel subtends ~0.002 rad, so this keeps a distant fixture
+ * orb at roughly pixel size. Without it the sub-pixel additive quad can fail
+ * to rasterize at all and far lights vanish entirely.
+ */
+constexpr float kOrbPixelRadius = 0.002f;
+
+/**
+ * Small mount mesh behind a light fixture's glow: wall fixtures get a back
+ * plate seated through the wall face plus a hood over the orb; roof fixtures
+ * get a short pedestal post. Without it the glow reads as a light floating
+ * against the wall. `normal` is the (fall-rotated) surface outward normal.
+ * Only worth drawing near (sub-pixel beyond the mid tier).
+ */
+void drawFixtureMount(const BuildingPiece& piece, const LightingSystem* lighting,
+                      const Vector3& normal) {
+    if (lighting == nullptr) return;
+    if (std::fabs(normal.y) < 0.5f) {
+        const float yaw = std::atan2(normal.x, normal.z);
+        // Back plate: crosses the wall face so the mount is visibly bolted on.
+        lighting->drawCube(
+            Vector3Add(piece.center, Vector3Scale(normal, -0.06f)),
+            Vector3{0.26f, 0.26f, 0.14f}, ColorHex(kColFixtureMount), yaw);
+        // Hood over the orb.
+        lighting->drawCube(
+            Vector3Add(Vector3Add(piece.center, Vector3Scale(normal, -0.01f)),
+                       Vector3{0.0f, 0.15f, 0.0f}),
+            Vector3{0.32f, 0.06f, 0.22f}, ColorHex(kColFixtureMount), yaw);
+    } else {
+        // Pedestal post under a roof-mounted orb: the fixture center sits
+        // kLightSize (0.25) above the feature top, so the post spans down to
+        // -0.26 to seat 0.01 into the roof with no gap.
+        lighting->drawCube(
+            Vector3Add(piece.center, Vector3Scale(normal, -0.15f)),
+            Vector3{0.14f, 0.22f, 0.14f}, ColorHex(kColFixtureMount), 0.0f);
+    }
 }
 
 struct FrameBar {
@@ -243,6 +310,8 @@ Color rubbleColorFromSeed(uint32_t seed) {
 
 bool Building::renderCacheStale() const {
     if (renderCache == nullptr) return false;
+    // Fast O(1) path: pieces mutate *cacheDirtyFlag_ on damage/death/collapse.
+    if (cacheDirtyFlag_ != nullptr) return *cacheDirtyFlag_;
     int alive = 0;
     for (const auto& piece : pieces) {
         if (!piece || piece->health <= 0.0f) continue;
@@ -266,26 +335,28 @@ void Building::bakeRenderCache() const {
     auto cache = std::make_unique<StaticCubeMeshCache>();
 
     // Per-surface accumulation (indexed by SurfaceKind).
-    std::vector<float> pos[3];
-    std::vector<float> nrm[3];
-    std::vector<float> uv[3];
-    std::vector<unsigned char> col[3];
-    int faces[3] = {0, 0, 0};
+    std::vector<float> pos[kSurfaceKindCount];
+    std::vector<float> nrm[kSurfaceKindCount];
+    std::vector<float> uv[kSurfaceKindCount];
+    std::vector<unsigned char> col[kSurfaceKindCount];
+    int faces[kSurfaceKindCount]{};
     int alive = 0;
 
     const auto appendCube = [&](const Vector3& center, const Vector3& size,
                                 const Color& tint, float yaw, float pitch,
                                 float roll, SurfaceKind surface, float taper) {
         const int si = static_cast<int>(surface);
-        const float tileSize = surface == SurfaceKind::Concrete ? 2.0f
-                               : surface == SurfaceKind::Metal  ? 1.5f
-                                                                : 1.0f;
+        const float tileSize = LightingSystem::tileSizeFor(surface);
         Vector3 p[LightingSystem::kCubeVertexCount];
         Vector3 n[LightingSystem::kCubeVertexCount];
         Vector2 t[LightingSystem::kCubeVertexCount];
         LightingSystem::writeCubeVertices(center, size, yaw, pitch, roll, tileSize,
                                           taper, p, n, t);
         for (int i = 0; i < LightingSystem::kCubeVertexCount; ++i) {
+            // Subtle baked ground-contact grime & underside AO (zero runtime cost).
+            const float groundAo = 0.78f + 0.22f * std::clamp(p[i].y / 3.5f, 0.0f, 1.0f);
+            const float undersideAo = n[i].y < -0.5f ? 0.80f : 1.0f;
+            const float aoMul = groundAo * undersideAo;
             pos[si].push_back(p[i].x);
             pos[si].push_back(p[i].y);
             pos[si].push_back(p[i].z);
@@ -294,9 +365,9 @@ void Building::bakeRenderCache() const {
             nrm[si].push_back(n[i].z);
             uv[si].push_back(t[i].x);
             uv[si].push_back(t[i].y);
-            col[si].push_back(tint.r);
-            col[si].push_back(tint.g);
-            col[si].push_back(tint.b);
+            col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
+            col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
+            col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
             col[si].push_back(tint.a);
         }
         faces[si] += 6;
@@ -313,7 +384,7 @@ void Building::bakeRenderCache() const {
         tint = Color{static_cast<unsigned char>(tint.r * piece->scorch),
                      static_cast<unsigned char>(tint.g * piece->scorch),
                      static_cast<unsigned char>(tint.b * piece->scorch), tint.a};
-        const SurfaceKind surface = surfaceForPiece(piece->type);
+        const SurfaceKind surface = surfaceForPiece(*piece);
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
 
         FrameBar bars[4];
@@ -334,7 +405,7 @@ void Building::bakeRenderCache() const {
         }
     }
 
-    for (int si = 0; si < 3; ++si) {
+    for (int si = 0; si < kSurfaceKindCount; ++si) {
         if (faces[si] == 0) continue;
         const int vertices = faces[si] * 4;
         Mesh mesh{};
@@ -373,17 +444,26 @@ void Building::bakeRenderCache() const {
     renderCacheAliveCount_ = alive;
     renderCachePieceCount_ = alive;
     renderCache = std::move(cache);
+    if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = false;
     }
 
 // --- BuildingPiece --------------------------------------------------------------
 
 void BuildingPiece::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     (void)amount;
-    if (health <= 0.0f) return;
+    if (health <= 0.0f) {
+        if (ownerCacheDirty != nullptr) *ownerCacheDirty = true;
+        return;
+    }
     scorch *= 0.985f;
     // Collapsed rubble crumbles away the first time it is damaged again; the
     // DamageSystem death listeners then spawn the debris burst.
     if (state != PieceState::Standing) health = 0.0f;
+    if (ownerCacheDirty != nullptr &&
+        (health <= 0.0f || state != PieceState::Standing ||
+         scorch < baseScorch * kCacheScorchFloor)) {
+        *ownerCacheDirty = true;
+    }
 }
 
 float BuildingPiece::rayHit(const Ray& ray, float maxDist, RobotPart* /*partOut*/) const {
@@ -480,6 +560,11 @@ bool isFarDetailPiece(PieceType type) {
 }
 
 bool pieceVisibleInTier(const BuildingPiece& piece, BuildingLodTier tier) {
+    // Light fixture glows stay visible across every piece-list tier (the
+    // one-box silhouette path draws them too), so buildings carry their lit
+    // lamps to the fog line — 4x the old Near-tier cutoff at which the
+    // detail-piece culling used to hide them.
+    if (piece.type == PieceType::LightFixture) return true;
     switch (tier) {
         case BuildingLodTier::Near:
             return true;
@@ -494,6 +579,7 @@ bool pieceVisibleInTier(const BuildingPiece& piece, BuildingLodTier tier) {
 }
 
 void Building::markPieceLost(const BuildingPiece& piece) {
+    if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = true;
     // Lights, ground rubble and street props do not change the facade
     // silhouette. Every other loss means real damage: drop the one-box fast
     // path and remember it so the fallback renders full detail with the
@@ -507,6 +593,8 @@ void Building::markPieceLost(const BuildingPiece& piece) {
         case PieceType::Rock:
         case PieceType::DeadTree:
         case PieceType::CarWreck:
+        case PieceType::Container:
+        case PieceType::Barrier:
             return;
         default:
             break;
@@ -526,12 +614,60 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
         !frustum->intersectsSphere(boundsCenter, Vector3Length(boundsHalf))) {
         return 0;
     }
-    // Fog cull: past the fog end even the nearest point of the building is
-    // fully fogged into the sky, so skip the whole piece list.
+
+    /**
+     * Glow orbs of every surviving fixture (support wall intact),
+     * frustum-culled, with the pixel-size radius floor keeping distant lights
+     * visible. The mount mesh rides along only within mid range (sub-pixel
+     * beyond). Returns the orb count for draw diagnostics.
+     */
+    const auto drawFixtureGlows = [&]() -> int {
+        if (lighting == nullptr || lightFixtures.empty()) return 0;
+        int count = 0;
+
+        // Iterate only pre-filtered LightFixtures instead of scanning all
+        // 300-600 building pieces twice, and queue orbs for ONE frame-wide
+        // additive pass at endWorldPass() instead of flipping blend state per
+        // building.
+        for (const BuildingPiece* piece : lightFixtures) {
+            if (!piece || piece->health <= 0.0f) continue;
+            if (piece->supportIndex >= 0 &&
+                piece->supportIndex < static_cast<int>(pieces.size())) {
+                const auto& support = pieces[static_cast<size_t>(piece->supportIndex)];
+                if (!support || support->health <= 0.0f) continue;
+            }
+            if (frustum != nullptr &&
+                !frustum->intersectsSphere(piece->center,
+                                           Vector3Length(piece->half))) {
+                continue;
+            }
+            const float dist = cameraPos != nullptr
+                                   ? Vector3Distance(*cameraPos, piece->center)
+                                   : 0.0f;
+            const Vector3 orbNormal = rotatePieceOffset(piece->orbNormal, 0.0f,
+                                                        piece->fallPitch,
+                                                        piece->fallRoll);
+            if (dist < kLodMidDistance) {
+                drawFixtureMount(*piece, lighting, orbNormal);
+            }
+            const float orbRadius = std::max(piece->half.x * 2.0f * 0.62f,
+                                             dist * kOrbPixelRadius);
+            lighting->queueLightOrb(piece->center, orbRadius,
+                                    piece->fixtureShape == 1, orbNormal);
+            ++count;
+        }
+        return count;
+    };
+
+    // Fog cull: past the fog end the building's geometry is fully fogged into
+    // the sky, so skip the piece list entirely. The fixture glows punch
+    // through: the emissive shader path fades 4x slower than lit geometry, so
+    // the surviving orbs draw (and read as points of light) far beyond the
+    // fog line.
     if (cameraPos != nullptr &&
         Vector3Distance(*cameraPos, boundsCenter) - Vector3Length(boundsHalf) >
             LightingSystem::kFogEnd) {
-        return 0;
+        return drawFixtureGlows();
     }
     BuildingLodTier tier =
         lod ? buildingLodTier(Vector3Distance(*cameraPos, boundsCenter))
@@ -560,7 +696,10 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                   DrawCube(boundsCenter, size.x, size.y, size.z,
                            pieceColor(PieceType::Foundation));
               }
-              return 1;
+              // The box replaces the piece geometry, not the lights: surviving
+              // fixtures keep their glow orbs so distant buildings read as
+              // occupied out to the emissive visibility range.
+              return 1 + drawFixtureGlows();
           }
           tier = runtimeDamage ? BuildingLodTier::Near : BuildingLodTier::Far;
       }
@@ -587,44 +726,25 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               ++g_cacheBakesThisFrame;
           }
           if (renderCache != nullptr) {
-              for (int si = 0; si < 3; ++si) {
+              for (int si = 0; si < kSurfaceKindCount; ++si) {
                   lighting->drawStaticCubeMesh(renderCache->meshes[si],
                                                static_cast<SurfaceKind>(si));
               }
-              // Flickering light fixtures stay dynamic (excluded from the bake).
-            // A fixture whose support wall was destroyed goes dark with it.
-              int drawn = renderCachePieceCount_;
-              for (const auto& piece : pieces) {
-                  if (!piece || piece->health <= 0.0f) continue;
-                  if (piece->type != PieceType::LightFixture) continue;
-                  if (piece->supportIndex >= 0 &&
-                      piece->supportIndex < static_cast<int>(pieces.size())) {
-                      const auto& support = pieces[static_cast<size_t>(piece->supportIndex)];
-                      if (!support || support->health <= 0.0f) continue;
-                  }
-                  if (frustum != nullptr &&
-                      !frustum->intersectsSphere(piece->center,
-                                                 Vector3Length(piece->half))) {
-                      continue;
-                  }
-                  ++drawn;
-                  const float glow = piece->flickers
-                                         ? LightingSystem::flickerLevel(piece->flickerSeed,
-                                                                        lighting->time())
-                                         : 1.0f;
-                  const float size = piece->half.x * 2.0f;
-                  lighting->drawLightOrb(
-                      piece->center, size * 0.62f, piece->fixtureShape == 1,
-                      rotatePieceOffset(piece->orbNormal, 0.0f, piece->fallPitch,
-                                        piece->fallRoll));
-              }
-              return drawn;
+              // Flickering light fixtures stay dynamic (excluded from the
+              // bake); their glow orbs draw over the cached meshes.
+              return renderCachePieceCount_ + drawFixtureGlows();
           }
       }
 
       int drawn = 0;
       for (const auto& piece : pieces) {
           if (piece->health <= 0.0f) continue;  // dead pieces leave a visible gap
+          // Fixture glows draw through drawFixtureGlows (all tiers, plus the
+          // mount mesh near the camera); the lighting-free fallback keeps the
+          // plain emissive cube.
+          if (piece->type == PieceType::LightFixture && lighting != nullptr) {
+              continue;
+          }
 
           // View cull + tier simplification.
           if (frustum != nullptr &&
@@ -642,8 +762,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                      static_cast<unsigned char>(tint.b * piece->scorch), tint.a};
 
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
-        const bool emissive = piece->type == PieceType::LightFixture;
-        const SurfaceKind surface = surfaceForPiece(piece->type);
+        const SurfaceKind surface = surfaceForPiece(*piece);
 
         // Window/door frames draw as four border bars so the opening stays
         // hollow: breaking the glass/door leaves a visible hole instead of a
@@ -659,32 +778,19 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                 const Vector3 barSize = Vector3Scale(bars[i].half, 2.0f);
                 if (lighting != nullptr) {
                     lighting->drawCube(barCenter, barSize, tint, piece->yaw, false, 1.0f,
-                                       piece->fallPitch, piece->fallRoll);
+                                       piece->fallPitch, piece->fallRoll, surface);
                 } else {
                     DrawCube(barCenter, barSize.x, barSize.y, barSize.z, tint);
                 }
             }
         } else if (lighting != nullptr) {
-            const float glow =
-                (emissive && piece->flickers)
-                    ? LightingSystem::flickerLevel(piece->flickerSeed, lighting->time())
-                    : 1.0f;
-            if (emissive) {
-                // Wall lights render as glowing wall-mounted sprites (see
-                // drawLightOrb).
-                lighting->drawLightOrb(
-                    piece->center, size.x * 0.62f, piece->fixtureShape == 1,
-                    rotatePieceOffset(piece->orbNormal, 0.0f, piece->fallPitch,
-                                      piece->fallRoll));
-            } else {
-                lighting->drawCube(piece->center, size, tint, piece->yaw, false, 1.0f,
-                                   piece->fallPitch, piece->fallRoll, surface);
-            }
+            lighting->drawCube(piece->center, size, tint, piece->yaw, false, 1.0f,
+                               piece->fallPitch, piece->fallRoll, surface);
         } else {
             DrawCube(piece->center, size.x, size.y, size.z, tint);
         }
     }
-    return drawn;
+    return drawn + drawFixtureGlows();
 }
 
 float Building::structuralRatio(int floor) const {
@@ -711,7 +817,8 @@ void Building::triggerCollapse(int floor) {
     // foundation, distinguished by height). Pillars are single full-height
     // pieces and never fall.
     invalidateSilhouette();
-    const float roofBaseY = kFoundationHeight + static_cast<float>(floors) * kFloorHeight;
+    if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = true;
+    const float roofBaseY = kFoundationHeight + static_cast<float>(floors) * floorHeight;
     for (auto& piece : pieces) {
         if (!piece || piece->health <= 0.0f) continue;
         if (piece->state != PieceState::Standing) continue;
@@ -723,7 +830,9 @@ void Building::triggerCollapse(int floor) {
               piece->type == PieceType::Crater ||
               piece->type == PieceType::Rock ||
               piece->type == PieceType::DeadTree ||
-              piece->type == PieceType::CarWreck) {
+              piece->type == PieceType::CarWreck ||
+              piece->type == PieceType::Container ||
+              piece->type == PieceType::Barrier) {
               continue;
           }
         const bool highwayPiece =
@@ -750,6 +859,9 @@ void Building::triggerCollapse(int floor) {
 BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
                                 PieceType type, int floor, const Vector3& center,
                                 const Vector3& size, float yaw, const Color& baseColor) {
+    if (!building.cacheDirtyFlag_) {
+        building.cacheDirtyFlag_ = std::make_unique<bool>(false);
+    }
     auto piece = std::make_unique<BuildingPiece>();
     piece->type = type;
     piece->floorIndex = floor;
@@ -760,9 +872,14 @@ BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
     piece->maxHealth = piece->health;
     piece->baseColor = baseColor;
     piece->scorch = 1.0f;
+    piece->ownerCacheDirty = building.cacheDirtyFlag_.get();
     damageSystem.registerEntity(*piece);
+    BuildingPiece* raw = piece.get();
     building.pieces.push_back(std::move(piece));
-    return building.pieces.back().get();
+    if (type == PieceType::LightFixture) {
+        building.lightFixtures.push_back(raw);
+    }
+    return raw;
 }
 
 static BuildingPiece* addPiece(Building& building, DamageSystem& damageSystem,
@@ -988,7 +1105,24 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                   : hash32(static_cast<uint32_t>(spec.position.x * 1000 +
                                                 spec.position.z * 1000 + 12345));
 
-    const std::vector<Vector2> poly = buildingFootprintLocal(spec.shape, spec.variant);
+    const float scaleX = spec.footprintScaleX > 0.1f ? spec.footprintScaleX : 1.0f;
+    const float scaleZ = spec.footprintScaleZ > 0.1f ? spec.footprintScaleZ : 1.0f;
+    const float floorH = spec.floorHeight > 0.1f ? spec.floorHeight : kFloorHeight;
+    const float foundH = spec.isLandmark ? kFoundationHeight * 1.6f : kFoundationHeight;
+    const float pillarW = spec.isLandmark ? kPillarSize * 2.2f : kPillarSize;
+    building.floorHeight = floorH;
+    if (spec.isLandmark) {
+        building.allowSilhouette = false;
+        building.silhouetteValid = false;
+    }
+
+    std::vector<Vector2> poly = buildingFootprintLocal(spec.shape, spec.variant);
+    if (scaleX != 1.0f || scaleZ != 1.0f) {
+        for (Vector2& p : poly) {
+            p.x *= scaleX;
+            p.y *= scaleZ;
+        }
+    }
     const std::vector<FootEdge> edges = buildEdges(poly);
     const int edgeCount = static_cast<int>(edges.size());
     building.footprint = transformFootprint(poly, spec.position, spec.yaw);
@@ -1003,8 +1137,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     const float bboxHalfX = (maxLX - minLX) * 0.5f;
     const float bboxHalfZ = (maxLZ - minLZ) * 0.5f;
 
-    // Variable height: 4-12 floors, or a forced low-rise block (2-3 floors),
-    // then apply the decay preset.
+    // Variable height: 4-12 floors, or a forced low-rise/landmark height.
     const int plannedFloors = spec.floorsOverride > 0
                                   ? spec.floorsOverride
                                   : randIntFromSeed(buildingSeed, 4, 12);
@@ -1027,17 +1160,26 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     // A roof survives only when every planned storey is still standing.
     const bool roofSurvives = floors > 0 && floors == plannedFloors;
 
-    // Per-building random choices.
-    const bool hasCladding = randBoolFromSeed(buildingSeed ^ 0x1, 0.7f);
-    const bool hasRoofFeatures = randBoolFromSeed(buildingSeed ^ 0x2, 0.8f);
-    const int numLightsPerFloor = randIntFromSeed(buildingSeed ^ 0x4, 1, 2);
-    const int roofFeatureCount = randIntFromSeed(buildingSeed ^ 0x5, 2, 5);
-    const Color claddingBase = randBoolFromSeed(buildingSeed ^ 0x6, 0.5f)
-                                   ? ColorHex(kColCladding)
-                                   : ColorHex(kColCladdingRust);
+    // Per-building material & architectural style variety (weathered brick
+    // masonry vs. brutalist concrete; the central landmark uses monumental
+    // concrete + steel).
+    const bool brickFacade = !spec.isLandmark && randBoolFromSeed(buildingSeed ^ 0x77u, 0.44f);
+    const SurfaceKind wallSurface = brickFacade ? SurfaceKind::Brick : SurfaceKind::Concrete;
+    const Color wallBaseColor = brickFacade ? ColorHex(kColWallBrick) : ColorHex(kColWall);
 
-    // Edge facade layout: short chamfer edges get one (or zero) windows, long
-    // walls reuse the legacy two-window pattern.
+    // Per-building random choices.
+    const bool hasCladding = spec.isLandmark || randBoolFromSeed(buildingSeed ^ 0x1, 0.72f);
+    const bool hasRoofFeatures = spec.isLandmark || randBoolFromSeed(buildingSeed ^ 0x2, 0.85f);
+    const int numLightsPerFloor = randIntFromSeed(buildingSeed ^ 0x4, 1, 2);
+    const int roofFeatureCount = spec.isLandmark ? 8 : randIntFromSeed(buildingSeed ^ 0x5, 2, 5);
+    const Color claddingBase = spec.isLandmark
+                                   ? ColorHex(0x88949e)
+                                   : (randBoolFromSeed(buildingSeed ^ 0x6, 0.5f)
+                                          ? ColorHex(kColCladding)
+                                          : ColorHex(kColCladdingRust));
+
+    // Edge facade layout: scales naturally from short chamfers (0-1 windows)
+    // to standard 12u facades (2 windows) to the 56u landmark (6-8 bays).
     struct EdgeFacade {
         int windows = 0;
         float usable = 0.0f;
@@ -1047,11 +1189,16 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     std::vector<EdgeFacade> facades(static_cast<size_t>(edgeCount));
     for (int s = 0; s < edgeCount; ++s) {
         EdgeFacade f;
-        f.usable = std::max(0.0f, edges[static_cast<size_t>(s)].len - kPillarSize);
-        f.windows = f.usable >= 8.0f ? 2 : (f.usable >= 4.6f ? 1 : 0);
-        f.winW = f.windows > 0
-                     ? std::min(2.8f, f.usable / (static_cast<float>(f.windows) + 1.6f))
-                     : 0.0f;
+        f.usable = std::max(0.0f, edges[static_cast<size_t>(s)].len - pillarW);
+        if (spec.isLandmark) {
+            f.windows = std::clamp(static_cast<int>(std::floor(f.usable / 7.2f)), 3, 8);
+            f.winW = std::min(4.2f, f.usable / (static_cast<float>(f.windows) + 1.45f));
+        } else {
+            f.windows = f.usable >= 8.0f ? 2 : (f.usable >= 4.6f ? 1 : 0);
+            f.winW = f.windows > 0
+                         ? std::min(2.8f, f.usable / (static_cast<float>(f.windows) + 1.6f))
+                         : 0.0f;
+        }
         f.wallW = (f.usable - static_cast<float>(f.windows) * f.winW) /
                   static_cast<float>(f.windows + 1);
         facades[static_cast<size_t>(s)] = f;
@@ -1092,29 +1239,24 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
 
     // --- Foundation -----------------------------------------------------------
     if (spec.shape == BuildingShape::Square) {
-        const float foundSize = 12.0f + kFoundationExtra * 2.0f;
+        const float foundW = bboxHalfX * 2.0f + kFoundationExtra * 2.0f;
+        const float foundD = bboxHalfZ * 2.0f + kFoundationExtra * 2.0f;
         addPiece(building, damageSystem,
                  PieceType::Foundation, -1,
-                 Vector3{spec.position.x, kFoundationHeight * 0.5f, spec.position.z},
-                 Vector3{foundSize, kFoundationHeight, foundSize},
+                 Vector3{spec.position.x, foundH * 0.5f, spec.position.z},
+                 Vector3{foundW, foundH, foundD},
                  spec.yaw, ColorHex(kColFoundation), buildingSeed ^ 0x100);
     } else {
         for (int s = 0; s < edgeCount; ++s) {
             const FootEdge& e = edges[static_cast<size_t>(s)];
-            // distOrigin is the signed plane offset (negative apothem for a
-            // CCW footprint). The strip depth must use the positive apothem,
-            // otherwise strips get placed *outside* the building.
             const float apothem = -e.distOrigin;
             const float depth = apothem + kFoundationExtra + 1.0f;
-            // No along-edge extension: extending past a chamfered vertex used
-            // to poke a foundation spike outside the polygon. The outward
-            // skirt is intentional and stays.
             const float width = e.len + 0.05f;
             const Vector3 center = edgePoint(
-                e, 0.0f, kFoundationExtra - depth * 0.5f, kFoundationHeight * 0.5f);
+                e, 0.0f, kFoundationExtra - depth * 0.5f, foundH * 0.5f);
             addPiece(building, damageSystem,
                      PieceType::Foundation, -1, center,
-                     Vector3{width, kFoundationHeight, depth},
+                     Vector3{width, foundH, depth},
                      spec.yaw + e.yaw, ColorHex(kColFoundation),
                      buildingSeed ^ (0x100u + static_cast<uint32_t>(s) * 7u));
         }
@@ -1123,54 +1265,84 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     // Foundation step (stairs) at the door side.
     {
         const FootEdge& e = edges[static_cast<size_t>(doorSide)];
+        const float stepW = spec.isLandmark ? 9.0f : 3.0f;
         const Vector3 stepCenter = edgePoint(
             e, 0.0f, kFoundationExtra + kStepDepth * 0.5f,
-            kFoundationHeight + kStepHeight * 0.5f);
+            foundH + kStepHeight * 0.5f);
         addPiece(building, damageSystem,
                  PieceType::FoundationStep, -1,
-                 stepCenter, Vector3{3.0f, kStepHeight, kStepDepth},
+                 stepCenter, Vector3{stepW, kStepHeight, kStepDepth},
                  spec.yaw + e.yaw, ColorHex(kColFoundation), buildingSeed ^ 0x101);
     }
 
-    // --- Corner / vertex pillars ---------------------------------------------
+    // --- Corner / vertex pillars (+ perimeter & interior piers on large/landmark footprints)
     const int vertexCount = static_cast<int>(poly.size());
+    const float roofParapetH = spec.isLandmark ? kRoofEdgeHeight * 2.0f : kRoofEdgeHeight;
     if (roofSurvives) {
-        const float pillarHeight =
-            kFoundationHeight + floors * kFloorHeight + kRoofEdgeHeight;
-        const float pillarCenterY = kFoundationHeight + pillarHeight * 0.5f;
+        const float pillarHeight = foundH + floors * floorH + roofParapetH;
+        const float pillarCenterY = foundH + pillarHeight * 0.5f;
         for (int v = 0; v < vertexCount; ++v) {
             const Vector3 c = localWorldPoint(spec.position, spec.yaw, poly[v].x,
                                               poly[v].y, pillarCenterY);
             addPiece(building, damageSystem,
                      PieceType::Pillar, -1, c,
-                     Vector3{kPillarSize, pillarHeight, kPillarSize},
+                     Vector3{pillarW, pillarHeight, pillarW},
                      spec.yaw, ColorHex(kColPillar),
                      buildingSeed ^ (0x200u + static_cast<uint32_t>(v) * 37u));
         }
+        // Monumental exterior buttress piers + interior support grid for the
+        // central 10-story landmark tower.
+        if (spec.isLandmark) {
+            for (int s = 0; s < edgeCount; ++s) {
+                const FootEdge& e = edges[static_cast<size_t>(s)];
+                const int bays = std::max(2, static_cast<int>(std::round(e.len / 12.0f)));
+                for (int b = 1; b < bays; ++b) {
+                    const float frac = static_cast<float>(b) / static_cast<float>(bays);
+                    const float along = (frac - 0.5f) * e.len;
+                    const Vector3 pc = edgePoint(e, along, 0.35f, pillarCenterY);
+                    BuildingPiece* fin = addPiece(
+                        building, damageSystem, PieceType::Pillar, -1, pc,
+                        Vector3{pillarW * 0.85f, pillarHeight, pillarW * 1.15f},
+                        spec.yaw + e.yaw, ColorHex(0x8a929a),
+                        buildingSeed ^ (0x250u + static_cast<uint32_t>(s * 17 + b)));
+                    if (fin != nullptr) fin->taper = 0.88f;
+                }
+            }
+            // Interior column grid supporting the wide double-height floor bays.
+            for (const float ix : {-bboxHalfX * 0.45f, 0.0f, bboxHalfX * 0.45f}) {
+                for (const float iz : {-bboxHalfZ * 0.42f, bboxHalfZ * 0.42f}) {
+                    const Vector3 c = localWorldPoint(spec.position, spec.yaw, ix, iz,
+                                                      pillarCenterY - roofParapetH * 0.5f);
+                    addPiece(building, damageSystem, PieceType::Pillar, -1, c,
+                             Vector3{pillarW * 0.85f, pillarHeight - roofParapetH,
+                                     pillarW * 0.85f},
+                             spec.yaw, ColorHex(kColPillar),
+                             buildingSeed ^ 0x2A0u);
+                }
+            }
+        }
     } else {
-        const float roofTopY =
-            kFoundationHeight + floors * kFloorHeight + kFloorThickness;
+        const float roofTopY = foundH + floors * floorH + kFloorThickness;
         for (int v = 0; v < vertexCount; ++v) {
             const uint32_t cornerSeed =
                 buildingSeed ^ (0x200u + static_cast<uint32_t>(v) * 37u);
             const float topY =
                 floors > 0
                     ? roofTopY + randFromSeed(cornerSeed ^ 0x71u, 0.0f, 1.15f)
-                    : kFoundationHeight + randFromSeed(cornerSeed ^ 0x71u, 0.45f, 1.75f);
-            const float pillarHeight = std::max(0.2f, topY - kFoundationHeight);
+                    : foundH + randFromSeed(cornerSeed ^ 0x71u, 0.45f, 1.75f);
+            const float pillarHeight = std::max(0.2f, topY - foundH);
             const Vector3 c = localWorldPoint(spec.position, spec.yaw, poly[v].x,
-                                              poly[v].y,
-                                              kFoundationHeight + pillarHeight * 0.5f);
+                                              poly[v].y, foundH + pillarHeight * 0.5f);
             addPiece(building, damageSystem,
                      PieceType::Pillar, -1, c,
-                     Vector3{kPillarSize, pillarHeight, kPillarSize},
+                     Vector3{pillarW, pillarHeight, pillarW},
                      spec.yaw, ColorHex(kColPillar), cornerSeed);
         }
     }
 
     // --- Floors ---------------------------------------------------------------
-    const float doorWidth = 1.8f;
-    const float doorHeight = kFloorHeight * 0.75f;
+    const float doorWidth = spec.isLandmark ? 4.8f : 1.8f;
+    const float doorHeight = spec.isLandmark ? floorH * 0.82f : floorH * 0.75f;
 
     int baseMetric = vertexCount;
     for (int s = 0; s < edgeCount; ++s) {
@@ -1183,7 +1355,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     const bool doorReplacesWindowSlot = doorWindows > 0;
 
     for (int f = 0; f < floors; ++f) {
-        const float floorY = kFoundationHeight + f * kFloorHeight;
+        const float floorY = foundH + f * floorH;
         const uint32_t floorSeed = buildingSeed ^ (0x1000u + static_cast<uint32_t>(f) * 17u);
 
         // Wear budget: missing metric pieces per storey are capped so the
@@ -1201,50 +1373,48 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         }
         const float wearBoost = (!roofSurvives && f == floors - 1) ? 1.35f : 1.0f;
 
-        // Floor panels: square keeps the legacy 2x2 slabs; other footprints
-        // are covered by edge-anchored strips (each extending past the interior).
+        // Floor panels: square tiles dynamically across (nx x nz) bays so both
+        // standard 12x12 buildings (2x2) and the 56x36 landmark (6x4) stay
+        // cleanly subdivided and destructible.
         if (spec.shape == BuildingShape::Square) {
-            constexpr float panelHalf = 3.0f;
-            for (const float cx : {-panelHalf, panelHalf}) {
-                for (const float cz : {-panelHalf, panelHalf}) {
+            const int nx = std::max(2, static_cast<int>(std::round((bboxHalfX * 2.0f) / 9.0f)));
+            const int nz = std::max(2, static_cast<int>(std::round((bboxHalfZ * 2.0f) / 9.0f)));
+            const float slabW = (bboxHalfX * 2.0f) / static_cast<float>(nx);
+            const float slabD = (bboxHalfZ * 2.0f) / static_cast<float>(nz);
+            const float slabThick = spec.isLandmark ? kFloorThickness * 1.6f : kFloorThickness;
+            for (int ix = 0; ix < nx; ++ix) {
+                for (int iz = 0; iz < nz; ++iz) {
+                    const float cx = minLX + (static_cast<float>(ix) + 0.5f) * slabW;
+                    const float cz = minLZ + (static_cast<float>(iz) + 0.5f) * slabD;
                     const Vector3 c = localWorldPoint(spec.position, spec.yaw, cx, cz,
-                                                      floorY + kFloorHeight +
-                                                          kFloorThickness * 0.5f);
+                                                      floorY + floorH + slabThick * 0.5f);
                     addPiece(building, damageSystem,
                              PieceType::FloorPanel, f, c,
-                             Vector3{panelHalf * 2.0f, kFloorThickness, panelHalf * 2.0f},
+                             Vector3{slabW, slabThick, slabD},
                              spec.yaw, ColorHex(kColFloor),
-                             floorSeed ^ (0x10u + static_cast<uint32_t>(
-                                                       (cx + panelHalf) * 10.0f +
-                                                       (cz + panelHalf) * 3.0f)));
+                             floorSeed ^ (0x10u + static_cast<uint32_t>(ix * 13 + iz * 7)));
                 }
             }
         } else {
             for (int s = 0; s < edgeCount; ++s) {
                 const FootEdge& e = edges[static_cast<size_t>(s)];
-                // Shallow strips that meet near the center instead of 8-deep
-                // overlapping fans, aligned with the wall span so corners
-                // never poke outside (even at acute quad vertices). A tiny
-                // per-strip y jitter kills the coplanar z-fighting. Again:
-                // depth uses the positive apothem, not the signed plane offset.
                 const float depth = -e.distOrigin + 0.5f;
                 const float jitter =
                     (rand01FromSeed(floorSeed ^ (0x10u +
                                                  static_cast<uint32_t>(s) * 13u)) -
                      0.5f) * 0.04f;
                 Vector3 c = edgePoint(e, 0.0f, -depth * 0.5f,
-                                      floorY + kFloorHeight +
-                                          kFloorThickness * 0.5f + jitter);
+                                      floorY + floorH + kFloorThickness * 0.5f + jitter);
                 addPiece(building, damageSystem,
                          PieceType::FloorPanel, f, c,
-                         Vector3{e.len - kPillarSize + 0.3f, kFloorThickness, depth},
+                         Vector3{e.len - pillarW + 0.3f, kFloorThickness, depth},
                          spec.yaw + e.yaw, ColorHex(kColFloor),
                          floorSeed ^ (0x10u + static_cast<uint32_t>(s) * 13u));
             }
         }
 
-        const float windowBottom = floorY + kFloorHeight * 0.2f;
-        const float windowTop = floorY + kFloorHeight * 0.8f;
+        const float windowBottom = floorY + floorH * 0.18f;
+        const float windowTop = floorY + floorH * 0.82f;
         const float windowHeight = windowTop - windowBottom;
         const float windowCenterY = (windowBottom + windowTop) * 0.5f;
         const float frameOuterHeight = windowHeight + kWindowFrameBorder * 2.0f;
@@ -1266,7 +1436,12 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         for (int seg = 0; seg <= lay.windows; ++seg) {
             const bool doorReplacesOnlyWall =
                 isDoorSide && !doorReplacesWindowSlot && seg == 0;
-            if (lay.wallW > 0.1f) {
+            // Landmark ground-floor grand colonnade: leave central wall bays
+            // open on the ground level so the lobby reads as a monumental hall.
+            const bool landmarkLobbyArch =
+                spec.isLandmark && f == 0 && (side == 0 || side == 2) &&
+                seg >= lay.windows / 2 && seg <= (lay.windows + 1) / 2;
+            if (lay.wallW > 0.1f && !landmarkLobbyArch) {
                 if (doorReplacesOnlyWall) {
                     const float cxAlong = along + lay.wallW * 0.5f;
                     const Vector3 dcenter = edgePoint(e, cxAlong, kFrameDepth,
@@ -1287,7 +1462,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                         addPiece(building, damageSystem,
                                  PieceType::Door, f, doorCenter,
                                  Vector3{doorWidth, doorHeight, kFrameDepth},
-                                 sideYaw, ColorHex(kColWall),
+                                 sideYaw, wallBaseColor,
                                  floorSeed ^ (0x600u + static_cast<uint32_t>(side)));
                     }
                     wallSurvived[static_cast<size_t>(seg)] = 1;
@@ -1301,26 +1476,36 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     if (skipWall) {
                         --metricBudget;
                     } else {
+                        const float wallThick =
+                            spec.isLandmark ? kWallThickness * 2.2f : kWallThickness;
                         const Vector3 center =
                             edgePoint(e, along + lay.wallW * 0.5f, 0.0f,
-                                      floorY + kFloorHeight * 0.5f);
-                        addPiece(building, damageSystem,
-                                 PieceType::WallPanel, f, center,
-                                 Vector3{lay.wallW, kFloorHeight, kWallThickness},
-                                 sideYaw, ColorHex(kColWall), wallSeed);
+                                      floorY + floorH * 0.5f);
+                        BuildingPiece* wallPiece = addPiece(
+                            building, damageSystem,
+                            PieceType::WallPanel, f, center,
+                            Vector3{lay.wallW, floorH, wallThick},
+                            sideYaw, wallBaseColor, wallSeed);
+                        if (wallPiece != nullptr) wallPiece->surfaceOverride = wallSurface;
                         wallSurvived[static_cast<size_t>(seg)] = 1;
                         wallPieceIndex[static_cast<size_t>(seg)] =
                             static_cast<int>(building.pieces.size()) - 1;
                         // Pilaster strip between openings (visual rhythm).
-                        if (randBoolFromSeed(wallSeed ^ 0x3Cu, 0.55f)) {
+                        if (spec.isLandmark || randBoolFromSeed(wallSeed ^ 0x3Cu, 0.60f)) {
                             BuildingPiece* pilaster = addPiece(
                                 building, damageSystem, PieceType::Cladding, f,
-                                edgePoint(e, along + lay.wallW * 0.5f, 0.15f,
-                                          floorY + kFloorHeight * 0.5f),
-                                Vector3{0.34f, kFloorHeight * 0.96f, 0.28f}, sideYaw,
-                                weatherColor(ColorHex(0x43474b), wallSeed ^ 0x3u),
+                                edgePoint(e, along + lay.wallW * 0.5f,
+                                          spec.isLandmark ? 0.35f : 0.15f,
+                                          floorY + floorH * 0.5f),
+                                Vector3{spec.isLandmark ? 0.65f : 0.34f, floorH * 0.96f,
+                                        spec.isLandmark ? 0.55f : 0.28f},
+                                sideYaw,
+                                weatherColor(ColorHex(0x888f96), wallSeed ^ 0x3u),
                                 wallSeed ^ 0x3u);
-                            if (pilaster != nullptr) pilaster->taper = 0.8f;
+                            if (pilaster != nullptr) {
+                                pilaster->taper = 0.8f;
+                                pilaster->surfaceOverride = SurfaceKind::Concrete;
+                            }
                         }
                     }
                 }
@@ -1337,7 +1522,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         for (int seg = 0; seg < lay.windows; ++seg) {
             along += lay.wallW;
             const float cxAlong = along + lay.winW * 0.5f;
-            if (isDoorSide && seg == 0) {
+            if (isDoorSide && seg == 0 && !spec.isLandmark) {
                 const Vector3 dcenter = edgePoint(e, cxAlong, kFrameDepth,
                                                   floorY + doorHeight * 0.5f);
                 addPiece(building, damageSystem,
@@ -1356,7 +1541,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     addPiece(building, damageSystem,
                              PieceType::Door, f, doorCenter,
                              Vector3{doorWidth, doorHeight, kFrameDepth},
-                             sideYaw, ColorHex(kColWall),
+                             sideYaw, wallBaseColor,
                              floorSeed ^ (0x600u + static_cast<uint32_t>(side)));
                 }
                 along += lay.winW;
@@ -1371,19 +1556,21 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 skipWindow = true;
                 metricBudget -= 2;
             }
-            // No flanking walls: the opening is gone - no frame, no trim.
+            if (spec.isLandmark && f == 0 && (side == 0 || side == 2) &&
+                seg >= lay.windows / 2 - 1 && seg <= lay.windows / 2) {
+                skipWindow = true;  // open grand lobby portal
+            }
             const bool flanked = wallSurvived[static_cast<size_t>(seg)] != 0 &&
                                  wallSurvived[static_cast<size_t>(seg) + 1] != 0;
             if (!flanked) skipWindow = true;
 
             if (!skipWindow) {
-                // Window frames only: buildings carry open frames with
-                // no glass panes, so every window is a real opening.
                 const Vector3 fcenter =
                     edgePoint(e, cxAlong, kFrameDepth * 0.5f, windowCenterY);
                 addPiece(building, damageSystem,
                          PieceType::WindowFrame, f, fcenter,
-                         Vector3{lay.winW, frameOuterHeight, kFrameDepth},
+                         Vector3{lay.winW, frameOuterHeight,
+                                 spec.isLandmark ? kFrameDepth * 1.8f : kFrameDepth},
                          sideYaw, ColorHex(kColFrame),
                          floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
 
@@ -1394,28 +1581,33 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     decayed && rand01FromSeed(trimSeed ^ 0x7Du) < 0.30f * wearBoost;
                 if (!skipTrim) {
                     const Color trim =
-                        weatherColor(ColorHex(0x4c5054), trimSeed);
+                        weatherColor(ColorHex(0x989ea4), trimSeed);
                     BuildingPiece* sill = addPiece(
                         building, damageSystem, PieceType::Cladding, f,
-                        edgePoint(e, cxAlong, 0.13f, windowBottom - 0.1f),
-                        Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
-                        trimSeed);
-                    if (sill != nullptr) sill->taper = 0.55f;
+                        edgePoint(e, cxAlong, 0.18f, windowBottom - 0.12f),
+                        Vector3{lay.winW + 0.25f, spec.isLandmark ? 0.28f : 0.18f,
+                                spec.isLandmark ? 0.45f : 0.28f},
+                        sideYaw, trim, trimSeed);
+                    if (sill != nullptr) {
+                        sill->taper = 0.55f;
+                        sill->surfaceOverride = SurfaceKind::Concrete;
+                    }
                     BuildingPiece* lintel = addPiece(
                         building, damageSystem, PieceType::Cladding, f,
-                        edgePoint(e, cxAlong, 0.13f, windowTop + 0.1f),
-                        Vector3{lay.winW + 0.2f, 0.16f, 0.26f}, sideYaw, trim,
-                        trimSeed ^ 0x9u);
-                    if (lintel != nullptr) lintel->taper = 0.55f;
+                        edgePoint(e, cxAlong, 0.18f, windowTop + 0.12f),
+                        Vector3{lay.winW + 0.25f, spec.isLandmark ? 0.28f : 0.18f,
+                                spec.isLandmark ? 0.45f : 0.28f},
+                        sideYaw, trim, trimSeed ^ 0x9u);
+                    if (lintel != nullptr) {
+                        lintel->taper = 0.55f;
+                        lintel->surfaceOverride = SurfaceKind::Concrete;
+                    }
                 }
             }
             along += lay.winW;
         }
 
-        // Wall-mounted light fixtures: only on surviving wall segments (never
-        // above windows), upper third of the wall, ~30% fewer than the old
-        // per-window placement. Each records its support wall so the light
-        // goes out when the wall is destroyed.
+        // Wall-mounted light fixtures on surviving wall segments.
         for (int seg = 0; seg <= lay.windows; ++seg) {
             if (wallSurvived[static_cast<size_t>(seg)] == 0 ||
                 wallIsDoor[static_cast<size_t>(seg)] != 0) {
@@ -1423,7 +1615,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             }
             const uint32_t lightSeed =
                 floorSeed ^ (0x400u + static_cast<uint32_t>(side * 31 + seg));
-            if (!randBoolFromSeed(lightSeed, 0.32f)) continue;
+            const float lightProb = spec.isLandmark ? 0.12f : 0.07f;
+            if (!randBoolFromSeed(lightSeed, lightProb)) continue;
             const bool skipLight =
                 decayed && rand01FromSeed(lightSeed ^ 0x6Du) < 0.35f;
             if (skipLight) continue;
@@ -1431,8 +1624,9 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 -lay.usable * 0.5f + static_cast<float>(seg) * (lay.wallW + lay.winW) +
                 lay.wallW * 0.5f;
             const Vector3 lcenter = edgePoint(
-                e, segCenterAlong, kWallThickness * 0.5f + 0.12f,
-                floorY + kFloorHeight * 0.72f);
+                e, segCenterAlong,
+                (spec.isLandmark ? kWallThickness * 1.1f : kWallThickness * 0.5f) + 0.14f,
+                floorY + floorH * 0.72f);
             BuildingPiece* fixture = addPiece(
                 building, damageSystem,
                 PieceType::LightFixture, f, lcenter,
@@ -1443,9 +1637,6 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     randBoolFromSeed(lightSeed ^ 0x51u, 0.5f) ? 1 : 0;
                 fixture->supportIndex =
                     wallPieceIndex[static_cast<size_t>(seg)];
-                // Facade outward normal: the footprint-local edge outward
-                // direction rotated into world space (same yaw the edge
-                // offset used via localWorldPoint).
                 fixture->orbNormal = Vector3Normalize(Vector3RotateByAxisAngle(
                     Vector3{e.outward.x, 0.0f, e.outward.y},
                     Vector3{0.0f, 1.0f, 0.0f}, spec.yaw));
@@ -1454,28 +1645,35 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         }
         }
 
-        // Floor line ledge bands: one tapered trim strip per edge, tying the
-        // storeys together visually.
+        // Floor line ledge bands: prominent tapered architectural cornice tying
+        // every storey together visually.
         for (int side = 0; side < edgeCount; ++side) {
             const FootEdge& e = edges[static_cast<size_t>(side)];
             const uint32_t ledgeSeed =
                 floorSeed ^ (0xB00u + static_cast<uint32_t>(side));
             const bool skipLedge =
-                decayed && rand01FromSeed(ledgeSeed ^ 0x8Eu) < 0.30f * wearBoost;
+                !spec.isLandmark && decayed &&
+                rand01FromSeed(ledgeSeed ^ 0x8Eu) < 0.30f * wearBoost;
             if (skipLedge) continue;
             BuildingPiece* ledge = addPiece(
                 building, damageSystem, PieceType::Cladding, f,
-                edgePoint(e, 0.0f, 0.17f, floorY + kFloorHeight - 0.1f),
-                Vector3{e.len - kPillarSize + 0.3f, 0.2f, 0.3f}, spec.yaw + e.yaw,
-                weatherColor(ColorHex(0x4a4e52), ledgeSeed), ledgeSeed);
-            if (ledge != nullptr) ledge->taper = 0.5f;
+                edgePoint(e, 0.0f, spec.isLandmark ? 0.36f : 0.17f,
+                          floorY + floorH - (spec.isLandmark ? 0.22f : 0.1f)),
+                Vector3{e.len - pillarW + 0.3f, spec.isLandmark ? 0.44f : 0.22f,
+                        spec.isLandmark ? 0.65f : 0.32f},
+                spec.yaw + e.yaw,
+                weatherColor(ColorHex(0x949aa0), ledgeSeed), ledgeSeed);
+            if (ledge != nullptr) {
+                ledge->taper = 0.55f;
+                ledge->surfaceOverride = SurfaceKind::Concrete;
+            }
         }
 
-        // Cladding strips (vertical facade details), one per edge.
+        // Cladding strips (horizontal/vertical architectural fascia).
         if (hasCladding && f % 2 == 0) {
             for (int side = 0; side < edgeCount; ++side) {
                 const FootEdge& e = edges[static_cast<size_t>(side)];
-                const float claddingHeight = kFloorHeight * 0.9f;
+                const float claddingHeight = floorH * 0.88f;
                 const float width =
                     std::max(0.5f, facades[static_cast<size_t>(side)].usable - 0.2f);
                 const Vector3 ccenter =
@@ -1496,7 +1694,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     }
 
     // --- Roof: intact tops vs. collapsed tops ---------------------------------
-    const float roofY = kFoundationHeight + floors * kFloorHeight;
+    const float roofY = foundH + floors * floorH;
     const float roofTop = roofY + kFloorThickness;
 
     if (roofSurvives) {
@@ -1505,20 +1703,51 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             const FootEdge& e = edges[static_cast<size_t>(side)];
             const uint32_t edgeSeed =
                 buildingSeed ^ (0x800u + static_cast<uint32_t>(side));
-            float edgeHeight = kRoofEdgeHeight;
-            if (spec.decay == BuildingDecay::Weathered) {
+            float edgeHeight = roofParapetH;
+            if (spec.decay == BuildingDecay::Weathered && !spec.isLandmark) {
                 if (rand01FromSeed(edgeSeed ^ 0x91u) < 0.45f) continue;
-                edgeHeight = kRoofEdgeHeight * randFromSeed(edgeSeed ^ 0x92u, 0.35f, 1.0f);
+                edgeHeight = roofParapetH * randFromSeed(edgeSeed ^ 0x92u, 0.35f, 1.0f);
             }
-              const Vector3 pcenter = edgePoint(
-                  e, 0.0f, kRoofEdgeDepth * 0.5f, roofY + edgeHeight * 0.5f);
-              BuildingPiece* parapet = addPiece(
-                  building, damageSystem,
-                  PieceType::RoofEdge, -1, pcenter,
-                  Vector3{e.len + 0.05f, edgeHeight, kRoofEdgeDepth},
-                  spec.yaw + e.yaw, ColorHex(kColRoofEdge), edgeSeed);
-              if (parapet != nullptr) parapet->taper = 0.62f;
-          }
+            const float parapetDepth = spec.isLandmark ? kRoofEdgeDepth * 1.8f : kRoofEdgeDepth;
+            const Vector3 pcenter = edgePoint(
+                e, 0.0f, parapetDepth * 0.5f, roofY + edgeHeight * 0.5f);
+            BuildingPiece* parapet = addPiece(
+                building, damageSystem,
+                PieceType::RoofEdge, -1, pcenter,
+                Vector3{e.len + 0.05f, edgeHeight, parapetDepth},
+                spec.yaw + e.yaw, ColorHex(kColRoofEdge), edgeSeed);
+            if (parapet != nullptr) parapet->taper = 0.62f;
+        }
+
+        // Monumental rooftop crown for the central 10-story landmark: stepped
+        // penthouse, twin communications spire masts, and 4 rooftop beacon orbs.
+        if (spec.isLandmark) {
+            addPiece(building, damageSystem, PieceType::RoofFeature, -1,
+                     localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f, roofTop + 2.2f),
+                     Vector3{bboxHalfX * 0.9f, 4.4f, bboxHalfZ * 0.75f}, spec.yaw,
+                     ColorHex(kColRoofEdge), buildingSeed ^ 0x9100u);
+            for (const float sx : {-bboxHalfX * 0.25f, bboxHalfX * 0.25f}) {
+                BuildingPiece* mast = addPiece(
+                    building, damageSystem, PieceType::RoofFeature, -1,
+                    localWorldPoint(spec.position, spec.yaw, sx, 0.0f, roofTop + 10.0f),
+                    Vector3{0.8f, 12.0f, 0.8f}, spec.yaw,
+                    ColorHex(kColPillar), buildingSeed ^ 0x9200u);
+                if (mast != nullptr) mast->taper = 0.30f;
+            }
+            for (int v = 0; v < vertexCount; ++v) {
+                const Vector3 bPos = localWorldPoint(
+                    spec.position, spec.yaw, poly[v].x * 0.92f, poly[v].y * 0.92f,
+                    roofTop + roofParapetH + 0.35f);
+                BuildingPiece* beacon = addPiece(
+                    building, damageSystem, PieceType::LightFixture, -1, bPos,
+                    Vector3{0.45f, 0.45f, 0.45f}, 0.0f, ColorHex(0xffb860),
+                    buildingSeed ^ (0x9300u + static_cast<uint32_t>(v)));
+                if (beacon != nullptr) {
+                    beacon->orbNormal = Vector3{0.0f, 1.0f, 0.0f};
+                }
+                registerFixture(beacon);
+            }
+        }
 
         // Roof features (HVAC, vents, antennae), sampled inside the footprint.
         for (int i = 0; i < roofFeatureCount; ++i) {
@@ -1555,7 +1784,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 feature->fallRoll = randFromSeed(featSeed ^ 0x62u, -0.18f, 0.18f);
             }
 
-            if (randBoolFromSeed(buildingSeed ^ (0x1000 + i), 0.3f)) {
+            if (randBoolFromSeed(buildingSeed ^ (0x1000 + i), 0.07f)) {
                 const bool skipLight =
                     spec.decay == BuildingDecay::Weathered &&
                     rand01FromSeed(featSeed ^ 0x71u) < 0.30f;
@@ -1873,6 +2102,34 @@ Building makePropsBuilding(const std::vector<PropSpec>& props,
                 }
                 break;
             }
+            case PropSpec::Kind::Container: {
+                // Weathered steel shipping container (tactical cover in open
+                // industrial/sandy lots) with recessed end ribs.
+                static constexpr unsigned int kContainerPaints[5] = {
+                    0x9e5044,  // rusted red
+                    0x4c7484,  // faded marine blue
+                    0x768468,  // olive cargo
+                    0xa68e5e,  // sun-bleached ochre
+                    0x787e84,  // weathered grey
+                };
+                const Color paint = weatherColor(
+                    ColorHex(kContainerPaints[hash32(seed) % 5u]), seed, 0.35f);
+                const float w = 6.2f * s;
+                const float h = 2.6f * s;
+                const float d = 2.5f * s;
+                add(PieceType::Container, Vector3{at.x, h * 0.5f, at.z},
+                    Vector3{w, h, d}, prop.yaw, prop.pitch, prop.roll, paint, seed);
+                break;
+            }
+            case PropSpec::Kind::Barrier: {
+                // Tapered concrete jersey barrier (roadblock / lot divider).
+                BuildingPiece* b = add(
+                    PieceType::Barrier, Vector3{at.x, 0.55f * s, at.z},
+                    Vector3{3.6f * s, 1.1f * s, 0.85f * s}, prop.yaw, 0.0f, 0.0f,
+                    weatherColor(ColorHex(kColBarrier), seed, 0.4f), seed);
+                if (b != nullptr) b->taper = 0.48f;
+                break;
+            }
         }
     }
 
@@ -1929,6 +2186,8 @@ Color pieceColor(PieceType type) {
           case PieceType::Rock:           return ColorHex(kColRock);
           case PieceType::DeadTree:       return ColorHex(kColDeadTree);
           case PieceType::CarWreck:       return ColorHex(kColCarWreck);
+          case PieceType::Container:      return ColorHex(kColContainer);
+          case PieceType::Barrier:        return ColorHex(kColBarrier);
           default:                        return ColorHex(0x565f6e);
     }
 }

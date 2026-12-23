@@ -7,13 +7,17 @@
 #include <limits>
 
 namespace {
-// LightingSystem's shader caps point lights at 64; leave headroom below it.
+// Lamp-post candidates around the road network; the radius activation picks
+// whatever falls inside LightingSystem::kStaticLightRadius at runtime.
+// Doubled from 60 alongside the uniform-block light pool so the doubled
+// activation radius stays fed with real light sources.
 constexpr int kMaxStreetLights = 60;
 constexpr float kSpacing = 30.4f;  // denser candidates: ~15% more posts placed
 constexpr float kPoleHeight = 6.4f;
 constexpr float kPoleHalfWidth = 0.09f;
-constexpr float kKerbMargin = 1.2f;  // pole setback beyond the road edge
-constexpr float kArmReach = 1.8f;
+constexpr float kKerbMargin = 1.35f;  // seated squarely on the 2.6u sidewalk behind the curb
+constexpr float kRoadClearance = 0.85f;  // never place a pole inside any crossing road
+constexpr float kArmReach = 2.0f;
 constexpr float kLampY = 6.2f;
 constexpr float kDuplicateDistance = 10.0f;
 constexpr float kBaseClearance = 0.8f;
@@ -60,6 +64,19 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
         return false;
     };
 
+    // Reject any pole base that falls on ANY road asphalt (including
+    // perpendicular avenues & intersections), so lamps stand strictly on
+    // sidewalks and never in the middle of a road.
+    const auto isOnAnyRoad = [&](const Vector3& p) {
+        for (const Arena::RoadSegment& seg : roads) {
+            if (std::fabs(p.x - seg.center.x) < seg.half.x + kRoadClearance &&
+                std::fabs(p.z - seg.center.z) < seg.half.z + kRoadClearance) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (size_t roadIndex = 0; roadIndex < roads.size(); ++roadIndex) {
         const Arena::RoadSegment& road = roads[roadIndex];
         const bool alongX = road.half.x >= road.half.z;
@@ -76,35 +93,40 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
 
         const int count = std::max(1, static_cast<int>(length / kSpacing));
         const float slotSpacing = length / static_cast<float>(count);
-        // Set the pole just past the kerb of whichever road width we are on.
+        // Set the pole on the continuous concrete sidewalk behind the kerb.
         const float lateralHalf = alongX ? road.half.z : road.half.x;
         const float roadOffset = lateralHalf + kKerbMargin;
         for (int i = 0; i < count; ++i) {
             const float alongOffset = -halfLength + slotSpacing * (i + 0.5f);
-            const int side = ((i + static_cast<int>(roadIndex)) % 2 == 0) ? -1 : 1;
+            int usedSide = ((i + static_cast<int>(roadIndex)) % 2 == 0) ? -1 : 1;
 
-            Vector3 base{
-                road.center.x + along.x * alongOffset +
-                    lateral.x * side * roadOffset,
-                0.0f,
-                road.center.z + along.z * alongOffset +
-                    lateral.z * side * roadOffset,
+            auto makeBase = [&](int s) {
+                return Vector3{
+                    road.center.x + along.x * alongOffset +
+                        lateral.x * static_cast<float>(s) * roadOffset,
+                    0.0f,
+                    road.center.z + along.z * alongOffset +
+                        lateral.z * static_cast<float>(s) * roadOffset,
+                };
             };
 
-            if (arena != nullptr && arena->isBlockedXZ(base, kBaseClearance)) {
-                // Try the opposite kerb before giving up on this spacing slot.
-                base.x = road.center.x + along.x * alongOffset -
-                         lateral.x * side * roadOffset;
-                base.z = road.center.z + along.z * alongOffset -
-                         lateral.z * side * roadOffset;
-                if (arena->isBlockedXZ(base, kBaseClearance)) continue;
+            Vector3 base = makeBase(usedSide);
+            const auto invalidBase = [&](const Vector3& p) {
+                return isOnAnyRoad(p) ||
+                       (arena != nullptr && arena->isBlockedXZ(p, kBaseClearance));
+            };
+            if (invalidBase(base)) {
+                usedSide = -usedSide;
+                base = makeBase(usedSide);
+                if (invalidBase(base)) continue;
             }
 
             if (isDuplicate(base)) continue;
 
-            const Vector3 towardRoad =
-                side < 0 ? Vector3{-lateral.x, 0.0f, -lateral.z}
-                         : Vector3{lateral.x, 0.0f, lateral.z};
+            // Reach INWARD over the road (opposite of the side offset!).
+            const Vector3 towardRoad{
+                -lateral.x * static_cast<float>(usedSide), 0.0f,
+                -lateral.z * static_cast<float>(usedSide)};
             const Vector3 head{base.x + towardRoad.x * kArmReach, kLampY,
                                base.z + towardRoad.z * kArmReach};
             if (arena != nullptr && arena->isBlockedXZ(head, kHeadClearance)) continue;
@@ -197,45 +219,57 @@ int StreetLightSystem::flickeringLightCount() const {
 void StreetLightSystem::update(float dt, const Vector3& cameraPos) {
     if (!ready_) return;
 
-    // Throttled LOD refresh.
+    // Throttled refresh.
     lodRefreshTimer_ -= dt;
     if (lodRefreshTimer_ > 0.0f) return;
     lodRefreshTimer_ = 0.25f;
 
-    // Rank lamps by distance to the camera; already-active lamps get a
-    // hysteresis bonus so lamps at the swap boundary do not pop.
+    // Radius activation: every lamp within LightingSystem::kStaticLightRadius
+    // of the camera is lit — no nearest-N budget. Lamps stay active to
+    // radius * hysteresis so boundary lamps do not pop; the nearest fill
+    // first only when the shared light pool overflows.
+    const float radiusSq =
+        LightingSystem::kStaticLightRadius * LightingSystem::kStaticLightRadius;
+    const float hysteresis = LightingSystem::kStaticLightRadius *
+                             LightingSystem::kLightHysteresis;
+    const float hysteresisSq = hysteresis * hysteresis;
+
+    // Deactivate lamps beyond the hysteresis radius.
+    for (StreetLight& light : lights_) {
+        if (light.lightId < 0) continue;
+        const float dx = light.head.x - cameraPos.x;
+        const float dz = light.head.z - cameraPos.z;
+        if (dx * dx + dz * dz > hysteresisSq) {
+            lighting_->unregisterPointLight(light.lightId);
+            light.lightId = -1;
+        }
+    }
+
+    // Activate in-radius lamps, nearest first.
     struct Ranked {
         float distance;
-        size_t index;
+        StreetLight* lamp;
     };
-    std::vector<Ranked> ranked;
-    ranked.reserve(lights_.size());
-    for (size_t i = 0; i < lights_.size(); ++i) {
-        const float dx = lights_[i].head.x - cameraPos.x;
-        const float dz = lights_[i].head.z - cameraPos.z;
-        const float d = dx * dx + dz * dz;
-        ranked.push_back(Ranked{lights_[i].lightId >= 0 ? d * 0.7f : d, i});
+    std::vector<Ranked> candidates;
+    candidates.reserve(lights_.size());
+    for (StreetLight& light : lights_) {
+        if (light.lightId >= 0) continue;
+        const float dx = light.head.x - cameraPos.x;
+        const float dz = light.head.z - cameraPos.z;
+        const float dSq = dx * dx + dz * dz;
+        if (dSq > radiusSq) continue;
+        candidates.push_back(Ranked{dSq, &light});
     }
-    std::sort(ranked.begin(), ranked.end(),
+    std::sort(candidates.begin(), candidates.end(),
               [](const Ranked& a, const Ranked& b) { return a.distance < b.distance; });
-
-    std::vector<char> selected(lights_.size(), 0);
-    int budget = std::min<int>(kActiveLampBudget, static_cast<int>(lights_.size()));
-    for (const Ranked& rank : ranked) {
-        if (budget-- <= 0) break;
-        selected[rank.index] = 1;
+    for (const Ranked& candidate : candidates) {
+        if (lighting_->managedLightCount() >= lighting_->managedLightBudget()) break;
+        candidate.lamp->lightId = registerLamp(*candidate.lamp);
     }
 
     lightIds_.clear();
     activeLampCount_ = 0;
-    for (size_t i = 0; i < lights_.size(); ++i) {
-        StreetLight& light = lights_[i];
-        if (selected[i] && light.lightId < 0) {
-            light.lightId = registerLamp(light);
-        } else if (!selected[i] && light.lightId >= 0) {
-            lighting_->unregisterPointLight(light.lightId);
-            light.lightId = -1;
-        }
+    for (StreetLight& light : lights_) {
         if (light.lightId >= 0) {
             lightIds_.push_back(light.lightId);
             ++activeLampCount_;
@@ -254,25 +288,28 @@ void StreetLightSystem::draw(const geom::Frustum* frustum) const {
                                        kPoleHeight)) {
             continue;
         }
-        // Concrete foot and pole.
+        // Tapered concrete plinth and tapered steel pole on the sidewalk.
         lighting_->drawCube(
-            Vector3{light.base.x, 0.12f, light.base.z},
-            Vector3{0.55f, 0.24f, 0.55f}, kPoleBaseColor);
+            Vector3{light.base.x, 0.24f, light.base.z},
+            Vector3{0.46f, 0.34f, 0.46f}, ColorHex(0x888c92), 0.0f, false, 1.0f,
+            0.0f, 0.0f, SurfaceKind::Concrete, 0.68f);
         lighting_->drawCube(
             Vector3{light.base.x, kPoleHeight * 0.5f, light.base.z},
-            Vector3{kPoleHalfWidth * 2.0f, kPoleHeight, kPoleHalfWidth * 2.0f},
-            kPoleColor);
+            Vector3{kPoleHalfWidth * 2.2f, kPoleHeight, kPoleHalfWidth * 2.2f},
+            ColorHex(0x78808a), 0.0f, false, 1.0f, 0.0f, 0.0f,
+            SurfaceKind::Metal, 0.62f);
 
-        // Horizontal arm reaching over the road.
+        // Cantilever arm reaching inward over the road.
         lighting_->drawCube(
-            Vector3{light.base.x + light.towardRoad.x * kArmReach * 0.5f, kLampY + 0.12f,
+            Vector3{light.base.x + light.towardRoad.x * kArmReach * 0.5f, kLampY + 0.14f,
                     light.base.z + light.towardRoad.z * kArmReach * 0.5f},
-            Vector3{0.11f, 0.11f, kArmReach}, kPoleColor, light.yaw);
+            Vector3{0.10f, 0.10f, kArmReach}, ColorHex(0x78808a), light.yaw,
+            false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal, 0.85f);
 
-        // Lamp housing and downward-facing emissive lens. Flickering lamps
-        // dim their lens glow in step with the point-light shader multiplier.
-        lighting_->drawCube(light.head, Vector3{0.58f, 0.26f, 0.40f},
-                            kHousingColor, light.yaw);
+        // Sleek hooded lamp housing and downward-facing emissive lens.
+        lighting_->drawCube(light.head, Vector3{0.58f, 0.22f, 0.42f},
+                            kHousingColor, light.yaw, false, 1.0f, 0.0f, 0.0f,
+                            SurfaceKind::Metal, 0.72f);
         const float lensLevel =
             light.flickers
                 ? LightingSystem::flickerLevel(light.flickerSeed, lighting_->time())

@@ -12,13 +12,15 @@
  *     section but rotate independently: the lower piece and the legs pivot with
  *     `pelvisYaw` (the player twists them toward the movement direction), while
  *     the upper piece, head and arms stay on the body `yaw` (the aim direction).
- *   - head:  0.6 box with an accent visor on the front face
+ *   - head:  0.6 box on a seated neck block (seals the gap above the torso)
+ *     with an accent visor block seated into the front face
  *   - arms: shoulder joint -> upper arm -> elbow joint -> lower arm ->
  *     weapon mount + barrel. The shoulder and elbow pitch are driven by
  *     aimArms(): hip-fire keeps the upper arm low with a bent elbow while the
  *     forearm/weapon still points at the aim target; raising (Shift) straightens
- *     both segments into a shoulder-level aim. Destroyed arms are neither
- *     drawn nor hittable and cannot fire.
+ *     both segments into a shoulder-level aim. Both segments also yaw outward
+ *     from the body by kArmSplay. Destroyed arms are neither drawn nor
+ *     hittable and cannot fire.
  *   - legs: hip joint -> thigh -> knee joint -> shin -> ankle -> foot. poseWalk()
  *     swings the thighs and flexes the knees; the feet counter-rotate to stay
  *     level with the ground. With aimBlend (Shift stance) the gait blends into
@@ -60,6 +62,8 @@
  */
 
 #pragma once
+
+#include <memory>
 
 #include "common.hpp"
 
@@ -153,35 +157,35 @@ struct RobotBuild {
     float legHealth = robotVitals::kLegHealth;
     float shield = kRobotShield;
 
-    // -- Skeleton dimensions (defaults = standard humanoid build) --
+    // -- Skeleton dimensions (defaults = sleek standard humanoid build) --
     float legHeight = 1.4f;     // hip pivot height
-    float legOffsetX = 0.40f;   // wider stance
+    float legOffsetX = 0.38f;   // athletic stance
     float thighLen = 0.75f;
-    float thighWidth = 0.44f;
+    float thighWidth = 0.38f;
     float shinLen = 0.65f;
-    float shinWidth = 0.36f;
-    float footWidth = 0.40f;
-    float footHeight = 0.22f;
-    float footLength = 0.70f;
-    float footForward = 0.10f;
+    float shinWidth = 0.30f;
+    float footWidth = 0.34f;
+    float footHeight = 0.20f;
+    float footLength = 0.72f;
+    float footForward = 0.12f;
     float torsoBottomHeight = 0.5f;
     float torsoTopHeight = 0.7f;
-    float torsoWidth = 1.0f;
-    float torsoDepth = 0.6f;
-    float torsoTopWidth = 0.9f;
-    float torsoTopDepth = 0.55f;
-    float shoulderX = 0.65f;
+    float torsoWidth = 0.90f;
+    float torsoDepth = 0.54f;
+    float torsoTopWidth = 1.02f;
+    float torsoTopDepth = 0.58f;
+    float shoulderX = 0.64f;
     float shoulderY = kRobotShoulderHeight;
-    float shoulderZ = 0.15f;
+    float shoulderZ = 0.12f;
     float upperArmLen = 0.65f;
-    float upperArmWidth = 0.32f;
+    float upperArmWidth = 0.28f;
     float lowerArmLen = 0.55f;
-    float lowerArmWidth = 0.28f;
-    float barrelLength = 0.18f;
-    float headWidth = 0.55f;
-    float headHeight = 0.55f;
-    float headDepth = 0.55f;
-    bool bird = false;  // beak/eyes/crest head instead of the humanoid visor
+    float lowerArmWidth = 0.25f;
+    float barrelLength = 0.24f;
+    float headWidth = 0.48f;
+    float headHeight = 0.50f;
+    float headDepth = 0.58f;
+    bool bird = false;  // aerodynamic avian cowl/crest head instead of visor helmet
 
     // -- Derived frame (recomputed by heavyBuild(); standard values here) --
     float radius = kRobotRadius;      // arena collision radius
@@ -324,6 +328,14 @@ public:
     bool legDestroyed[2] = {false, false};
 
     bool visible = true;  // hidden while the FP camera sits in the head
+    /**
+     * First-person face hiding: the camera sits inside the head, so the
+     * closed head shell backface-culls away — but the visor block's back
+     * wall would still front-face the camera and block the view center.
+     * While set, the visor/beak/eyes/strips/vents skip drawing so the player
+     * sees through their own face.
+     */
+    bool hideFace = false;
 
     // --- Damage flash -------------------------------------------------------
     /** Seconds a shield-hit overlay stays visible after the last shield hit. */
@@ -347,20 +359,6 @@ public:
     [[nodiscard]] Color baseColor() const { return baseBody_; }
 
     /**
-     * Draw a camera-space first-person viewmodel of the arm/weapon chain.
-     * The world rig stays hidden in first person; the viewmodel sits just in
-     * front of the camera and draws with depth testing enabled. Carries the
-     * walk-swagger drift (damped, mirrored into view space) — viewMuzzleWorld
-     * shares this exact frame so bolt origins match the drawn barrels.
-     */
-    void drawFirstPerson(const Camera3D& camera) const;
-
-    /** First-person viewmodel anchor (camera space) including walk swagger. */
-    [[nodiscard]] Vector3 fpAnchorLocal() const;
-    /** First-person viewmodel roll (camera space) matching the body swagger. */
-    [[nodiscard]] float fpViewRoll() const;
-
-    /**
      * Draw the robot pieces (body, legs, torso, arms, etc.) using the given
      * body and pelvis matrices. Extracted from draw() for reuse. `lod`
      * selects the full detail set or the core skeleton subset.
@@ -377,11 +375,13 @@ public:
 
     /**
      * Shared walk animation helpers (used by PlayerRobot and AIRobot).
-     * `aimBlend` 0 = forward gait + swagger, 1 = side-step shuffle with the
-     * swagger suppressed (shoulder-aim stance). AI robots keep the default 0
-     * (hip-fire walk swagger only).
+     * `aimBlend` 0 = hip-fire walk swagger, 1 = shoulder-aim steady upper body.
+     * `forwardWeight` (-1..1) drives forward/backward leg stride in pelvis
+     * space, while `strafeWeight` (-1..1) drives the lateral side-step shuffle
+     * (so aiming + walking forward walks forward instead of side-stepping).
      */
-    void poseWalk(float phase, float dt, float aimBlend = 0.0f);
+    void poseWalk(float phase, float dt, float aimBlend = 0.0f,
+                  float forwardWeight = 1.0f, float strafeWeight = 0.0f);
     void settleWalk(float dt);
 
     /** Jump/jet animation state. */
@@ -406,6 +406,13 @@ public:
     /** World-space head center, tracking swagger and crouch/jump/dash offsets. */
     [[nodiscard]] Vector3 headCenterWorld() const;
 
+    /**
+     * World-space eye anchor in the swaying body frame: the upper-body
+     * roll/sway/bob ride exactly like the drawn rig, and crouch/jump/dash
+     * dips come via visualYOffset. The first-person camera locks to this.
+     */
+    [[nodiscard]] Vector3 eyeWorld() const;
+
     /** World-space front-of-head anchor for visor glows and head-mounted lights. */
     [[nodiscard]] Vector3 headFaceWorld() const;
 
@@ -415,11 +422,25 @@ public:
     /** World-space thruster nozzle above the sole of `left`/right foot. */
     [[nodiscard]] Vector3 footWorld(bool left) const;
 
-    /** World-space muzzle tip of the first-person viewmodel. */
-    [[nodiscard]] Vector3 viewMuzzleWorld(bool left, const Camera3D& camera) const;
+    // --- Detail-glow anchors (team-colored emissive strips drawn by the
+    // world pass; the player's also carry small point lights) -----------
+    /** Front-face strip on `left`/right thigh, tracking the walk swing. */
+    [[nodiscard]] Vector3 thighGlowWorld(bool left) const;
+    /** Point between the thighs, ahead of the pelvis (leg glow light seat). */
+    [[nodiscard]] Vector3 legGlowLightWorld() const;
+    /** Back bar on the backpack unit. */
+    [[nodiscard]] Vector3 backGlowWorld() const;
+    /** Chest glow cube flanking the chest plate (`left`/right of center). */
+    [[nodiscard]] Vector3 chestGlowWorld(bool left) const;
+    /** Outer-side glow on the upper (`upper`) or lower arm segment. */
+    [[nodiscard]] Vector3 armGlowWorld(bool left, bool upper) const;
+    /** Outward face normals matching the glow anchors (for light offsets). */
+    [[nodiscard]] Vector3 backGlowNormal() const;
+    [[nodiscard]] Vector3 chestGlowNormal() const;
+    [[nodiscard]] Vector3 armGlowNormal(bool left) const;
 
     /**
-     * World-space point between a surviving arm's elbow and wrist — the burst
+     * World-space point between a surviving arm's elbow and wrist - the burst
      * center used when that arm shatters.
      */
     [[nodiscard]] Vector3 armBurstPoint(bool left) const;
@@ -475,7 +496,6 @@ private:
     [[nodiscard]] float crouchPoseAmount() const;
     [[nodiscard]] LegPose legPose(bool left) const;
     [[nodiscard]] ArmPose armPose(bool left) const;
-    [[nodiscard]] ArmPose fpArmPose(bool left) const;
     void applyMaterialColors() const;
 
     /** Overlay shell scale: slightly larger than the body so it is not z-fighting. */
@@ -506,14 +526,6 @@ private:
     // Side-step shuffle (aiming gait): lateral leg abduction + step knee lift.
     static constexpr float kSideStepAbduction = 0.25f;  // rad
     static constexpr float kSideStepKneeLift = 0.45f;   // rad
-
-    // First-person viewmodel swagger mapping: the viewmodel is rigid with the
-    // swaying body but sits close to the steady camera, so the world-space
-    // offsets are damped to keep the drift subtle (and matching between the
-    // drawn arms and viewMuzzleWorld bolt origins).
-    static constexpr float kFpSwaggerSway = 0.012f;
-    static constexpr float kFpSwaggerBob = 0.30f;
-    static constexpr float kFpSwaggerRoll = 1.0f;
 
     // Jump/jet pose tuning.
     static constexpr float kJumpCrouchBend = 0.80f;
@@ -546,19 +558,11 @@ private:
     float poseThighOffset_ = 0.0f;
     float poseKneeOffset_ = 0.0f;
 
-    // First-person viewmodel framing: forearms enter from the lower screen
-    // corners and sit wide on the left/right screen sides (elbows just
-    // off-screen in hip-fire so no shoulder/upper arm bulk is visible),
-    // barrels angled slightly inward toward the crosshair. Raising the arms
-    // with Shift lifts the elbows into view.
-    static constexpr float kFpScale = 0.55f;
-    static constexpr float kFpForwardOffset = 0.55f;
-    static constexpr float kFpShoulderDrop = 0.50f;  // slightly more drop for bigger arms
-    static constexpr float kFpShoulderX = 1.70f;    // wide stance: arms at the screen sides
-    static constexpr float kFpHipDroop = 0.50f;
-    // Inward yaw and fixed upward tilt so the foreshortened forearms read as guns.
-    static constexpr float kFpConverge = 0.15f;     // mild convergence keeps the sides clear
-    static constexpr float kFpForearmPitch = 0.12f; // slightly more pitch
+    /**
+     * Outward arm slope for the world rig: scene robots' arm chains (and
+     * their drawn meshes) yaw away from the body center by this angle.
+     */
+    static constexpr float kArmSplay = 0.15f;
 
     Color baseBody_{};
     Color baseAccent_{};
@@ -566,31 +570,15 @@ private:
     Shader defaultShader_{};
     Material bodyMaterial_{};
     Material accentMaterial_{};
-    Material visorMaterial_{};  // visor_/eye_ glow (setVisorColor)
+    Material visorMaterial_{};   // visor/eye glow (setVisorColor)
+    Material detailMaterial_{};  // dark gunmetal mechanical armor trim (cached once)
 
-    // Shared part meshes (sized at construction, transformed per frame).
-    Mesh thigh_{}, shin_{}, foot_{}, joint_{}, torsoBottom_{}, torsoTop_{}, head_{}, visor_{},
-        chest_{}, pad_{}, upperArm_{}, lowerArm_{}, gunMount_{}, barrel_{};
-
-    // Bird-class head meshes (only generated for the bird build profile).
-    Mesh beak_{}, beakLower_{}, eye_{}, crest_{};
-
-    // Detail meshes for industrial/mech aesthetic
-    Mesh torsoPanel1_{}, torsoPanel2_{}, torsoPanel3_{}, torsoPanel4_{}, torsoPanel5_{}, torsoPanel6_{};
-    Mesh vent1_{}, vent2_{}, vent3_{}, vent4_{}, vent5_{}, vent6_{};
-    Mesh shoulderPlateL_{}, shoulderPlateR_{};
-    Mesh elbowPiston1_{}, elbowPiston2_{}, elbowJoint_{};
-    Mesh kneePiston1_{}, kneePiston2_{}, kneeArmor_{};
-    Mesh ankleActuator_{};
-    Mesh hipServo_{};
-    Mesh cableThigh_{}, cableShin_{}, cableUpperArm_{}, cableLowerArm_{};
-    Mesh chestDisplay_{};
-    Mesh backpack_{};
-    Mesh helmetVentL_{}, helmetVentR_{};
-    Mesh visorStrip1_{}, visorStrip2_{}, visorStrip3_{};
-    Mesh torsoSeam_{};
-    Mesh barrelVent1_{}, barrelVent2_{};
-    Mesh torsoSidePanel1_{}, torsoSidePanel2_{};
-    Mesh torsoHPanel1_{}, torsoHPanel2_{};
-    Mesh torsoBottomVent1_{}, torsoBottomVent2_{}, torsoBottomVent3_{}, torsoBottomVent4_{};
+    /**
+     * Shared composite meshes per robot class (Standard / Heavy): uploaded
+     * once and shared across every RobotRig of the same class, eliminating
+     * ~1,700 duplicate VBOs in large matches and merging rigid sub-details
+     * onto their parent bone meshes.
+     */
+    struct SharedMeshes;
+    std::shared_ptr<SharedMeshes> meshes_;
 };

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace {
 constexpr int kTextureSize = 256;
@@ -180,6 +181,50 @@ Texture2D makeWhiteTexture() {
     }
     return texture;
 }
+
+Texture2D makeFlatNormalTexture() {
+    Image image = GenImageColor(1, 1, Color{128, 128, 255, 255});
+    Texture2D texture = LoadTextureFromImage(image);
+    UnloadImage(image);
+    if (texture.id != 0) {
+        SetTextureFilter(texture, TEXTURE_FILTER_POINT);
+        SetTextureWrap(texture, TEXTURE_WRAP_REPEAT);
+    }
+    return texture;
+}
+
+/**
+ * Load a bundled CC0 seamless texture from disk (probing multiple launch
+ * directories so running from cpp/, cpp/build/, or repo root all work).
+ * Returns id 0 if unavailable so the caller can fall back to procedural art.
+ */
+Texture2D loadBundledTexture(const char* filename) {
+    const char* prefixes[] = {
+        "assets/textures/",
+        "../assets/textures/",
+        "cpp/assets/textures/",
+    };
+    char path[256];
+    for (const char* prefix : prefixes) {
+        std::snprintf(path, sizeof(path), "%s%s", prefix, filename);
+        if (!FileExists(path)) continue;
+        Image img = LoadImage(path);
+        if (img.data == nullptr) continue;
+        // Resize 1K sources to 512x512 for fast load & crisp mipmaps on older GPUs.
+        if (img.width > 512 || img.height > 512) {
+            ImageResize(&img, 512, 512);
+        }
+        Texture2D tex = LoadTextureFromImage(img);
+        UnloadImage(img);
+        if (tex.id != 0) {
+            GenTextureMipmaps(&tex);
+            SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
+            SetTextureWrap(tex, TEXTURE_WRAP_REPEAT);
+            return tex;
+        }
+    }
+    return Texture2D{};
+}
 }  // namespace
 
 SurfaceTextures::~SurfaceTextures() { shutdown(); }
@@ -188,19 +233,55 @@ void SurfaceTextures::init() {
     if (ready_) return;
     shutdown();
 
-    white_ = makeWhiteTexture();
-    concrete_ = makeConcreteTexture();
-    pillarMetal_ = makeMetalTexture(0x3f84d5b5u, 0.22f, 0.18f, 0.12f, 0.91f);
+    diffuse_[static_cast<int>(SurfaceKind::Default)] = makeWhiteTexture();
+    flatNormal_ = makeFlatNormalTexture();
     robotMetal_ = makeRobotMetalTexture();
 
-    ready_ = white_.id != 0 && concrete_.id != 0 && pillarMetal_.id != 0 &&
+    struct AssetSlot {
+        SurfaceKind kind;
+        const char* diffFile;
+        const char* norFile;
+    };
+    const AssetSlot slots[] = {
+        {SurfaceKind::Concrete, "concrete_diff.jpg", "concrete_nor.jpg"},
+        {SurfaceKind::Metal, "metal_diff.jpg", "metal_nor.jpg"},
+        {SurfaceKind::Brick, "brick_diff.jpg", "brick_nor.jpg"},
+        {SurfaceKind::Asphalt, "asphalt_diff.jpg", "asphalt_nor.jpg"},
+        {SurfaceKind::Sidewalk, "sidewalk_diff.jpg", "sidewalk_nor.jpg"},
+        {SurfaceKind::Sand, "sand_diff.jpg", "sand_nor.jpg"},
+    };
+
+    int cc0Loaded = 0;
+    for (const AssetSlot& slot : slots) {
+        const int idx = static_cast<int>(slot.kind);
+        diffuse_[idx] = loadBundledTexture(slot.diffFile);
+        if (diffuse_[idx].id != 0) {
+            ++cc0Loaded;
+        } else {
+            // Procedural fallback if bundled CC0 assets are missing.
+            if (slot.kind == SurfaceKind::Metal) {
+                diffuse_[idx] = makeMetalTexture(0x3f84d5b5u, 0.22f, 0.18f, 0.12f, 0.91f);
+            } else {
+                diffuse_[idx] = makeConcreteTexture();
+            }
+        }
+        normal_[idx] = loadBundledTexture(slot.norFile);
+    }
+
+    ready_ = diffuse_[static_cast<int>(SurfaceKind::Default)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::Concrete)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::Metal)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::Brick)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::Asphalt)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::Sidewalk)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::Sand)].id != 0 &&
              robotMetal_.id != 0;
     if (ready_) {
         TraceLog(LOG_INFO,
-                 "LIGHTING: surface textures generated (concrete, pillar metal, robot metal %dx%d)",
-                 kTextureSize, kTextureSize);
+                 "LIGHTING: surface textures ready (%d/6 CC0 PBR diffuse+normal pairs, robot metal %dx%d)",
+                 cc0Loaded, kTextureSize, kTextureSize);
     } else {
-        TraceLog(LOG_WARNING, "LIGHTING: failed to generate one or more surface textures");
+        TraceLog(LOG_WARNING, "LIGHTING: failed to initialize one or more surface textures");
     }
 }
 
@@ -209,20 +290,32 @@ void SurfaceTextures::shutdown() {
         if (texture.id != 0) UnloadTexture(texture);
         texture = Texture2D{};
     };
-    release(concrete_);
-    release(pillarMetal_);
+    for (int i = 0; i < kSurfaceKindCount; ++i) {
+        release(diffuse_[i]);
+        release(normal_[i]);
+    }
     release(robotMetal_);
-    release(white_);
+    release(flatNormal_);
     ready_ = false;
 }
 
 const Texture2D& SurfaceTextures::textureFor(SurfaceKind kind) const {
-    switch (kind) {
-        case SurfaceKind::Concrete:
-            return concrete_.id != 0 ? concrete_ : white_;
-        case SurfaceKind::Metal:
-            return pillarMetal_.id != 0 ? pillarMetal_ : white_;
-        default:
-            return white_;
+    const int idx = static_cast<int>(kind);
+    if (idx >= 0 && idx < kSurfaceKindCount && diffuse_[idx].id != 0) {
+        return diffuse_[idx];
     }
+    return diffuse_[static_cast<int>(SurfaceKind::Default)];
+}
+
+const Texture2D& SurfaceTextures::normalFor(SurfaceKind kind) const {
+    const int idx = static_cast<int>(kind);
+    if (idx >= 0 && idx < kSurfaceKindCount && normal_[idx].id != 0) {
+        return normal_[idx];
+    }
+    return flatNormal_;
+}
+
+bool SurfaceTextures::hasNormalMap(SurfaceKind kind) const {
+    const int idx = static_cast<int>(kind);
+    return idx >= 0 && idx < kSurfaceKindCount && normal_[idx].id != 0;
 }

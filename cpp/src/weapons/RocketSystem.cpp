@@ -163,14 +163,43 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
         damageSystem_.applyDamage(*direct, kDirectDamage, point, directPart);
     }
 
-    // Splash: snapshot the registry — applyDamage inside the loop can kill
-    // pieces whose death listeners register fresh debris chunks.
-    const std::vector<Damageable*> entities = damageSystem_.entities();
-    for (Damageable* entity : entities) {
+    // Splash: query spatial grid for nearby building pieces plus dynamic
+    // entities (robots + debris) instead of copying and scanning the entire
+    // ~100k-entity DamageSystem registry on every rocket detonation.
+    const float splashSq = kSplashRadius * kSplashRadius;
+    std::vector<Damageable*> splashTargets;
+    const auto& dynamicEntities = damageSystem_.raycastEntities();
+    splashTargets.reserve(dynamicEntities.size() + 64);
+    for (Damageable* entity : dynamicEntities) {
         if (entity == nullptr || entity == direct || entity == source) continue;
         if (!damageSystem_.isAlive(*entity)) continue;
-        if (Vector3Distance(entity->worldCenter(), point) <= kSplashRadius) {
-            damageSystem_.applyDamage(*entity, kSplashDamage, point, RobotPart::None);
+        if (Vector3DistanceSqr(entity->worldCenter(), point) <= splashSq) {
+            splashTargets.push_back(entity);
+        }
+    }
+    if (arena_ != nullptr) {
+        for (BuildingPiece* piece : arena_->piecesInRadius(point, kSplashRadius)) {
+            if (piece == nullptr || piece == direct || piece == source) continue;
+            if (!damageSystem_.isAlive(*piece)) continue;
+            if (Vector3DistanceSqr(piece->worldCenter(), point) <= splashSq) {
+                splashTargets.push_back(piece);
+            }
+        }
+    } else {
+        // Fallback for unit tests without an Arena attached.
+        const std::vector<Damageable*> allEntities = damageSystem_.entities();
+        for (Damageable* entity : allEntities) {
+            if (entity == nullptr || entity == direct || entity == source) continue;
+            if (!entity->raySpatiallyIndexed) continue;
+            if (!damageSystem_.isAlive(*entity)) continue;
+            if (Vector3DistanceSqr(entity->worldCenter(), point) <= splashSq) {
+                splashTargets.push_back(entity);
+            }
+        }
+    }
+    for (Damageable* target : splashTargets) {
+        if (damageSystem_.isAlive(*target)) {
+            damageSystem_.applyDamage(*target, kSplashDamage, point, RobotPart::None);
         }
     }
 

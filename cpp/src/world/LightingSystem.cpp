@@ -1,13 +1,91 @@
 #include "world/LightingSystem.hpp"
 
+#include "math/Geom.hpp"
 #include "rlgl.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+
+// GL entry points: opengl32 is linked and the GL context exists by the time
+// init() runs. Declared directly because the prebuilt raylib distribution
+// ships no GL loader header. opengl32.dll on Windows exports only GL 1.1
+// (glGetIntegerv); the core GL 3.3 functions the light uniform block needs
+// resolve through wglGetProcAddress once the context is current.
+extern "C" __declspec(dllimport) void __stdcall glGetIntegerv(unsigned int pname,
+                                                              int* params);
+extern "C" __declspec(dllimport) void* __stdcall wglGetProcAddress(
+    const char* name);
 
 namespace {
+// Subset of GL constants used here (see gl.h / glext.h for the full set).
+constexpr unsigned int kGlUniformBuffer = 0x8A11u;
+constexpr unsigned int kGlStreamDraw = 0x88E0u;
+constexpr unsigned int kGlMaxUniformBlockSize = 0x8A30u;
+constexpr unsigned int kGlUniformBlockDataSize = 0x8A40u;
+constexpr unsigned int kGlInvalidIndex = 0xFFFFFFFFu;
+/** std140 record size: 4 parallel vec4 arrays, 16 floats = 64 bytes/light. */
+constexpr int kLightStrideFloats = 16;
+
+// Function pointer types for the resolved core GL 3.3 entry points.
+using PFN_glGenBuffers = void (__stdcall*)(int n, unsigned int* buffers);
+using PFN_glDeleteBuffers = void (__stdcall*)(int n,
+                                              const unsigned int* buffers);
+using PFN_glBindBuffer = void (__stdcall*)(unsigned int target,
+                                           unsigned int buffer);
+using PFN_glBufferData = void (__stdcall*)(unsigned int target, ptrdiff_t size,
+                                           const void* data, unsigned int usage);
+using PFN_glBufferSubData = void (__stdcall*)(unsigned int target,
+                                              ptrdiff_t offset, ptrdiff_t size,
+                                              const void* data);
+using PFN_glGetUniformBlockIndex = unsigned int (__stdcall*)(
+    unsigned int program, const char* uniformBlockName);
+using PFN_glGetActiveUniformBlockiv = void (__stdcall*)(
+    unsigned int program, unsigned int uniformBlockIndex, unsigned int pname,
+    int* params);
+using PFN_glUniformBlockBinding = void (__stdcall*)(
+    unsigned int program, unsigned int uniformBlockIndex,
+    unsigned int uniformBlockBinding);
+using PFN_glBindBufferBase = void (__stdcall*)(unsigned int target,
+                                               unsigned int index,
+                                               unsigned int buffer);
+
+PFN_glGenBuffers pglGenBuffers = nullptr;
+PFN_glDeleteBuffers pglDeleteBuffers = nullptr;
+PFN_glBindBuffer pglBindBuffer = nullptr;
+PFN_glBufferData pglBufferData = nullptr;
+PFN_glBufferSubData pglBufferSubData = nullptr;
+PFN_glGetUniformBlockIndex pglGetUniformBlockIndex = nullptr;
+PFN_glGetActiveUniformBlockiv pglGetActiveUniformBlockiv = nullptr;
+PFN_glUniformBlockBinding pglUniformBlockBinding = nullptr;
+PFN_glBindBufferBase pglBindBufferBase = nullptr;
+
+/** Resolve the core GL 3.3 entry points once (init() runs with the context
+ *  current; wglGetProcAddress pointers remain valid for the process). */
+void resolveLightGlProcs() {
+    if (pglGenBuffers != nullptr) return;
+    pglGenBuffers = reinterpret_cast<PFN_glGenBuffers>(
+        wglGetProcAddress("glGenBuffers"));
+    pglDeleteBuffers = reinterpret_cast<PFN_glDeleteBuffers>(
+        wglGetProcAddress("glDeleteBuffers"));
+    pglBindBuffer = reinterpret_cast<PFN_glBindBuffer>(
+        wglGetProcAddress("glBindBuffer"));
+    pglBufferData = reinterpret_cast<PFN_glBufferData>(
+        wglGetProcAddress("glBufferData"));
+    pglBufferSubData = reinterpret_cast<PFN_glBufferSubData>(
+        wglGetProcAddress("glBufferSubData"));
+    pglGetUniformBlockIndex = reinterpret_cast<PFN_glGetUniformBlockIndex>(
+        wglGetProcAddress("glGetUniformBlockIndex"));
+    pglGetActiveUniformBlockiv = reinterpret_cast<PFN_glGetActiveUniformBlockiv>(
+        wglGetProcAddress("glGetActiveUniformBlockiv"));
+    pglUniformBlockBinding = reinterpret_cast<PFN_glUniformBlockBinding>(
+        wglGetProcAddress("glUniformBlockBinding"));
+    pglBindBufferBase = reinterpret_cast<PFN_glBindBufferBase>(
+        wglGetProcAddress("glBindBufferBase"));
+}
+
 uint32_t hash32(uint32_t x) {
     x ^= x >> 16;
     x *= 0x7feb352d;
@@ -43,31 +121,153 @@ float LightingSystem::flickerLevel(uint32_t seed, float time) {
 }
 
 LightingSystem::LightingSystem() {
-    pointLights_.reserve(kMaxPointLights);
+    pointLights_.reserve(kMaxPointLightsHard);
 }
 
 LightingSystem::~LightingSystem() {
     if (orbAssetsReady_) {
         // UnloadMaterial frees the shared gradient texture bound in its maps;
-        // the quad meshes are owned directly.
+        // the quad meshes are owned directly. Detach the shared lighting
+        // shader first so raylib's UnloadMaterial cannot free it out from
+        // under the UnloadShader below.
+        orbMaterial_.shader.id = rlGetShaderIdDefault();
         UnloadMaterial(orbMaterial_);
         UnloadMesh(orbCoreMesh_);
         UnloadMesh(orbHaloMesh_);
+        UnloadMesh(visorRedMesh_);
+        UnloadMesh(visorBlueMesh_);
+    }
+    if (coneAssetsReady_) {
+        UnloadMaterial(coneMaterial_);
+        UnloadMesh(coneMesh_);
+    }
+    if (lightUbo_ != 0) {
+        pglDeleteBuffers(1, &lightUbo_);
+        lightUbo_ = 0;
+    }
+    if (tileUbo_ != 0) {
+        pglDeleteBuffers(1, &tileUbo_);
+        tileUbo_ = 0;
     }
     surfaceTextures_.shutdown();
     UnloadShader(shader_);
 }
 
 void LightingSystem::init() {
-    shader_ = LoadShader("src/shaders/lighting.vs", "src/shaders/lighting.fs");
-    if (shader_.id == 0) {
-        TraceLog(LOG_ERROR, "LIGHTING: Failed to load PBR shaders");
-        return;
+    // The GL context is current here (created by InitWindow in main), so the
+    // core GL 3.3 entry points resolve now and stay valid for the process.
+    resolveLightGlProcs();
+
+    // The shader paths are working-directory sensitive: launching the
+    // executable from build/ (double-click, VS default) used to miss
+    // src/shaders entirely, and raylib then silently falls back to its
+    // default shader - which renders the whole map fullbright and breaks
+    // every material draw (the first-person viewmodel arms among them).
+    // Probe a few candidates so any launch directory finds the real files.
+    const char* vsCandidates[] = {"src/shaders/lighting.vs",
+                                  "shaders/lighting.vs",
+                                  "../src/shaders/lighting.vs",
+                                  "cpp/src/shaders/lighting.vs"};
+    const char* fsCandidates[] = {"src/shaders/lighting.fs",
+                                  "shaders/lighting.fs",
+                                  "../src/shaders/lighting.fs",
+                                  "cpp/src/shaders/lighting.fs"};
+    const char* vsPath = vsCandidates[0];
+    const char* fsPath = fsCandidates[0];
+    for (const char* candidate : vsCandidates) {
+        if (FileExists(candidate)) {
+            vsPath = candidate;
+            break;
+        }
+    }
+    for (const char* candidate : fsCandidates) {
+        if (FileExists(candidate)) {
+            fsPath = candidate;
+            break;
+        }
     }
 
+    // GPU uniform-block budget: capacity = how many 64-byte std140 light
+    // records fit in the largest uniform block the driver allows. Uniform
+    // blocks bypass the fragment-uniform component ceiling that capped the
+    // old packed uniform arrays at 256 lights (glGetIntegerv is declared at
+    // file scope; opengl32 is linked and the context exists by the time init
+    // runs).
+    constexpr int kLightBytes = kLightStrideFloats * static_cast<int>(sizeof(float));
+    int blockSize = 16384;  // GL 3.3 spec minimum
+    glGetIntegerv(kGlMaxUniformBlockSize, &blockSize);
+    if (blockSize <= 0) blockSize = 16384;
+
+    // Compile at the largest capacity the block allows, halving on failure.
+    // The probe is a hint only: some drivers (remote/software GL) report tiny
+    // budgets while happily linking much larger blocks, so the request never
+    // drops below the previously-proven 64-light baseline — a genuinely
+    // overloaded driver just fails the link and the ladder steps down. A
+    // failed build is never accepted: falling back to raylib's default
+    // shader is what rendered the whole map fullbright once before.
+    int capacity = std::clamp(std::max(blockSize / kLightBytes, 64), kMinPointLights,
+                              kMaxPointLightsHard);
+    Shader candidate{};
+    bool adopted = false;
+    while (capacity >= kMinPointLights) {
+        candidate = buildLightingShader(vsPath, fsPath, capacity);
+        if (candidate.id != 0) {
+            adopted = true;
+            break;
+        }
+        TraceLog(LOG_WARNING,
+                 "LIGHTING: shader failed at %d lights; retrying smaller", capacity);
+        capacity /= 2;
+    }
+    if (!adopted) {
+        TraceLog(LOG_ERROR,
+                 "LIGHTING: no working light capacity (%d..%d) - keeping last attempt",
+                 kMinPointLights, capacity);
+    }
+    shader_ = candidate;
+    lightCapacity_ = std::max(kMinPointLights, capacity);
+
     surfaceTextures_.init();
-    ready_ = true;
+    ready_ = shader_.id != 0;
+    if (!ready_) return;
     cacheUniformLocations();
+
+    // Bind the light block to binding point 0 and create the backing buffer,
+    // sized for the full compiled capacity; each frame uploads only the
+    // active prefix. glBindBufferBase also leaves the buffer on the generic
+    // target, so beginLighting's glBufferSubData hits it directly.
+    const unsigned int blockIndex = pglGetUniformBlockIndex(shader_.id, "LightBlock");
+    pglUniformBlockBinding(shader_.id, blockIndex, kLightBlockBinding);
+    pglGenBuffers(1, &lightUbo_);
+    pglBindBuffer(kGlUniformBuffer, lightUbo_);
+    pglBufferData(kGlUniformBuffer,
+                  static_cast<ptrdiff_t>(lightCapacity_) * kLightBytes, nullptr,
+                  kGlStreamDraw);
+    pglBindBuffer(kGlUniformBuffer, 0);
+    pglBindBufferBase(kGlUniformBuffer, kLightBlockBinding, lightUbo_);
+    uploadScratch_.resize(static_cast<size_t>(lightCapacity_) * kLightStrideFloats);
+
+    // Optional screen-space tiled light culling UBO (12x8 tiles x 32 slots =
+    // 12672 bytes). Falls back gracefully to full-list loop if unavailable.
+    const unsigned int tileBlockIndex =
+        pglGetUniformBlockIndex(shader_.id, "LightTileBlock");
+    constexpr int kTileInts = kTileCount + kTileCount * kMaxLightsPerTile;
+    constexpr int kTileBytes = kTileInts * static_cast<int>(sizeof(int));
+    if (tileBlockIndex != kGlInvalidIndex) {
+        int reportedTileBytes = 0;
+        pglGetActiveUniformBlockiv(shader_.id, tileBlockIndex,
+                                  kGlUniformBlockDataSize, &reportedTileBytes);
+        if (reportedTileBytes == kTileBytes) {
+            pglUniformBlockBinding(shader_.id, tileBlockIndex, kTileBlockBinding);
+            pglGenBuffers(1, &tileUbo_);
+            pglBindBuffer(kGlUniformBuffer, tileUbo_);
+            pglBufferData(kGlUniformBuffer, kTileBytes, nullptr, kGlStreamDraw);
+            pglBindBuffer(kGlUniformBuffer, 0);
+            pglBindBufferBase(kGlUniformBuffer, kTileBlockBinding, tileUbo_);
+            tileUploadScratch_.assign(static_cast<size_t>(kTileInts), 0);
+            tiledLightingReady_ = true;
+        }
+    }
 
     // Physically based defaults shared by geometry that does not override them.
     setMaterial(0.0f, 0.9f, 1.0f);
@@ -86,32 +286,78 @@ void LightingSystem::init() {
     SetShaderValue(shader_, fogEndLoc_, &kFogEnd, SHADER_UNIFORM_FLOAT);
 
     TraceLog(LOG_INFO,
-             "LIGHTING: PBR point-light system initialized (max %d lights, dark ambient)",
-             kMaxPointLights);
+             "LIGHTING: PBR point-light system initialized, capacity %d lights "
+             "(uniform block %d bytes, tiled=%d, dark ambient)",
+             lightCapacity_, blockSize, tiledLightingReady_ ? 1 : 0);
+}
+
+Shader LightingSystem::buildLightingShader(const char* vsPath, const char* fsPath,
+                                           int capacity) const {
+    char* vsText = LoadFileText(vsPath);
+    char* fsText = LoadFileText(fsPath);
+    if (vsText == nullptr || fsText == nullptr) {
+        TraceLog(LOG_ERROR, "LIGHTING: shader source missing (%s / %s)", vsPath, fsPath);
+        if (vsText != nullptr) UnloadFileText(vsText);
+        if (fsText != nullptr) UnloadFileText(fsText);
+        return Shader{};
+    }
+
+    // Rewrite the MAX_POINT_LIGHTS define to the requested capacity.
+    const char* marker = "#define MAX_POINT_LIGHTS";
+    const char* found = std::strstr(fsText, marker);
+    if (found == nullptr) {
+        TraceLog(LOG_ERROR, "LIGHTING: %s has no MAX_POINT_LIGHTS define", fsPath);
+        UnloadFileText(vsText);
+        UnloadFileText(fsText);
+        return Shader{};
+    }
+    const char* lineEnd = std::strchr(found, '\n');
+    if (lineEnd == nullptr) lineEnd = found + std::strlen(found);
+    const size_t prefixLen = static_cast<size_t>(found - fsText);
+    const size_t suffixLen = static_cast<size_t>(std::strlen(lineEnd));
+    char* built = static_cast<char*>(RL_MALLOC(prefixLen + 64 + suffixLen + 1));
+    std::memcpy(built, fsText, prefixLen);
+    const int written =
+        std::snprintf(built + prefixLen, 64, "#define MAX_POINT_LIGHTS %d", capacity);
+    std::memcpy(built + prefixLen + written, lineEnd, suffixLen + 1);
+
+    Shader shader = LoadShaderFromMemory(vsText, built);
+
+    // Validate: a broken program OR raylib's silent default-shader fallback
+    // must both fail here, so the caller retries smaller instead of
+    // rendering the map fullbright. The light block must resolve at exactly
+    // the compiled capacity's std140 size (4 x vec4 per record).
+    bool valid = shader.id != 0 &&
+                 GetShaderLocation(shader, "viewPos") != -1 &&
+                 GetShaderLocation(shader, "numPointLights") != -1;
+    if (valid) {
+        const unsigned int blockIndex =
+            pglGetUniformBlockIndex(shader.id, "LightBlock");
+        if (blockIndex == kGlInvalidIndex) {
+            valid = false;
+        } else {
+            int blockSize = 0;
+            pglGetActiveUniformBlockiv(shader.id, blockIndex,
+                                      kGlUniformBlockDataSize, &blockSize);
+            valid = blockSize ==
+                    capacity * kLightStrideFloats * static_cast<int>(sizeof(float));
+            if (valid) {
+                pglUniformBlockBinding(shader.id, blockIndex, kLightBlockBinding);
+            }
+        }
+    }
+    if (!valid) {
+        if (shader.id != 0) UnloadShader(shader);
+        shader = Shader{};
+    }
+
+    RL_FREE(built);
+    UnloadFileText(vsText);
+    UnloadFileText(fsText);
+    return shader;
 }
 
 void LightingSystem::cacheUniformLocations() {
-    for (int i = 0; i < kMaxPointLights; ++i) {
-        char buffer[64];
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].position", i);
-        lightLocs_[i][0] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].color", i);
-        lightLocs_[i][1] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].intensity", i);
-        lightLocs_[i][2] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].radius", i);
-        lightLocs_[i][3] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].flicker", i);
-        lightLocs_[i][4] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].active", i);
-        lightLocs_[i][5] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].spotDirection", i);
-        lightLocs_[i][6] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].spotCosInner", i);
-        lightLocs_[i][7] = GetShaderLocation(shader_, buffer);
-        std::snprintf(buffer, sizeof(buffer), "pointLights[%d].spotCosOuter", i);
-        lightLocs_[i][8] = GetShaderLocation(shader_, buffer);
-    }
     viewPosLoc_ = GetShaderLocation(shader_, "viewPos");
     numLightsLoc_ = GetShaderLocation(shader_, "numPointLights");
     useVertexColorLoc_ = GetShaderLocation(shader_, "useVertexColor");
@@ -122,9 +368,14 @@ void LightingSystem::cacheUniformLocations() {
     aoLoc_ = GetShaderLocation(shader_, "ao");
     diffuseMapLoc_ = GetShaderLocation(shader_, "texture0");
     if (diffuseMapLoc_ != -1) shader_.locs[SHADER_LOC_MAP_DIFFUSE] = diffuseMapLoc_;
+    normalMapLoc_ = GetShaderLocation(shader_, "normalMap");
+    useNormalMapLoc_ = GetShaderLocation(shader_, "useNormalMap");
+    normalStrengthLoc_ = GetShaderLocation(shader_, "normalStrength");
     fogColorLoc_ = GetShaderLocation(shader_, "fogColor");
     fogStartLoc_ = GetShaderLocation(shader_, "fogStart");
     fogEndLoc_ = GetShaderLocation(shader_, "fogEnd");
+    invScreenSizeLoc_ = GetShaderLocation(shader_, "invScreenSize");
+    useTiledLightsLoc_ = GetShaderLocation(shader_, "useTiledLights");
 }
 
 void LightingSystem::beginLighting(const Camera3D& camera) const {
@@ -135,7 +386,9 @@ void LightingSystem::beginLighting(const Camera3D& camera) const {
     lastFlushedSurfaceGroups_ = 0;
     lastFlushedConcreteCubes_ = 0;
     lastFlushedMetalCubes_ = 0;
-    pendingCubes_.clear();
+    for (auto& bucket : pendingBySurface_) bucket.clear();
+    queuedLightOrbs_.clear();
+    queuedVisorOrbs_.clear();
 
     rlEnableShader(shader_.id);
 
@@ -143,41 +396,158 @@ void LightingSystem::beginLighting(const Camera3D& camera) const {
         const int textureUnit = 0;
         SetShaderValue(shader_, diffuseMapLoc_, &textureUnit, SHADER_UNIFORM_INT);
     }
+    if (normalMapLoc_ != -1) {
+        const int normalUnit = 1;
+        SetShaderValue(shader_, normalMapLoc_, &normalUnit, SHADER_UNIFORM_INT);
+    }
+    if (useNormalMapLoc_ != -1) {
+        const int off = 0;
+        SetShaderValue(shader_, useNormalMapLoc_, &off, SHADER_UNIFORM_INT);
+    }
 
     const float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
     SetShaderValue(shader_, viewPosLoc_, viewPos, SHADER_UNIFORM_VEC3);
 
+    const geom::Frustum frustum = geom::Frustum::fromCamera(camera);
+    const Matrix viewMat = GetCameraMatrix(camera);
+    const float screenW = static_cast<float>(std::max(1, GetScreenWidth()));
+    const float screenH = static_cast<float>(std::max(1, GetScreenHeight()));
+    const float aspect = screenW / screenH;
+    const float tanHalfY = std::tan(camera.fovy * DEG2RAD * 0.5f);
+    const float tanHalfX = tanHalfY * aspect;
+    const float nearPlane = static_cast<float>(rlGetCullDistanceNear());
+
+    const bool doTileCull = tiledLightingReady_ && tileUbo_ != 0 &&
+                            invScreenSizeLoc_ != -1 && useTiledLightsLoc_ != -1;
+    int* tileCounts = doTileCull ? tileUploadScratch_.data() : nullptr;
+    int* tileIndices = doTileCull ? (tileUploadScratch_.data() + kTileCount) : nullptr;
+    if (doTileCull) {
+        std::memset(tileCounts, 0, static_cast<size_t>(kTileCount) * sizeof(int));
+    }
+
     int uniformIndex = 0;
-    for (const auto& light : pointLights_) {
-        if (!light.active || uniformIndex >= kMaxPointLights) continue;
+    float* scratch = uploadScratch_.data();
+    const auto binLightToTiles = [&](int lightSlot, const Vector3& sphereCenter,
+                                     float sphereRadius) {
+        if (!doTileCull) return;
+        // View-space position (raylib/OpenGL camera looks down -Z).
+        const float vx = viewMat.m0 * sphereCenter.x + viewMat.m4 * sphereCenter.y +
+                         viewMat.m8 * sphereCenter.z + viewMat.m12;
+        const float vy = viewMat.m1 * sphereCenter.x + viewMat.m5 * sphereCenter.y +
+                         viewMat.m9 * sphereCenter.z + viewMat.m13;
+        const float vz = viewMat.m2 * sphereCenter.x + viewMat.m6 * sphereCenter.y +
+                         viewMat.m10 * sphereCenter.z + viewMat.m14;
+        const float depth = -vz;
 
-        const int* locs = lightLocs_[uniformIndex];
-        const float pos[3] = {light.position.x, light.position.y, light.position.z};
-        SetShaderValue(shader_, locs[0], pos, SHADER_UNIFORM_VEC3);
+        int tx0 = 0, tx1 = kTileCols - 1;
+        int ty0 = 0, ty1 = kTileRows - 1;
+        if (depth - sphereRadius > nearPlane) {
+            const float zMin = depth - sphereRadius;
+            const float zMax = depth + sphereRadius;
+            const float xMin = vx - sphereRadius;
+            const float xMax = vx + sphereRadius;
+            const float yMin = vy - sphereRadius;
+            const float yMax = vy + sphereRadius;
+            const float ndcMinX = xMin / ((xMin < 0.0f ? zMin : zMax) * tanHalfX);
+            const float ndcMaxX = xMax / ((xMax > 0.0f ? zMin : zMax) * tanHalfX);
+            const float ndcMinY = yMin / ((yMin < 0.0f ? zMin : zMax) * tanHalfY);
+            const float ndcMaxY = yMax / ((yMax > 0.0f ? zMin : zMax) * tanHalfY);
+            if (ndcMaxX < -1.0f || ndcMinX > 1.0f || ndcMaxY < -1.0f || ndcMinY > 1.0f) {
+                return;
+            }
+            tx0 = std::clamp(static_cast<int>(std::floor((ndcMinX * 0.5f + 0.5f) * kTileCols)),
+                             0, kTileCols - 1);
+            tx1 = std::clamp(static_cast<int>(std::floor((ndcMaxX * 0.5f + 0.5f) * kTileCols)),
+                             0, kTileCols - 1);
+            ty0 = std::clamp(static_cast<int>(std::floor((ndcMinY * 0.5f + 0.5f) * kTileRows)),
+                             0, kTileRows - 1);
+            ty1 = std::clamp(static_cast<int>(std::floor((ndcMaxY * 0.5f + 0.5f) * kTileRows)),
+                             0, kTileRows - 1);
+        }
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            const int rowBase = ty * kTileCols;
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                const int tile = rowBase + tx;
+                const int c = tileCounts[tile];
+                if (c < 0) continue;  // already marked overflow
+                if (c >= kMaxLightsPerTile) {
+                    tileCounts[tile] = -1;  // fallback to full list for this tile
+                } else {
+                    tileIndices[tile * kMaxLightsPerTile + c] = lightSlot;
+                    tileCounts[tile] = c + 1;
+                }
+            }
+        }
+    };
 
-        const float col[3] = {light.color.x, light.color.y, light.color.z};
-        SetShaderValue(shader_, locs[1], col, SHADER_UNIFORM_VEC3);
+    const auto packLight = [&](const PointLight& light, const Vector3& cullCenter,
+                               float cullRadius) {
+        float* rec = scratch + static_cast<size_t>(uniformIndex) * kLightStrideFloats;
+        rec[0] = light.position.x;
+        rec[1] = light.position.y;
+        rec[2] = light.position.z;
+        rec[3] = light.radius;
 
-        SetShaderValue(shader_, locs[2], &light.intensity, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(shader_, locs[3], &light.radius, SHADER_UNIFORM_FLOAT);
+        rec[4] = light.color.x;
+        rec[5] = light.color.y;
+        rec[6] = light.color.z;
+        rec[7] = light.intensity;
 
         const float flicker =
             light.flickers ? flickerLevel(light.flickerSeed, time_) : 1.0f;
-        SetShaderValue(shader_, locs[4], &flicker, SHADER_UNIFORM_FLOAT);
+        rec[8] = light.spotDirection.x;
+        rec[9] = light.spotDirection.y;
+        rec[10] = light.spotDirection.z;
+        rec[11] = flicker;
 
-        const int active = 1;
-        SetShaderValue(shader_, locs[5], &active, SHADER_UNIFORM_INT);
-
-        const float spotDir[3] = {light.spotDirection.x, light.spotDirection.y,
-                                  light.spotDirection.z};
-        SetShaderValue(shader_, locs[6], spotDir, SHADER_UNIFORM_VEC3);
-        SetShaderValue(shader_, locs[7], &light.spotCosInner, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(shader_, locs[8], &light.spotCosOuter, SHADER_UNIFORM_FLOAT);
-
+        rec[12] = light.spotCosInner;
+        rec[13] = light.spotCosOuter;
+        rec[14] = light.radius > 1e-4f ? 1.0f / light.radius : 0.0f;
+        rec[15] = light.radius * light.radius;
+        binLightToTiles(uniformIndex, cullCenter, cullRadius);
         ++uniformIndex;
+    };
+    for (const auto& light : pointLights_) {
+        if (!light.active) continue;
+        // Spotlights test a tight bounding sphere shifted forward along the
+        // cone instead of a huge 2*radius sphere centered on the emitter.
+        if (light.spotCosOuter > -1.5f) {
+            const Vector3 coneCenter = Vector3Add(
+                light.position, Vector3Scale(light.spotDirection, light.radius * 0.5f));
+            const float coneBound = light.radius * 0.58f + 2.0f;
+            if (!frustum.intersectsSphere(coneCenter, coneBound)) continue;
+            packLight(light, coneCenter, coneBound);
+        } else {
+            const float omniBound = light.radius + 2.0f;
+            if (!frustum.intersectsSphere(light.position, omniBound)) continue;
+            packLight(light, light.position, light.radius);
+        }
     }
+    uploadedLights_ = uniformIndex;
 
     SetShaderValue(shader_, numLightsLoc_, &uniformIndex, SHADER_UNIFORM_INT);
+    if (uniformIndex > 0) {
+        pglBindBuffer(kGlUniformBuffer, lightUbo_);
+        pglBufferSubData(kGlUniformBuffer, 0,
+                         static_cast<ptrdiff_t>(uniformIndex) * kLightStrideFloats *
+                             static_cast<ptrdiff_t>(sizeof(float)),
+                         scratch);
+    }
+    if (doTileCull) {
+        const float invScreen[2] = {1.0f / screenW, 1.0f / screenH};
+        const int tiledFlag = uniformIndex > 0 ? 1 : 0;
+        SetShaderValue(shader_, invScreenSizeLoc_, invScreen, SHADER_UNIFORM_VEC2);
+        SetShaderValue(shader_, useTiledLightsLoc_, &tiledFlag, SHADER_UNIFORM_INT);
+        if (tiledFlag != 0) {
+            pglBindBuffer(kGlUniformBuffer, tileUbo_);
+            pglBufferSubData(kGlUniformBuffer, 0,
+                             static_cast<ptrdiff_t>(tileUploadScratch_.size() * sizeof(int)),
+                             tileUploadScratch_.data());
+        }
+    } else if (useTiledLightsLoc_ != -1) {
+        const int tiledFlag = 0;
+        SetShaderValue(shader_, useTiledLightsLoc_, &tiledFlag, SHADER_UNIFORM_INT);
+    }
     const int useVertexColor = 1;
     SetShaderValue(shader_, useVertexColorLoc_, &useVertexColor, SHADER_UNIFORM_INT);
 
@@ -190,9 +560,16 @@ void LightingSystem::endWorldPass() const {
     if (!ready_) return;
 
     flushWorldDraws();
+    flushQueuedOrbs();
     rlDrawRenderBatchActive();
+    rlActiveTextureSlot(1);
+    rlSetTexture(0);
     rlActiveTextureSlot(0);
     rlSetTexture(rlGetTextureIdDefault());
+    if (useNormalMapLoc_ != -1) {
+        const int off = 0;
+        SetShaderValue(shader_, useNormalMapLoc_, &off, SHADER_UNIFORM_INT);
+    }
     const int useVertexColor = 0;
     SetShaderValue(shader_, useVertexColorLoc_, &useVertexColor, SHADER_UNIFORM_INT);
 }
@@ -208,10 +585,13 @@ void LightingSystem::drawSky() const {
 
 int LightingSystem::registerPointLight(const Vector3& position, const Vector3& color,
                                        float intensity, float radius, bool flickers,
-                                       uint32_t flickerSeed, bool managed, float lifetime) {
-    if (pointLights_.size() >= kMaxPointLights) {
-        // Pool full: evict the dynamic light farthest from the camera so new
-        // flashes always land. Lamp-managed lights are never evicted here.
+                                       uint32_t flickerSeed, bool managed, float lifetime,
+                                       bool reserved) {
+    if (pointLights_.size() >= lightCapacity()) {
+        // Pool full: evict the farthest combat flash first, so flashes always
+        // land. Radius-activation lights (managed) come next for reserved
+        // registrations (player headlight / viewmodel arm light can never be
+        // starved); plain managed lights are never evicted here.
         int evictIndex = -1;
         float evictDistance = -1.0f;
         for (size_t i = 0; i < pointLights_.size(); ++i) {
@@ -226,8 +606,28 @@ int LightingSystem::registerPointLight(const Vector3& position, const Vector3& c
                 evictIndex = static_cast<int>(i);
             }
         }
+        if (evictIndex < 0 && reserved) {
+            for (size_t i = 0; i < pointLights_.size(); ++i) {
+                const PointLight& light = pointLights_[i];
+                if (!light.managed || light.reserved) continue;
+                const float dx = light.position.x - lastCameraPos_.x;
+                const float dy = light.position.y - lastCameraPos_.y;
+                const float dz = light.position.z - lastCameraPos_.z;
+                const float distance = dx * dx + dy * dy + dz * dz;
+                if (distance > evictDistance) {
+                    evictDistance = distance;
+                    evictIndex = static_cast<int>(i);
+                }
+            }
+        }
         if (evictIndex < 0) return -1;
-        pointLights_.erase(pointLights_.begin() + evictIndex);
+        const size_t evictPos = static_cast<size_t>(evictIndex);
+        lightIndexById_.erase(pointLights_[evictPos].id);
+        if (evictPos + 1 < pointLights_.size()) {
+            pointLights_[evictPos] = pointLights_.back();
+            lightIndexById_[pointLights_[evictPos].id] = evictPos;
+        }
+        pointLights_.pop_back();
     }
 
     PointLight light;
@@ -235,72 +635,76 @@ int LightingSystem::registerPointLight(const Vector3& position, const Vector3& c
     light.color = color;
     light.intensity = intensity;
     light.radius = radius;
-      light.flickers = flickers;
-      light.flickerSeed = flickerSeed;
-      light.lifetime = std::max(0.0f, lifetime);
-      light.active = true;
+    light.flickers = flickers;
+    light.flickerSeed = flickerSeed;
+    light.lifetime = std::max(0.0f, lifetime);
+    light.active = true;
     light.id = nextLightId_++;
     light.managed = managed;
+    light.reserved = reserved;
 
+    lightIndexById_[light.id] = pointLights_.size();
     pointLights_.push_back(light);
     return light.id;
 }
 
 int LightingSystem::registerSpotLight(const Vector3& position, const Vector3& direction,
                                       const Vector3& color, float intensity, float radius,
-                                      float cosInner, float cosOuter, bool managed) {
+                                      float cosInner, float cosOuter, bool managed,
+                                      bool reserved) {
     const int id = registerPointLight(position, color, intensity, radius,
-                                      /*flickers=*/false, /*flickerSeed=*/0, managed);
+                                      /*flickers=*/false, /*flickerSeed=*/0, managed,
+                                      /*lifetime=*/0.0f, reserved);
     if (id < 0) return id;
-    for (auto& light : pointLights_) {
-        if (light.id == id) {
-            light.spotDirection = Vector3Normalize(direction);
-            light.spotCosInner = cosInner;
-            light.spotCosOuter = cosOuter;
-            break;
-        }
+    const auto it = lightIndexById_.find(id);
+    if (it != lightIndexById_.end()) {
+        PointLight& light = pointLights_[it->second];
+        light.spotDirection = Vector3Normalize(direction);
+        light.spotCosInner = cosInner;
+        light.spotCosOuter = cosOuter;
     }
     return id;
 }
 
 bool LightingSystem::moveSpotLight(int lightId, const Vector3& position,
                                    const Vector3& direction) {
-    for (auto& light : pointLights_) {
-        if (light.id != lightId) continue;
-        if (!light.active) return false;
-        light.position = position;
-        light.spotDirection = Vector3Normalize(direction);
-        return true;
-    }
-    return false;
+    const auto it = lightIndexById_.find(lightId);
+    if (it == lightIndexById_.end()) return false;
+    PointLight& light = pointLights_[it->second];
+    if (!light.active) return false;
+    light.position = position;
+    light.spotDirection = Vector3Normalize(direction);
+    return true;
 }
 
 void LightingSystem::unregisterPointLight(int lightId) {
-    for (auto& light : pointLights_) {
-        if (light.id == lightId) {
-            light.active = false;
-            light.lifetime = 0.0f;
-            return;
-        }
-    }
+    const auto it = lightIndexById_.find(lightId);
+    if (it == lightIndexById_.end()) return;
+    PointLight& light = pointLights_[it->second];
+    light.active = false;
+    light.lifetime = 0.0f;
 }
 
 void LightingSystem::update(float dt) {
     time_ += dt;
 
-    for (auto& light : pointLights_) {
-        if (!light.active) continue;
-
-        if (light.lifetime > 0.0f) {
+    for (size_t i = 0; i < pointLights_.size();) {
+        PointLight& light = pointLights_[i];
+        if (light.active && light.lifetime > 0.0f) {
             light.lifetime -= dt;
             if (light.lifetime <= 0.0f) light.active = false;
         }
+        if (!light.active) {
+            lightIndexById_.erase(light.id);
+            if (i + 1 < pointLights_.size()) {
+                pointLights_[i] = pointLights_.back();
+                lightIndexById_[pointLights_[i].id] = i;
+            }
+            pointLights_.pop_back();
+        } else {
+            ++i;
+        }
     }
-
-    pointLights_.erase(
-        std::remove_if(pointLights_.begin(), pointLights_.end(),
-                       [](const PointLight& light) { return !light.active; }),
-        pointLights_.end());
 }
 
 int LightingSystem::activeLightCount() const {
@@ -317,6 +721,24 @@ int LightingSystem::dynamicLightCount() const {
         if (light.active && !light.managed) ++count;
     }
     return count;
+}
+
+int LightingSystem::managedLightCount() const {
+    int count = 0;
+    for (const PointLight& light : pointLights_) {
+        if (light.active && light.managed) ++count;
+    }
+    return count;
+}
+
+int LightingSystem::managedLightBudget() const {
+    // Hold back slots for combat flashes; on tiny pools the headroom shrinks
+    // so the reserved player lights always fit. The active ceiling bounds the
+    // fragment-loop cost: a dense district can hold hundreds of in-radius
+    // fixtures. No active-count ceiling: the GPU-measured capacity is the
+    // only limit, and scene light density is tuned to fit inside it.
+    const int headroom = std::min(kFlashLightHeadroom, lightCapacity_ / 4);
+    return std::max(0, lightCapacity_ - headroom);
 }
 
 void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color color,
@@ -351,7 +773,7 @@ void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color 
     cube.roll = roll;
     cube.surface = surface;
     cube.taper = std::clamp(taper, 0.05f, 1.0f);
-    pendingCubes_.push_back(cube);
+    pendingBySurface_[static_cast<int>(surface)].push_back(cube);
 }
 
 void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& size,
@@ -360,26 +782,36 @@ void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& siz
                                        Vector3 outPos[kCubeVertexCount],
                                        Vector3 outNormal[kCubeVertexCount],
                                        Vector2 outUv[kCubeVertexCount]) {
-    const float cosYaw = std::cos(yaw);
-    const float sinYaw = std::sin(yaw);
-    const float cosPitch = std::cos(pitch);
-    const float sinPitch = std::sin(pitch);
-    const float cosRoll = std::cos(roll);
-    const float sinRoll = std::sin(roll);
     const Vector3 half = Vector3Scale(size, 0.5f);
+    const bool hasRotation = (yaw != 0.0f || pitch != 0.0f || roll != 0.0f);
+    const float cosYaw = hasRotation ? std::cos(yaw) : 1.0f;
+    const float sinYaw = hasRotation ? std::sin(yaw) : 0.0f;
+    const float cosPitch = (pitch != 0.0f) ? std::cos(pitch) : 1.0f;
+    const float sinPitch = (pitch != 0.0f) ? std::sin(pitch) : 0.0f;
+    const float cosRoll = (roll != 0.0f) ? std::cos(roll) : 1.0f;
+    const float sinRoll = (roll != 0.0f) ? std::sin(roll) : 0.0f;
 
     // local->world orientation yaw(Y) * roll(Z) * pitch(X) - the inverse of
-    // geom::rayObb's world->local order. With pitch/roll = 0 this reduces to
-    // the original yaw-only rotation.
+    // geom::rayObb's world->local order. Fast path skips all rotations when
+    // axis-aligned (most ground/wall/debris cubes).
     const auto rotate = [&](const Vector3& local) {
+        if (!hasRotation) return local;
         float x = local.x;
-        float y = local.y * cosPitch - local.z * sinPitch;  // pitch about X
-        float z = local.y * sinPitch + local.z * cosPitch;
-        const float rolledX = x * cosRoll - y * sinRoll;    // roll about Z
-        const float rolledY = x * sinRoll + y * cosRoll;
-        x = rolledX;
-        y = rolledY;
-        return Vector3{x * cosYaw + z * sinYaw, y, -x * sinYaw + z * cosYaw};  // yaw about Y
+        float y = local.y;
+        float z = local.z;
+        if (pitch != 0.0f) {
+            const float ny = y * cosPitch - z * sinPitch;
+            const float nz = y * sinPitch + z * cosPitch;
+            y = ny;
+            z = nz;
+        }
+        if (roll != 0.0f) {
+            const float nx = x * cosRoll - y * sinRoll;
+            const float ny = x * sinRoll + y * cosRoll;
+            x = nx;
+            y = ny;
+        }
+        return Vector3{x * cosYaw + z * sinYaw, y, -x * sinYaw + z * cosYaw};
     };
     int vertexIndex = 0;
     const auto emitFace = [&](float nx, float ny, float nz,
@@ -431,10 +863,70 @@ void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& siz
               Vector3{1, -1, 1}});
 }
 
+float LightingSystem::tileSizeFor(SurfaceKind surface) {
+    switch (surface) {
+        case SurfaceKind::Concrete: return 4.0f;
+        case SurfaceKind::Metal:    return 3.0f;
+        case SurfaceKind::Brick:    return 3.5f;
+        case SurfaceKind::Asphalt:  return 6.5f;
+        case SurfaceKind::Sidewalk: return 3.5f;
+        case SurfaceKind::Sand:     return 9.0f;
+        default:                    return 1.0f;
+    }
+}
+
+void LightingSystem::bindSurfacePbrAndNormal(SurfaceKind surface) const {
+    float metallic = 0.0f;
+    float roughness = 0.90f;
+    float normalStrength = 0.0f;
+    switch (surface) {
+        case SurfaceKind::Concrete:
+            roughness = 0.90f;
+            normalStrength = 0.85f;
+            break;
+        case SurfaceKind::Metal:
+            metallic = 0.56f;
+            roughness = 0.48f;
+            normalStrength = 0.80f;
+            break;
+        case SurfaceKind::Brick:
+            roughness = 0.92f;
+            normalStrength = 0.95f;
+            break;
+        case SurfaceKind::Asphalt:
+            roughness = 0.82f;
+            normalStrength = 0.85f;
+            break;
+        case SurfaceKind::Sidewalk:
+            roughness = 0.88f;
+            normalStrength = 0.80f;
+            break;
+        case SurfaceKind::Sand:
+            roughness = 0.96f;
+            normalStrength = 0.72f;
+            break;
+        default:
+            break;
+    }
+    setMaterial(metallic, roughness, 1.0f);
+
+    const bool hasNormal = normalStrength > 0.001f && surfaceTextures_.hasNormalMap(surface);
+    if (useNormalMapLoc_ != -1) {
+        const int flag = hasNormal ? 1 : 0;
+        SetShaderValue(shader_, useNormalMapLoc_, &flag, SHADER_UNIFORM_INT);
+    }
+    if (normalStrengthLoc_ != -1) {
+        SetShaderValue(shader_, normalStrengthLoc_, &normalStrength, SHADER_UNIFORM_FLOAT);
+    }
+    if (hasNormal) {
+        rlActiveTextureSlot(1);
+        rlSetTexture(surfaceTextures_.normalFor(surface).id);
+        rlActiveTextureSlot(0);
+    }
+}
+
 void LightingSystem::emitCube(const PendingCube& cube) const {
-    const float tileSize = cube.surface == SurfaceKind::Concrete ? 2.0f
-                           : cube.surface == SurfaceKind::Metal ? 1.5f
-                                                                : 1.0f;
+    const float tileSize = tileSizeFor(cube.surface);
     Vector3 pos[kCubeVertexCount];
     Vector3 normal[kCubeVertexCount];
     Vector2 uv[kCubeVertexCount];
@@ -453,7 +945,7 @@ void LightingSystem::emitCube(const PendingCube& cube) const {
 
 void LightingSystem::ensureStaticMaterials() const {
     if (staticMaterialsReady_) return;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kSurfaceKindCount; ++i) {
         staticMaterials_[i] = LoadMaterialDefault();
         staticMaterials_[i].shader = shader_;
         staticMaterials_[i].maps[MATERIAL_MAP_DIFFUSE].texture =
@@ -466,16 +958,7 @@ void LightingSystem::drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) c
     if (!ready_ || mesh.vertexCount == 0) return;
     ensureStaticMaterials();
 
-    // Same per-surface PBR values the batched world pass sets per group.
-    float metallic = 0.0f;
-    float roughness = 0.9f;
-    if (surface == SurfaceKind::Concrete) {
-        roughness = 0.94f;
-    } else if (surface == SurfaceKind::Metal) {
-        metallic = 0.62f;
-        roughness = 0.45f;
-    }
-    setMaterial(metallic, roughness, 1.0f);
+    bindSurfacePbrAndNormal(surface);
     DrawMesh(mesh, staticMaterials_[static_cast<int>(surface)], MatrixIdentity());
 }
 
@@ -531,6 +1014,7 @@ Mesh MakeGlowQuadMesh(unsigned char r, unsigned char g, unsigned char b) {
     UploadMesh(&mesh, false);
     return mesh;
 }
+
 }  // namespace
 
 void LightingSystem::ensureOrbAssets() const {
@@ -562,6 +1046,8 @@ void LightingSystem::ensureOrbAssets() const {
     // brightness so the glow reads as a haze around a defined light.
     orbCoreMesh_ = MakeGlowQuadMesh(255, 244, 208);
     orbHaloMesh_ = MakeGlowQuadMesh(97, 78, 48);
+    visorRedMesh_ = MakeGlowQuadMesh(255, 48, 42);
+    visorBlueMesh_ = MakeGlowQuadMesh(82, 168, 255);
 
     orbMaterial_ = LoadMaterialDefault();
     orbMaterial_.shader = shader_;
@@ -571,12 +1057,13 @@ void LightingSystem::ensureOrbAssets() const {
 
 void LightingSystem::drawLightOrb(const Vector3& position, float radius, bool oval,
                                   const Vector3& normal) const {
-    if (!ready_ || !orbAssetsReady_) return;
+    if (!ready_) return;
     ensureOrbAssets();
+    if (!orbAssetsReady_) return;
 
     // Wall-aligned basis: local X/Y span the surface, local Z is the outward
     // normal. The flat glow quads then hug the wall and depth testing hides
-    // them from behind — the glow cannot bleed through to the other side.
+    // them from behind - the glow cannot bleed through to the other side.
     Vector3 n = normal;
     if (Vector3LengthSqr(n) < 1e-6f) {
         // No surface given: billboard toward the camera (legacy behavior).
@@ -598,43 +1085,242 @@ void LightingSystem::drawLightOrb(const Vector3& position, float radius, bool ov
         BasisScaleMatrix(t, b, n, corePos, coreX, coreY, radius * 0.5f);
     const Matrix halo = BasisScaleMatrix(t, b, n, haloPos, coreX * 2.2f, coreY * 2.2f,
                                          radius * 0.5f);
-    BeginBlendMode(BLEND_ADDITIVE);
+    // The caller owns the BLEND_ADDITIVE bracket: orb quads are issued in
+    // runs (all fixture orbs of a frame), so one blend pair covers the whole
+    // run instead of flipping render state per orb.
     DrawMesh(orbHaloMesh_, orbMaterial_, halo);
     DrawMesh(orbCoreMesh_, orbMaterial_, core);
-    EndBlendMode();
 }
+
+void LightingSystem::drawVisorGlowOrb(const Vector3& position, float halfWidth,
+                                      float halfHeight, bool friendly) const {
+    if (!ready_) return;
+    ensureOrbAssets();
+    if (!orbAssetsReady_) return;
+
+    // Billboard toward camera so distant visors never vanish edge-on and
+    // always cover multiple screen pixels without rasterization flicker.
+    Vector3 n = Vector3Subtract(lastCameraPos_, position);
+    const float lenSq = Vector3LengthSqr(n);
+    if (lenSq < 1e-6f) return;
+    n = Vector3Scale(n, 1.0f / std::sqrt(lenSq));
+    const Vector3 t = std::fabs(n.y) > 0.99f
+                          ? Vector3{1.0f, 0.0f, 0.0f}
+                          : Vector3Normalize(Vector3CrossProduct(Vector3{0.0f, 1.0f, 0.0f}, n));
+    const Vector3 b = Vector3CrossProduct(n, t);
+
+    const Matrix mat = BasisScaleMatrix(t, b, n, position, halfWidth, halfHeight, 1.0f);
+    DrawMesh(friendly ? visorBlueMesh_ : visorRedMesh_, orbMaterial_, mat);
+}
+
+void LightingSystem::ensureConeAssets() const {
+    if (coneAssetsReady_) return;
+
+    // Smoothly fading open cone from z = 0 (narrow lens) to z = 1 (wide faded
+    // tip). Vertex colors ramp smoothly from bright near the lens to pure
+    // black at the far edge so additive blending produces a seamless beam
+    // haze with no hard end cap.
+    constexpr int kSlices = 14;
+    constexpr int kRings = 4;  // 3 frustum bands along z
+    const float ringZ[kRings] = {0.0f, 0.18f, 0.55f, 1.0f};
+    const float ringR[kRings] = {0.04f, 0.22f, 0.58f, 1.0f};
+    const float ringFade[kRings] = {1.0f, 0.58f, 0.18f, 0.0f};
+
+    const int quadCount = kSlices * (kRings - 1);
+    const int vertexCount = quadCount * 4;
+    Mesh mesh{};
+    mesh.vertexCount = vertexCount;
+    mesh.triangleCount = quadCount * 2;
+    mesh.vertices = static_cast<float*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 3 * sizeof(float)));
+    mesh.normals = static_cast<float*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 3 * sizeof(float)));
+    mesh.texcoords = static_cast<float*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 2 * sizeof(float)));
+    mesh.colors = static_cast<unsigned char*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 4 * sizeof(unsigned char)));
+    mesh.indices = static_cast<unsigned short*>(RL_MALLOC(static_cast<size_t>(quadCount) * 6 * sizeof(unsigned short)));
+
+    int v = 0;
+    int q = 0;
+    for (int r = 0; r < kRings - 1; ++r) {
+        const float z0 = ringZ[r];
+        const float z1 = ringZ[r + 1];
+        const float rad0 = ringR[r];
+        const float rad1 = ringR[r + 1];
+        const unsigned char c0 = static_cast<unsigned char>(std::clamp(ringFade[r] * 255.0f, 0.0f, 255.0f));
+        const unsigned char c1 = static_cast<unsigned char>(std::clamp(ringFade[r + 1] * 255.0f, 0.0f, 255.0f));
+        for (int s = 0; s < kSlices; ++s) {
+            const float a0 = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(kSlices);
+            const float a1 = (2.0f * PI * static_cast<float>(s + 1)) / static_cast<float>(kSlices);
+            const float ca0 = std::cos(a0), sa0 = std::sin(a0);
+            const float ca1 = std::cos(a1), sa1 = std::sin(a1);
+            const Vector3 pts[4] = {
+                {ca0 * rad0, sa0 * rad0, z0},
+                {ca1 * rad0, sa1 * rad0, z0},
+                {ca1 * rad1, sa1 * rad1, z1},
+                {ca0 * rad1, sa0 * rad1, z1},
+            };
+            const unsigned char fades[4] = {c0, c0, c1, c1};
+            const unsigned short base = static_cast<unsigned short>(v);
+            for (int k = 0; k < 4; ++k) {
+                mesh.vertices[v * 3 + 0] = pts[k].x;
+                mesh.vertices[v * 3 + 1] = pts[k].y;
+                mesh.vertices[v * 3 + 2] = pts[k].z;
+                mesh.normals[v * 3 + 0] = 0.0f;
+                mesh.normals[v * 3 + 1] = 1.0f;
+                mesh.normals[v * 3 + 2] = 0.0f;
+                mesh.texcoords[v * 2 + 0] = 0.0f;
+                mesh.texcoords[v * 2 + 1] = 0.0f;
+                mesh.colors[v * 4 + 0] = fades[k];
+                mesh.colors[v * 4 + 1] = fades[k];
+                mesh.colors[v * 4 + 2] = fades[k];
+                mesh.colors[v * 4 + 3] = 255;
+                ++v;
+            }
+            mesh.indices[q * 6 + 0] = base;
+            mesh.indices[q * 6 + 1] = static_cast<unsigned short>(base + 1);
+            mesh.indices[q * 6 + 2] = static_cast<unsigned short>(base + 2);
+            mesh.indices[q * 6 + 3] = base;
+            mesh.indices[q * 6 + 4] = static_cast<unsigned short>(base + 2);
+            mesh.indices[q * 6 + 5] = static_cast<unsigned short>(base + 3);
+            ++q;
+        }
+    }
+    UploadMesh(&mesh, false);
+    coneMesh_ = mesh;
+    coneMaterial_ = LoadMaterialDefault();
+    coneAssetsReady_ = true;
+}
+
+void LightingSystem::drawVolumetricCone(const Vector3& origin, const Vector3& direction,
+                                        float length, float endRadius, Color color,
+                                        float opacity) const {
+    ensureConeAssets();
+    if (!coneAssetsReady_ || length <= 0.01f || opacity <= 0.001f) return;
+
+    const float dirLenSq = Vector3LengthSqr(direction);
+    if (dirLenSq < 1e-6f) return;
+    const Vector3 zAxis = Vector3Scale(direction, 1.0f / std::sqrt(dirLenSq));
+    const Vector3 refUp = std::fabs(zAxis.y) > 0.99f ? Vector3{1.0f, 0.0f, 0.0f}
+                                                     : Vector3{0.0f, 1.0f, 0.0f};
+    const Vector3 xAxis = Vector3Normalize(Vector3CrossProduct(refUp, zAxis));
+    const Vector3 yAxis = Vector3CrossProduct(zAxis, xAxis);
+
+    const float scale = std::clamp(opacity, 0.0f, 1.0f);
+    coneMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = Color{
+        static_cast<unsigned char>(std::clamp(static_cast<float>(color.r) * scale, 0.0f, 255.0f)),
+        static_cast<unsigned char>(std::clamp(static_cast<float>(color.g) * scale, 0.0f, 255.0f)),
+        static_cast<unsigned char>(std::clamp(static_cast<float>(color.b) * scale, 0.0f, 255.0f)),
+        255};
+    const Matrix mat =
+        BasisScaleMatrix(xAxis, yAxis, zAxis, origin, endRadius, endRadius, length);
+    DrawMesh(coneMesh_, coneMaterial_, mat);
+}
+void LightingSystem::queueLightOrb(const Vector3& position, float radius, bool oval,
+                                   const Vector3& normal) const {
+    if (!ready_) return;
+    queuedLightOrbs_.push_back(QueuedLightOrb{position, radius, oval, normal});
+}
+
+void LightingSystem::queueVisorGlowOrb(const Vector3& position, float halfWidth,
+                                       float halfHeight, bool friendly) const {
+    if (!ready_) return;
+    queuedVisorOrbs_.push_back(QueuedVisorOrb{position, halfWidth, halfHeight, friendly});
+}
+
+void LightingSystem::flushQueuedOrbs() const {
+    if (queuedLightOrbs_.empty() && queuedVisorOrbs_.empty()) return;
+    ensureOrbAssets();
+    if (!orbAssetsReady_) {
+        queuedLightOrbs_.clear();
+        queuedVisorOrbs_.clear();
+        return;
+    }
+
+    // Batch every building fixture orb and distant visor orb in the frame into
+    // a single rlgl quad batch under ONE additive blend bracket instead of
+    // issuing 2 DrawMesh calls per orb (~2000 draw calls on dense city maps).
+    const auto emitOrbQuad = [&](const Vector3& pos, const Vector3& t, const Vector3& b,
+                                 const Vector3& n, float hx, float hy,
+                                 unsigned char r, unsigned char g, unsigned char bl) {
+        const Vector3 tx = Vector3Scale(t, hx);
+        const Vector3 by = Vector3Scale(b, hy);
+        const Vector3 p0 = Vector3Subtract(Vector3Subtract(pos, tx), by);
+        const Vector3 p1 = Vector3Subtract(Vector3Add(pos, tx), by);
+        const Vector3 p2 = Vector3Add(Vector3Add(pos, tx), by);
+        const Vector3 p3 = Vector3Add(Vector3Subtract(pos, tx), by);
+        rlColor4ub(r, g, bl, 0);  // alpha = 0 -> emissive shader path
+        rlNormal3f(n.x, n.y, n.z);
+        rlTexCoord2f(0.0f, 0.0f); rlVertex3f(p0.x, p0.y, p0.z);
+        rlTexCoord2f(1.0f, 0.0f); rlVertex3f(p1.x, p1.y, p1.z);
+        rlTexCoord2f(1.0f, 1.0f); rlVertex3f(p2.x, p2.y, p2.z);
+        rlTexCoord2f(0.0f, 1.0f); rlVertex3f(p3.x, p3.y, p3.z);
+    };
+
+    BeginBlendMode(BLEND_ADDITIVE);
+    rlDisableDepthMask();
+    rlActiveTextureSlot(0);
+    rlSetTexture(orbGlowTexture_.id);
+    rlBegin(RL_QUADS);
+    for (const QueuedLightOrb& orb : queuedLightOrbs_) {
+        Vector3 n = orb.normal;
+        const float nLenSq = Vector3LengthSqr(n);
+        if (nLenSq < 1e-6f) {
+            n = Vector3Subtract(lastCameraPos_, orb.position);
+        }
+        const float lenSq = Vector3LengthSqr(n);
+        if (lenSq < 1e-6f) continue;
+        n = Vector3Scale(n, 1.0f / std::sqrt(lenSq));
+        const Vector3 t = std::fabs(n.y) > 0.99f
+                              ? Vector3{1.0f, 0.0f, 0.0f}
+                              : Vector3Normalize(Vector3CrossProduct(Vector3{0.0f, 1.0f, 0.0f}, n));
+        const Vector3 b = Vector3CrossProduct(n, t);
+        const float coreX = orb.radius * (orb.oval ? 1.25f : 1.0f);
+        const float coreY = orb.radius * (orb.oval ? 0.62f : 1.0f);
+        const Vector3 haloPos = Vector3Add(orb.position, Vector3Scale(n, 0.015f));
+        const Vector3 corePos = Vector3Add(orb.position, Vector3Scale(n, 0.035f));
+        emitOrbQuad(haloPos, t, b, n, coreX * 2.2f, coreY * 2.2f, 97, 78, 48);
+        emitOrbQuad(corePos, t, b, n, coreX, coreY, 255, 244, 208);
+    }
+    for (const QueuedVisorOrb& visor : queuedVisorOrbs_) {
+        Vector3 n = Vector3Subtract(lastCameraPos_, visor.position);
+        const float lenSq = Vector3LengthSqr(n);
+        if (lenSq < 1e-6f) continue;
+        n = Vector3Scale(n, 1.0f / std::sqrt(lenSq));
+        const Vector3 t = std::fabs(n.y) > 0.99f
+                              ? Vector3{1.0f, 0.0f, 0.0f}
+                              : Vector3Normalize(Vector3CrossProduct(Vector3{0.0f, 1.0f, 0.0f}, n));
+        const Vector3 b = Vector3CrossProduct(n, t);
+        if (visor.friendly) {
+            emitOrbQuad(visor.position, t, b, n, visor.halfW, visor.halfH, 82, 168, 255);
+        } else {
+            emitOrbQuad(visor.position, t, b, n, visor.halfW, visor.halfH, 255, 48, 42);
+        }
+    }
+    rlEnd();
+    rlDrawRenderBatchActive();
+    rlSetTexture(rlGetTextureIdDefault());
+    rlEnableDepthMask();
+    EndBlendMode();
+
+    queuedLightOrbs_.clear();
+    queuedVisorOrbs_.clear();
+}
+
 void LightingSystem::flushWorldDraws() const {
-    const SurfaceKind order[] = {SurfaceKind::Concrete, SurfaceKind::Metal,
-                                 SurfaceKind::Default};
+    const SurfaceKind order[] = {
+        SurfaceKind::Concrete, SurfaceKind::Brick, SurfaceKind::Metal,
+        SurfaceKind::Asphalt,  SurfaceKind::Sidewalk, SurfaceKind::Sand,
+        SurfaceKind::Default};
     int surfaceGroups = 0;
     int concreteCubes = 0;
     int metalCubes = 0;
     for (const SurfaceKind surface : order) {
-        int cubeCount = 0;
-        for (const PendingCube& cube : pendingCubes_) {
-            if (cube.surface == surface) ++cubeCount;
-        }
+        auto& bucket = pendingBySurface_[static_cast<int>(surface)];
+        const int cubeCount = static_cast<int>(bucket.size());
         if (cubeCount == 0) continue;
         ++surfaceGroups;
         if (surface == SurfaceKind::Concrete) concreteCubes = cubeCount;
         if (surface == SurfaceKind::Metal) metalCubes = cubeCount;
 
-        float metallic = 0.0f;
-        float roughness = 0.9f;
-        if (surface == SurfaceKind::Concrete) {
-            roughness = 0.94f;
-        } else if (surface == SurfaceKind::Metal) {
-            metallic = 0.62f;
-            roughness = 0.45f;
-        }
-        if (metallicLoc_ != -1) {
-            SetShaderValue(shader_, metallicLoc_, &metallic, SHADER_UNIFORM_FLOAT);
-        }
-        if (roughnessLoc_ != -1) {
-            SetShaderValue(shader_, roughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
-        }
-        float ao = 1.0f;
-        if (aoLoc_ != -1) SetShaderValue(shader_, aoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+        bindSurfacePbrAndNormal(surface);
 
         const Texture2D& texture = surfaceTextures_.textureFor(surface);
         const unsigned int textureId =
@@ -642,16 +1328,18 @@ void LightingSystem::flushWorldDraws() const {
         rlActiveTextureSlot(0);
         rlSetTexture(textureId);
 
-        for (const PendingCube& cube : pendingCubes_) {
-            if (cube.surface == surface) emitCube(cube);
-        }
+        for (const PendingCube& cube : bucket) emitCube(cube);
         rlDrawRenderBatchActive();
+        bucket.clear();
     }
 
     lastFlushedSurfaceGroups_ = surfaceGroups;
     lastFlushedConcreteCubes_ = concreteCubes;
     lastFlushedMetalCubes_ = metalCubes;
-    pendingCubes_.clear();
+    if (useNormalMapLoc_ != -1) {
+        const int off = 0;
+        SetShaderValue(shader_, useNormalMapLoc_, &off, SHADER_UNIFORM_INT);
+    }
     rlActiveTextureSlot(0);
     rlSetTexture(rlGetTextureIdDefault());
     setMaterial(0.0f, 0.9f, 1.0f);
@@ -667,4 +1355,13 @@ void LightingSystem::setMaterial(float metallic, float roughness, float ao) cons
         SetShaderValue(shader_, roughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
     }
     if (aoLoc_ != -1) SetShaderValue(shader_, aoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+}
+
+void LightingSystem::setAmbientFloor(float level) const {
+    if (!ready_) return;
+    const float color[3] = {level, level, level};
+    SetShaderValue(shader_,
+                   ambientLoc_ != -1 ? ambientLoc_
+                                     : GetShaderLocation(shader_, "ambientColor"),
+                   color, SHADER_UNIFORM_VEC3);
 }

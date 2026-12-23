@@ -208,8 +208,12 @@ void DebrisSystem::update(float dt, const std::vector<Vector3>& robotPositions) 
 
 // --- Rendering ---------------------------------------------------------------------------
 
-void DebrisSystem::draw() const {
+void DebrisSystem::draw(const geom::Frustum* frustum) const {
     for (const auto& chunk : chunks_) {
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(chunk->position, chunk->half * 1.8f)) {
+            continue;
+        }
         const Quaternion q = QuaternionFromEuler(chunk->rotation.x, chunk->rotation.y,
                                                  chunk->rotation.z);
         // World transform: v' = T * R * S * v (scale first, translation last).

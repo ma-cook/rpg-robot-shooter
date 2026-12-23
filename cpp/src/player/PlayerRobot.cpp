@@ -106,6 +106,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     const float prevX = position.x;
     const float prevZ = position.z;
     float moveYaw = rig.pelvisYaw;
+    float moveDirX = 0.0f;
+    float moveDirZ = 0.0f;
     float intendedSpeed = 0.0f;
     if (dashing_) {
         // Dash movement: the locked direction at 2.5x base speed (leg damage
@@ -116,6 +118,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         position.x += dashDir_.x * dashSpeed * dt;
         position.z += dashDir_.z * dashSpeed * dt;
         intendedSpeed = dashSpeed;
+        moveDirX = dashDir_.x;
+        moveDirZ = dashDir_.z;
         moveYaw = std::atan2(dashDir_.x, dashDir_.z);
     } else if (moving) {
         const float len = std::sqrt(moveX * moveX + moveZ * moveZ);
@@ -134,6 +138,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         position.x += dirX * speed * dt;
         position.z += dirZ * speed * dt;
         intendedSpeed = speed;
+        moveDirX = dirX;
+        moveDirZ = dirZ;
         moveYaw = std::atan2(dirX, dirZ);
     }
 
@@ -143,8 +149,9 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     if ((dashing_ || moving) && highway_ != nullptr) {
         const auto walled = [&](float x, float z) {
             bool blocked = false;
-            highway_->groundHeight(Vector3{x, position.y, z}, position.y, kMaxStepUp,
-                                   &blocked);
+            // Only the blocked flag matters here; the ground height is not used.
+            (void)highway_->groundHeight(Vector3{x, position.y, z}, position.y, kMaxStepUp,
+                                         &blocked);
             return blocked;
         };
         if (walled(position.x, position.z)) {
@@ -223,27 +230,21 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     //    while Shift is held); legs swing while walking, then the active
     //    jump/jet offsets layer on top. While dashing the walk cycle freezes
     //    and the legs hand over to the dash lunge blend.
-    const float dx = aimPoint.x - position.x;
-    const float dz = aimPoint.z - position.z;
-    const float horiz = std::sqrt(dx * dx + dz * dz);
-    const float shoulderY = position.y + rig.visualYOffset + rig.build().shoulderY;
-    float pitch;
-    if (horiz > 0.05f) {
-        pitch = std::atan2(aimPoint.y - shoulderY, horiz);
-    } else {
-        pitch = aimPoint.y >= shoulderY ? RobotRig::kMaxArmPitch
-                                        : -RobotRig::kMaxArmPitch;
-    }
     const float targetRaise = input.raiseArms() ? 1.0f : 0.0f;
     raiseBlend_ += (targetRaise - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
-    rig.aimArms(pitch, raiseBlend_);
+    syncAimPitch(aimPoint);
 
     if (!dashing_ && moving && grounded_) {
         walkPhase_ += dt * kWalkCycleSpeed *
                       (crouched_ ? kCrouchWalkCycleScale : 1.0f);
-        // raiseBlend_ drives the gait blend: 0 = forward walk + swagger,
-        // 1 = aiming side-step shuffle with the swagger suppressed.
-        rig.poseWalk(walkPhase_, dt, raiseBlend_);
+        // Project world movement into pelvis frame: forward/backward input
+        // uses a normal stride even while aiming; lateral strafing relative to
+        // pelvis triggers the side-step shuffle.
+        const float sinP = std::sin(rig.pelvisYaw);
+        const float cosP = std::cos(rig.pelvisYaw);
+        const float forwardWeight = moveDirX * sinP + moveDirZ * cosP;
+        const float strafeWeight = -moveDirX * cosP + moveDirZ * sinP;
+        rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight);
     } else {
         rig.settleWalk(dt);
     }
@@ -257,6 +258,21 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     if (rig.shieldFlashTimer > 0.0f) {
         rig.shieldFlashTimer = std::max(0.0f, rig.shieldFlashTimer - dt);
     }
+}
+
+void PlayerRobot::syncAimPitch(const Vector3& aimPoint) {
+    const float dx = aimPoint.x - position.x;
+    const float dz = aimPoint.z - position.z;
+    const float horiz = std::sqrt(dx * dx + dz * dz);
+    const float shoulderY = position.y + rig.visualYOffset + rig.build().shoulderY;
+    float pitch;
+    if (horiz > 0.05f) {
+        pitch = std::atan2(aimPoint.y - shoulderY, horiz);
+    } else {
+        pitch = aimPoint.y >= shoulderY ? RobotRig::kMaxArmPitch
+                                        : -RobotRig::kMaxArmPitch;
+    }
+    rig.aimArms(pitch, raiseBlend_);
 }
 
 bool PlayerRobot::tryJump() {

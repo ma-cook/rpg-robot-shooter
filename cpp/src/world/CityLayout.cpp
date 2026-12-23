@@ -24,6 +24,11 @@ bool randBoolFromSeed(uint32_t seed, float prob) {
     return randFromSeed(seed, 0.0f, 1.0f) < prob;
 }
 
+float smoothstep01(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 BuildingShape shapeForCode(int code, int& variantOut) {
     variantOut = 0;
     switch (code & 7) {
@@ -46,8 +51,65 @@ BuildingDecay decayForStandard(int index) {
     return BuildingDecay::Weathered;
 }
 
+float buildingFootprintRadius(const BuildingSpec& spec) {
+    const float sx = spec.footprintScaleX > 0.1f ? spec.footprintScaleX : 1.0f;
+    const float sz = spec.footprintScaleZ > 0.1f ? spec.footprintScaleZ : 1.0f;
+    const float hx = 6.5f * sx;
+    const float hz = 6.5f * sz;
+    return std::sqrt(hx * hx + hz * hz);
+}
+
+bool buildingOverlapsRoads(const BuildingSpec& spec,
+                           const std::vector<CityRoad>& roads,
+                           float sidewalkMargin = 3.6f) {
+    const float sx = spec.footprintScaleX > 0.1f ? spec.footprintScaleX : 1.0f;
+    const float sz = spec.footprintScaleZ > 0.1f ? spec.footprintScaleZ : 1.0f;
+    const float pad = std::max(6.5f * sx, 6.5f * sz) + sidewalkMargin;
+    for (const CityRoad& road : roads) {
+        if (geom::pointNearObbXz(spec.position, pad, road.center, road.half, road.yaw)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool buildingOverlapsOthers(const BuildingSpec& candidate,
+                            const std::vector<BuildingSpec>& existing,
+                            float extraGap = 4.0f) {
+    const float rA = buildingFootprintRadius(candidate);
+    for (const BuildingSpec& other : existing) {
+        const float rB = buildingFootprintRadius(other);
+        const float dx = candidate.position.x - other.position.x;
+        const float dz = candidate.position.z - other.position.z;
+        const float minD = rA + rB + extraGap;
+        if (dx * dx + dz * dz < minD * minD) return true;
+    }
+    return false;
+}
+
+/**
+ * Single colossal 10-story landmark tower at the center of the map:
+ * footprint is half a standard 6x2 city block (~54u x 36u), and each of its
+ * 10 storeys is twice the height of a standard building floor (6.0u/floor).
+ */
+BuildingSpec makeCentralLandmarkSpec() {
+    BuildingSpec spec;
+    spec.position = Vector3{0.0f, 0.0f, 0.0f};
+    spec.yaw = 0.0f;
+    spec.shape = BuildingShape::Square;
+    spec.variant = 0;
+    spec.seed = 7777;
+    spec.decay = BuildingDecay::None;
+    spec.floorsOverride = 10;
+    spec.footprintScaleX = 4.5f;  // 54u wide (half of 6-column block)
+    spec.footprintScaleZ = 3.0f;  // 36u deep (2-row block depth)
+    spec.floorHeight = kFloorHeight * 2.0f;
+    spec.isLandmark = true;
+    return spec;
+}
+
 void addBlock(CityLayout& layout, float blockX, float blockZ, int blockIndex,
-              int& buildingIndex) {
+              int& buildingIndex, const HighwaySpec* highway = nullptr) {
     static constexpr float kColOffsets[6] = {-60.0f, -36.0f, -12.0f, 12.0f, 36.0f, 60.0f};
     static constexpr float kRowOffsets[2] = {-12.0f, 12.0f};
     static constexpr float kYaws[4] = {0.0f, PI * 0.5f, PI, -PI * 0.5f};
@@ -66,13 +128,19 @@ void addBlock(CityLayout& layout, float blockX, float blockZ, int blockIndex,
             spec.seed = 1000 + index * 37;
             spec.decay = decayForStandard(index);
             spec.floorsOverride = 0;
-            layout.buildings.push_back(spec);
             ++buildingIndex;
+
+            if (highway != nullptr && buildingOverlapsHighway(spec, *highway)) {
+                continue;
+            }
+            if (buildingOverlapsRoads(spec, layout.roads, 2.5f)) continue;
+            if (buildingOverlapsOthers(spec, layout.buildings, 2.5f)) continue;
+            layout.buildings.push_back(spec);
         }
     }
 }
 
-void buildRoads(CityLayout& layout) {
+void buildRoads(CityLayout& layout, bool withCentralPlaza) {
     const float kHalf = layout.arenaSize * 0.5f;
     const auto addX = [&](float z, float halfWidth, float xMin, float xMax) {
         CityRoad road;
@@ -89,19 +157,35 @@ void buildRoads(CityLayout& layout) {
         layout.roads.push_back(road);
     };
 
-    // Central cross avenues (the duel spawns look down the north-south one).
-    addX(0.0f, 8.0f, -kHalf, kHalf);
-    addZ(0.0f, 8.0f, -kHalf, kHalf);
+    if (withCentralPlaza) {
+        // Central cross avenues split cleanly around the 54x36 central 10-story
+        // landmark and merge into a grand plaza ring boulevard framing all 4
+        // sides of the tower.
+        addX(0.0f, 8.0f, -kHalf, -38.0f);
+        addX(0.0f, 8.0f, 38.0f, kHalf);
+        addZ(0.0f, 8.0f, -kHalf, -28.0f);
+        addZ(0.0f, 8.0f, 28.0f, kHalf);
+
+        // Plaza ring framing the central landmark (x in [-27, 27], z in [-18, 18]).
+        addX(-31.0f, 6.5f, -45.0f, 45.0f);
+        addX(31.0f, 6.5f, -45.0f, 45.0f);
+        addZ(-38.0f, 6.5f, -37.5f, 37.5f);
+        addZ(38.0f, 6.5f, -37.5f, 37.5f);
+    } else {
+        // Standard cross avenues (used for tiled outer survival districts).
+        addX(0.0f, 8.0f, -kHalf, kHalf);
+        addZ(0.0f, 8.0f, -kHalf, kHalf);
+    }
 
     // Team spawn avenues: clear east-west streets at z = +/-110.
     addX(-110.0f, 6.0f, -kHalf, kHalf);
     addX(110.0f, 6.0f, -kHalf, kHalf);
 
     // Inner district ring: roads around the four 6x2 blocks.
-    addX(-70.0f, 6.0f, -166.0f, 166.0f);
-    addX(70.0f, 6.0f, -166.0f, 166.0f);
-    addZ(-160.0f, 6.0f, -110.0f, 110.0f);
-    addZ(160.0f, 6.0f, -110.0f, 110.0f);
+    addX(-70.0f, 6.0f, -184.0f, 184.0f);
+    addX(70.0f, 6.0f, -184.0f, 184.0f);
+    addZ(-178.0f, 6.0f, -110.0f, 110.0f);
+    addZ(178.0f, 6.0f, -110.0f, 110.0f);
 
     // Outer standard blocks: inner street, cross streets and outer lane.
     addX(-202.0f, 6.0f, -280.0f, 280.0f);
@@ -110,8 +194,8 @@ void buildRoads(CityLayout& layout) {
     addZ(-100.0f, 6.0f, 190.0f, 298.0f);
     addZ(100.0f, 6.0f, -298.0f, -190.0f);
     addZ(100.0f, 6.0f, 190.0f, 298.0f);
-    addZ(-252.0f, 4.0f, -296.0f, 296.0f);
-    addZ(252.0f, 4.0f, -296.0f, 296.0f);
+    addZ(-252.0f, 4.5f, -296.0f, 296.0f);
+    addZ(252.0f, 4.5f, -296.0f, 296.0f);
 
     // Perimeter ring inside the boundary walls.
     addX(-292.0f, 5.0f, -298.0f, 298.0f);
@@ -120,75 +204,118 @@ void buildRoads(CityLayout& layout) {
     addZ(292.0f, 5.0f, -298.0f, 298.0f);
 }
 
-void buildGrass(CityLayout& layout) {
-    const float kHalf = layout.arenaSize * 0.5f;
-    constexpr float kCellSize = 25.0f;
-    const int gridSize = static_cast<int>(layout.arenaSize / kCellSize);
+/**
+ * Fill open sandy pockets between the main blocks with varied mid/low-rise
+ * urban infill buildings while strictly respecting roads, sidewalks, the
+ * overhead highway corridor, existing buildings, and spawn zones.
+ */
+void addInfillBuildings(CityLayout& layout, int& buildingIndex,
+                        const HighwaySpec& highway, uint32_t seed,
+                        int targetAdded) {
+    const float bound = layout.arenaSize * 0.5f - 28.0f;
+    static constexpr float kYaws[4] = {0.0f, PI * 0.5f, PI, -PI * 0.5f};
 
-    struct FootBox {
-        Vector3 center;
-        Vector3 half;
-        float yaw;
-    };
-    std::vector<FootBox> footprints;
-    footprints.reserve(layout.buildings.size());
-    for (const BuildingSpec& spec : layout.buildings) {
-        const std::vector<Vector2> poly = buildingFootprintLocal(spec.shape, spec.variant);
-        float halfX = 0.0f;
-        float halfZ = 0.0f;
-        for (const Vector2& p : poly) {
-            halfX = std::max(halfX, std::fabs(p.x));
-            halfZ = std::max(halfZ, std::fabs(p.y));
-        }
-        footprints.push_back(
-            FootBox{spec.position, Vector3{halfX, 0.0f, halfZ}, spec.yaw});
-    }
+    // Regular grid sweep + deterministic jitter fills open lots cleanly
+    // without clumping or leaving bare desert voids inside the city.
+    int added = 0;
+    const float step = 28.0f;
+    for (float gz = -bound; gz <= bound && added < targetAdded; gz += step) {
+        for (float gx = -bound; gx <= bound && added < targetAdded; gx += step) {
+            const uint32_t s = hash32(
+                seed ^ static_cast<uint32_t>(std::lround(gx + 2000.0f) * 73) ^
+                static_cast<uint32_t>(std::lround(gz + 2000.0f) * 977));
+            if (randFromSeed(s, 0.0f, 1.0f) > 0.58f) continue;
 
-    for (int gz = 0; gz < gridSize; ++gz) {
-        for (int gx = 0; gx < gridSize; ++gx) {
-            const Vector3 base{-kHalf + (static_cast<float>(gx) + 0.5f) * kCellSize,
-                               0.0f,
-                               -kHalf + (static_cast<float>(gz) + 0.5f) * kCellSize};
-            bool blocked = false;
-            for (const CityRoad& road : layout.roads) {
-                if (geom::pointNearObbXz(base, 2.0f, road.center, road.half, road.yaw)) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (blocked) continue;
-            for (const FootBox& box : footprints) {
-                if (geom::pointNearObbXz(base, 2.5f, box.center, box.half, box.yaw)) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (blocked) continue;
+            BuildingSpec spec;
+            spec.position = Vector3{gx + randFromSeed(s ^ 0x11u, -5.0f, 5.0f), 0.0f,
+                                    gz + randFromSeed(s ^ 0x22u, -5.0f, 5.0f)};
+            int variant = 0;
+            spec.shape = shapeForCode(static_cast<int>(s >> 3), variant);
+            spec.variant = variant;
+            spec.yaw = kYaws[(s >> 7) & 3u];
+            spec.seed = 50000 + buildingIndex * 41;
+            spec.decay = decayForStandard(buildingIndex);
+            // Varied low/mid-rise infill heights (2-6 floors) so the central
+            // 10-story double-height landmark towers dramatically above all.
+            spec.floorsOverride = 2 + static_cast<int>((s >> 11) % 5u);
 
-            const uint32_t seed =
-                hash32(static_cast<uint32_t>((base.x + kHalf) * 31.0f +
-                                             (base.z + kHalf) * 977.0f + 17.0f));
-            if (randFromSeed(seed, 0.0f, 1.0f) > 0.52f) continue;
+            if (buildingOverlapsHighway(spec, highway, 4.0f)) continue;
+            if (buildingOverlapsRoads(spec, layout.roads, 3.8f)) continue;
+            if (buildingOverlapsOthers(spec, layout.buildings, 5.5f)) continue;
 
-            CityGrassPatch patch;
-            patch.center = {
-                std::clamp(base.x + randFromSeed(seed ^ 0x11u, -3.0f, 3.0f), -kHalf + 5.0f,
-                           kHalf - 5.0f),
-                0.01f,
-                std::clamp(base.z + randFromSeed(seed ^ 0x22u, -3.0f, 3.0f), -kHalf + 5.0f,
-                           kHalf - 5.0f)};
-            const float size = randFromSeed(seed ^ 0x33u, 7.0f, 15.0f);
-            patch.half = Vector3{size * 0.5f, 0.01f, size * 0.5f};
-            layout.grass.push_back(patch);
+            layout.buildings.push_back(spec);
+            ++buildingIndex;
+            ++added;
         }
     }
 }
+
 }  // namespace
 
+bool buildingOverlapsHighway(const BuildingSpec& spec, const HighwaySpec& highway,
+                             float margin) {
+    const float bRad = buildingFootprintRadius(spec);
+    const float deckClear = highway.deckWidth * 0.5f + bRad + margin;
+    const float deckClearSq = deckClear * deckClear;
+
+    const int samples = std::max(96, highway.segmentCount * 2);
+    const float step = 2.0f * PI / static_cast<float>(samples);
+    const float cx = highway.center.x;
+    const float cz = highway.center.z;
+    const float rx = highway.radiusX;
+    const float rz = highway.radiusZ;
+
+    // 1. Check elliptical overhead deck corridor.
+    for (int i = 0; i < samples; ++i) {
+        const float theta = step * static_cast<float>(i);
+        const float hx = cx + rx * std::cos(theta);
+        const float hz = cz + rz * std::sin(theta);
+        const float dx = spec.position.x - hx;
+        const float dz = spec.position.z - hz;
+        if (dx * dx + dz * dz < deckClearSq) return true;
+    }
+
+    // 2. Check all diagonal on/off ramp arcs.
+    const auto outwardNormal = [&](float angle) {
+        const float nx = rz * std::cos(angle);
+        const float nz = rx * std::sin(angle);
+        const float len = std::sqrt(nx * nx + nz * nz);
+        if (len < 1.0e-5f) return Vector3{1.0f, 0.0f, 0.0f};
+        return Vector3{nx / len, 0.0f, nz / len};
+    };
+    for (const HighwayRampSpec& ramp : highway.ramps) {
+        const float rampClear = ramp.width * 0.5f + bRad + margin;
+        const float rampClearSq = rampClear * rampClear;
+        const float sideSign = ramp.side >= 0 ? 1.0f : -1.0f;
+        const float sinM = std::sin(ramp.angle);
+        const float cosM = std::cos(ramp.angle);
+        float localRadius = std::sqrt((rx * sinM) * (rx * sinM) + (rz * cosM) * (rz * cosM));
+        if (localRadius < 1.0e-3f) localRadius = 1.0f;
+        const float deltaTheta = ramp.arcLength / localRadius;
+        const float thetaBase = ramp.angle - deltaTheta;
+        const int steps = std::max(8, ramp.segments);
+        for (int k = 0; k <= steps; ++k) {
+            const float t = static_cast<float>(k) / static_cast<float>(steps);
+            const float s = smoothstep01(t);
+            const float theta = thetaBase + deltaTheta * t;
+            const Vector3 n = outwardNormal(theta);
+            const float lateral =
+                sideSign * (ramp.startLateral + (ramp.mergeLateral - ramp.startLateral) * s);
+            const float px = cx + rx * std::cos(theta) + n.x * lateral;
+            const float pz = cz + rz * std::sin(theta) + n.z * lateral;
+            const float dx = spec.position.x - px;
+            const float dz = spec.position.z - pz;
+            if (dx * dx + dz * dz < rampClearSq) return true;
+        }
+    }
+    return false;
+}
+
 // --- Street prop placement ------------------------------------------------------
-// Deterministic per-district clutter: broken footpaths and faded lane markings
-// along the roads, rock scatter, dead trees, impact craters and wrecked cars
-// on the curbs. All positions are district-local; the caller offsets them.
+// Deterministic per-district urban/wasteland cover: shipping containers,
+// concrete jersey barriers, sandstone rocks, dead trees, scorched craters,
+// and wrecked vehicles. Continuous concrete sidewalks and flush road markings
+// are now baked directly into Arena so props focus on 3D cover & detail.
 
 namespace {
 
@@ -207,8 +334,12 @@ bool roadContains(const std::vector<CityRoad>& roads, float x, float z,
 bool propClearOfBuildings(const std::vector<BuildingSpec>& buildings, float x,
                           float z, float margin) {
     for (const BuildingSpec& spec : buildings) {
-        if (std::fabs(x - spec.position.x) < 9.0f + margin &&
-            std::fabs(z - spec.position.z) < 9.0f + margin) {
+        const float sx = spec.footprintScaleX > 0.1f ? spec.footprintScaleX : 1.0f;
+        const float sz = spec.footprintScaleZ > 0.1f ? spec.footprintScaleZ : 1.0f;
+        const float hx = 7.5f * sx + margin;
+        const float hz = 7.5f * sz + margin;
+        if (std::fabs(x - spec.position.x) < hx &&
+            std::fabs(z - spec.position.z) < hz) {
             return false;
         }
     }
@@ -221,25 +352,23 @@ std::vector<HillSpec> buildHills(const std::vector<CityRoad>& roads,
                                  const std::vector<BuildingSpec>& buildings,
                                  float arenaSize, unsigned int seed, int targetCount) {
     std::vector<HillSpec> hills;
-    // Hills belong to the middle of the map: the central open pocket(s).
-    const float centerBound = arenaSize * 0.12f;
+    const float outerBound = arenaSize * 0.34f;
 
     const auto hillClear = [&](float x, float z, float radius) {
-        // Buildings: full footprint clearance.
         for (const BuildingSpec& spec : buildings) {
-            if (std::fabs(x - spec.position.x) < radius + 11.0f &&
-                std::fabs(z - spec.position.z) < radius + 11.0f) {
+            const float sx = spec.footprintScaleX > 0.1f ? spec.footprintScaleX : 1.0f;
+            const float sz = spec.footprintScaleZ > 0.1f ? spec.footprintScaleZ : 1.0f;
+            if (std::fabs(x - spec.position.x) < radius + 8.5f * sx + 2.0f &&
+                std::fabs(z - spec.position.z) < radius + 8.5f * sz + 2.0f) {
                 return false;
             }
         }
-        // Roads: keep the bell off the asphalt.
         for (const CityRoad& road : roads) {
-            if (std::fabs(x - road.center.x) < road.half.x + radius + 4.0f &&
-                std::fabs(z - road.center.z) < road.half.z + radius + 4.0f) {
+            if (std::fabs(x - road.center.x) < road.half.x + radius + 4.5f &&
+                std::fabs(z - road.center.z) < road.half.z + radius + 4.5f) {
                 return false;
             }
         }
-        // Room between hills so slopes never merge into plateaus.
         for (const HillSpec& hill : hills) {
             if (Vector3Distance(hill.position, Vector3{x, 0.0f, z}) <
                 hill.radius + radius + 8.0f) {
@@ -249,24 +378,21 @@ std::vector<HillSpec> buildHills(const std::vector<CityRoad>& roads,
         return true;
     };
 
-    // Candidates ring the map center outward so hills land "in the middle".
-    for (int attempt = 0; attempt < 240 && static_cast<int>(hills.size()) < targetCount;
+    for (int attempt = 0; attempt < 320 && static_cast<int>(hills.size()) < targetCount;
          ++attempt) {
         const uint32_t s = hash32(seed ^ (0xE1u + static_cast<uint32_t>(attempt) * 3571u));
         const float angle = randFromSeed(s, 0.0f, 2.0f * PI);
-        const float radius = 17.0f + randFromSeed(s ^ 0x11u, 0.0f, 4.0f);
-        // Bias early attempts toward the very center.
-        const float ring = centerBound * (0.3f + 0.7f * std::sqrt(
-            static_cast<float>(attempt % 60) / 60.0f)) + randFromSeed(s ^ 0x22u, 0.0f, 14.0f);
-        const float x = std::clamp(std::sin(angle) * ring, -centerBound, centerBound);
-        const float z = std::clamp(std::cos(angle) * ring, -centerBound, centerBound);
+        const float radius = 15.0f + randFromSeed(s ^ 0x11u, 0.0f, 6.0f);
+        const float ring = 55.0f + outerBound * std::sqrt(
+            static_cast<float>((attempt % 80) + 1) / 80.0f);
+        const float x = std::clamp(std::sin(angle) * ring, -outerBound, outerBound);
+        const float z = std::clamp(std::cos(angle) * ring, -outerBound, outerBound);
         if (!hillClear(x, z, radius)) continue;
 
         HillSpec hill;
         hill.position = Vector3{x, 0.0f, z};
         hill.radius = radius;
-        // Keep the per-2u-cell rise under the 0.5 step gate: H <= R * 0.155.
-        hill.height = std::min(3.0f, radius * 0.155f) *
+        hill.height = std::min(3.0f, radius * 0.145f) *
                       randFromSeed(s ^ 0x33u, 0.85f, 1.0f);
         hills.push_back(hill);
     }
@@ -279,7 +405,7 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
                                          float arenaSize,
                                          const std::vector<HillSpec>& hills) {
     std::vector<PropSpec> props;
-    const float bound = arenaSize * 0.5f - 12.0f;
+    const float bound = std::min(285.0f, arenaSize * 0.5f - 14.0f);
     const auto add = [&](PropSpec::Kind kind, float x, float z, float yaw, float pitch,
                          float scale, unsigned int s) {
         PropSpec prop;
@@ -292,56 +418,6 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
         props.push_back(prop);
     };
 
-    // --- Footpaths: broken dirt strips paralleling the road edges -----------
-    for (const CityRoad& road : roads) {
-        const bool alongX = road.half.x >= road.half.z;
-        const float length = (alongX ? road.half.x : road.half.z) * 2.0f;
-        const float halfWidth = alongX ? road.half.z : road.half.x;
-        if (length < 24.0f) continue;
-        for (const int side : {-1, 1}) {
-            if (!randBoolFromSeed(seed ^ (0x71u + static_cast<unsigned int>(side)), 0.7f)) {
-                continue;
-            }
-            for (float along = -length * 0.5f + 3.0f; along < length * 0.5f - 3.0f;
-                 along += 5.6f) {
-                const uint32_t s = hash32(
-                    seed ^ (0x81u + static_cast<uint32_t>(std::lround(along) * 13) +
-                            static_cast<unsigned int>(side) * 101u));
-                if (randBoolFromSeed(s ^ 0x1u, 0.22f)) continue;  // worn gaps
-                const float px = alongX ? road.center.x + along
-                                        : road.center.x + static_cast<float>(side) *
-                                                              (halfWidth + 1.7f);
-                const float pz = alongX ? road.center.z + static_cast<float>(side) *
-                                                              (halfWidth + 1.7f)
-                                        : road.center.z + along;
-                if (roadContains(roads, px, pz, 2.0f, &road)) continue;
-                if (!propClearOfBuildings(buildings, px, pz, 0.0f)) continue;
-                add(PropSpec::Kind::Footpath, px, pz, alongX ? 0.0f : PI * 0.5f, 0.0f,
-                    randFromSeed(s, 0.7f, 1.3f), s);
-            }
-        }
-    }
-
-    // --- Lane markings: faded dashed centerlines -----------------------------
-    for (const CityRoad& road : roads) {
-        const bool alongX = road.half.x >= road.half.z;
-        const float length = (alongX ? road.half.x : road.half.z) * 2.0f;
-        if (length < 30.0f) continue;
-        for (float along = -length * 0.5f + 4.0f; along < length * 0.5f - 4.0f;
-             along += 4.5f) {
-            const uint32_t s = hash32(
-                seed ^ (0x91u + static_cast<uint32_t>(std::lround(along) * 17)));
-            if (randBoolFromSeed(s ^ 0x2u, 0.2f)) continue;  // missing paint
-            const float px = alongX ? road.center.x + along : road.center.x;
-            const float pz = alongX ? road.center.z : road.center.z + along;
-            if (roadContains(roads, px, pz, 1.5f, &road)) continue;  // intersection
-            add(PropSpec::Kind::RoadMarking, px, pz, alongX ? 0.0f : PI * 0.5f, 0.0f,
-                randFromSeed(s, 0.85f, 1.2f), s);
-        }
-    }
-
-    // --- Rocks: scattered singles and small clusters on the open ground ------
-    // Props never spawn on (or float against) terrain hills.
     const auto onHill = [&](float x, float z) {
         for (const HillSpec& hill : hills) {
             if (Vector3Distance(hill.position, Vector3Add(Vector3{x, 0.0f, z}, offset)) <
@@ -351,34 +427,88 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
         }
         return false;
     };
+
+    // --- Shipping containers (industrial cover in open sandy lots) -----------
+    int containers = 0;
+    for (int attempt = 0; attempt < 240 && containers < 24; ++attempt) {
+        const uint32_t s = hash32(seed ^ (0x51u + static_cast<uint32_t>(attempt) * 5237u));
+        const float x = randFromSeed(s, -bound, bound);
+        const float z = randFromSeed(s ^ 0x11u, -bound, bound);
+        if (roadContains(roads, x, z, 5.8f, nullptr)) continue;
+        if (!propClearOfBuildings(buildings, x, z, 4.5f)) continue;
+        if (onHill(x, z)) continue;
+        bool tooClose = false;
+        for (const PropSpec& p : props) {
+            if (p.kind == PropSpec::Kind::Container &&
+                Vector3Distance(p.position, Vector3Add(Vector3{x, 0.0f, z}, offset)) < 11.0f) {
+                tooClose = true;
+                break;
+            }
+        }
+        if (tooClose) continue;
+        const float yaw = ((s >> 4) % 4u) * (PI * 0.5f) + randFromSeed(s ^ 0x22u, -0.18f, 0.18f);
+        add(PropSpec::Kind::Container, x, z, yaw, 0.0f,
+            randFromSeed(s ^ 0x33u, 0.9f, 1.15f), s);
+        ++containers;
+    }
+
+    // --- Concrete jersey barriers along curbs & lot edges --------------------
+    int barriers = 0;
+    for (const CityRoad& road : roads) {
+        if (barriers >= 36) break;
+        const bool alongX = road.half.x >= road.half.z;
+        const float length = (alongX ? road.half.x : road.half.z) * 2.0f;
+        const float halfWidth = alongX ? road.half.z : road.half.x;
+        if (length < 36.0f) continue;
+        for (int slot = 0; slot < 3 && barriers < 36; ++slot) {
+            const uint32_t s = hash32(seed ^ (0x61u + static_cast<uint32_t>(slot) * 811u +
+                                              static_cast<uint32_t>(std::lround(road.center.x + road.center.z)) * 131u));
+            if (randBoolFromSeed(s, 0.45f)) continue;
+            const float along = randFromSeed(s ^ 0x11u, -length * 0.42f, length * 0.42f);
+            const int side = randBoolFromSeed(s ^ 0x22u, 0.5f) ? -1 : 1;
+            const float px = alongX ? road.center.x + along
+                                    : road.center.x + static_cast<float>(side) * (halfWidth + 2.8f);
+            const float pz = alongX ? road.center.z + static_cast<float>(side) * (halfWidth + 2.8f)
+                                    : road.center.z + along;
+            if (roadContains(roads, px, pz, 2.8f, &road)) continue;
+            if (!propClearOfBuildings(buildings, px, pz, 1.8f)) continue;
+            if (onHill(px, pz)) continue;
+            add(PropSpec::Kind::Barrier, px, pz,
+                (alongX ? 0.0f : PI * 0.5f) + randFromSeed(s ^ 0x33u, -0.15f, 0.15f),
+                0.0f, randFromSeed(s ^ 0x44u, 0.9f, 1.15f), s);
+            ++barriers;
+        }
+    }
+
+    // --- Rocks: scattered singles and small clusters on the sandy ground -----
     int rocks = 0;
-    for (int attempt = 0; attempt < 220 && rocks < 55; ++attempt) {
+    for (int attempt = 0; attempt < 260 && rocks < 70; ++attempt) {
         const uint32_t s = hash32(seed ^ (0xA1u + static_cast<uint32_t>(attempt) * 7919u));
         const float x = randFromSeed(s, -bound, bound);
         const float z = randFromSeed(s ^ 0x11u, -bound, bound);
-        if (roadContains(roads, x, z, 2.4f, nullptr)) continue;
-        if (!propClearOfBuildings(buildings, x, z, 2.0f)) continue;
+        if (roadContains(roads, x, z, 3.8f, nullptr)) continue;
+        if (!propClearOfBuildings(buildings, x, z, 2.2f)) continue;
         if (onHill(x, z)) continue;
         const int cluster = 1 + static_cast<int>(randFromSeed(s ^ 0x22u, 0.0f, 2.9f));
-        for (int c = 0; c < cluster && rocks < 55; ++c) {
+        for (int c = 0; c < cluster && rocks < 70; ++c) {
             const uint32_t cs = hash32(s ^ (0x33u + static_cast<uint32_t>(c) * 131u));
             const float cx = x + randFromSeed(cs, -2.2f, 2.2f);
             const float cz = z + randFromSeed(cs ^ 0x44u, -2.2f, 2.2f);
-            if (roadContains(roads, cx, cz, 2.0f, nullptr)) continue;
+            if (roadContains(roads, cx, cz, 3.4f, nullptr)) continue;
             add(PropSpec::Kind::Rock, cx, cz, randFromSeed(cs, 0.0f, PI), 0.0f,
-                randFromSeed(cs ^ 0x55u, 0.6f, 1.5f), cs);
+                randFromSeed(cs ^ 0x55u, 0.65f, 1.6f), cs);
             ++rocks;
         }
     }
 
     // --- Dead trees ----------------------------------------------------------
     int trees = 0;
-    for (int attempt = 0; attempt < 160 && trees < 22; ++attempt) {
+    for (int attempt = 0; attempt < 180 && trees < 24; ++attempt) {
         const uint32_t s = hash32(seed ^ (0xB1u + static_cast<uint32_t>(attempt) * 6007u));
         const float x = randFromSeed(s, -bound, bound);
         const float z = randFromSeed(s ^ 0x11u, -bound, bound);
-        if (roadContains(roads, x, z, 3.2f, nullptr)) continue;
-        if (!propClearOfBuildings(buildings, x, z, 2.5f)) continue;
+        if (roadContains(roads, x, z, 4.4f, nullptr)) continue;
+        if (!propClearOfBuildings(buildings, x, z, 2.8f)) continue;
         if (onHill(x, z)) continue;
         bool tooClose = false;
         for (const PropSpec& prop : props) {
@@ -397,18 +527,18 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
 
     // --- Craters -------------------------------------------------------------
     int craters = 0;
-    for (int attempt = 0; attempt < 80 && craters < 10; ++attempt) {
+    for (int attempt = 0; attempt < 90 && craters < 12; ++attempt) {
         const uint32_t s = hash32(seed ^ (0xC1u + static_cast<uint32_t>(attempt) * 4201u));
         const float x = randFromSeed(s, -bound, bound);
         const float z = randFromSeed(s ^ 0x11u, -bound, bound);
-        if (roadContains(roads, x, z, 5.5f, nullptr)) continue;
-        if (!propClearOfBuildings(buildings, x, z, 4.0f)) continue;
+        if (roadContains(roads, x, z, 6.2f, nullptr)) continue;
+        if (!propClearOfBuildings(buildings, x, z, 4.2f)) continue;
         if (onHill(x, z)) continue;
         bool tooClose = false;
         for (const PropSpec& prop : props) {
             if (prop.kind != PropSpec::Kind::Crater) continue;
             if (Vector3Distance(prop.position,
-                                Vector3Add(Vector3{x, 0.0f, z}, offset)) < 28.0f) {
+                                Vector3Add(Vector3{x, 0.0f, z}, offset)) < 26.0f) {
                 tooClose = true;
                 break;
             }
@@ -422,7 +552,7 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
     // --- Wrecked cars along the curbs (some overturned) ----------------------
     int cars = 0;
     for (const CityRoad& road : roads) {
-        if (cars >= 14) break;
+        if (cars >= 18) break;
         const bool alongX = road.half.x >= road.half.z;
         const float length = (alongX ? road.half.x : road.half.z) * 2.0f;
         const float halfWidth = alongX ? road.half.z : road.half.x;
@@ -431,7 +561,7 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
                                   hash32(seed ^ static_cast<unsigned int>(
                                                     std::lround(road.center.x))) %
                                   3u);
-        for (int slot = 0; slot < slots && cars < 14; ++slot) {
+        for (int slot = 0; slot < slots && cars < 18; ++slot) {
             const uint32_t s = hash32(seed ^ (0xD1u + static_cast<uint32_t>(slot) * 977u +
                                                static_cast<uint32_t>(
                                                    std::lround(road.center.z)) * 131u));
@@ -439,12 +569,12 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
             const int side = randBoolFromSeed(s ^ 0x11u, 0.5f) ? -1 : 1;
             const float px = alongX ? road.center.x + along
                                     : road.center.x + static_cast<float>(side) *
-                                                          (halfWidth - 1.15f);
+                                                          (halfWidth - 1.35f);
             const float pz = alongX ? road.center.z + static_cast<float>(side) *
-                                                          (halfWidth - 1.15f)
+                                                          (halfWidth - 1.35f)
                                     : road.center.z + along;
-            if (roadContains(roads, px, pz, 1.6f, &road)) continue;
-            if (!propClearOfBuildings(buildings, px, pz, 1.0f)) continue;
+            if (roadContains(roads, px, pz, 2.2f, &road)) continue;
+            if (!propClearOfBuildings(buildings, px, pz, 1.2f)) continue;
             if (onHill(px, pz)) continue;
             const bool overturned = randBoolFromSeed(s ^ 0x22u, 0.25f);
             const float yaw = (alongX ? 0.0f : PI * 0.5f) +
@@ -465,8 +595,6 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
 std::vector<int> makeHighwayDestroyedSegments(int segmentCount) {
     std::vector<int> destroyed;
     if (segmentCount <= 0) return destroyed;
-    // Scale the gap width with the ring so ~20% of the segments stay destroyed
-    // at every resolution (5 of 96, 10 of 192, ...).
     const int kGapSegments =
         std::max(1, static_cast<int>(std::lround(segmentCount * 5.0f / 96.0f)));
     for (int cluster = 0; cluster < 4; ++cluster) {
@@ -496,8 +624,6 @@ HighwaySpec makeOvalHighwaySpec() {
     spec.segmentCount = 96;
     spec.destroyedSegments = makeHighwayDestroyedSegments(spec.segmentCount);
 
-    // Ramps sit on the diagonal arcs, away from the cardinal rubble gaps:
-    // outer on-ramp NE, outer off-ramp SW, inner on-ramp NW, inner off-ramp SE.
     spec.ramps = {
         HighwayRampSpec{PI * 0.25f, 1},
         HighwayRampSpec{PI * 1.25f, 1},
@@ -510,66 +636,56 @@ HighwaySpec makeOvalHighwaySpec() {
 CityLayout makeCityLayout() {
     CityLayout layout;
 
-    // --- Buildings: 4 inner blocks + 4 outer blocks (12 each = 96) ----------
+    // Build highway & road network FIRST so every building respects both.
+    layout.highway = makeOvalHighwaySpec();
+    buildRoads(layout, /*withCentralPlaza=*/true);
+
+    // --- Single colossal 10-story double-height landmark at map center -------
     int buildingIndex = 0;
-    layout.buildings.reserve(100);
-    const float blockCenters[4][2] = {{-82.0f, -34.0f},
-                                      {82.0f, -34.0f},
-                                      {-82.0f, 34.0f},
-                                      {82.0f, 34.0f}};
+    layout.buildings.reserve(160);
+    layout.buildings.push_back(makeCentralLandmarkSpec());
+    ++buildingIndex;
+
+    // --- Inner & outer city blocks (cleared of overhead highway & plaza) -----
+    const float blockCenters[4][2] = {{-110.0f, -34.0f},
+                                      {110.0f, -34.0f},
+                                      {-110.0f, 34.0f},
+                                      {110.0f, 34.0f}};
     for (int b = 0; b < 4; ++b) {
-        addBlock(layout, blockCenters[b][0], blockCenters[b][1], b, buildingIndex);
+        addBlock(layout, blockCenters[b][0], blockCenters[b][1], b, buildingIndex,
+                 &layout.highway);
     }
     const float outerCenters[4][2] = {{-175.0f, -230.0f},
                                       {175.0f, -230.0f},
                                       {-175.0f, 230.0f},
                                       {175.0f, 230.0f}};
     for (int b = 0; b < 4; ++b) {
-        addBlock(layout, outerCenters[b][0], outerCenters[b][1], 4 + b, buildingIndex);
+        addBlock(layout, outerCenters[b][0], outerCenters[b][1], 4 + b, buildingIndex,
+                 &layout.highway);
     }
 
-    // --- Four single low-rise lots near the outer lanes ---------------------
-    static constexpr float kSinglePositions[4][2] = {
-        {270.0f, 172.0f}, {-270.0f, 172.0f}, {270.0f, -172.0f}, {-270.0f, -172.0f}};
-    for (int i = 0; i < 4; ++i) {
-        BuildingSpec spec;
-        spec.position = Vector3{kSinglePositions[i][0], 0.0f, kSinglePositions[i][1]};
-        spec.yaw = (i % 2 == 0) ? 0.0f : PI * 0.5f;
-        spec.shape = (i % 2 == 0) ? BuildingShape::Octagon
-                                  : BuildingShape::HalfSquareHalfOctagon;
-        spec.variant = 0;
-        spec.seed = 1000 + buildingIndex * 37;
-        spec.decay = BuildingDecay::Weathered;
-        spec.floorsOverride = (i % 2 == 0) ? 2 : 3;
-        layout.buildings.push_back(spec);
-        ++buildingIndex;
-    }
+    // --- Fill in open bands between inner blocks, outer blocks & perimeter ---
+    addInfillBuildings(layout, buildingIndex, layout.highway, 0xA417u, 52);
 
-      // --- Roads + grass -------------------------------------------------------
-      buildRoads(layout);
-      buildGrass(layout);
+    // --- No green grass patches (open terrain is brownish sand) --------------
+    layout.grass.clear();
 
-      // --- Terrain hills (before props, which avoid them) ---------------------
-      layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,
-                                0x71D2u, 3);
+    // --- Smooth brownish sand dunes in remaining open pockets ----------------
+    layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,
+                              0x71D2u, 4);
 
-      // --- Street props (one district group) -----------------------------------
-      layout.props.push_back(
-          buildDistrictProps(layout.roads, layout.buildings, Vector3{0.0f, 0.0f, 0.0f},
-                             0xC1F0u, layout.arenaSize, layout.hills));
-
-    // --- Highway -------------------------------------------------------------
-    layout.highway = makeOvalHighwaySpec();
+    // --- Street props (one district group) -----------------------------------
+    layout.props.push_back(
+        buildDistrictProps(layout.roads, layout.buildings, Vector3{0.0f, 0.0f, 0.0f},
+                           0xC1F0u, layout.arenaSize, layout.hills));
 
     // --- Spawns --------------------------------------------------------------
-    // Duel spawns sit on the central avenue x inner-ring-road intersections,
-    // 70 m apart so the opening sightline is inside the AI's 75 m perception
-    // radius (kSensorRange) — the heavy robot detects and engages at spawn.
-    layout.duelPlayerSpawn = Vector3{0.0f, 0.0f, -35.0f};
-    layout.duelOpponentSpawn = Vector3{0.0f, 0.0f, 35.0f};
-    // The second new-game opponent backs up the heavy robot along the same
-    // avenue sightline (shared with the team-match north row).
-    layout.duelOpponentSpawn2 = Vector3{0.0f, 0.0f, 55.0f};
+    // Duel spawns sit on the wide West Plaza Boulevard beside the central
+    // 10-story landmark, 70 m apart with an unobstructed sightline inside the
+    // AI's 75 m sensor range so the duel engages immediately.
+    layout.duelPlayerSpawn = Vector3{-38.0f, 0.0f, -35.0f};
+    layout.duelOpponentSpawn = Vector3{-38.0f, 0.0f, 35.0f};
+    layout.duelOpponentSpawn2 = Vector3{-38.0f, 0.0f, 55.0f};
 
     static constexpr float kOffsets[7] = {0.0f, -20.0f, 20.0f, -40.0f,
                                           40.0f, -60.0f, 60.0f};
@@ -585,7 +701,7 @@ CityLayout makeCityLayout() {
         Vector3{-120.0f, 0.0f, 0.0f},   Vector3{-85.0f, 0.0f, -85.0f},
     };
 
-    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, 0.0f};
+    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -44.0f};
 
     return layout;
 }
@@ -593,11 +709,73 @@ CityLayout makeCityLayout() {
 CityLayout makeSurvivalCityLayout() {
     CityLayout layout;
     layout.arenaSize = CityLayout::kSurvivalArenaSize;
-    const CityLayout district = makeCityLayout();
-    layout.buildings.reserve(district.buildings.size() * 4);
-    layout.roads.reserve(district.roads.size() * 4);
-    layout.grass.reserve(district.grass.size() * 4);
 
+    // 1. Scaled oval highway FIRST so every building across all four districts
+    //    is strictly cleared from the overhead highway & ramp paths.
+    layout.highway = makeOvalHighwaySpec();
+    layout.highway.radiusX *= 2.0f;
+    layout.highway.radiusZ *= 2.0f;
+    layout.highway.segmentCount *= 2;
+    layout.highway.destroyedSegments =
+        makeHighwayDestroyedSegments(layout.highway.segmentCount);
+    for (HighwayRampSpec& ramp : layout.highway.ramps) {
+        ramp.arcLength *= 2.0f;
+        ramp.segments *= 2;
+    }
+
+    // 2. Build base quadrant template (without central landmark — only ONE
+    //    colossal 10-story tower stands at the true center (0, 0) of the map).
+    CityLayout district;
+    buildRoads(district, /*withCentralPlaza=*/false);
+    int distIdx = 0;
+    const float blockCenters[4][2] = {{-102.0f, -34.0f},
+                                      {102.0f, -34.0f},
+                                      {-102.0f, 34.0f},
+                                      {102.0f, 34.0f}};
+    for (int b = 0; b < 4; ++b) {
+        addBlock(district, blockCenters[b][0], blockCenters[b][1], b, distIdx);
+    }
+    const float outerCenters[4][2] = {{-175.0f, -230.0f},
+                                      {175.0f, -230.0f},
+                                      {-175.0f, 230.0f},
+                                      {175.0f, 230.0f}};
+    for (int b = 0; b < 4; ++b) {
+        addBlock(district, outerCenters[b][0], outerCenters[b][1], 4 + b, distIdx);
+    }
+
+    // 3. Central plaza ring roads at (0, 0) + tiled quadrant road networks.
+    const auto addRoad = [&](float cx, float cz, float hx, float hz) {
+        CityRoad r;
+        r.center = Vector3{cx, 0.02f, cz};
+        r.half = Vector3{hx, 0.01f, hz};
+        r.yaw = 0.0f;
+        layout.roads.push_back(r);
+    };
+    addRoad(0.0f, -31.0f, 45.0f, 6.5f);
+    addRoad(0.0f, 31.0f, 45.0f, 6.5f);
+    addRoad(-38.0f, 0.0f, 6.5f, 37.5f);
+    addRoad(38.0f, 0.0f, 6.5f, 37.5f);
+    addRoad(0.0f, -315.0f, 8.0f, 285.0f);
+    addRoad(0.0f, 315.0f, 8.0f, 285.0f);
+    addRoad(-319.0f, 0.0f, 281.0f, 8.0f);
+    addRoad(319.0f, 0.0f, 281.0f, 8.0f);
+
+    for (const float offsetZ : {-300.0f, 300.0f}) {
+        for (const float offsetX : {-300.0f, 300.0f}) {
+            const Vector3 offset{offsetX, 0.0f, offsetZ};
+            for (CityRoad road : district.roads) {
+                road.center = Vector3Add(road.center, offset);
+                layout.roads.push_back(road);
+            }
+        }
+    }
+
+    // 4. Single central 10-story double-height landmark tower at (0, 0, 0).
+    layout.buildings.reserve(460);
+    layout.buildings.push_back(makeCentralLandmarkSpec());
+
+    // 5. Place quadrant buildings, filtering out anything intersecting the
+    //    overhead highway, roads, or central landmark plaza.
     int districtIndex = 0;
     for (const float offsetZ : {-300.0f, 300.0f}) {
         for (const float offsetX : {-300.0f, 300.0f}) {
@@ -605,51 +783,42 @@ CityLayout makeSurvivalCityLayout() {
             for (BuildingSpec building : district.buildings) {
                 building.position = Vector3Add(building.position, offset);
                 building.seed += districtIndex * 100003;
+                if (buildingOverlapsHighway(building, layout.highway, 4.0f)) continue;
+                if (buildingOverlapsRoads(building, layout.roads, 2.5f)) continue;
+                if (buildingOverlapsOthers(building, layout.buildings, 2.5f)) continue;
                 layout.buildings.push_back(building);
             }
-            for (CityRoad road : district.roads) {
-                road.center = Vector3Add(road.center, offset);
-                layout.roads.push_back(road);
-            }
-            for (CityGrassPatch patch : district.grass) {
-                patch.center = Vector3Add(patch.center, offset);
-                layout.grass.push_back(patch);
-            }
-            // Props are generated per district (offset + district seed) so the
-            // four quadrants do not read as identical copies.
-            layout.props.push_back(
-                buildDistrictProps(district.roads, district.buildings, offset,
-                                   static_cast<unsigned int>(0xC1F0u +
-                                                             districtIndex * 7919u),
-                                   layout.arenaSize, layout.hills));
             ++districtIndex;
         }
     }
 
-    // Terrain hills across the central junction of the four districts (after
-    // all roads/buildings exist, before props — which avoid the slopes).
-    layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,
-                              0x71D2u, 6);
+    // 6. Fill in open areas across the 1200x1200 survival map (including along
+    //    the previously empty central district seams) while keeping the
+    //    highway corridor and central landmark plaza clear.
+    int infillIdx = static_cast<int>(layout.buildings.size());
+    addInfillBuildings(layout, infillIdx, layout.highway, 0xB913u, 140);
 
-    layout.highway = makeOvalHighwaySpec();
-    layout.highway.radiusX *= 2.0f;
-    layout.highway.radiusZ *= 2.0f;
-    layout.highway.segmentCount *= 2;
-    layout.highway.destroyedSegments =
-        makeHighwayDestroyedSegments(layout.highway.segmentCount);
-    // Lateral offsets stay deck-relative (the deck width is unchanged), so the
-    // ramp tops still meet the deck edge exactly. The arc length doubles so
-    // the gentler slope keeps the per-cell rise under the 3 m nav grid's step
-    // limit (9.6 rise / 120 run = 0.24 per cell < kNavMaxStep 0.45); segments
-    // double to keep the same piece density along the longer run.
-    for (HighwayRampSpec& ramp : layout.highway.ramps) {
-        ramp.arcLength *= 2.0f;
-        ramp.segments *= 2;
+    // 7. Smooth brownish sand dunes (before props, which avoid hills).
+    layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,
+                              0x71D2u, 8);
+
+    // 8. Street props per quadrant (containers, barriers, rocks, wrecks, etc.).
+    districtIndex = 0;
+    for (const float offsetZ : {-300.0f, 300.0f}) {
+        for (const float offsetX : {-300.0f, 300.0f}) {
+            const Vector3 offset{offsetX, 0.0f, offsetZ};
+            layout.props.push_back(
+                buildDistrictProps(district.roads, district.buildings, offset,
+                                   static_cast<unsigned int>(0xC1F0u +
+                                                             districtIndex * 7919u),
+                                   600.0f, layout.hills));
+            ++districtIndex;
+        }
     }
 
-    // A wide ring keeps the player away from the central meeting point and
-    // distributes hostile groups around all four copied city districts.
-    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, 0.0f};
+    // 9. Survival spawns: player on the South Plaza Boulevard facing the
+    //    central 10-story landmark; hostile ring distributed around the city.
+    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -44.0f};
     layout.survivalAiSpawns.reserve(kMaxSurvivalAiRobots);
     for (int i = 0; i < kMaxSurvivalAiRobots; ++i) {
         const float angle = (2.0f * PI * static_cast<float>(i)) /

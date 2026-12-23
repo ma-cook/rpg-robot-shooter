@@ -132,6 +132,9 @@ public:
      */
     void update(float dt, const InputManager& input, float aimYaw, const Vector3& aimPoint);
 
+    /** Refresh arm aim pitch against the post-move camera aim point. */
+    void syncAimPitch(const Vector3& aimPoint);
+
     /** Draw the rig (skipped while hidden for the first-person camera). */
     void draw() const;
 

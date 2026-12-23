@@ -218,8 +218,9 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     if ((dashing_ || Vector3LengthSqr(move) > 1e-6f) && highway_ != nullptr) {
         const auto walled = [&](float x, float z) {
             bool blocked = false;
-            highway_->groundHeight(Vector3{x, position.y, z}, position.y,
-                                   robotMove::kMaxStepUp, &blocked);
+            // Only the blocked flag matters here; the ground height is not used.
+            (void)highway_->groundHeight(Vector3{x, position.y, z}, position.y,
+                                         robotMove::kMaxStepUp, &blocked);
             return blocked;
         };
         if (walled(position.x, position.z)) {

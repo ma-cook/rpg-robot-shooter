@@ -16,9 +16,6 @@ class LightingSystem;
 
 class StreetLightSystem {
 public:
-    /** Lamps kept lit at once (the rest are unregistered until close). */
-    static constexpr int kActiveLampBudget = 12;
-
     explicit StreetLightSystem(LightingSystem* lighting);
     ~StreetLightSystem();
 
@@ -29,9 +26,10 @@ public:
     void init(const std::vector<Arena::RoadSegment>& roads, const Arena* arena = nullptr);
 
     /**
-     * Light LOD: register the kActiveLampBudget lamps nearest `cameraPos`
-     * (refreshed every 0.25s with a hysteresis bonus so boundary lamps do not
-     * pop), unregistering the rest. Poles always draw.
+     * Radius light activation: every lamp within
+     * LightingSystem::kStaticLightRadius of `cameraPos` gets a real point
+     * light (refreshed every 0.25s; lamps stay active to radius * hysteresis
+     * so boundary lamps do not pop). Poles always draw.
      */
     void update(float dt, const Vector3& cameraPos);
 

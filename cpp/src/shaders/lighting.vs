@@ -17,7 +17,10 @@ out vec4 VertexColor;
 void main() {
     vec4 worldPos = matModel * vec4(vertexPosition, 1.0);
     FragPos = worldPos.xyz;
-    Normal = mat3(transpose(inverse(matModel))) * vertexNormal;
+    // All world/robot/building transforms are rigid or uniform-scaled, so
+    // mat3(matModel) preserves normal direction after fragment normalize()
+    // while avoiding an expensive per-vertex 4x4 inverse().
+    Normal = mat3(matModel) * vertexNormal;
     TexCoord = vertexTexCoord;
     VertexColor = vertexColor;
     gl_Position = matProjection * matView * worldPos;

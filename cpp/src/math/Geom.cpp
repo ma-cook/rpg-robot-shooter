@@ -1,5 +1,7 @@
 #include "math/Geom.hpp"
 
+#include "rlgl.h"
+
 namespace geom {
 
 float rayAabb(const Vector3& origin, const Vector3& dir, const Vector3& min, const Vector3& max,
@@ -42,16 +44,48 @@ float rayObb(const Vector3& origin, const Vector3& dir, const Vector3& center, c
              float yaw, float pitch, float maxDist, float roll) {
     // World -> local: translate, rotate -yaw around Y, rotate -roll around Z,
     // rotate -pitch around X. The box's local->world orientation is
-    // yaw(y) * roll(z) * pitch(x), so the inverse peels them off in reverse
-    // (roll between yaw and pitch keeps leg abduction + swagger roll exact).
-    const Vector3 rel = Vector3Subtract(origin, center);
-    const Vector3 relDeYaw = Vector3RotateByAxisAngle(rel, Vector3{0, 1, 0}, -yaw);
-    const Vector3 dirDeYaw = Vector3RotateByAxisAngle(dir, Vector3{0, 1, 0}, -yaw);
-    const Vector3 localOrigin = Vector3RotateByAxisAngle(
-        Vector3RotateByAxisAngle(relDeYaw, Vector3{0, 0, 1}, -roll), Vector3{1, 0, 0}, -pitch);
-    const Vector3 localDir = Vector3RotateByAxisAngle(
-        Vector3RotateByAxisAngle(dirDeYaw, Vector3{0, 0, 1}, -roll), Vector3{1, 0, 0}, -pitch);
-    return rayAabb(localOrigin, localDir, Vector3{-half.x, -half.y, -half.z},
+    // yaw(y) * roll(z) * pitch(x), so the inverse peels them off in reverse.
+    const float rx = origin.x - center.x;
+    const float ry = origin.y - center.y;
+    const float rz = origin.z - center.z;
+
+    // Fast path for yaw-only boxes (the vast majority of standing building
+    // pieces, torsos, and heads): avoids 6 quaternion conversions per test.
+    const float cy = std::cos(yaw);
+    const float sy = std::sin(yaw);
+    float lx = rx * cy - rz * sy;
+    float ly = ry;
+    float lz = rx * sy + rz * cy;
+    float dx = dir.x * cy - dir.z * sy;
+    float dy = dir.y;
+    float dz = dir.x * sy + dir.z * cy;
+
+    if (roll != 0.0f) {
+        const float cr = std::cos(roll);
+        const float sr = std::sin(roll);
+        const float nx = lx * cr + ly * sr;
+        const float ny = -lx * sr + ly * cr;
+        lx = nx;
+        ly = ny;
+        const float ndx = dx * cr + dy * sr;
+        const float ndy = -dx * sr + dy * cr;
+        dx = ndx;
+        dy = ndy;
+    }
+    if (pitch != 0.0f) {
+        const float cp = std::cos(pitch);
+        const float sp = std::sin(pitch);
+        const float ny = ly * cp + lz * sp;
+        const float nz = -ly * sp + lz * cp;
+        ly = ny;
+        lz = nz;
+        const float ndy = dy * cp + dz * sp;
+        const float ndz = -dy * sp + dz * cp;
+        dy = ndy;
+        dz = ndz;
+    }
+    return rayAabb(Vector3{lx, ly, lz}, Vector3{dx, dy, dz},
+                   Vector3{-half.x, -half.y, -half.z},
                    Vector3{half.x, half.y, half.z}, maxDist);
 }
 
@@ -134,9 +168,10 @@ Frustum Frustum::fromCamera(const Camera3D& camera) {
     const Matrix view = GetCameraMatrix(camera);
     const float aspect =
         static_cast<float>(GetScreenWidth()) / static_cast<float>(GetScreenHeight());
-    const Matrix projection = MatrixPerspective(camera.fovy * DEG2RAD, aspect,
-                                                RL_CULL_DISTANCE_NEAR,
-                                                RL_CULL_DISTANCE_FAR);
+    const Matrix projection = MatrixPerspective(
+        camera.fovy * DEG2RAD, aspect,
+        static_cast<float>(rlGetCullDistanceNear()),
+        static_cast<float>(rlGetCullDistanceFar()));
     // raymath's MatrixMultiply(a, b) applies `a` after `b` (column-vector
     // terms), so this yields the view-projection product P * V.
     const Matrix vp = MatrixMultiply(view, projection);

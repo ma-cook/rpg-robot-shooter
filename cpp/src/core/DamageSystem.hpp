@@ -120,6 +120,8 @@ struct Damageable {
     bool affectsNavigation = false;
     /** True when Arena's static-geometry XZ grid supplies ray candidates. */
     bool raySpatiallyIndexed = false;
+    /** True while registered in DamageSystem (enables O(1) isAlive()). */
+    bool registered = false;
 };
 
 class DamageSystem {

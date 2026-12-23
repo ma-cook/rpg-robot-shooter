@@ -91,6 +91,8 @@ enum class PieceType {
     Rock,
     DeadTree,
     CarWreck,
+    Container,
+    Barrier,
     Count
 };
 
@@ -104,6 +106,8 @@ struct PropSpec {
         Rock,
         DeadTree,
         CarWreck,
+        Container,
+        Barrier,
     };
     Kind kind = Kind::Rock;
     Vector3 position{};
@@ -135,6 +139,8 @@ struct BuildingPiece : Damageable {
     float baseScorch = 1.0f;
     /** Top-face inward scale (1.0 = square box) for tapered roof/trim pieces. */
     float taper = 1.0f;
+    /** Optional per-piece surface override (SurfaceKind::Count = use default for type). */
+    SurfaceKind surfaceOverride = SurfaceKind::Count;
     /** LightFixture render shape: 0 = round orb, 1 = oval lens. */
     int fixtureShape = 0;
     /**
@@ -165,6 +171,8 @@ struct BuildingPiece : Damageable {
     float fallDelay = 0.0f;
     /** A falling piece damages a robot at most once. */
     bool hasHitRobot = false;
+    /** Non-owning pointer to the owning Building's heap-stable cache-dirty flag. */
+    bool* ownerCacheDirty = nullptr;
 
     void takeDamage(float amount, const Vector3& hitPoint) override;
     float rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const override;
@@ -214,7 +222,14 @@ struct BuildingSpec {
     int variant = 0;        // shape sub-variant (e.g. quadrilateral flavour)
     int seed = 0;
     BuildingDecay decay = BuildingDecay::None;
-    int floorsOverride = 0; // 0 = random 4-12; 2/3 forces a low-rise block
+    int floorsOverride = 0; // 0 = random 4-12; 2/3 forces a low-rise block; 10 for landmark
+    /** Scale multipliers applied to the local 12x12 footprint polygon. */
+    float footprintScaleX = 1.0f;
+    float footprintScaleZ = 1.0f;
+    /** Storey height (default kFloorHeight = 3.0u; 6.0u for double-height landmark). */
+    float floorHeight = kFloorHeight;
+    /** True for the colossal central 10-story landmark tower. */
+    bool isLandmark = false;
 };
 
 /** One destructible building: origin + its pieces. */
@@ -226,6 +241,8 @@ struct Building {
     int floors = 0;
     /** Floors the building was originally designed with (before decay). */
     int plannedFloors = 0;
+    /** Storey height of this building (used by collapse roof line). */
+    float floorHeight = kFloorHeight;
     BuildingDecay decay = BuildingDecay::None;
     /** World-space footprint polygon (x/z), CCW, including rotation. */
     std::vector<Vector2> footprint;
@@ -233,6 +250,8 @@ struct Building {
     Vector3 boundsMin{};
     Vector3 boundsMax{};
     std::vector<std::unique_ptr<BuildingPiece>> pieces;
+    /** Pre-filtered fixture list so drawFixtureGlows() never scans all pieces. */
+    std::vector<const BuildingPiece*> lightFixtures;
     /** Per-floor flags: floor f already triggered a collapse of everything above. */
     std::vector<char> collapsedFloors;
 
@@ -243,6 +262,8 @@ struct Building {
      * and the exact per-piece path takes over, preserving destructibility.
      */
     mutable std::unique_ptr<StaticCubeMeshCache> renderCache;
+    /** Heap-stable dirty flag shared with pieces (survives Building moves). */
+    mutable std::unique_ptr<bool> cacheDirtyFlag_;
     /** Alive pieces at bake time (stale-cache detection) and diagnostics. */
     mutable int renderCacheAliveCount_ = 0;
     mutable int renderCachePieceCount_ = 0;

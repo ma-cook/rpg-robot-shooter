@@ -69,6 +69,10 @@ public:
     [[nodiscard]] const std::vector<BuildingPiece*>& rayCandidates(
         const Vector3& origin, const Vector3& direction, float maxDistance) const;
 
+    /** Static building pieces overlapping an XZ radius (for rocket splash). */
+    [[nodiscard]] const std::vector<BuildingPiece*>& piecesInRadius(
+        const Vector3& center, float radius) const;
+
     /**
      * Resolve a body (circle of `radius` on x/z) against walls and standing
      * building pieces. Walls clamp; ground pieces push out along the local

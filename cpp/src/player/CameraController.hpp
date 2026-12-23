@@ -69,6 +69,18 @@ public:
      */
     void update(float dt);
 
+    /**
+     * Phase 1 of a frame: drain mouse deltas, integrate yaw/pitch, and handle
+     * FP/TP toggling before the player moves.
+     */
+    void updateLook(float dt);
+
+    /**
+     * Phase 2 of a frame: snap camera position/target/up to the focus rig's
+     * current-frame eyeWorld() and refresh aimPoint/aimDirection via raycast.
+     */
+    void syncTransformAndAim();
+
     float yaw = 0.0f;      // radians; 0 faces +Z, matching the robot rig
     float pitch = 0.0f;
     bool firstPerson = true;

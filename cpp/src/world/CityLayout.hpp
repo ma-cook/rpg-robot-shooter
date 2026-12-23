@@ -112,6 +112,14 @@ std::vector<int> makeHighwayDestroyedSegments(int segmentCount);
 /** Default oval highway: deck, rails, pillars and four diagonal ramps. */
 HighwaySpec makeOvalHighwaySpec();
 
+/**
+ * True when a building's footprint (plus `margin`) intersects the overhead
+ * highway deck ellipse or any of its on/off ramps.
+ */
+[[nodiscard]] bool buildingOverlapsHighway(const BuildingSpec& spec,
+                                           const HighwaySpec& highway,
+                                           float margin = 3.5f);
+
 /** Build the full deterministic city layout. */
 CityLayout makeCityLayout();
 /** New Game survival city: 1200x1200 with approximately four times the buildings. */

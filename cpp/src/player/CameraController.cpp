@@ -25,7 +25,12 @@ void CameraController::setSpectatorTarget(const AIRobot* target) {
     }
 }
 
-void CameraController::update(float /*dt*/) {
+void CameraController::update(float dt) {
+    updateLook(dt);
+    syncTransformAndAim();
+}
+
+void CameraController::updateLook(float /*dt*/) {
     const Vector2 delta = input_.consumeMouseDelta();
     if (delta.x != 0.0f || delta.y != 0.0f) {
         yaw -= delta.x * kLookSensitivity;
@@ -41,20 +46,22 @@ void CameraController::update(float /*dt*/) {
     } else if (IsKeyPressed(KEY_V)) {
         firstPerson = !firstPerson;
     }
+}
 
-    if (spectatorTarget_ != nullptr) {
-        player_.rig.visible = true;
-    } else {
-        player_.rig.visible = !firstPerson;
-    }
+void CameraController::syncTransformAndAim() {
+    // The world rig is always visible: in first person the camera sits at the
+    // robot's current-frame eye anchor and hides the head assembly so the
+    // player sees their own shoulders, arms and torso top without ever seeing
+    // the back or inside of their own head.
+    player_.rig.visible = true;
 
-    const Vector3 focusPosition =
-        spectatorTarget_ != nullptr ? spectatorTarget_->position : player_.position;
     const RobotRig& focusRig =
         spectatorTarget_ != nullptr ? spectatorTarget_->rig : player_.rig;
-    const Vector3 eyePosition =
-        Vector3Add(focusPosition,
-                   Vector3{0.0f, focusRig.build().eyeHeight + focusRig.visualYOffset, 0.0f});
+    // Eye fixed to the swaying body frame: the upper-body roll/sway/bob ride
+    // exactly like the drawn rig, and crouch/jump/dash dips come via
+    // visualYOffset inside eyeWorld - the camera is locked to the robot's
+    // current-frame motion in every state.
+    const Vector3 eyePosition = focusRig.eyeWorld();
 
     if (firstPerson && spectatorTarget_ == nullptr) {
         camera_.position = eyePosition;
@@ -62,7 +69,18 @@ void CameraController::update(float /*dt*/) {
         camera_.target = Vector3Add(eyePosition, Vector3{std::sin(yaw) * cosPitch,
                                                          std::sin(pitch),
                                                          std::cos(yaw) * cosPitch});
+        // Roll the view with the body's walk swagger: rotate world-up about
+        // the horizontal body-forward axis, matching the rig's upper-body
+        // roll (about its local Z).
+        const Vector3 rollAxis{std::sin(yaw), 0.0f, std::cos(yaw)};
+        camera_.up = Vector3RotateByAxisAngle(Vector3{0.0f, 1.0f, 0.0f}, rollAxis,
+                                              focusRig.swaggerRoll);
+        // Hide the entire head/face assembly in first person so neither the
+        // visor nor the skull/neck can ever occlude the camera view.
+        player_.rig.hideFace = true;
     } else {
+        camera_.up = Vector3{0.0f, 1.0f, 0.0f};
+        player_.rig.hideFace = false;
         // Orbit the eye point along the full yaw+pitch look direction and look
         // along that same direction, so the crosshair (screen center) tracks
         // the mouse exactly like first person and aiming works at any

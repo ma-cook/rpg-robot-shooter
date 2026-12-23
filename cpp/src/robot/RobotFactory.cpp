@@ -7,178 +7,266 @@
 namespace {
 
 /**
- * Upload a hand-built mesh (positions/normals/uv per vertex + quad indices as
- * paired triangles). Colors default to white like GenMeshCube so the rig
- * materials tint the geometry.
+ * Height of the neck band between the upper torso top face and the head base.
  */
-Mesh uploadQuadMesh(const std::vector<float>& vertices, const std::vector<float>& normals,
-                    const std::vector<float>& uvs, int quadCount) {
-    Mesh mesh{};
-    const int vertexCount = quadCount * 4;
-    mesh.vertexCount = vertexCount;
-    mesh.triangleCount = quadCount * 2;
-    mesh.vertices = static_cast<float*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 3 *
-                                                  sizeof(float)));
-    mesh.normals = static_cast<float*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 3 *
-                                                 sizeof(float)));
-    mesh.texcoords = static_cast<float*>(RL_MALLOC(static_cast<size_t>(vertexCount) * 2 *
-                                                   sizeof(float)));
-    mesh.colors = static_cast<unsigned char*>(RL_MALLOC(static_cast<size_t>(vertexCount) *
-                                                        4 * sizeof(unsigned char)));
-    mesh.indices = static_cast<unsigned short*>(
-        RL_MALLOC(static_cast<size_t>(quadCount) * 6 * sizeof(unsigned short)));
-    std::memcpy(mesh.vertices, vertices.data(),
-                static_cast<size_t>(vertexCount) * 3 * sizeof(float));
-    std::memcpy(mesh.normals, normals.data(),
-                static_cast<size_t>(vertexCount) * 3 * sizeof(float));
-    std::memcpy(mesh.texcoords, uvs.data(),
-                static_cast<size_t>(vertexCount) * 2 * sizeof(float));
-    for (int i = 0; i < vertexCount; ++i) {
-        mesh.colors[i * 4 + 0] = 255;
-        mesh.colors[i * 4 + 1] = 255;
-        mesh.colors[i * 4 + 2] = 255;
-        mesh.colors[i * 4 + 3] = 255;
-    }
-    for (int q = 0; q < quadCount; ++q) {
-        const unsigned short base = static_cast<unsigned short>(q * 4);
-        mesh.indices[q * 6 + 0] = base;
-        mesh.indices[q * 6 + 1] = static_cast<unsigned short>(base + 1);
-        mesh.indices[q * 6 + 2] = static_cast<unsigned short>(base + 2);
-        mesh.indices[q * 6 + 3] = base;
-        mesh.indices[q * 6 + 4] = static_cast<unsigned short>(base + 2);
-        mesh.indices[q * 6 + 5] = static_cast<unsigned short>(base + 3);
-    }
-    UploadMesh(&mesh, false);
-    return mesh;
+float neckSpan(const RobotBuild& build) {
+    const float torsoTopFaceY =
+        build.legHeight + build.torsoBottomHeight + build.torsoTopHeight;
+    return std::max(0.05f, build.headY - build.headHeight * 0.5f - torsoTopFaceY);
 }
 
 /**
- * Box with beveled vertical edges (octagonal footprint): reads far less
- * "1990s crate" than a plain cube while keeping the same footprint.
+ * Lightweight procedural mesh accumulator: combines multiple sleek beveled,
+ * lofted, cylindrical, and spherical armor primitives into a single uploaded
+ * raylib Mesh so each articulated bone renders in 1-2 draw calls with zero
+ * floating seams.
  */
-Mesh GenMeshChamferBox(float width, float height, float depth, float chamfer) {
-    const float hx = width * 0.5f;
-    const float hy = height * 0.5f;
-    const float hz = depth * 0.5f;
-    const float cx = std::min(chamfer, std::min(hx, hz) * 0.9f);
-    // Octagonal footprint corners, local XZ at each y band (built
-    // per-quadrant; see the perimeter reorder below).
-    std::array<Vector2, 8> ring{};
-    const float signs[4][2] = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}};
-    for (int i = 0; i < 4; ++i) {
-        const float x = signs[i][0] > 0 ? hx - cx : -hx + cx;
-        const float z = signs[i][1] > 0 ? hz - cx : -hz + cx;
-        ring[static_cast<size_t>(i * 2)] = Vector2{signs[i][0] * hx, z};      // edge mid
-        ring[static_cast<size_t>(i * 2 + 1)] = Vector2{x, signs[i][1] * hz};  // chamfer
-    }
-    // The per-quadrant order above is not the octagon's perimeter order (the
-    // -x and -z corner pairs come out swapped), so chaining it directly winds
-    // most walls inward and they get backface-culled — the box renders
-    // see-through. Reorder into true perimeter sequence so every wall and cap
-    // faces outward.
-    const std::array<Vector2, 8> perimeter = {ring[2], ring[3], ring[1], ring[0],
-                                              ring[6], ring[7], ring[5], ring[4]};
-    std::vector<float> v;
-    std::vector<float> n;
-    std::vector<float> uv;
-    int quads = 0;
-    const auto emitQuad = [&](const Vector3 a[4], const Vector3& normal) {
-        for (int i = 0; i < 4; ++i) {
-            v.push_back(a[i].x);
-            v.push_back(a[i].y);
-            v.push_back(a[i].z);
-            n.push_back(normal.x);
-            n.push_back(normal.y);
-            n.push_back(normal.z);
-            uv.push_back(static_cast<float>(i % 2));
-            uv.push_back(static_cast<float>(i / 2));
+struct MeshBuilder {
+    std::vector<float> vertices;
+    std::vector<float> normals;
+    std::vector<float> uvs;
+    std::vector<unsigned short> indices;
+
+    static Vector3 rotateVec(const Vector3& v, float rx, float ry, float rz) {
+        Vector3 p = v;
+        if (rx != 0.0f) {
+            const float c = std::cos(rx), s = std::sin(rx);
+            const float y = p.y * c - p.z * s;
+            const float z = p.y * s + p.z * c;
+            p.y = y;
+            p.z = z;
         }
-        ++quads;
+        if (rz != 0.0f) {
+            const float c = std::cos(rz), s = std::sin(rz);
+            const float x = p.x * c - p.y * s;
+            const float y = p.x * s + p.y * c;
+            p.x = x;
+            p.y = y;
+        }
+        if (ry != 0.0f) {
+            const float c = std::cos(ry), s = std::sin(ry);
+            const float x = p.x * c + p.z * s;
+            const float z = -p.x * s + p.z * c;
+            p.x = x;
+            p.z = z;
+        }
+        return p;
+    }
+
+    unsigned short pushVertex(const Vector3& p, const Vector3& n, float u, float v) {
+        const unsigned short idx = static_cast<unsigned short>(vertices.size() / 3);
+        vertices.push_back(p.x);
+        vertices.push_back(p.y);
+        vertices.push_back(p.z);
+        normals.push_back(n.x);
+        normals.push_back(n.y);
+        normals.push_back(n.z);
+        uvs.push_back(u);
+        uvs.push_back(v);
+        return idx;
+    }
+
+    void addTri(const Vector3& a, const Vector3& b, const Vector3& c,
+                const Vector3& na, const Vector3& nb, const Vector3& nc,
+                Vector2 ua = {0.0f, 0.0f}, Vector2 ub = {1.0f, 0.0f},
+                Vector2 uc = {1.0f, 1.0f}) {
+        const unsigned short ia = pushVertex(a, na, ua.x, ua.y);
+        const unsigned short ib = pushVertex(b, nb, ub.x, ub.y);
+        const unsigned short ic = pushVertex(c, nc, uc.x, uc.y);
+        indices.push_back(ia);
+        indices.push_back(ib);
+        indices.push_back(ic);
+    }
+
+    void addFlatQuad(const Vector3& a, const Vector3& b, const Vector3& c,
+                     const Vector3& d) {
+        Vector3 n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+        const float len = Vector3Length(n);
+        if (len > 1e-6f) n = Vector3Scale(n, 1.0f / len);
+        else n = Vector3{0.0f, 1.0f, 0.0f};
+        const unsigned short ia = pushVertex(a, n, 0.0f, 0.0f);
+        const unsigned short ib = pushVertex(b, n, 1.0f, 0.0f);
+        const unsigned short ic = pushVertex(c, n, 1.0f, 1.0f);
+        const unsigned short id = pushVertex(d, n, 0.0f, 1.0f);
+        indices.push_back(ia);
+        indices.push_back(ib);
+        indices.push_back(ic);
+        indices.push_back(ia);
+        indices.push_back(ic);
+        indices.push_back(id);
+    }
+
+    struct LoftRing {
+        float y = 0.0f;
+        float rx = 0.5f;
+        float rz = 0.5f;
+        float offsetX = 0.0f;
+        float offsetZ = 0.0f;
+        /** Corner chamfer shape: 0 = diamond, ~0.35 = beveled armor hex/oct, 1 = rounded ellipse. */
+        float roundness = 0.55f;
     };
-    // Side quads around the ring.
-    for (int i = 0; i < 8; ++i) {
-        const int j = (i + 1) % 8;
-        const Vector2 mid{(perimeter[static_cast<size_t>(i)].x + perimeter[static_cast<size_t>(j)].x) * 0.5f,
-                          (perimeter[static_cast<size_t>(i)].y + perimeter[static_cast<size_t>(j)].y) * 0.5f};
-        Vector3 normal{mid.x, 0.0f, mid.y};
-        const float len = std::sqrt(normal.x * normal.x + normal.z * normal.z);
-        if (len > 1e-5f) {
-            normal.x /= len;
-            normal.z /= len;
-        }
-        const Vector3 quad[4] = {
-            {perimeter[static_cast<size_t>(i)].x, -hy, perimeter[static_cast<size_t>(i)].y},
-            {perimeter[static_cast<size_t>(j)].x, -hy, perimeter[static_cast<size_t>(j)].y},
-            {perimeter[static_cast<size_t>(j)].x, hy, perimeter[static_cast<size_t>(j)].y},
-            {perimeter[static_cast<size_t>(i)].x, hy, perimeter[static_cast<size_t>(i)].y}};
-        emitQuad(quad, normal);
-    }
-    // Top and bottom caps (two quads each approximating the octagon ring); the
-    // underside reverses the corner cycle so it stays front-facing downward.
-    for (const float y : {-hy, hy}) {
-        const bool top = y > 0.0f;
-        const Vector3 normal{0.0f, top ? 1.0f : -1.0f, 0.0f};
-        for (int o = 0; o < 2; ++o) {
-            Vector3 quad[4] = {
-                {perimeter[static_cast<size_t>(o)].x, y, perimeter[static_cast<size_t>(o)].y},
-                {perimeter[static_cast<size_t>(o + 2)].x, y, perimeter[static_cast<size_t>(o + 2)].y},
-                {perimeter[static_cast<size_t>(o + 4)].x, y, perimeter[static_cast<size_t>(o + 4)].y},
-                {perimeter[static_cast<size_t>(o + 6)].x, y, perimeter[static_cast<size_t>(o + 6)].y}};
-            if (!top) {
-                const Vector3 tmp = quad[1];
-                quad[1] = quad[3];
-                quad[3] = tmp;
+
+    /**
+     * Add a sleek multi-ring lofted armor hull along local Y (then optionally
+     * rotated/translated). Uses an N-sided chamfered/elliptical cross-section
+     * with outward-facing bevels and caps — eliminates boxy 90-degree crates.
+     */
+    void addLoftedHull(const std::vector<LoftRing>& rings, int slices = 8,
+                       const Vector3& offset = {0.0f, 0.0f, 0.0f},
+                       float rx = 0.0f, float ry = 0.0f, float rz = 0.0f,
+                       bool smoothSideNormals = false) {
+        if (rings.size() < 2 || slices < 3) return;
+        const size_t ringCount = rings.size();
+        std::vector<std::vector<Vector3>> pts(ringCount, std::vector<Vector3>(slices));
+        std::vector<std::vector<Vector3>> radNrm(ringCount, std::vector<Vector3>(slices));
+
+        for (size_t r = 0; r < ringCount; ++r) {
+            const LoftRing& ring = rings[r];
+            for (int s = 0; s < slices; ++s) {
+                // Shift by half-slice so flat front/back/side armor facets align cleanly.
+                const float angle = (2.0f * PI * (static_cast<float>(s) + 0.5f)) /
+                                    static_cast<float>(slices);
+                const float ca = std::cos(angle);
+                const float sa = std::sin(angle);
+                // Blend between rounded ellipse and crisp chamfered superellipse.
+                const float expPow = 1.0f - 0.35f * std::clamp(ring.roundness, 0.0f, 1.0f);
+                const float sx = std::copysign(std::pow(std::fabs(ca), expPow), ca);
+                const float sz = std::copysign(std::pow(std::fabs(sa), expPow), sa);
+                Vector3 local{ring.offsetX + sx * ring.rx, ring.y,
+                              ring.offsetZ + sz * ring.rz};
+                pts[r][static_cast<size_t>(s)] =
+                    Vector3Add(offset, rotateVec(local, rx, ry, rz));
+                Vector3 rn{ca / std::max(ring.rx, 1e-4f), 0.0f,
+                           sa / std::max(ring.rz, 1e-4f)};
+                const float rlen = Vector3Length(rn);
+                if (rlen > 1e-5f) rn = Vector3Scale(rn, 1.0f / rlen);
+                radNrm[r][static_cast<size_t>(s)] = rotateVec(rn, rx, ry, rz);
             }
-            emitQuad(quad, normal);
+        }
+
+        // Side bands (CCW outward winding: looking from outside, s -> s+1 goes right?
+        // In XZ with angle from +X toward +Z: +X -> +Z is clockwise from +Y, so
+        // s+1 -> s on bottom to top winds CCW outward).
+        for (size_t r = 0; r + 1 < ringCount; ++r) {
+            for (int s = 0; s < slices; ++s) {
+                const int sn = (s + 1) % slices;
+                const Vector3& p00 = pts[r][static_cast<size_t>(sn)];
+                const Vector3& p10 = pts[r][static_cast<size_t>(s)];
+                const Vector3& p11 = pts[r + 1][static_cast<size_t>(s)];
+                const Vector3& p01 = pts[r + 1][static_cast<size_t>(sn)];
+                if (smoothSideNormals) {
+                    const Vector3& n00 = radNrm[r][static_cast<size_t>(sn)];
+                    const Vector3& n10 = radNrm[r][static_cast<size_t>(s)];
+                    const Vector3& n11 = radNrm[r + 1][static_cast<size_t>(s)];
+                    const Vector3& n01 = radNrm[r + 1][static_cast<size_t>(sn)];
+                    addTri(p00, p10, p11, n00, n10, n11);
+                    addTri(p00, p11, p01, n00, n11, n01);
+                } else {
+                    addFlatQuad(p00, p10, p11, p01);
+                }
+            }
+        }
+
+        // Bottom cap (facing -Y).
+        {
+            const LoftRing& bot = rings.front();
+            const Vector3 center = Vector3Add(
+                offset, rotateVec(Vector3{bot.offsetX, bot.y, bot.offsetZ}, rx, ry, rz));
+            const Vector3 n = rotateVec(Vector3{0.0f, -1.0f, 0.0f}, rx, ry, rz);
+            for (int s = 0; s < slices; ++s) {
+                const int sn = (s + 1) % slices;
+                addTri(center, pts[0][static_cast<size_t>(s)],
+                       pts[0][static_cast<size_t>(sn)], n, n, n);
+            }
+        }
+        // Top cap (facing +Y).
+        {
+            const LoftRing& top = rings.back();
+            const Vector3 center = Vector3Add(
+                offset, rotateVec(Vector3{top.offsetX, top.y, top.offsetZ}, rx, ry, rz));
+            const Vector3 n = rotateVec(Vector3{0.0f, 1.0f, 0.0f}, rx, ry, rz);
+            for (int s = 0; s < slices; ++s) {
+                const int sn = (s + 1) % slices;
+                addTri(center, pts.back()[static_cast<size_t>(sn)],
+                       pts.back()[static_cast<size_t>(s)], n, n, n);
+            }
         }
     }
-    return uploadQuadMesh(v, n, uv, quads);
-}
 
-/**
- * Frustum box: bottom rectangle (width x depth), top rectangle scaled by
- * `topScale` — tapered torsos/limbs instead of parallel-sided slabs.
- */
-Mesh GenMeshTaperedBox(float width, float height, float depth, float topScale) {
-    const float hx = width * 0.5f;
-    const float hz = depth * 0.5f;
-    const float hy = height * 0.5f;
-    const float tx = hx * topScale;
-    const float tz = hz * topScale;
-    std::vector<float> v;
-    std::vector<float> n;
-    std::vector<float> uv;
-    int quads = 0;
-    const auto emitQuad = [&](const Vector3 a[4], const Vector3& normal) {
-        for (int i = 0; i < 4; ++i) {
-            v.push_back(a[i].x);
-            v.push_back(a[i].y);
-            v.push_back(a[i].z);
-            n.push_back(normal.x);
-            n.push_back(normal.y);
-            n.push_back(normal.z);
-            uv.push_back(static_cast<float>(i % 2));
-            uv.push_back(static_cast<float>(i / 2));
+    /** Add a sleek beveled box (octagonal chamfered hull) at `center`. */
+    void addBevelBox(const Vector3& center, const Vector3& size, float bevelFrac = 0.16f,
+                     float rx = 0.0f, float ry = 0.0f, float rz = 0.0f) {
+        const float hx = size.x * 0.5f;
+        const float hy = size.y * 0.5f;
+        const float hz = size.z * 0.5f;
+        const float b = std::clamp(bevelFrac, 0.04f, 0.35f);
+        const float yIn = hy * (1.0f - b);
+        const std::vector<LoftRing> rings = {
+            {-hy, hx * (1.0f - b * 0.7f), hz * (1.0f - b * 0.7f), 0.0f, 0.0f, 0.30f},
+            {-yIn, hx, hz, 0.0f, 0.0f, 0.30f},
+            {yIn, hx, hz, 0.0f, 0.0f, 0.30f},
+            {hy, hx * (1.0f - b * 0.7f), hz * (1.0f - b * 0.7f), 0.0f, 0.0f, 0.30f},
+        };
+        addLoftedHull(rings, 8, center, rx, ry, rz, false);
+    }
+
+    /** Add a smooth cylinder/frustum centered at `center` along local Y. */
+    void addCylinder(const Vector3& center, float rBottom, float rTop, float height,
+                     int slices = 10, float rx = 0.0f, float ry = 0.0f,
+                     float rz = 0.0f) {
+        const float hy = height * 0.5f;
+        const std::vector<LoftRing> rings = {
+            {-hy, rBottom, rBottom, 0.0f, 0.0f, 1.0f},
+            {hy, rTop, rTop, 0.0f, 0.0f, 1.0f},
+        };
+        addLoftedHull(rings, slices, center, rx, ry, rz, true);
+    }
+
+    /** Add a smooth low-poly ellipsoid joint centered at `center`. */
+    void addEllipsoid(const Vector3& center, float radX, float radY, float radZ,
+                      int ringsCount = 5, int slices = 10) {
+        std::vector<LoftRing> rings;
+        rings.reserve(static_cast<size_t>(ringsCount) + 2);
+        for (int i = 0; i <= ringsCount + 1; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(ringsCount + 1);
+            const float phi = -PI * 0.5f + t * PI;
+            const float c = std::max(0.05f, std::cos(phi));
+            const float s = std::sin(phi);
+            rings.push_back(LoftRing{s * radY, c * radX, c * radZ, 0.0f, 0.0f, 1.0f});
         }
-        ++quads;
-    };
-    // Four tapered side faces (bottom wide -> top narrow).
-    const Vector3 bl[4] = {{-hx, -hy, hz}, {hx, -hy, hz}, {tx, hy, tz}, {-tx, hy, tz}};
-    emitQuad(bl, Vector3{0.0f, 0.0f, 1.0f});
-    const Vector3 br[4] = {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-tx, hy, -hz}, {tx, hy, -hz}};
-    emitQuad(br, Vector3{0.0f, 0.0f, -1.0f});
-    const Vector3 bf[4] = {{hx, -hy, hz}, {hx, -hy, -hz}, {tx, hy, -hz}, {tx, hy, tz}};
-    emitQuad(bf, Vector3{1.0f, 0.0f, 0.0f});
-    const Vector3 bb[4] = {{-hx, -hy, -hz}, {-hx, -hy, hz}, {-tx, hy, tz}, {-tx, hy, -hz}};
-    emitQuad(bb, Vector3{-1.0f, 0.0f, 0.0f});
-    // Caps.
-    const Vector3 top[4] = {{-tx, hy, tz}, {tx, hy, tz}, {tx, hy, -hz}, {-tx, hy, -hz}};
-    emitQuad(top, Vector3{0.0f, 1.0f, 0.0f});
-    const Vector3 bottom[4] = {{-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz},
-                               {-hx, -hy, hz}};
-    emitQuad(bottom, Vector3{0.0f, -1.0f, 0.0f});
-    return uploadQuadMesh(v, n, uv, quads);
-}
+        addLoftedHull(rings, slices, center, 0.0f, 0.0f, 0.0f, true);
+    }
+
+    Mesh upload() const {
+        Mesh mesh{};
+        const int vCount = static_cast<int>(vertices.size() / 3);
+        const int tCount = static_cast<int>(indices.size() / 3);
+        if (vCount == 0 || tCount == 0) return mesh;
+        mesh.vertexCount = vCount;
+        mesh.triangleCount = tCount;
+        mesh.vertices = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vCount) * 3 * sizeof(float)));
+        mesh.normals = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vCount) * 3 * sizeof(float)));
+        mesh.texcoords = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vCount) * 2 * sizeof(float)));
+        mesh.colors = static_cast<unsigned char*>(
+            RL_MALLOC(static_cast<size_t>(vCount) * 4 * sizeof(unsigned char)));
+        mesh.indices = static_cast<unsigned short*>(
+            RL_MALLOC(static_cast<size_t>(tCount) * 3 * sizeof(unsigned short)));
+        std::memcpy(mesh.vertices, vertices.data(),
+                    static_cast<size_t>(vCount) * 3 * sizeof(float));
+        std::memcpy(mesh.normals, normals.data(),
+                    static_cast<size_t>(vCount) * 3 * sizeof(float));
+        std::memcpy(mesh.texcoords, uvs.data(),
+                    static_cast<size_t>(vCount) * 2 * sizeof(float));
+        std::memset(mesh.colors, 255, static_cast<size_t>(vCount) * 4);
+        std::memcpy(mesh.indices, indices.data(),
+                    static_cast<size_t>(tCount) * 3 * sizeof(unsigned short));
+        UploadMesh(&mesh, false);
+        return mesh;
+    }
+};
 
 /**
  * Scale every skeleton dimension of `build` by `k`, recomputing the derived
@@ -226,6 +314,371 @@ void scaleSkeleton(RobotBuild& build, float k) {
 
 }  // namespace
 
+struct RobotRig::SharedMeshes {
+    Mesh thighBody{}, thighDetail{};
+    Mesh shinBody{}, shinDetail{};
+    Mesh footAccent{}, footDetail{};
+    Mesh jointAccent{};
+    Mesh torsoBottomBody{}, torsoBottomDetail{};
+    Mesh torsoTopBody{}, torsoTopAccent{}, torsoTopDetail{};
+    Mesh headBody{}, headAccent{}, headDetail{}, visor{};
+    Mesh upperArmBody{}, upperArmDetail{};
+    Mesh lowerArmBody{}, gunAccent{}, gunDetail{};
+
+    explicit SharedMeshes(const RobotBuild& b) {
+        // --- Sleek Thigh (sculpted tapered armor greave + inner piston/conduit) ---
+        {
+            MeshBuilder body, detail;
+            const float hl = b.thighLen * 0.5f;
+            const float r = b.thighWidth * 0.52f;
+            body.addLoftedHull({
+                {-hl, r * 0.72f, r * 0.80f, 0.0f, 0.0f, 0.60f},
+                {-hl * 0.25f, r * 0.92f, r * 1.05f, 0.0f, r * 0.08f, 0.55f},
+                {hl * 0.55f, r * 1.06f, r * 1.15f, 0.0f, r * 0.12f, 0.45f},
+                {hl, r * 0.82f, r * 0.88f, 0.0f, 0.0f, 0.55f},
+            }, 8);
+            // Front armor ridge.
+            body.addBevelBox(Vector3{0.0f, hl * 0.12f, r * 0.82f},
+                             Vector3{r * 0.85f, b.thighLen * 0.62f, r * 0.34f},
+                             0.25f, -0.06f, 0.0f, 0.0f);
+            // Rear hydraulic cylinder.
+            detail.addCylinder(Vector3{0.0f, 0.0f, -r * 0.72f},
+                               r * 0.22f, r * 0.18f, b.thighLen * 0.76f, 8);
+            thighBody = body.upload();
+            thighDetail = detail.upload();
+        }
+
+        // --- Sleek Shin (tapered greave + angled knee guard + rear thruster calf) ---
+        {
+            MeshBuilder body, detail;
+            const float hl = b.shinLen * 0.5f;
+            const float r = b.shinWidth * 0.54f;
+            body.addLoftedHull({
+                {-hl, r * 0.62f, r * 0.68f, 0.0f, 0.0f, 0.65f},
+                {-hl * 0.15f, r * 0.95f, r * 1.12f, 0.0f, -r * 0.10f, 0.50f},
+                {hl * 0.65f, r * 1.08f, r * 1.18f, 0.0f, r * 0.10f, 0.45f},
+                {hl, r * 0.84f, r * 0.90f, 0.0f, 0.0f, 0.60f},
+            }, 8);
+            // Angled sleek knee guard crest extending above the knee joint.
+            body.addBevelBox(Vector3{0.0f, hl * 0.88f, r * 0.88f},
+                             Vector3{r * 1.15f, b.shinLen * 0.34f, r * 0.46f},
+                             0.28f, -0.22f, 0.0f, 0.0f);
+            // Twin hydraulic knee actuators on the back of the shin.
+            detail.addCylinder(Vector3{-r * 0.42f, hl * 0.30f, -r * 0.68f},
+                               r * 0.16f, r * 0.14f, b.shinLen * 0.56f, 8);
+            detail.addCylinder(Vector3{r * 0.42f, hl * 0.30f, -r * 0.68f},
+                               r * 0.16f, r * 0.14f, b.shinLen * 0.56f, 8);
+            shinBody = body.upload();
+            shinDetail = detail.upload();
+        }
+
+        // --- Sleek Wedge Mecha Foot (sloped toe + heel stabilizer spur) ---
+        {
+            MeshBuilder accent, detail;
+            const float hw = b.footWidth * 0.52f;
+            const float hh = b.footHeight * 0.5f;
+            const float hl = b.footLength * 0.5f;
+            // Forward armored wedge tapering smoothly toward the toe.
+            accent.addLoftedHull({
+                {-hh, hw * 1.05f, hl * 1.02f, 0.0f, 0.0f, 0.35f},
+                {0.0f, hw * 0.92f, hl * 0.86f, 0.0f, -hl * 0.06f, 0.40f},
+                {hh, hw * 0.58f, hl * 0.46f, 0.0f, -hl * 0.24f, 0.45f},
+            }, 8);
+            // Sleek rear heel spur.
+            detail.addBevelBox(Vector3{0.0f, -hh * 0.35f, -hl * 0.78f},
+                               Vector3{b.footWidth * 0.52f, b.footHeight * 0.55f,
+                                       b.footLength * 0.34f},
+                               0.22f, 0.15f, 0.0f, 0.0f);
+            // Ankle collar cylinder.
+            detail.addCylinder(Vector3{0.0f, hh * 0.85f, -b.footForward},
+                               hw * 0.55f, hw * 0.48f, b.footHeight * 0.65f, 10);
+            footAccent = accent.upload();
+            footDetail = detail.upload();
+        }
+
+        // --- Rounded Articulated Ball/Barrel Joint (shoulders, elbows, knees) ---
+        {
+            MeshBuilder joint;
+            const float r = b.thighWidth * 0.44f;
+            joint.addEllipsoid(Vector3{0.0f, 0.0f, 0.0f}, r * 0.95f, r * 0.85f, r * 0.95f, 4, 10);
+            joint.addCylinder(Vector3{0.0f, 0.0f, 0.0f}, r * 0.48f, r * 0.48f,
+                              r * 2.15f, 10, 0.0f, 0.0f, PI * 0.5f);
+            jointAccent = joint.upload();
+        }
+
+        // --- Sleek Pelvis / Lower Torso (armored waist + hip skirts) ---
+        {
+            MeshBuilder body, detail;
+            const float hh = b.torsoBottomHeight * 0.5f;
+            const float hw = b.torsoWidth * 0.5f;
+            const float hd = b.torsoDepth * 0.5f;
+            body.addLoftedHull({
+                {-hh, hw * 0.66f, hd * 0.76f, 0.0f, 0.0f, 0.42f},
+                {-hh * 0.15f, hw * 0.98f, hd * 0.98f, 0.0f, hd * 0.06f, 0.38f},
+                {hh * 0.55f, hw * 0.88f, hd * 0.90f, 0.0f, hd * 0.04f, 0.42f},
+                {hh, hw * 0.76f, hd * 0.80f, 0.0f, 0.0f, 0.48f},
+            }, 8);
+            // Central pelvic armor skirt (angled forward).
+            body.addBevelBox(Vector3{0.0f, -hh * 0.25f, hd * 0.74f},
+                             Vector3{hw * 0.64f, b.torsoBottomHeight * 0.78f, hd * 0.42f},
+                             0.24f, -0.18f, 0.0f, 0.0f);
+            // Hip actuator collars + abdominal ribbed vents.
+            for (const float side : {-1.0f, 1.0f}) {
+                detail.addCylinder(Vector3{side * b.legOffsetX * 0.85f, -hh * 0.65f, 0.0f},
+                                   hw * 0.24f, hw * 0.24f, hw * 0.42f, 10,
+                                   0.0f, 0.0f, PI * 0.5f);
+            }
+            for (int r = 0; r < 2; ++r) {
+                detail.addBevelBox(Vector3{0.0f, hh * (0.28f + r * 0.34f), hd * 0.86f},
+                                   Vector3{hw * 0.96f, b.torsoBottomHeight * 0.14f, hd * 0.20f},
+                                   0.20f);
+            }
+            torsoBottomBody = body.upload();
+            torsoBottomDetail = detail.upload();
+        }
+
+        // --- Sleek Upper Torso (athletic V-taper + swept pauldrons + thruster pack) ---
+        {
+            MeshBuilder body, accent, detail;
+            const float hh = b.torsoTopHeight * 0.5f;
+            const float hw = b.torsoTopWidth * 0.5f;
+            const float hd = b.torsoTopDepth * 0.5f;
+
+            // Main sculpted V-tapered chest hull (narrow waist -> broad angled chest -> beveled collar).
+            body.addLoftedHull({
+                {-hh, b.torsoWidth * 0.39f, b.torsoDepth * 0.42f, 0.0f, 0.0f, 0.48f},
+                {-hh * 0.20f, hw * 0.96f, hd * 1.04f, 0.0f, hd * 0.09f, 0.40f},
+                {hh * 0.48f, hw * 1.08f, hd * 1.02f, 0.0f, hd * 0.10f, 0.36f},
+                {hh, hw * 0.78f, hd * 0.74f, 0.0f, -hd * 0.04f, 0.44f},
+            }, 8);
+
+            // Swept angular shoulder pauldrons (sloped outward & hugging the shoulder).
+            const float padY = (b.shoulderY - b.torsoTopY) + b.torsoTopHeight * 0.22f;
+            for (const float side : {-1.0f, 1.0f}) {
+                // Upper curved pauldron cap.
+                body.addLoftedHull({
+                    {-b.torsoTopHeight * 0.14f, b.shoulderX * 0.42f, b.shoulderX * 0.44f,
+                     0.0f, 0.0f, 0.42f},
+                    {b.torsoTopHeight * 0.05f, b.shoulderX * 0.46f, b.shoulderX * 0.46f,
+                     0.0f, 0.0f, 0.36f},
+                    {b.torsoTopHeight * 0.20f, b.shoulderX * 0.26f, b.shoulderX * 0.32f,
+                     -side * b.shoulderX * 0.12f, 0.0f, 0.45f},
+                }, 8, Vector3{side * (b.shoulderX * 0.96f), padY, b.shoulderZ},
+                    0.0f, 0.0f, -side * 0.24f);
+                // Slept outer wing guard hugging the upper arm.
+                detail.addBevelBox(
+                    Vector3{side * (b.shoulderX * 1.24f), padY - b.torsoTopHeight * 0.12f,
+                            b.shoulderZ - 0.02f},
+                    Vector3{b.shoulderX * 0.14f, b.torsoTopHeight * 0.42f,
+                            b.shoulderX * 0.56f},
+                    0.26f, 0.0f, 0.0f, side * 0.20f);
+                // Accent crest strip atop each pauldron.
+                accent.addBevelBox(
+                    Vector3{side * (b.shoulderX * 0.92f), padY + b.torsoTopHeight * 0.16f,
+                            b.shoulderZ + 0.02f},
+                    Vector3{b.shoulderX * 0.46f, b.torsoTopHeight * 0.08f,
+                            b.shoulderX * 0.28f},
+                    0.24f, 0.0f, 0.0f, -side * 0.24f);
+            }
+
+            // Sculpted angled pectoral armor shield (accent).
+            accent.addLoftedHull({
+                {-b.torsoTopHeight * 0.32f, hw * 0.46f, hd * 0.30f, 0.0f, 0.0f, 0.35f},
+                {0.0f, hw * 0.72f, hd * 0.36f, 0.0f, hd * 0.12f, 0.30f},
+                {b.torsoTopHeight * 0.28f, hw * 0.62f, hd * 0.26f, 0.0f, hd * 0.04f, 0.35f},
+            }, 8, Vector3{0.0f, -b.torsoTopHeight * 0.02f, hd * 0.94f});
+            // Central sternum intake detail.
+            detail.addBevelBox(Vector3{0.0f, -b.torsoTopHeight * 0.04f, hd * 1.26f},
+                               Vector3{hw * 0.34f, b.torsoTopHeight * 0.22f, hd * 0.14f},
+                               0.22f);
+
+            // Streamlined sloped twin-thruster backpack hugging the upper back.
+            const float packZ = -hd * 1.02f;
+            body.addLoftedHull({
+                {-b.torsoTopHeight * 0.36f, hw * 0.48f, hd * 0.38f, 0.0f, 0.0f, 0.42f},
+                {b.torsoTopHeight * 0.10f, hw * 0.56f, hd * 0.46f, 0.0f, -hd * 0.08f, 0.38f},
+                {b.torsoTopHeight * 0.42f, hw * 0.34f, hd * 0.28f, 0.0f, hd * 0.06f, 0.45f},
+            }, 8, Vector3{0.0f, b.torsoTopHeight * 0.06f, packZ});
+            // Twin angled exhaust nozzles.
+            for (const float side : {-1.0f, 1.0f}) {
+                detail.addCylinder(
+                    Vector3{side * hw * 0.28f, -b.torsoTopHeight * 0.22f,
+                            packZ - hd * 0.24f},
+                    hw * 0.16f, hw * 0.12f, b.torsoTopHeight * 0.30f, 10,
+                    0.28f, 0.0f, 0.0f);
+            }
+
+            torsoTopBody = body.upload();
+            torsoTopAccent = accent.upload();
+            torsoTopDetail = detail.upload();
+        }
+
+        // --- Sleek Aerodynamic Head + Integrated Neck Collar + Visor ---
+        {
+            MeshBuilder body, accent, detail, visorBuilder;
+            const float hw = b.headWidth * 0.5f;
+            const float hh = b.headHeight * 0.5f;
+            const float hd = b.headDepth * 0.5f;
+
+            // Tapered armored neck cylinder extending smoothly from chin into torso collar.
+            const float nSpan = neckSpan(b) + b.headHeight * 0.45f;
+            detail.addCylinder(Vector3{0.0f, -hh - neckSpan(b) * 0.45f, 0.0f},
+                               hw * 0.58f, hw * 0.48f, nSpan, 10);
+
+            if (b.bird) {
+                // Heavy bird-class: sculpted low-profile angular avian cowl
+                // sweeping forward into an armored prow + swept twin crest fins.
+                body.addLoftedHull({
+                    {-hh, hw * 0.64f, hd * 0.72f, 0.0f, hd * 0.14f, 0.40f},
+                    {-hh * 0.10f, hw * 1.02f, hd * 1.06f, 0.0f, hd * 0.18f, 0.35f},
+                    {hh * 0.45f, hw * 0.94f, hd * 1.00f, 0.0f, hd * 0.06f, 0.38f},
+                    {hh, hw * 0.56f, hd * 0.72f, 0.0f, -hd * 0.14f, 0.45f},
+                }, 8);
+                // Swept aerodynamic twin crest fins.
+                for (const float side : {-1.0f, 1.0f}) {
+                    accent.addBevelBox(
+                        Vector3{side * hw * 0.34f, hh * 0.96f, -hd * 0.24f},
+                        Vector3{hw * 0.16f, b.headHeight * 0.56f, b.headDepth * 0.62f},
+                        0.28f, -0.42f, 0.0f, -side * 0.18f);
+                }
+                // Angled glowing twin avian optics.
+                for (const float side : {-1.0f, 1.0f}) {
+                    visorBuilder.addBevelBox(
+                        Vector3{side * hw * 0.46f, hh * 0.18f, hd * 1.06f},
+                        Vector3{b.headWidth * 0.22f, b.headHeight * 0.18f,
+                                b.headDepth * 0.22f},
+                        0.25f, 0.0f, side * 0.24f, -side * 0.12f);
+                }
+            } else {
+                // Standard humanoid: aerodynamic swept-back visor helmet with
+                // tapered chin, sculpted brow, and crown ridge.
+                body.addLoftedHull({
+                    {-hh, hw * 0.60f, hd * 0.66f, 0.0f, hd * 0.14f, 0.42f},
+                    {-hh * 0.20f, hw * 0.94f, hd * 0.94f, 0.0f, hd * 0.08f, 0.42f},
+                    {hh * 0.38f, hw * 1.02f, hd * 1.04f, 0.0f, -hd * 0.04f, 0.44f},
+                    {hh, hw * 0.58f, hd * 0.74f, 0.0f, -hd * 0.16f, 0.50f},
+                }, 10);
+                // Swept central crown fin (accent).
+                accent.addBevelBox(Vector3{0.0f, hh * 0.96f, -hd * 0.14f},
+                                   Vector3{hw * 0.24f, b.headHeight * 0.24f,
+                                           b.headDepth * 0.64f},
+                                   0.30f, -0.22f, 0.0f, 0.0f);
+                // Side ear-pod comms/vents (detail).
+                for (const float side : {-1.0f, 1.0f}) {
+                    detail.addCylinder(Vector3{side * hw * 0.98f, hh * 0.04f, -hd * 0.06f},
+                                       hh * 0.30f, hh * 0.24f, hw * 0.24f, 10,
+                                       0.0f, 0.0f, PI * 0.5f);
+                }
+                // Sleek wrap-around recessed visor bar hugging the helmet brow.
+                visorBuilder.addLoftedHull({
+                    {-b.headHeight * 0.11f, hw * 0.84f, hd * 0.30f, 0.0f, 0.0f, 0.45f},
+                    {b.headHeight * 0.11f, hw * 0.90f, hd * 0.32f, 0.0f, -hd * 0.04f, 0.45f},
+                }, 8, Vector3{0.0f, b.headHeight * 0.06f, hd * 0.86f});
+            }
+
+            headBody = body.upload();
+            headAccent = accent.upload();
+            headDetail = detail.upload();
+            visor = visorBuilder.upload();
+        }
+
+        // --- Sleek Upper Arm (aligned along local +Z, matching armPose & rayHit) ---
+        {
+            MeshBuilder body, detail;
+            const float hl = b.upperArmLen * 0.5f;
+            const float r = b.upperArmWidth * 0.54f;
+            // Loft along Y then rotate +PI/2 about X so local +Y maps to +Z.
+            body.addLoftedHull({
+                {-hl, r * 0.84f, r * 0.88f, 0.0f, 0.0f, 0.55f},
+                {-hl * 0.15f, r * 1.08f, r * 1.12f, 0.0f, 0.0f, 0.46f},
+                {hl * 0.55f, r * 0.96f, r * 1.02f, 0.0f, 0.0f, 0.50f},
+                {hl, r * 0.74f, r * 0.78f, 0.0f, 0.0f, 0.60f},
+            }, 8, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            detail.addCylinder(Vector3{0.0f, -r * 0.70f, 0.0f},
+                               r * 0.18f, r * 0.16f, b.upperArmLen * 0.78f, 8,
+                               PI * 0.5f, 0.0f, 0.0f);
+            upperArmBody = body.upload();
+            upperArmDetail = detail.upload();
+        }
+
+        // --- Sleek Lower Arm + Tapered Railgun Shroud & Barrel (aligned along local +Z) ---
+        {
+            MeshBuilder body, gun, detail;
+            const float hl = b.lowerArmLen * 0.5f;
+            const float r = b.lowerArmWidth * 0.54f;
+            body.addLoftedHull({
+                {-hl, r * 0.82f, r * 0.88f, 0.0f, 0.0f, 0.55f},
+                {0.0f, r * 1.06f, r * 1.14f, 0.0f, 0.0f, 0.44f},
+                {hl, r * 0.86f, r * 0.94f, 0.0f, 0.0f, 0.50f},
+            }, 8, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+
+            // Sleek forearm weapon cowling + twin-vented cylindrical barrel
+            // centered around the wrist (z = 0) extending to +barrelLength.
+            gun.addLoftedHull({
+                {-b.lowerArmWidth * 0.45f, r * 1.02f, r * 0.98f, 0.0f, 0.0f, 0.42f},
+                {b.barrelLength * 0.35f, r * 0.86f, r * 0.82f, 0.0f, 0.0f, 0.45f},
+                {b.barrelLength * 0.65f, r * 0.54f, r * 0.54f, 0.0f, 0.0f, 0.60f},
+            }, 8, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Main energy barrel protruding cleanly to the muzzle tip.
+            gun.addCylinder(Vector3{0.0f, 0.0f, b.barrelLength * 0.52f},
+                            b.upperArmWidth * 0.24f, b.upperArmWidth * 0.20f,
+                            b.barrelLength * 1.05f, 10, PI * 0.5f, 0.0f, 0.0f);
+            // Barrel cooling shroud + elbow hydraulic rods.
+            detail.addCylinder(Vector3{0.0f, r * 0.52f, b.barrelLength * 0.25f},
+                               b.upperArmWidth * 0.11f, b.upperArmWidth * 0.10f,
+                               b.barrelLength * 0.72f, 8, PI * 0.5f, 0.0f, 0.0f);
+            detail.addCylinder(Vector3{0.0f, -r * 0.52f, b.barrelLength * 0.25f},
+                               b.upperArmWidth * 0.11f, b.upperArmWidth * 0.10f,
+                               b.barrelLength * 0.72f, 8, PI * 0.5f, 0.0f, 0.0f);
+
+            lowerArmBody = body.upload();
+            gunAccent = gun.upload();
+            gunDetail = detail.upload();
+        }
+    }
+
+    ~SharedMeshes() {
+        auto freeMesh = [](Mesh& m) {
+            if (m.vertexCount > 0) UnloadMesh(m);
+        };
+        freeMesh(thighBody);
+        freeMesh(thighDetail);
+        freeMesh(shinBody);
+        freeMesh(shinDetail);
+        freeMesh(footAccent);
+        freeMesh(footDetail);
+        freeMesh(jointAccent);
+        freeMesh(torsoBottomBody);
+        freeMesh(torsoBottomDetail);
+        freeMesh(torsoTopBody);
+        freeMesh(torsoTopAccent);
+        freeMesh(torsoTopDetail);
+        freeMesh(headBody);
+        freeMesh(headAccent);
+        freeMesh(headDetail);
+        freeMesh(visor);
+        freeMesh(upperArmBody);
+        freeMesh(upperArmDetail);
+        freeMesh(lowerArmBody);
+        freeMesh(gunAccent);
+        freeMesh(gunDetail);
+    }
+
+    SharedMeshes(const SharedMeshes&) = delete;
+    SharedMeshes& operator=(const SharedMeshes&) = delete;
+
+    static std::shared_ptr<SharedMeshes> acquire(const RobotBuild& build) {
+        static std::weak_ptr<SharedMeshes> cache[2];
+        const int slot = build.bird ? 1 : 0;
+        auto shared = cache[slot].lock();
+        if (!shared) {
+            shared = std::make_shared<SharedMeshes>(build);
+            cache[slot] = shared;
+        }
+        return shared;
+    }
+};
+
 RobotBuild standardBuild() {
     RobotBuild build{};
     scaleSkeleton(build, 2.13f);  // top of head ~ level-3 floor (6.84u)
@@ -245,41 +698,37 @@ RobotBuild heavyBuild() {
     build.legHealth = robotVitals::kLegHealth * 1.3f;
     build.shield = kRobotShield * 1.3f;
 
-    // Squat bird skeleton: 1.3x bulk (radius ~0.91), short thick legs, broad
-    // low torso, stubby arms, oversized beaked head.
+    // Sleek armored heavy bird skeleton: 1.3x bulk (radius ~0.91), athletic
+    // stout legs, broad V-tapered carapace torso, aerodynamic crested cowl.
     build.legHeight = 1.05f;
-    build.legOffsetX = 0.55f;
+    build.legOffsetX = 0.52f;
     build.thighLen = 0.55f;
-    build.thighWidth = 0.62f;
+    build.thighWidth = 0.54f;
     build.shinLen = 0.50f;
-    build.shinWidth = 0.50f;
-    build.footWidth = 0.55f;
-    build.footHeight = 0.26f;
-    build.footLength = 0.95f;
+    build.shinWidth = 0.44f;
+    build.footWidth = 0.48f;
+    build.footHeight = 0.24f;
+    build.footLength = 0.94f;
     build.footForward = 0.16f;
     build.torsoBottomHeight = 0.5f;
     build.torsoTopHeight = 0.85f;
-    build.torsoWidth = 1.65f;
-    build.torsoDepth = 1.0f;
-    build.torsoTopWidth = 1.5f;
-    build.torsoTopDepth = 0.9f;
-    build.shoulderX = 0.95f;
+    build.torsoWidth = 1.48f;
+    build.torsoDepth = 0.92f;
+    build.torsoTopWidth = 1.56f;
+    build.torsoTopDepth = 0.90f;
+    build.shoulderX = 0.92f;
     build.shoulderY = 2.05f;
-    build.shoulderZ = 0.18f;
-    build.upperArmLen = 0.50f;
-    build.upperArmWidth = 0.42f;
-    build.lowerArmLen = 0.45f;
-    build.lowerArmWidth = 0.36f;
-    build.barrelLength = 0.22f;
-    build.headWidth = 0.75f;
-    build.headHeight = 0.55f;
-    build.headDepth = 0.78f;
+    build.shoulderZ = 0.16f;
+    build.upperArmLen = 0.52f;
+    build.upperArmWidth = 0.36f;
+    build.lowerArmLen = 0.46f;
+    build.lowerArmWidth = 0.32f;
+    build.barrelLength = 0.26f;
+    build.headWidth = 0.68f;
+    build.headHeight = 0.52f;
+    build.headDepth = 0.80f;
     build.bird = true;
 
-    // Derived frame: total height ~3.3 (squat vs the 3.0 humanoid), head sits
-    // above the broad upper torso on a short neck gap. Then the giant scale:
-    // the heavy stands at the level-4 walking floor (~9.85u — the highway
-    // deck height).
     build.radius = kRobotRadius * 1.3f;
     build.torsoBottomY = build.legHeight + build.torsoBottomHeight * 0.5f;
     build.torsoTopY = build.legHeight + build.torsoBottomHeight +
@@ -305,205 +754,18 @@ RobotRig::RobotRig(const RobotBuild& build) : build_(build) {
     visorMaterial_ = LoadMaterialDefault();
     visorMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = visorColor_;
 
-    // Initialize cached shield material for hit overlay
+    // Cached dark metallic mechanical detail material (avoids per-frame copies).
+    detailMaterial_ = LoadMaterialDefault();
+    detailMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
+        build_.bird ? ColorHex(0x4a3a2a) : ColorHex(0x303a4e);
+
+    // Cached translucent shield hit overlay material.
     shieldMaterial_ = LoadMaterialDefault();
     shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = Color{0, 255, 100, 180};
     shieldMaterialLoaded_ = true;
 
-    // Core body parts, sized from the build profile (standard or heavy bird).
-    // Silhouette parts use chamfered/tapered meshes — same footprints and hit
-    // boxes, but far less crate-like than parallel-sided cubes.
-    thigh_ = GenMeshTaperedBox(build_.thighWidth, build_.thighLen, build_.thighWidth, 0.78f);
-    shin_ = GenMeshTaperedBox(build_.shinWidth, build_.shinLen, build_.shinWidth, 0.72f);
-    foot_ = GenMeshChamferBox(build_.footWidth, build_.footHeight, build_.footLength,
-                              build_.footHeight * 0.3f);
-    joint_ = GenMeshCube(build_.thighWidth * 0.865f, build_.thighWidth * 0.73f,
-                         build_.thighWidth * 0.865f);
-    torsoBottom_ = GenMeshTaperedBox(build_.torsoWidth, build_.torsoBottomHeight,
-                                     build_.torsoDepth, 0.88f);
-    torsoTop_ = GenMeshTaperedBox(build_.torsoTopWidth, build_.torsoTopHeight,
-                                  build_.torsoTopDepth, 0.82f);
-    head_ = GenMeshChamferBox(build_.headWidth, build_.headHeight, build_.headDepth,
-                              build_.headWidth * 0.22f);
-    visor_ = GenMeshCube(build_.headWidth * 0.69f, build_.headHeight * 0.22f, 0.05f);
-    chest_ = GenMeshCube(build_.torsoWidth * 0.65f, build_.torsoTopHeight * 0.64f, 0.05f);
-    pad_ = GenMeshChamferBox(build_.shoulderX * 0.7f, build_.torsoTopHeight * 0.23f,
-                             build_.shoulderX * 0.7f, build_.shoulderX * 0.12f);
-    upperArm_ = GenMeshTaperedBox(build_.upperArmWidth, build_.upperArmLen,
-                                  build_.upperArmWidth, 0.8f);
-    lowerArm_ = GenMeshTaperedBox(build_.lowerArmWidth, build_.lowerArmLen,
-                                  build_.lowerArmWidth, 0.82f);
-    gunMount_ = GenMeshCube(build_.lowerArmWidth * 1.14f, build_.lowerArmWidth * 0.93f,
-                            build_.lowerArmWidth * 0.93f);
-    barrel_ = GenMeshCylinder(build_.upperArmWidth * 0.234f, build_.barrelLength, 10);
-    // raylib's cylinder pivot is at its base and the mesh is uploaded during
-    // generation; center it on the wrist..muzzle span and refresh the GPU copy.
-    for (int i = 0; i < barrel_.vertexCount; i++) {
-        barrel_.vertices[i * 3 + 1] -= build_.barrelLength * 0.5f;
-    }
-    if (barrel_.vboId != nullptr) {
-        UpdateMeshBuffer(barrel_, 0, barrel_.vertices,
-                         barrel_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
-
-    if (build_.bird) {
-        // Bird-class head: 4-sided pyramid beak (upper + lower mandible),
-        // glowing eyes and a swept-back crest fin.
-        beak_ = GenMeshCone(build_.headWidth * 0.24f, build_.headDepth * 0.67f, 4);
-        beakLower_ = GenMeshCone(build_.headWidth * 0.17f, build_.headDepth * 0.50f, 4);
-        eye_ = GenMeshCube(build_.headWidth * 0.14f, build_.headWidth * 0.14f, 0.05f);
-        crest_ = GenMeshCube(0.06f, build_.headHeight * 0.55f, build_.headDepth * 0.67f);
-    }
-
-    // --- Detail meshes for industrial/mech aesthetic ---
-    // Torso panel lines (horizontal recessed panels)
-    torsoPanel1_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.03f, build_.torsoDepth * 1.02f);
-    torsoPanel2_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.03f, build_.torsoDepth * 1.02f);
-    torsoPanel3_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.03f, build_.torsoDepth * 1.02f);
-    torsoPanel4_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.03f, build_.torsoTopDepth * 1.02f);
-    torsoPanel5_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.03f, build_.torsoTopDepth * 1.02f);
-    torsoPanel6_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.03f, build_.torsoTopDepth * 1.02f);
-
-    // Abdominal vents (front of lower torso)
-    const float ventSize = build_.torsoWidth * 0.08f;
-    vent1_ = GenMeshCube(ventSize, ventSize, 0.04f);
-    vent2_ = GenMeshCube(ventSize, ventSize, 0.04f);
-    vent3_ = GenMeshCube(ventSize, ventSize, 0.04f);
-    vent4_ = GenMeshCube(ventSize, ventSize, 0.04f);
-    vent5_ = GenMeshCube(ventSize, ventSize, 0.04f);
-    vent6_ = GenMeshCube(ventSize, ventSize, 0.04f);
-
-    // Shoulder armor plates
-    shoulderPlateL_ = GenMeshCube(build_.shoulderX * 0.185f, build_.torsoTopHeight * 0.5f,
-                                  build_.shoulderX * 0.69f);
-    shoulderPlateR_ = GenMeshCube(build_.shoulderX * 0.185f, build_.torsoTopHeight * 0.5f,
-                                  build_.shoulderX * 0.69f);
-
-    // Elbow joint details (hydraulic pistons)
-    const float elbowPistonRadius = build_.upperArmWidth * 0.078f;
-    const float elbowPistonLen = build_.upperArmWidth * 0.56f;
-    elbowPiston1_ = GenMeshCylinder(elbowPistonRadius, elbowPistonLen, 8);
-    elbowPiston2_ = GenMeshCylinder(elbowPistonRadius, elbowPistonLen, 8);
-    elbowJoint_ = GenMeshCube(build_.upperArmWidth * 1.06f, build_.upperArmWidth * 0.375f,
-                              build_.upperArmWidth * 1.06f);
-
-    // Knee joint details (articulated armor + pistons)
-    const float kneePistonRadius = build_.thighWidth * 0.068f;
-    const float kneePistonLen = build_.thighWidth * 0.5f;
-    kneePiston1_ = GenMeshCylinder(kneePistonRadius, kneePistonLen, 8);
-    kneePiston2_ = GenMeshCylinder(kneePistonRadius, kneePistonLen, 8);
-    kneeArmor_ = GenMeshCube(build_.thighWidth * 0.91f, build_.thighWidth * 0.41f,
-                             build_.thighWidth * 0.86f);
-
-    // Ankle actuators
-    ankleActuator_ = GenMeshCube(build_.footWidth * 0.3f, 0.15f, build_.footWidth * 0.25f);
-
-    // Hip servos
-    hipServo_ = GenMeshCube(build_.legOffsetX * 0.375f, build_.legOffsetX * 0.3f,
-                            build_.legOffsetX * 0.375f);
-
-    // Cable bundles (inner thighs/arms)
-    cableThigh_ = GenMeshCylinder(build_.thighWidth * 0.041f, build_.thighLen * 0.8f, 6);
-    cableShin_ = GenMeshCylinder(build_.shinWidth * 0.042f, build_.shinLen * 0.8f, 6);
-    cableUpperArm_ =
-        GenMeshCylinder(build_.upperArmWidth * 0.056f, build_.upperArmLen * 0.8f, 6);
-    cableLowerArm_ =
-        GenMeshCylinder(build_.lowerArmWidth * 0.054f, build_.lowerArmLen * 0.8f, 6);
-
-    // Chest display panel
-    chestDisplay_ = GenMeshCube(build_.torsoWidth * 0.25f, build_.torsoTopHeight * 0.21f, 0.03f);
-
-    // Backpack unit
-    backpack_ = GenMeshCube(build_.torsoWidth * 0.45f, build_.torsoTopHeight * 0.5f,
-                            build_.torsoDepth * 0.33f);
-
-    // Head helmet details - side vents
-    helmetVentL_ = GenMeshCube(0.04f, build_.headHeight * 0.45f, 0.03f);
-    helmetVentR_ = GenMeshCube(0.04f, build_.headHeight * 0.45f, 0.03f);
-
-    // Center visor strips (vertical)
-    visorStrip1_ = GenMeshCube(0.02f, build_.headHeight * 0.727f, 0.02f);
-    visorStrip2_ = GenMeshCube(0.02f, build_.headHeight * 0.727f, 0.02f);
-
-    // Center visor strips (horizontal)
-    visorStrip3_ = GenMeshCube(build_.headWidth * 0.545f, 0.02f, 0.02f);
-
-    // Center torso vertical seam
-    torsoSeam_ = GenMeshCube(0.02f, build_.torsoTopHeight * 0.9f, 0.03f);
-
-    // Barrel vents
-    barrelVent1_ = GenMeshCylinder(build_.upperArmWidth * 0.094f, 0.04f, 8);
-    barrelVent2_ = GenMeshCylinder(build_.upperArmWidth * 0.094f, 0.04f, 8);
-
-    // Center torso panels (vertical)
-    torsoSidePanel1_ = GenMeshCube(0.025f, build_.torsoTopHeight * 0.7f, build_.torsoTopDepth * 1.02f);
-    torsoSidePanel2_ = GenMeshCube(0.025f, build_.torsoBottomHeight * 0.7f, build_.torsoDepth * 1.02f);
-
-    // Center torso panels (horizontal)
-    torsoHPanel1_ = GenMeshCube(build_.torsoTopWidth * 0.95f, 0.025f, build_.torsoTopDepth * 1.02f);
-    torsoHPanel2_ = GenMeshCube(build_.torsoWidth * 0.95f, 0.025f, build_.torsoDepth * 1.02f);
-
-    // Center torso bottom vent row
-    const float torsoVent = build_.torsoWidth * 0.06f;
-    torsoBottomVent1_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
-    torsoBottomVent2_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
-    torsoBottomVent3_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
-    torsoBottomVent4_ = GenMeshCube(torsoVent, torsoVent, 0.03f);
-
-    // Cylinder vents (rotate to horizontal)
-    for (int i = 0; i < elbowPiston1_.vertexCount; i++) {
-        elbowPiston1_.vertices[i * 3 + 1] -= elbowPistonLen * 0.5f;
-        elbowPiston2_.vertices[i * 3 + 1] -= elbowPistonLen * 0.5f;
-    }
-    if (elbowPiston1_.vboId != nullptr) {
-        UpdateMeshBuffer(elbowPiston1_, 0, elbowPiston1_.vertices,
-                         elbowPiston1_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-        UpdateMeshBuffer(elbowPiston2_, 0, elbowPiston2_.vertices,
-                         elbowPiston2_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
-
-    for (int i = 0; i < kneePiston1_.vertexCount; i++) {
-        kneePiston1_.vertices[i * 3 + 1] -= kneePistonLen * 0.5f;
-        kneePiston2_.vertices[i * 3 + 1] -= kneePistonLen * 0.5f;
-    }
-    if (kneePiston1_.vboId != nullptr) {
-        UpdateMeshBuffer(kneePiston1_, 0, kneePiston1_.vertices,
-                         kneePiston1_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-        UpdateMeshBuffer(kneePiston2_, 0, kneePiston2_.vertices,
-                         kneePiston2_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
-
-    for (int i = 0; i < cableThigh_.vertexCount; i++) {
-        cableThigh_.vertices[i * 3 + 1] -= build_.thighLen * 0.8f * 0.5f;
-    }
-    if (cableThigh_.vboId != nullptr) {
-        UpdateMeshBuffer(cableThigh_, 0, cableThigh_.vertices,
-                         cableThigh_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
-
-    for (int i = 0; i < cableShin_.vertexCount; i++) {
-        cableShin_.vertices[i * 3 + 1] -= build_.shinLen * 0.8f * 0.5f;
-    }
-    if (cableShin_.vboId != nullptr) {
-        UpdateMeshBuffer(cableShin_, 0, cableShin_.vertices,
-                         cableShin_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
-
-    for (int i = 0; i < cableUpperArm_.vertexCount; i++) {
-        cableUpperArm_.vertices[i * 3 + 1] -= build_.upperArmLen * 0.8f * 0.5f;
-    }
-    if (cableUpperArm_.vboId != nullptr) {
-        UpdateMeshBuffer(cableUpperArm_, 0, cableUpperArm_.vertices,
-                         cableUpperArm_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
-
-    for (int i = 0; i < cableLowerArm_.vertexCount; i++) {
-        cableLowerArm_.vertices[i * 3 + 1] -= build_.lowerArmLen * 0.8f * 0.5f;
-    }
-    if (cableLowerArm_.vboId != nullptr) {
-        UpdateMeshBuffer(cableLowerArm_, 0, cableLowerArm_.vertices,
-                         cableLowerArm_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
+    // Acquire shared composite meshes for this robot class.
+    meshes_ = SharedMeshes::acquire(build_);
 }
 
 RobotRig::~RobotRig() { unload(); }
@@ -511,6 +773,7 @@ RobotRig::~RobotRig() { unload(); }
 void RobotRig::setShader(const Shader& shader) {
     bodyMaterial_.shader = shader;
     accentMaterial_.shader = shader;
+    detailMaterial_.shader = shader;
     shieldMaterial_.shader = shader;
     visorMaterial_.shader = shader;
 }
@@ -519,6 +782,7 @@ void RobotRig::setMetalTexture(const Texture2D& texture) {
     if (texture.id == 0) return;
     bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = texture;
     accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = texture;
+    detailMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = texture;
 }
 
 void RobotRig::setColors(unsigned int body, unsigned int accent) {
@@ -535,56 +799,24 @@ void RobotRig::setVisorColor(Color color) {
 }
 
 void RobotRig::unload() {
-    UnloadMesh(thigh_);
-    UnloadMesh(shin_);
-    UnloadMesh(foot_);
-    UnloadMesh(joint_);
-    UnloadMesh(torsoBottom_);
-    UnloadMesh(torsoTop_);
-    UnloadMesh(head_);
-    UnloadMesh(visor_);
-    UnloadMesh(chest_);
-    UnloadMesh(pad_);
-    UnloadMesh(upperArm_);
-    UnloadMesh(lowerArm_);
-    UnloadMesh(gunMount_);
-    UnloadMesh(barrel_);
-    if (build_.bird) {
-        UnloadMesh(beak_);
-        UnloadMesh(beakLower_);
-        UnloadMesh(eye_);
-        UnloadMesh(crest_);
-    }
+    // Release shared mesh reference (GPU buffers unload automatically when
+    // the last rig of this class is destroyed).
+    meshes_.reset();
 
-    // Detail meshes (unload each exactly once)
-    UnloadMesh(torsoPanel1_); UnloadMesh(torsoPanel2_); UnloadMesh(torsoPanel3_);
-    UnloadMesh(torsoPanel4_); UnloadMesh(torsoPanel5_); UnloadMesh(torsoPanel6_);
-    UnloadMesh(vent1_); UnloadMesh(vent2_); UnloadMesh(vent3_);
-    UnloadMesh(vent4_); UnloadMesh(vent5_); UnloadMesh(vent6_);
-    UnloadMesh(shoulderPlateL_); UnloadMesh(shoulderPlateR_);
-    UnloadMesh(elbowPiston1_); UnloadMesh(elbowPiston2_); UnloadMesh(elbowJoint_);
-    UnloadMesh(kneePiston1_); UnloadMesh(kneePiston2_); UnloadMesh(kneeArmor_);
-    UnloadMesh(ankleActuator_); UnloadMesh(hipServo_);
-    UnloadMesh(cableThigh_); UnloadMesh(cableShin_); UnloadMesh(cableUpperArm_); UnloadMesh(cableLowerArm_);
-    UnloadMesh(chestDisplay_); UnloadMesh(backpack_);
-    UnloadMesh(helmetVentL_); UnloadMesh(helmetVentR_);
-    UnloadMesh(visorStrip1_); UnloadMesh(visorStrip2_); UnloadMesh(visorStrip3_);
-    UnloadMesh(torsoSeam_); UnloadMesh(barrelVent1_); UnloadMesh(barrelVent2_);
-    UnloadMesh(torsoSidePanel1_); UnloadMesh(torsoSidePanel2_);
-    UnloadMesh(torsoHPanel1_); UnloadMesh(torsoHPanel2_);
-    UnloadMesh(torsoBottomVent1_); UnloadMesh(torsoBottomVent2_);
-    UnloadMesh(torsoBottomVent3_); UnloadMesh(torsoBottomVent4_);
-
-    // All rig materials may reference a shared external lighting shader and
-    // shared metal texture. Restore defaults so UnloadMaterial does not unload
-    // either shared resource.
+    // Restore default shader & texture before unloading materials so shared
+    // resources owned by LightingSystem are never freed here.
+    const unsigned int defaultTextureId = rlGetTextureIdDefault();
     bodyMaterial_.shader = defaultShader_;
     accentMaterial_.shader = defaultShader_;
-    const unsigned int defaultTextureId = rlGetTextureIdDefault();
+    detailMaterial_.shader = defaultShader_;
+    visorMaterial_.shader = defaultShader_;
     bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = defaultTextureId;
     accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = defaultTextureId;
+    detailMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = defaultTextureId;
     UnloadMaterial(bodyMaterial_);
     UnloadMaterial(accentMaterial_);
+    UnloadMaterial(detailMaterial_);
+    UnloadMaterial(visorMaterial_);
     if (shieldMaterialLoaded_) {
         shieldMaterial_.shader = defaultShader_;
         UnloadMaterial(shieldMaterial_);
@@ -622,9 +854,16 @@ Matrix pelvisMatrix(const RobotRig& rig) {
  * at `center` in group space (raymath's multiply is reversed: T * R).
  * `rotationZ` (default 0) splays the part laterally after the X pitch —
  * matches legPose's abduction composition (Rz applied outside Rx).
+ * `rotationY` (default 0) yaws the part after the X pitch — same order as the
+ * first-person viewmodel's rotLocal (Rx then Ry), so splayed arm meshes match
+ * the splayed arm chains.
  */
-Matrix partTransform(const Vector3& center, float rotationX, float rotationZ = 0.0f) {
+Matrix partTransform(const Vector3& center, float rotationX, float rotationZ = 0.0f,
+                     float rotationY = 0.0f) {
     Matrix m = MatrixRotateX(rotationX);
+    if (rotationY != 0.0f) {
+        m = MatrixMultiply(m, MatrixRotateY(rotationY));
+    }
     if (rotationZ != 0.0f) {
         m = MatrixMultiply(m, MatrixRotateZ(rotationZ));
     }
@@ -635,67 +874,6 @@ Matrix partTransform(const Vector3& center, float rotationX, float rotationZ = 0
 void drawPart(const RobotRig& rig, const Mesh& mesh, const Material& material,
               const Matrix& local, const Matrix& group) {
     DrawMesh(mesh, material, MatrixMultiply(local, group));
-}
-
-/** Orthonormal camera basis used by the first-person viewmodel. */
-struct CameraBasis {
-    Vector3 right;
-    Vector3 up;
-    Vector3 forward;
-};
-
-CameraBasis cameraBasis(const Camera3D& camera) {
-    CameraBasis basis;
-    basis.forward = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
-
-    // Screen-right is forward x up for a right-handed camera looking along
-    // +Z (raylib convention). Using up x forward yields a reflection, which
-    // flips triangle winding and gets the viewmodel backface-culled.
-    Vector3 right = Vector3CrossProduct(basis.forward, camera.up);
-    if (Vector3Length(right) < 1e-6f) {
-        // Degenerate look direction (straight up/down): fall back to world X.
-        right = Vector3{1.0f, 0.0f, 0.0f};
-    }
-    basis.right = Vector3Normalize(right);
-    basis.up = Vector3Normalize(Vector3CrossProduct(basis.right, basis.forward));
-    return basis;
-}
-
-Vector3 basisPoint(const CameraBasis& basis, const Vector3& local) {
-    return Vector3Add(
-        Vector3Add(Vector3Scale(basis.right, local.x), Vector3Scale(basis.up, local.y)),
-        Vector3Scale(basis.forward, local.z));
-}
-
-/** Rotation matrix taking first-person local axes into world space. */
-Matrix basisRotation(const CameraBasis& basis) {
-    return Matrix{
-        basis.right.x, basis.up.x, basis.forward.x, 0.0f,
-        basis.right.y, basis.up.y, basis.forward.y, 0.0f,
-        basis.right.z, basis.up.z, basis.forward.z, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-}
-
-/**
- * Camera-space first-person frame shared by drawFirstPerson and
- * viewMuzzleWorld so the drawn arms and the bolt origins stay exact: the
- * anchor includes the walk-swagger offset and `roll` is the matching view
- * roll applied about the anchor.
- */
-struct FpFrame {
-    CameraBasis basis;
-    float roll = 0.0f;  // view-space roll (radians)
-    Vector3 anchorWorld{};
-};
-
-FpFrame fpFrame(const RobotRig& rig, const Camera3D& camera) {
-    FpFrame frame;
-    frame.basis = cameraBasis(camera);
-    frame.roll = rig.fpViewRoll();
-    frame.anchorWorld = Vector3Add(camera.position,
-                                   basisPoint(frame.basis, rig.fpAnchorLocal()));
-    return frame;
 }
 }  // namespace
 
@@ -789,73 +967,66 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
     const float side = left ? -1.0f : 1.0f;
     const float shoulderElev = shoulderElevation();
 
+    // Outward slope shared with the first-person viewmodel: the whole arm
+    // chain yaws away from the body center by kArmSplay so scene robots
+    // splay out exactly like the drawn viewmodel arms.
+    const float splayYaw = side * kArmSplay;
+    const float splaySin = std::sin(splayYaw);
+    const float splayCos = std::cos(splayYaw);
+
     pose.shoulder = Vector3{side * build_.shoulderX, build_.shoulderY, build_.shoulderZ};
-    const Vector3 upperDir{
-        0.0f, std::sin(shoulderElev), std::cos(shoulderElev)};
-    const Vector3 lowerDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+    const Vector3 upperDir{splaySin * std::cos(shoulderElev), std::sin(shoulderElev),
+                           splayCos * std::cos(shoulderElev)};
+    const Vector3 lowerDir{splaySin * std::cos(armAimPitch), std::sin(armAimPitch),
+                           splayCos * std::cos(armAimPitch)};
 
     pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, build_.upperArmLen));
     pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
     pose.muzzle = Vector3Add(pose.wrist, Vector3Scale(lowerDir, build_.barrelLength));
     pose.upperPitch = -shoulderElev;
     pose.lowerPitch = -armAimPitch;
+    pose.upperYaw = splayYaw;
+    pose.lowerYaw = splayYaw;
     return pose;
 }
 
-RobotRig::ArmPose RobotRig::fpArmPose(bool left) const {
-    ArmPose pose;
-    const float side = left ? -1.0f : 1.0f;
-
-    // The viewmodel is fixed to the camera: forearms aim slightly inward
-    // (converging toward the crosshair) and tilt up a little so the barrels
-    // are not seen exactly end-on. Only the shoulders drop in hip-fire.
-    const float yaw = -side * kFpConverge;
-    const float yawCos = std::cos(yaw);
-    const float yawSin = std::sin(yaw);
-    const float shoulderElev = -kFpHipDroop * (1.0f - armRaise);
-    const float upperCos = std::cos(shoulderElev);
-    const float forearmPitch = kFpForearmPitch;
-    const float lowerCos = std::cos(forearmPitch);
-
-    pose.shoulder = Vector3{side * kFpShoulderX, 0.0f, 0.0f};
-    const Vector3 upperDir{yawSin * upperCos, std::sin(shoulderElev), yawCos * upperCos};
-    const Vector3 lowerDir{yawSin * lowerCos, std::sin(forearmPitch), yawCos * lowerCos};
-
-    pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, build_.upperArmLen));
-    pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
-    pose.muzzle = Vector3Add(pose.wrist, Vector3Scale(lowerDir, build_.barrelLength));
-    pose.upperPitch = -shoulderElev;
-    pose.lowerPitch = -forearmPitch;
-    pose.upperYaw = yaw;
-    pose.lowerYaw = yaw;
-    return pose;
-}
-
-void RobotRig::poseWalk(float phase, float dt, float aimBlend) {
+void RobotRig::poseWalk(float phase, float dt, float aimBlend,
+                        float forwardWeight, float strafeWeight) {
     const float crouch = crouchPoseAmount();
     const float swingScale = 1.0f - kCrouchWalkAmplitudeScale * crouch;
     aimBlend = std::max(0.0f, std::min(1.0f, aimBlend));
-    const float hipBlend = 1.0f - aimBlend;  // forward-gait + swagger weight
+    const float hipBlend = 1.0f - aimBlend;  // swagger weight (suppressed while aiming)
 
-    // Forward gait (fades out as the aim blend takes over).
-    const float swing = std::sin(phase) * kWalkHipAmplitude * swingScale * hipBlend;
+    // Pelvis-relative movement weights: walking forward/back uses a normal
+    // stride (slightly tighter while aiming); lateral strafing triggers the
+    // side-step shuffle.
+    const float fwd = std::clamp(forwardWeight, -1.0f, 1.0f);
+    const float fwdMag = std::fabs(fwd);
+    const float strafeMag = std::min(1.0f, std::fabs(strafeWeight));
+    const float stridePhase = fwd >= 0.0f ? phase : -phase;
+    const float aimStrideScale = 1.0f - 0.22f * aimBlend;
+
+    // Forward/backward stride gait.
+    const float swing = std::sin(stridePhase) * kWalkHipAmplitude * swingScale *
+                        fwdMag * aimStrideScale;
 
     // Knees bend during the forward swing (opposite legs, half a cycle apart).
     const float kneeLeftF =
-        std::max(0.0f, -std::cos(phase)) * kWalkKneeAmplitude * swingScale * hipBlend;
+        std::max(0.0f, -std::cos(stridePhase)) * kWalkKneeAmplitude * swingScale *
+        fwdMag * aimStrideScale;
     const float kneeRightF =
-        std::max(0.0f, std::cos(phase)) * kWalkKneeAmplitude * swingScale * hipBlend;
+        std::max(0.0f, std::cos(stridePhase)) * kWalkKneeAmplitude * swingScale *
+        fwdMag * aimStrideScale;
 
-    // Side-step shuffle (aiming gait, pelvis frame): the leading leg splays
-    // out laterally (left leg out while sin > 0, right while sin < 0) and the
-    // knee lifts the stepping foot; out-and-in alternation reads as a shuffle.
+    // Side-step shuffle (only when moving laterally relative to the pelvis):
+    // the stepping leg splays out laterally and lifts slightly.
     const float stepAmp = kSideStepAbduction * swingScale;
-    const float stepLeft = std::max(0.0f, std::sin(phase)) * stepAmp * aimBlend;
-    const float stepRight = std::max(0.0f, -std::sin(phase)) * stepAmp * aimBlend;
+    const float stepLeft = std::max(0.0f, std::sin(phase)) * stepAmp * strafeMag;
+    const float stepRight = std::max(0.0f, -std::sin(phase)) * stepAmp * strafeMag;
     const float liftLeft = std::max(0.0f, std::sin(phase)) * kSideStepKneeLift *
-                           swingScale * aimBlend;
+                           swingScale * strafeMag;
     const float liftRight = std::max(0.0f, -std::sin(phase)) * kSideStepKneeLift *
-                            swingScale * aimBlend;
+                            swingScale * strafeMag;
 
     // Walk swagger (upper body + aim sway): strongest at a normal walk,
     // reduced by crouch, suppressed to zero by aiming.
@@ -975,355 +1146,98 @@ void RobotRig::aimArms(float aimPitch, float raiseBlend) {
 
 void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                          const Material* overrideMaterial, float scale, RigLod lod) const {
+    if (!meshes_) return;
+    const SharedMeshes& m = *meshes_;
     const Material& bodyMat = overrideMaterial != nullptr ? *overrideMaterial : bodyMaterial_;
     const Material& accentMat =
         overrideMaterial != nullptr ? *overrideMaterial : accentMaterial_;
+    const Material& detailMat =
+        overrideMaterial != nullptr ? *overrideMaterial : detailMaterial_;
+    const Material& visorMat =
+        overrideMaterial != nullptr ? *overrideMaterial : visorMaterial_;
     const Matrix partScale = MatrixScale(scale, scale, scale);
-    // Core tier keeps the skeleton silhouette and skips every detail greeble
-    // (panels, vents, cables, pistons, strips, plates, backpack). At 60-150u
-    // the detail meshes are sub-pixel noise; dropping them removes ~70% of a
-    // rig's draw calls.
     const bool detail = lod == RigLod::Full;
 
-    auto part = [&](const Vector3& center, float rotationX, float rotationZ = 0.0f) {
-        return MatrixMultiply(partScale, partTransform(center, rotationX, rotationZ));
+    auto part = [&](const Vector3& center, float rotationX, float rotationZ = 0.0f,
+                    float rotationY = 0.0f) {
+        return MatrixMultiply(partScale,
+                              partTransform(center, rotationX, rotationZ, rotationY));
     };
     auto placed = [&](const Vector3& center) {
         return MatrixMultiply(partScale, MatrixTranslate(center.x, center.y, center.z));
     };
 
-    // Detail material (darker accent for mechanical details)
-    Material detailMat = accentMaterial_;
-    detailMat.maps[MATERIAL_MAP_DIFFUSE].color =
-        build_.bird ? ColorHex(0x4a3a2a) : ColorHex(0x3a4560);  // warm bronze / steel blue
-
-    // Vent material (dark grey for vents)
-    Material ventMat = accentMaterial_;
-    ventMat.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x1a1f2e);
-
-    // Cable material (accent color)
-    Material cableMat = accentMaterial_;
-    cableMat.maps[MATERIAL_MAP_DIFFUSE].color =
-        build_.bird ? ColorHex(0xff7a2f) : ColorHex(0x4da3ff);
-
-    // Hydraulic piston material (metallic)
-    Material pistonMat = accentMaterial_;
-    pistonMat.maps[MATERIAL_MAP_DIFFUSE].color =
-        build_.bird ? ColorHex(0x9a7a5a) : ColorHex(0x7a8a9a);
-
-    // --- Legs (pelvis space): hip -> thigh -> knee -> shin -> level foot ------
+    // --- Legs (pelvis space): sculpted greaves + rounded joints + wedge feet ---
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
         const LegPose leg = legPose(left);
-        const float sideF = left ? -1.0f : 1.0f;
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, thigh_, bodyMat, part(thighCenter, leg.thighPitch, leg.abduct), pelvis);
+        const Matrix thighXf = part(thighCenter, leg.thighPitch, leg.abduct);
+        drawPart(*this, m.thighBody, bodyMat, thighXf, pelvis);
+        if (detail) drawPart(*this, m.thighDetail, detailMat, thighXf, pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        drawPart(*this, shin_, bodyMat, part(shinCenter, leg.shinPitch, leg.abduct), pelvis);
+        const Matrix shinXf = part(shinCenter, leg.shinPitch, leg.abduct);
+        drawPart(*this, m.shinBody, bodyMat, shinXf, pelvis);
+        if (detail) drawPart(*this, m.shinDetail, detailMat, shinXf, pelvis);
 
-        drawPart(*this, joint_, accentMat, part(leg.knee, leg.shinPitch, leg.abduct), pelvis);
-        drawPart(*this, foot_, accentMat, part(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
+        drawPart(*this, m.jointAccent, accentMat, part(leg.knee, leg.shinPitch, leg.abduct), pelvis);
 
+        const Matrix footXf = part(leg.footCenter, leg.footPitch, leg.abduct);
+        drawPart(*this, m.footAccent, accentMat, footXf, pelvis);
+        if (detail) drawPart(*this, m.footDetail, detailMat, footXf, pelvis);
+    }
+
+    // --- Lower torso / pelvis (pelvis space) ----------------------------------
+    {
+        const Matrix lowerXf = placed(Vector3{0.0f, build_.torsoBottomY, 0.0f});
+        drawPart(*this, m.torsoBottomBody, bodyMat, lowerXf, pelvis);
+        if (detail) drawPart(*this, m.torsoBottomDetail, detailMat, lowerXf, pelvis);
+    }
+
+    // --- Upper torso / chest / swept pauldrons / thruster pack (body space) ---
+    {
+        const Matrix upperXf = placed(Vector3{0.0f, build_.torsoTopY, 0.0f});
+        drawPart(*this, m.torsoTopBody, bodyMat, upperXf, body);
+        drawPart(*this, m.torsoTopAccent, accentMat, upperXf, body);
+        if (detail) drawPart(*this, m.torsoTopDetail, detailMat, upperXf, body);
+    }
+
+    // --- Head / neck / visor (body space; skipped completely in first person) -
+    if (!hideFace) {
+        const Matrix headXf = placed(Vector3{0.0f, build_.headY, 0.0f});
+        drawPart(*this, m.headBody, bodyMat, headXf, body);
+        drawPart(*this, m.visor, visorMat, headXf, body);
         if (detail) {
-            // Hip servo
-            drawPart(*this, hipServo_, detailMat,
-                     MatrixMultiply(partScale, MatrixTranslate(leg.hip.x, leg.hip.y - 0.08f, leg.hip.z)),
-                     pelvis);
-
-            // Thigh cable
-            const Vector3 thighCableCenter{sideF * (build_.legOffsetX - build_.thighWidth * 0.18f),
-                                           thighCenter.y, thighCenter.z};
-            drawPart(*this, cableThigh_, cableMat,
-                     part(thighCableCenter, leg.thighPitch, leg.abduct), pelvis);
-
-            // Shin cable
-            const Vector3 shinCableCenter{sideF * (build_.legOffsetX - build_.shinWidth * 0.17f),
-                                          shinCenter.y, shinCenter.z};
-            drawPart(*this, cableShin_, cableMat,
-                     part(shinCableCenter, leg.shinPitch, leg.abduct), pelvis);
-
-            // Knee armor + pistons
-            const Vector3 kneePos = leg.knee;
-            drawPart(*this, kneeArmor_, detailMat,
-                     MatrixMultiply(partScale, MatrixTranslate(kneePos.x, kneePos.y - 0.02f, kneePos.z)),
-                     pelvis);
-            drawPart(*this, kneePiston1_, pistonMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                                   MatrixTranslate(kneePos.x - build_.thighWidth * 0.18f,
-                                                                   kneePos.y + build_.thighWidth * 0.23f,
-                                                                   kneePos.z))),
-                     pelvis);
-            drawPart(*this, kneePiston2_, pistonMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                                   MatrixTranslate(kneePos.x + build_.thighWidth * 0.18f,
-                                                                   kneePos.y + build_.thighWidth * 0.23f,
-                                                                   kneePos.z))),
-                     pelvis);
-
-            // Ankle actuator
-            drawPart(*this, ankleActuator_, detailMat,
-                     MatrixMultiply(partScale,
-                                    MatrixTranslate(leg.footCenter.x, leg.footCenter.y - 0.05f,
-                                                    leg.footCenter.z + build_.footLength * 0.29f)),
-                     pelvis);
+            drawPart(*this, m.headAccent, accentMat, headXf, body);
+            drawPart(*this, m.headDetail, detailMat, headXf, body);
         }
     }
 
-    // --- Lower torso (pelvis space) -------------------------------------------
-    drawPart(*this, torsoBottom_, bodyMat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
-
-    if (detail) {
-        // Torso bottom panel lines
-        for (int i = 0; i < 3; i++) {
-            float py = build_.torsoBottomY - build_.torsoBottomHeight * 0.5f + (i + 1) * (build_.torsoBottomHeight * 0.25f);
-            const Mesh* panel = (i == 0) ? &torsoPanel1_ : (i == 1 ? &torsoPanel2_ : &torsoPanel3_);
-            drawPart(*this, *panel, detailMat,
-                     MatrixMultiply(partScale, MatrixTranslate(0.0f, py, build_.torsoDepth * 0.5f + 0.02f)), pelvis);
-        }
-
-        // Torso bottom vents (front)
-        float ventY = build_.torsoBottomY + build_.torsoBottomHeight * 0.3f;
-        float ventZ = build_.torsoDepth * 0.5f + 0.03f;
-        float ventXPos[3] = {-build_.torsoWidth * 0.25f, 0.0f, build_.torsoWidth * 0.25f};
-        const Mesh* vents[6] = {&vent1_, &vent2_, &vent3_, &vent4_, &vent5_, &vent6_};
-        for (int row = 0; row < 2; row++) {
-            for (int col = 0; col < 3; col++) {
-                int idx = row * 3 + col;
-                float vy = ventY + row * 0.15f;
-                drawPart(*this, *vents[idx], ventMat,
-                         MatrixMultiply(partScale,
-                                        MatrixTranslate(ventXPos[col], vy, ventZ)),
-                         pelvis);
-            }
-        }
-
-        // Torso bottom side panels (vertical)
-        drawPart(*this, torsoSidePanel2_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(-build_.torsoWidth * 0.5f - 0.02f, build_.torsoBottomY, 0.0f)), pelvis);
-
-        // Torso bottom horizontal panels
-        drawPart(*this, torsoHPanel2_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoBottomY - 0.08f, build_.torsoDepth * 0.5f + 0.02f)), pelvis);
-
-        // Torso bottom vent row (front)
-        float tbVentY = build_.torsoBottomY - build_.torsoBottomHeight * 0.5f + 0.05f;
-        drawPart(*this, torsoBottomVent1_, ventMat,
-                 MatrixMultiply(partScale, MatrixTranslate(-0.35f, tbVentY, ventZ)), pelvis);
-        drawPart(*this, torsoBottomVent2_, ventMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.35f, tbVentY, ventZ)), pelvis);
-        drawPart(*this, torsoBottomVent3_, ventMat,
-                 MatrixMultiply(partScale, MatrixTranslate(-0.35f, tbVentY - 0.12f, ventZ)), pelvis);
-        drawPart(*this, torsoBottomVent4_, ventMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.35f, tbVentY - 0.12f, ventZ)), pelvis);
-    }
-
-    // --- Upper torso / chest / head / visor (body space) ----------------------
-    drawPart(*this, torsoTop_, bodyMat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
-
-    if (detail) {
-        // Torso top panel lines (horizontal)
-        for (int i = 0; i < 3; i++) {
-            float py = build_.torsoTopY - build_.torsoTopHeight * 0.5f + (i + 1) * (build_.torsoTopHeight * 0.25f);
-            const Mesh* panel = (i == 0) ? &torsoPanel4_ : (i == 1 ? &torsoPanel5_ : &torsoPanel6_);
-            drawPart(*this, *panel, detailMat,
-                     MatrixMultiply(partScale, MatrixTranslate(0.0f, py, build_.torsoTopDepth * 0.5f + 0.02f)), body);
-        }
-
-        // Torso top side panels (vertical)
-        drawPart(*this, torsoSidePanel1_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(-build_.torsoTopWidth * 0.5f - 0.02f, build_.torsoTopY, 0.0f)), body);
-        drawPart(*this, torsoSidePanel1_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(build_.torsoTopWidth * 0.5f + 0.02f, build_.torsoTopY, 0.0f)), body);
-
-        // Torso top horizontal panels
-        drawPart(*this, torsoHPanel1_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoTopY - 0.08f, build_.torsoTopDepth * 0.5f + 0.02f)), body);
-        drawPart(*this, torsoHPanel1_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoTopY + 0.08f, build_.torsoTopDepth * 0.5f + 0.02f)), body);
-
-        // Torso vertical seam (center)
-        drawPart(*this, torsoSeam_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, build_.torsoTopY, build_.torsoTopDepth * 0.5f + 0.02f)), body);
-
-        // Chest display panel
-        const float chestY = build_.torsoTopY - build_.torsoTopHeight * 0.07f;
-        const float chestZ = build_.torsoTopDepth * 0.5f + 0.155f;
-        drawPart(*this, chest_, accentMat,
-                 placed(Vector3{0.0f, chestY, chestZ}), body);
-        drawPart(*this, chestDisplay_, detailMat,
-                 MatrixMultiply(partScale, MatrixTranslate(0.0f, chestY, chestZ + 0.03f)), body);
-    }
-
-    const float headY = build_.headY;
-    drawPart(*this, head_, bodyMat, placed(Vector3{0.0f, headY, 0.0f}), body);
-
-    if (build_.bird) {
-        // Bird head: stacked 4-sided pyramid beak pointing forward (+Z), two
-        // glowing eyes on the face, and a swept-back crest fin on the skull.
-        // Core tier keeps only the beak — the silhouette-defining piece.
-        const float faceZ = build_.headDepth * 0.5f - 0.05f;
-        drawPart(*this, beak_, accentMat,
-                 part(Vector3{0.0f, headY + build_.headHeight * 0.12f, faceZ}, PI * 0.5f), body);
-        if (detail) {
-            drawPart(*this, beakLower_, bodyMat,
-                     part(Vector3{0.0f, headY - build_.headHeight * 0.18f, faceZ}, PI * 0.5f),
-                     body);
-              for (const int side : {-1, 1}) {
-                drawPart(*this, eye_, visorMaterial_,
-                         placed(Vector3{side * build_.headWidth * 0.28f,
-                                        headY + build_.headHeight * 0.18f,
-                                        build_.headDepth * 0.5f + 0.01f}),
-                         body);
-            }
-            drawPart(*this, crest_, accentMat,
-                     part(Vector3{0.0f, headY + build_.headHeight * 0.5f + 0.10f,
-                                  -build_.headDepth * 0.10f},
-                          -0.30f),
-                     body);
-        }
-      } else {
-          const float headZ = build_.headDepth * 0.5f + 0.055f;
-        drawPart(*this, visor_, visorMaterial_,
-                   placed(Vector3{0.0f, headY + build_.headHeight * 0.036f, headZ}), body);
-
-        if (detail) {
-            // Helmet vents
-            drawPart(*this, helmetVentL_, ventMat,
-                     MatrixMultiply(partScale,
-                                    MatrixTranslate(-build_.headWidth * 0.51f,
-                                                    headY + build_.headHeight * 0.09f,
-                                                    build_.headDepth * 0.5f + 0.005f)),
-                     body);
-            drawPart(*this, helmetVentR_, ventMat,
-                     MatrixMultiply(partScale,
-                                    MatrixTranslate(build_.headWidth * 0.51f,
-                                                    headY + build_.headHeight * 0.09f,
-                                                    build_.headDepth * 0.5f + 0.005f)),
-                     body);
-
-            // Visor strips
-            drawPart(*this, visorStrip1_, detailMat,
-                     MatrixMultiply(partScale,
-                                    MatrixTranslate(-build_.headWidth * 0.273f, headY, headZ)),
-                     body);
-            drawPart(*this, visorStrip2_, detailMat,
-                     MatrixMultiply(partScale,
-                                    MatrixTranslate(build_.headWidth * 0.273f, headY, headZ)),
-                     body);
-            drawPart(*this, visorStrip3_, detailMat,
-                     MatrixMultiply(partScale, MatrixTranslate(0.0f, headY, headZ)), body);
-        }
-    }
-
-    // --- Shoulder pads + armor plates ---
-    // (visor/eyes draw with the dedicated visor material below)
-    for (const int side : {-1, 1}) {
-        const float sideF = side < 0 ? -1.0f : 1.0f;
-        drawPart(*this, pad_, bodyMat,
-                 placed(Vector3{sideF * build_.shoulderX,
-                                build_.shoulderY + build_.torsoTopHeight * 0.26f,
-                                build_.shoulderZ}),
-                 body);
-
-        // Shoulder armor plates
-        if (detail) {
-            drawPart(*this, (side < 0 ? shoulderPlateL_ : shoulderPlateR_), detailMat,
-                     MatrixMultiply(partScale,
-                                    MatrixTranslate(sideF * (build_.shoulderX + build_.shoulderX * 0.185f),
-                                                    build_.shoulderY + build_.torsoTopHeight * 0.14f,
-                                                    build_.shoulderZ - 0.02f)),
-                     body);
-        }
-    }
-
-    // Backpack unit
-    if (detail) {
-        drawPart(*this, backpack_, bodyMat,
-                 MatrixMultiply(partScale,
-                                MatrixTranslate(0.0f,
-                                                build_.torsoTopY + build_.torsoTopHeight * 0.43f,
-                                                -build_.torsoTopDepth * 0.5f -
-                                                    build_.torsoDepth * 0.2f)),
-                 body);
-    }
-
-    // --- Arms (body space): shoulder -> upper arm -> elbow -> lower arm -------
+    // --- Arms (body space): rounded joints + Z-aligned tapered armor sleeves --
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
         if (armDestroyed[left ? 0 : 1]) continue;
         const ArmPose arm = armPose(left);
-        const float sideF = left ? -1.0f : 1.0f;
+
+        drawPart(*this, m.jointAccent, accentMat, part(arm.shoulder, 0.0f), body);
 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
-        drawPart(*this, upperArm_, bodyMat, part(upperCenter, arm.upperPitch), body);
+        const Matrix upperArmXf = part(upperCenter, arm.upperPitch, 0.0f, arm.upperYaw);
+        drawPart(*this, m.upperArmBody, bodyMat, upperArmXf, body);
+        if (detail) drawPart(*this, m.upperArmDetail, detailMat, upperArmXf, body);
 
-        // Elbow joint
-        drawPart(*this, joint_, accentMat, part(arm.elbow, arm.lowerPitch), body);
+        drawPart(*this, m.jointAccent, accentMat,
+                 part(arm.elbow, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
-        drawPart(*this, lowerArm_, bodyMat, part(lowerCenter, arm.lowerPitch), body);
+        drawPart(*this, m.lowerArmBody, bodyMat,
+                 part(lowerCenter, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
 
-        drawPart(*this, gunMount_, accentMat, part(arm.wrist, arm.lowerPitch), body);
-
-        // Barrel
-        const Vector3 barrelCenter = Vector3Scale(Vector3Add(arm.wrist, arm.muzzle), 0.5f);
-        drawPart(*this, barrel_, accentMat, part(barrelCenter, PI * 0.5f + arm.lowerPitch), body);
-
-        if (detail) {
-            // Shoulder cable
-            drawPart(*this, cableUpperArm_, cableMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateZ(0.0f),
-                                                   MatrixTranslate(sideF * (build_.shoulderX + build_.shoulderX * 0.077f),
-                                                                   build_.shoulderY - build_.upperArmLen * 0.4f,
-                                                                   build_.shoulderZ))),
-                     body);
-
-            // Elbow hardware + pistons
-            drawPart(*this, elbowJoint_, detailMat,
-                     MatrixMultiply(partScale, MatrixTranslate(arm.elbow.x, arm.elbow.y - 0.02f, arm.elbow.z)), body);
-            drawPart(*this, elbowPiston1_, pistonMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                                   MatrixTranslate(arm.elbow.x - sideF * build_.upperArmWidth * 0.31f,
-                                                                   arm.elbow.y + build_.upperArmWidth * 0.375f,
-                                                                   arm.elbow.z))),
-                     body);
-            drawPart(*this, elbowPiston2_, pistonMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                                   MatrixTranslate(arm.elbow.x + sideF * build_.upperArmWidth * 0.31f,
-                                                                   arm.elbow.y + build_.upperArmWidth * 0.375f,
-                                                                   arm.elbow.z))),
-                     body);
-
-            // Lower arm cable
-            drawPart(*this, cableLowerArm_, cableMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateZ(0.0f),
-                                                   MatrixTranslate(sideF * (build_.shoulderX + build_.shoulderX * 0.077f),
-                                                                   arm.wrist.y + build_.lowerArmLen * 0.27f,
-                                                                   arm.wrist.z))),
-                     body);
-
-            // Barrel vents
-            drawPart(*this, barrelVent1_, ventMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                                   MatrixTranslate(barrelCenter.x, barrelCenter.y,
-                                                                   barrelCenter.z - build_.upperArmWidth * 0.31f))),
-                     body);
-            drawPart(*this, barrelVent2_, ventMat,
-                     MatrixMultiply(partScale,
-                                    MatrixMultiply(MatrixRotateX(PI * 0.5f),
-                                                   MatrixTranslate(barrelCenter.x, barrelCenter.y,
-                                                                   barrelCenter.z + build_.upperArmWidth * 0.31f))),
-                     body);
-        }
+        const Matrix gunXf = part(arm.wrist, arm.lowerPitch, 0.0f, arm.lowerYaw);
+        drawPart(*this, m.gunAccent, accentMat, gunXf, body);
+        if (detail) drawPart(*this, m.gunDetail, detailMat, gunXf, body);
     }
 }
 
@@ -1357,71 +1271,24 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const
     drawParts(body, pelvis, &shieldMaterial_, kShieldOverlayScale);
 }
 
-void RobotRig::drawFirstPerson(const Camera3D& camera) const {
-    applyMaterialColors();
-
-    const FpFrame frame = fpFrame(*this, camera);
-    const Matrix rolledBasis = MatrixMultiply(MatrixRotateZ(frame.roll),
-                                              basisRotation(frame.basis));
-
-    auto toWorld = [&](const Vector3& local) {
-        // Rigid viewmodel roll about the anchor (applied in view space), then
-        // the camera basis — shared with viewMuzzleWorld.
-        const Vector3 scaled = Vector3Scale(local, kFpScale);
-        const Vector3 rolled = Vector3RotateByAxisAngle(scaled, Vector3{0.0f, 0.0f, 1.0f},
-                                                        frame.roll);
-        return Vector3Add(frame.anchorWorld, basisPoint(frame.basis, rolled));
-    };
-
-    auto drawFpPart = [&](const Mesh& mesh, const Material& material,
-                          const Vector3& center, float rotationX, float rotationY) {
-        const Vector3 worldCenter = toWorld(center);
-        // raymath's MatrixMultiply(A, B) computes B*A; build Basis*roll*Ry*Rx.
-        const Matrix rotLocal =
-            MatrixMultiply(MatrixRotateX(rotationX), MatrixRotateY(rotationY));
-        const Matrix rotWorld = MatrixMultiply(rotLocal, rolledBasis);
-        const Matrix transform = MatrixMultiply(
-            MatrixMultiply(MatrixScale(kFpScale, kFpScale, kFpScale), rotWorld),
-            MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z));
-        DrawMesh(mesh, material, transform);
-    };
-
-    // The viewmodel sits in front of the camera, so walls only clip it when
-    // the robot hugs one; keep depth testing on (disabling it suppressed
-    // DrawMesh entirely on the current driver). Destroyed arms are not drawn.
-    for (const int side : {-1, 1}) {
-        const bool left = side < 0;
-        if (armDestroyed[left ? 0 : 1]) continue;
-        const ArmPose arm = fpArmPose(left);
-
-        const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
-        drawFpPart(upperArm_, bodyMaterial_, upperCenter, arm.upperPitch, arm.upperYaw);
-        drawFpPart(joint_, accentMaterial_, arm.elbow, arm.lowerPitch, arm.lowerYaw);
-
-        const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
-        drawFpPart(lowerArm_, bodyMaterial_, lowerCenter, arm.lowerPitch, arm.lowerYaw);
-        drawFpPart(gunMount_, accentMaterial_, arm.wrist, arm.lowerPitch, arm.lowerYaw);
-
-        const Vector3 barrelCenter = Vector3Scale(Vector3Add(arm.wrist, arm.muzzle), 0.5f);
-        drawFpPart(barrel_, accentMaterial_, barrelCenter, PI * 0.5f + arm.lowerPitch,
-                   arm.lowerYaw);
-    }
-}
-
 Vector3 RobotRig::muzzleWorld(bool left) const {
     return localToWorld(armPose(left).muzzle);
 }
 
+Vector3 RobotRig::eyeWorld() const {
+    return localToWorld(Vector3{0.0f, build_.eyeHeight, 0.0f});
+}
 Vector3 RobotRig::headCenterWorld() const {
     return localToWorld(Vector3{0.0f, build_.headY, 0.0f});
 }
 
 Vector3 RobotRig::headFaceWorld() const {
     if (build_.bird) {
-        return localToWorld(Vector3{0.0f, build_.headY, build_.headDepth * 1.22f});
+        return localToWorld(Vector3{0.0f, build_.headY + build_.headHeight * 0.08f,
+                                    build_.headDepth * 0.64f});
     }
-    return localToWorld(Vector3{0.0f, build_.headY + build_.headHeight * 0.036f,
-                                build_.headDepth * 0.5f + 0.115f});
+    return localToWorld(Vector3{0.0f, build_.headY + build_.headHeight * 0.06f,
+                                build_.headDepth * 0.58f + 0.05f});
 }
 
 Vector3 RobotRig::rocketMuzzleWorld() const {
@@ -1441,25 +1308,64 @@ Vector3 RobotRig::armBurstPoint(bool left) const {
     return localToWorld(Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f));
 }
 
-Vector3 RobotRig::viewMuzzleWorld(bool left, const Camera3D& camera) const {
-    // Same swagger frame as drawFirstPerson so bolts leave the drawn barrels.
-    const FpFrame frame = fpFrame(*this, camera);
-    const Vector3 scaled = Vector3Scale(fpArmPose(left).muzzle, kFpScale);
-    const Vector3 rolled = Vector3RotateByAxisAngle(scaled, Vector3{0.0f, 0.0f, 1.0f},
-                                                    frame.roll);
-    return Vector3Add(frame.anchorWorld, basisPoint(frame.basis, rolled));
+Vector3 RobotRig::thighGlowWorld(bool left) const {
+    // Front-face strip on the thigh: the segment center pushed out along the
+    // thigh's rotated front normal (walk swing + side-step splay tracked).
+    const LegPose leg = legPose(left);
+    const Vector3 center = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
+    Vector3 front = Vector3RotateByAxisAngle(
+        Vector3{0.0f, 0.0f, build_.thighWidth * 0.62f}, Vector3{1.0f, 0.0f, 0.0f},
+        leg.thighPitch);
+    front = Vector3RotateByAxisAngle(front, Vector3{0.0f, 0.0f, 1.0f}, leg.abduct);
+    return localToWorldPelvis(Vector3Add(center, front));
 }
 
-Vector3 RobotRig::fpAnchorLocal() const {
-    // The body sways under the steady camera, so its offset mirrors into view
-    // space (body-local +X shows up on the mirrored viewmodel x axis) and the
-    // bob dips the drawn arms with the body.
-    return Vector3{-swaggerSway * kFpSwaggerSway,
-                   -kFpShoulderDrop + swaggerBob * kFpSwaggerBob,
-                   kFpForwardOffset};
+Vector3 RobotRig::legGlowLightWorld() const {
+    return localToWorldPelvis(Vector3{0.0f, build_.torsoBottomY,
+                                      build_.torsoDepth * 0.5f + 0.35f});
+}
+Vector3 RobotRig::backGlowWorld() const {
+    // Back bar on the backpack unit's outer face.
+    const float backpackZ = -(build_.torsoTopDepth * 0.5f + build_.torsoDepth * 0.2f) -
+                            build_.torsoDepth * 0.165f - 0.03f;
+    return localToWorld(Vector3{0.0f, build_.torsoTopY + build_.torsoTopHeight * 0.18f,
+                                backpackZ});
 }
 
-float RobotRig::fpViewRoll() const { return -swaggerRoll * kFpSwaggerRoll; }
+Vector3 RobotRig::chestGlowWorld(bool left) const {
+    // Small cube just proud of the chest plate, flanking it left/right.
+    const float side = left ? -1.0f : 1.0f;
+    return localToWorld(Vector3{side * build_.torsoWidth * 0.30f,
+                                build_.torsoTopY - build_.torsoTopHeight * 0.02f,
+                                build_.torsoTopDepth * 0.5f + 0.20f});
+}
+
+Vector3 RobotRig::backGlowNormal() const {
+    return Vector3RotateByAxisAngle(Vector3{0.0f, 0.0f, -1.0f}, Vector3{0.0f, 1.0f, 0.0f},
+                                    yaw);
+}
+
+Vector3 RobotRig::chestGlowNormal() const {
+    return Vector3RotateByAxisAngle(Vector3{0.0f, 0.0f, 1.0f}, Vector3{0.0f, 1.0f, 0.0f},
+                                    yaw);
+}
+
+Vector3 RobotRig::armGlowNormal(bool left) const {
+    const float side = left ? -1.0f : 1.0f;
+    return Vector3RotateByAxisAngle(Vector3{side, 0.0f, 0.0f}, Vector3{0.0f, 1.0f, 0.0f},
+                                    yaw);
+}
+Vector3 RobotRig::armGlowWorld(bool left, bool upper) const {
+    // Outer-side glow on the upper or lower arm segment.
+    const ArmPose arm = armPose(left);
+    const float side = left ? -1.0f : 1.0f;
+    const Vector3 center =
+        upper ? Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f)
+              : Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
+    const float width =
+        (upper ? build_.upperArmWidth : build_.lowerArmWidth) * 0.5f + 0.04f;
+    return localToWorld(Vector3{center.x + side * width, center.y, center.z});
+}
 
 float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const {
     float best = maxDist;

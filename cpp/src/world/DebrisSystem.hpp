@@ -71,8 +71,8 @@ int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type 
     /** Route chunk materials through the point-light shader. */
     void setShader(const Shader& shader);
 
-    /** Draw every live chunk. */
-    void draw() const;
+    /** Draw every live chunk (optional view-frustum culling). */
+    void draw(const geom::Frustum* frustum = nullptr) const;
 
     /** Live chunk count (diagnostics/tests). */
     [[nodiscard]] int chunkCount() const { return static_cast<int>(chunks_.size()); }
