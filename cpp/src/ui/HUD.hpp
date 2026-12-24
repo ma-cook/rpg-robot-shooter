@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "common.hpp"
@@ -47,6 +48,11 @@ public:
     void setEnergy(float energy, float maxEnergy);
     /** Rocket pod readiness 0..1 (1 = ready); < 0 hides the row. */
     void setRocketReady(float ready);
+
+    /** Interactive [E] examine prompt for nearby robot wreckage (empty hides). */
+    void setExaminePrompt(const std::string& prompt);
+    /** Brief salvage pickup / cargo-full toast message (alpha 0..1). */
+    void setSalvageToast(const std::string& toast, float alpha);
 
     /** Static world features shown on the minimap (set once after spawn). */
     void setMinimapWorld(const std::vector<MinimapRect>& rects);
@@ -111,6 +117,10 @@ private:
 
     bool spectating_ = false;
     int spectatorNumber_ = 1;
+
+    std::string examinePrompt_;
+    std::string salvageToast_;
+    float salvageToastAlpha_ = 0.0f;
 
     // Round rotating minimap (top-left): world rects + moving-robot blips.
     std::vector<MinimapRect> minimapWorld_{};

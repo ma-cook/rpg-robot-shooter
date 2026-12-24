@@ -135,10 +135,18 @@ constexpr float kArmHealth = 40.0f;
 constexpr float kLegHealth = 50.0f;
 }  // namespace robotVitals
 
-/** Robot classes: the standard humanoid rig and the heavy squat bird rig. */
+/** Robot classes: small standard mech, medium heavy bird mech, and colossal quad-laser Titan. */
 enum class RobotClass {
     Standard,
     Heavy,
+    Large,
+};
+
+/** Handheld weapon loadout carried by each robot class. */
+enum class WeaponLoadout {
+    DualPistols = 0,  // Small (Standard): mechanical hands holding pistols in both hands (200u, 5 dmg)
+    TwoHandedRifle,   // Medium (Heavy): two-handed rifle at hip (walk/idle) or shoulder (aim) (350u, 8 dmg)
+    DualRifles,       // Large (Titan): heavy rifles held in both hands + 2 dorsal cannons (350u, 8 dmg)
 };
 
 /**
@@ -147,6 +155,8 @@ enum class RobotClass {
  * whole body. Default construction yields the standard humanoid build.
  */
 struct RobotBuild {
+    RobotClass robotClass = RobotClass::Standard;
+    WeaponLoadout weaponLoadout = WeaponLoadout::DualPistols;
     RobotColors colors{};
 
     // -- Stats --
@@ -156,6 +166,11 @@ struct RobotBuild {
     float armHealth = robotVitals::kArmHealth;
     float legHealth = robotVitals::kLegHealth;
     float shield = kRobotShield;
+    float maxEnergy = kLaserEnergyMax;
+    float energyRegen = kLaserEnergyRegen;
+    float weaponRange = 200.0f;   // 200u pistol, 350u rifle
+    float weaponDamage = 5.0f;    // 5 pistol, 8 (+3) rifle
+    bool shoulderLasers = false;  // true on 4-laser Large Titans
 
     // -- Skeleton dimensions (defaults = sleek standard humanoid build) --
     float legHeight = 1.4f;     // hip pivot height
@@ -202,9 +217,17 @@ struct RobotBuild {
 /** Heavy squat bird skeleton + stats (1.3x bulk, squashed, -30% speed). */
 [[nodiscard]] RobotBuild heavyBuild();
 
+/** Colossal quad-laser Siege Titan (2x standard height, 0.5x speed, 2x HP/shield/energy, 4 lasers). */
+[[nodiscard]] RobotBuild largeBuild();
+
 /** Build profile for a robot class. */
 [[nodiscard]] inline RobotBuild buildForClass(RobotClass robotClass) {
-    return robotClass == RobotClass::Heavy ? heavyBuild() : standardBuild();
+    switch (robotClass) {
+        case RobotClass::Heavy: return heavyBuild();
+        case RobotClass::Large: return largeBuild();
+        case RobotClass::Standard: break;
+    }
+    return standardBuild();
 }
 
 /**
@@ -355,6 +378,16 @@ public:
      */
     void draw(RigLod lod = RigLod::Full) const;
 
+    /** Draw a head-destroyed robot toppled/fallen onto the ground (headless). */
+    void drawFallenBody(const Vector3& pos, float bodyYaw, float fallPitch,
+                        bool omitHead = true) const;
+
+    /** Draw the detached lower chassis (pelvis + both legs) fallen on the ground. */
+    void drawDetachedLegs(const Vector3& pos, float bodyYaw, float fallPitch) const;
+
+    /** Draw one flung detached arm (upper + elbow + forearm + weapon pod) at `pos`. */
+    void drawDetachedArm(const Vector3& pos, const Vector3& rotEuler, bool left) const;
+
     /** Base body colour (used by the far-distance stand-in cube). */
     [[nodiscard]] Color baseColor() const { return baseBody_; }
 
@@ -402,6 +435,9 @@ public:
 
     /** World-space muzzle tip for `left` (true) or right arm (body rig). */
     [[nodiscard]] Vector3 muzzleWorld(bool left) const;
+
+    /** World-space muzzle tip for `left` (true) or right dorsal shoulder laser cannon (Large class). */
+    [[nodiscard]] Vector3 muzzleShoulderWorld(bool left) const;
 
     /** World-space head center, tracking swagger and crouch/jump/dash offsets. */
     [[nodiscard]] Vector3 headCenterWorld() const;
@@ -484,7 +520,7 @@ private:
      * depth test against the base geometry.
      */
     void drawParts(const Matrix& body, const Matrix& pelvis, const Material* overrideMaterial,
-                   float scale, RigLod lod = RigLod::Full) const;
+                   float scale, RigLod lod = RigLod::Full, bool omitHead = false) const;
 
     void unload();
 
@@ -495,6 +531,16 @@ private:
     /** Active grounded crouch blend after airborne suppression. */
     [[nodiscard]] float crouchPoseAmount() const;
     [[nodiscard]] LegPose legPose(bool left) const;
+    struct RiflePose {
+        Vector3 grip{};      // right hand target (rear pistol grip)
+        Vector3 foregrip{};  // left hand target (forward handguard grip)
+        Vector3 muzzle{};    // barrel tip in body-local space
+        float pitch = 0.0f;  // X rotation
+        float yaw = 0.0f;    // Y rotation
+        float roll = 0.0f;   // Z rotation
+    };
+
+    [[nodiscard]] RiflePose riflePose() const;
     [[nodiscard]] ArmPose armPose(bool left) const;
     void applyMaterialColors() const;
 

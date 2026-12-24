@@ -742,6 +742,8 @@ CityLayout makeCityLayout() {
     layout.duelPlayerSpawn = Vector3{-38.0f, 0.0f, -35.0f};
     layout.duelOpponentSpawn = Vector3{-38.0f, 0.0f, 35.0f};
     layout.duelOpponentSpawn2 = Vector3{-38.0f, 0.0f, 55.0f};
+    layout.duelLargeSpawn1 = Vector3{120.0f, 0.0f, 0.0f};
+    layout.duelLargeSpawn2 = Vector3{0.0f, 0.0f, 120.0f};
 
     static constexpr float kOffsets[7] = {0.0f, -20.0f, 20.0f, -40.0f,
                                           40.0f, -60.0f, 60.0f};

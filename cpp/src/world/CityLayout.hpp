@@ -121,6 +121,9 @@ struct CityLayout {
     Vector3 duelOpponentSpawn{};
     /** Second new-game opponent (heavy bird robot + smaller standard robot). */
     Vector3 duelOpponentSpawn2{};
+    /** Two colossal 4-laser Large Titan robots wandering the city. */
+    Vector3 duelLargeSpawn1{};
+    Vector3 duelLargeSpawn2{};
     /** South-team positions (index 0 = player). */
     std::vector<Vector3> teamSouthSpawns;
     /** North-team positions (index 0 = first enemy). */

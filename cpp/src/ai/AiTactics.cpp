@@ -65,6 +65,18 @@ void AiTactics::noteHostileShot(const Vector3& position) {
     investigateTimer_ = kInvestigateMemory;
 }
 
+void AiTactics::noteAttackedBy(const Damageable* attacker, const Vector3& position) {
+    if (attacker == nullptr) return;
+    provokedTarget_ = attacker;
+    provokedTimer_ = 12.0f;
+    targetEntity_ = attacker;
+    lastKnown_ = position;
+    hasLastKnown_ = true;
+    investigateTimer_ = kInvestigateMemory;
+    // Zero cooldown so an AI fired upon by the player returns fire immediately.
+    fireCooldown_ = 0.0f;
+}
+
 void AiTactics::setSearchCenter(const Vector3& center) {
     searchCenter_ = center;
     hasSearchCenter_ = true;
@@ -447,6 +459,10 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     dashTriggerCooldown_ = std::max(0.0f, dashTriggerCooldown_ - dt);
     jetRetreatCooldown_ = std::max(0.0f, jetRetreatCooldown_ - dt);
     highGroundTimer_ = std::max(0.0f, highGroundTimer_ - dt);
+    if (provokedTimer_ > 0.0f) {
+        provokedTimer_ = std::max(0.0f, provokedTimer_ - dt);
+        if (provokedTimer_ <= 0.0f) provokedTarget_ = nullptr;
+    }
     if (jetRetreating_) {
         jetRetreatTimer_ -= dt;
     }
@@ -472,21 +488,22 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         const float distance = distanceXz(self.position, candidate.position);
         const Vector3 targetChest =
             Vector3Add(candidate.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
-        // Detection envelope: both sight and the movement sensor reach exactly
-        // kSensorRange — nothing farther is noticed. The cheap distance test
-        // first also skips the LOS raycast for out-of-range candidates.
-        // Spatial LOD: Coarse/Dormant robots skip the LOS raycast entirely and
-        // rely on the movement sensor. By construction they sit beyond the
-        // sensor range of any fight, so this only removes wasted rays; a robot
-        // that closes in (or takes damage / hears shots) is promoted to Active
-        // and regains LOS perception.
-        const bool los = distance <= kSensorRange &&
+        // Detection envelope: human players are detected out to
+        // kPlayerDetectionRange (125u), AI-vs-AI uses kSensorRange (75u).
+        // When fired upon (provokedTarget_), extend sight to full weapon range
+        // and immediately lock onto the attacker so the AI counter-attacks.
+        const bool provokedBy =
+            provokedTimer_ > 0.0f && candidate.entity == provokedTarget_;
+        const float detectRange =
+            candidate.isPlayer ? kPlayerDetectionRange : kSensorRange;
+        const float sightRange =
+            provokedBy ? std::max(detectRange, self.weaponRange) : detectRange;
+        const bool los = distance <= sightRange &&
                          lod_ == AiLod::Active && map_->lineOfSight(selfChest, targetChest);
-        // Movement sensor: a hostile moving inside kSensorRange is detected
-        // even through walls (standing still keeps you hidden).
         const float candidateSpeed =
             Vector3Length(Vector3{candidate.velocity.x, 0.0f, candidate.velocity.z});
-        const bool sensed = distance <= kSensorRange && candidateSpeed >= kMovingThreshold;
+        const bool sensed =
+            provokedBy || (distance <= detectRange && candidateSpeed >= kMovingThreshold);
         if (!los && !sensed) continue;
 
         if (isCurrent) {
@@ -929,8 +946,9 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         intent_.evading = true;
     }
 
+    const float maxFireRange = std::max(kFireRange, self.weaponRange * 0.92f);
     const bool canFire = playerVisible && fireAllowed && !shotBlocked &&
-                         distancePlayer <= kFireRange &&
+                         distancePlayer <= maxFireRange &&
                          state_ != AiState::TakeCover && state_ != AiState::Reposition &&
                          state_ != AiState::Recharge && state_ != AiState::Search;
     if (canFire && fireCooldown_ <= 0.0f) {

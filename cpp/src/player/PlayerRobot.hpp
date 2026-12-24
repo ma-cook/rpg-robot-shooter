@@ -171,6 +171,11 @@ public:
     [[nodiscard]] bool crouched() const { return crouched_; }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
+    /** Restore jumpjet and dash fuel charges when loading a saved game. */
+    void restoreMobilityFuel(float jumpjet, float dash) {
+        jumpjetFuel_ = std::clamp(jumpjet, 0.0f, kJumpjetFuelMax);
+        dashFuel_ = std::clamp(dash, 0.0f, kDashFuelMax);
+    }
     [[nodiscard]] bool jumpjetRegenerating() const {
         return !jumpjetActive_ && jumpjetFuel_ < kJumpjetFuelMax &&
                jumpjetRegenTimer_ > 0.0f;

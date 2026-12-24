@@ -19,7 +19,9 @@
 enum class MainMenuAction {
     None,
     NewGame,
+    LoadGame,
     Skirmish,
+    Quit,
 };
 
 class MainMenu {
@@ -42,5 +44,5 @@ private:
     bool removed_ = false;
     Rectangle titleArea_{};
     Rectangle subtitleArea_{};
-    Button buttons_[3]{};
+    Button buttons_[5]{};
 };

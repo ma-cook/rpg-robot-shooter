@@ -83,6 +83,7 @@ struct AiSelfSnapshot {
     float dashFuel = 0.0f;  // 0..kDashFuelMax
     float jetFuel = 0.0f;   // 0..kJumpjetFuelMax
     float radius = kRobotRadius;  // body circle radius (robot class)
+    float weaponRange = 200.0f;   // max weapon range (200u pistol, 350u rifle)
 };
 
 /** Read-only robot state supplied by the game shell each update. */

@@ -161,6 +161,13 @@ void HUD::setEnergy(float energy, float maxEnergy) {
 
 void HUD::setRocketReady(float ready) { rocketReady_ = ready; }
 
+void HUD::setExaminePrompt(const std::string& prompt) { examinePrompt_ = prompt; }
+
+void HUD::setSalvageToast(const std::string& toast, float alpha) {
+    salvageToast_ = toast;
+    salvageToastAlpha_ = std::clamp(alpha, 0.0f, 1.0f);
+}
+
 void HUD::setPointerLocked(bool locked) { pointerLocked_ = locked; }
 
 void HUD::setMinimapWorld(const std::vector<MinimapRect>& rects) {
@@ -413,6 +420,27 @@ void HUD::draw() {
             drawCenteredPanelText(TextFormat("SPECTATING ALLY %d", spectatorNumber_), 48,
                                   kSpectatorFontSize);
         }
+    }
+
+    if (!gameOver_ && !examinePrompt_.empty()) {
+        const int y = static_cast<int>(static_cast<float>(GetScreenHeight()) * 0.65f);
+        drawCenteredPanelText(examinePrompt_.c_str(), y, 14);
+    }
+
+    if (!gameOver_ && salvageToastAlpha_ > 0.01f && !salvageToast_.empty()) {
+        const int fontSize = 14;
+        const int width = MeasureText(salvageToast_.c_str(), fontSize);
+        const float boxW = static_cast<float>(width + 28);
+        const float boxH = static_cast<float>(fontSize + 14);
+        const Rectangle box{
+            static_cast<float>(GetScreenWidth()) * 0.5f - boxW * 0.5f,
+            static_cast<float>(GetScreenHeight()) * 0.72f, boxW, boxH};
+        DrawRectangleRec(box, Fade(kStatusBg, salvageToastAlpha_));
+        DrawRectangleLinesEx(box, 1.0f,
+                             Fade(Color{232, 178, 84, 220}, salvageToastAlpha_));
+        DrawText(salvageToast_.c_str(), static_cast<int>(box.x + 14.0f),
+                 static_cast<int>(box.y + (boxH - fontSize) * 0.5f), fontSize,
+                 Fade(Color{255, 226, 150, 255}, salvageToastAlpha_));
     }
 
     if (!pointerLocked_ && !gameOver_) {

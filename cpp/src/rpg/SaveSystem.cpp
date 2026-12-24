@@ -1,0 +1,309 @@
+#include "rpg/SaveSystem.hpp"
+
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+namespace {
+constexpr const char* kHeaderMagic = "ROBOT_DUEL_SAVE";
+
+void writeParts(std::ostream& os, const PartVitals* parts) {
+    for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+        os << ' ' << parts[i].health << ' ' << parts[i].max << ' '
+           << (parts[i].destroyed ? 1 : 0);
+    }
+}
+
+bool readParts(std::istream& is, PartVitals* parts) {
+    for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+        int destroyed = 0;
+        if (!(is >> parts[i].health >> parts[i].max >> destroyed)) return false;
+        parts[i].destroyed = destroyed != 0;
+    }
+    return true;
+}
+}  // namespace
+
+std::string SaveSystem::slotFilePath(int slotIndex, const std::string& dir) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "slot_%02d.sav", slotIndex + 1);
+    return (std::filesystem::path(dir) / buf).string();
+}
+
+std::string SaveSystem::currentTimestamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &now);
+#else
+    localtime_r(&now, &tmBuf);
+#endif
+    char out[32];
+    std::strftime(out, sizeof(out), "%Y-%m-%d_%H:%M", &tmBuf);
+    return std::string(out);
+}
+
+const char* SaveSystem::modeLabel(MatchMode mode) {
+    switch (mode) {
+        case MatchMode::Survival: return "New Game";
+        case MatchMode::Duel:     return "Duel";
+        case MatchMode::Team:     return "Team";
+        case MatchMode::FFA:      return "FFA";
+    }
+    return "Match";
+}
+
+bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
+                            const std::string& dir) {
+    if (slotIndex < 0 || slotIndex >= kSlotCount) return false;
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return false;
+
+    const std::string path = slotFilePath(slotIndex, dir);
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    const std::string ts = data.timestamp.empty() ? currentTimestamp() : data.timestamp;
+    float cargoTons = 0.0f;
+    for (const InventorySlot& s : data.inventorySlots) {
+        if (!s.empty()) cargoTons += s.weightTons;
+    }
+
+    out << std::fixed << std::setprecision(4);
+    out << kHeaderMagic << ' ' << kSaveVersion << '\n';
+    out << "META " << ts << ' ' << static_cast<int>(data.config.mode) << ' '
+        << data.aliveEnemies << ' ' << data.totalEnemies << ' '
+        << data.playerHealth << ' ' << cargoTons << '\n';
+    out << "CONFIG " << static_cast<int>(data.config.mode) << ' '
+        << data.config.ffaAiCount << ' ' << data.config.alliedAiCount << ' '
+        << data.config.enemyAiCount << ' ' << data.config.survivalAiCount << '\n';
+
+    out << "PLAYER "
+        << data.playerPosition.x << ' ' << data.playerPosition.y << ' ' << data.playerPosition.z
+        << ' ' << data.playerYaw << ' ' << data.playerPelvisYaw << ' ' << data.cameraPitch
+        << ' ' << (data.firstPerson ? 1 : 0)
+        << ' ' << data.playerHealth << ' ' << data.playerShield << ' ' << data.playerEnergy
+        << ' ' << data.jumpjetFuel << ' ' << data.dashFuel
+        << ' ' << (data.playerArmDestroyed[0] ? 1 : 0)
+        << ' ' << (data.playerArmDestroyed[1] ? 1 : 0)
+        << ' ' << (data.playerLegDestroyed[0] ? 1 : 0)
+        << ' ' << (data.playerLegDestroyed[1] ? 1 : 0);
+    writeParts(out, data.playerParts);
+    out << '\n';
+
+    out << "INVENTORY " << Inventory::kSlotCount << '\n';
+    for (const InventorySlot& slot : data.inventorySlots) {
+        out << static_cast<int>(slot.id) << ' ' << slot.weightTons << '\n';
+    }
+
+    out << "AI_COUNT " << data.aiRobots.size() << '\n';
+    for (const SavedAiRobot& ai : data.aiRobots) {
+        out << static_cast<int>(ai.robotClass) << ' ' << ai.teamId
+            << ' ' << ai.position.x << ' ' << ai.position.y << ' ' << ai.position.z
+            << ' ' << ai.yaw << ' ' << ai.pelvisYaw
+            << ' ' << ai.health << ' ' << ai.shield << ' ' << ai.energy
+            << ' ' << static_cast<int>(ai.deathCause)
+            << ' ' << (ai.visible ? 1 : 0)
+            << ' ' << (ai.armDestroyed[0] ? 1 : 0)
+            << ' ' << (ai.armDestroyed[1] ? 1 : 0)
+            << ' ' << (ai.legDestroyed[0] ? 1 : 0)
+            << ' ' << (ai.legDestroyed[1] ? 1 : 0);
+        writeParts(out, ai.parts);
+        out << '\n';
+    }
+
+    out << "WRECK_COUNT " << data.wrecks.size() << '\n';
+    for (const SavedWreck& w : data.wrecks) {
+        out << w.ownerIndex << ' ' << static_cast<int>(w.deathCause) << ' '
+            << w.scrapRemaining << ' ' << (w.collected ? 1 : 0) << '\n';
+    }
+
+    out << "SALVAGE_COUNT " << data.salvagePieces.size() << '\n';
+    for (const SavedPiece& p : data.salvagePieces) {
+        out << p.wreckIndex << ' ' << static_cast<int>(p.kind)
+            << ' ' << p.position.x << ' ' << p.position.y << ' ' << p.position.z
+            << ' ' << p.velocity.x << ' ' << p.velocity.y << ' ' << p.velocity.z
+            << ' ' << p.rotation.x << ' ' << p.rotation.y << ' ' << p.rotation.z
+            << ' ' << p.spin.x << ' ' << p.spin.y << ' ' << p.spin.z
+            << ' ' << p.yaw << ' ' << p.fallPitch << ' ' << p.fallAngularVel
+            << ' ' << p.fallSign << ' ' << p.restRadius << ' ' << (p.settled ? 1 : 0) << '\n';
+    }
+
+    out << "DESTROYED_PIECES " << data.destroyedBuildingPieces.size() << '\n';
+    for (const auto& [bIdx, pIdx] : data.destroyedBuildingPieces) {
+        out << bIdx << ' ' << pIdx << '\n';
+    }
+
+    out.flush();
+    return out.good();
+}
+
+SaveSlotSummary SaveSystem::readSlotSummary(int slotIndex, const std::string& dir) {
+    SaveSlotSummary summary;
+    summary.slotIndex = slotIndex;
+    if (slotIndex < 0 || slotIndex >= kSlotCount) return summary;
+
+    std::ifstream in(slotFilePath(slotIndex, dir));
+    if (!in.is_open()) return summary;
+
+    std::string magic;
+    int version = 0;
+    if (!(in >> magic >> version) || magic != kHeaderMagic || version != kSaveVersion) {
+        return summary;
+    }
+
+    std::string tag;
+    int modeInt = 0;
+    if (!(in >> tag >> summary.timestamp >> modeInt >> summary.aliveEnemies >>
+          summary.totalEnemies >> summary.playerHealth >> summary.cargoTons) ||
+        tag != "META") {
+        return summary;
+    }
+    summary.mode = static_cast<MatchMode>(modeInt);
+    summary.occupied = true;
+    return summary;
+}
+
+std::array<SaveSlotSummary, SaveSystem::kSlotCount> SaveSystem::listAllSlots(
+    const std::string& dir) {
+    std::array<SaveSlotSummary, kSlotCount> result{};
+    for (int i = 0; i < kSlotCount; ++i) {
+        result[static_cast<size_t>(i)] = readSlotSummary(i, dir);
+    }
+    return result;
+}
+
+bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
+                              const std::string& dir) {
+    if (slotIndex < 0 || slotIndex >= kSlotCount) return false;
+    std::ifstream in(slotFilePath(slotIndex, dir));
+    if (!in.is_open()) return false;
+
+    GameSaveData loaded;
+    std::string magic;
+    if (!(in >> magic >> loaded.version) || magic != kHeaderMagic ||
+        loaded.version != kSaveVersion) {
+        return false;
+    }
+
+    std::string tag;
+    int metaMode = 0;
+    float metaHealth = 0.0f;
+    float metaCargo = 0.0f;
+    if (!(in >> tag >> loaded.timestamp >> metaMode >> loaded.aliveEnemies >>
+          loaded.totalEnemies >> metaHealth >> metaCargo) ||
+        tag != "META") {
+        return false;
+    }
+
+    int cfgMode = 0;
+    if (!(in >> tag >> cfgMode >> loaded.config.ffaAiCount >>
+          loaded.config.alliedAiCount >> loaded.config.enemyAiCount >>
+          loaded.config.survivalAiCount) ||
+        tag != "CONFIG") {
+        return false;
+    }
+    loaded.config.mode = static_cast<MatchMode>(cfgMode);
+    loaded.config = loaded.config.normalized();
+
+    int fp = 1;
+    int pa0 = 0, pa1 = 0, pl0 = 0, pl1 = 0;
+    if (!(in >> tag >> loaded.playerPosition.x >> loaded.playerPosition.y >>
+          loaded.playerPosition.z >> loaded.playerYaw >> loaded.playerPelvisYaw >>
+          loaded.cameraPitch >> fp >> loaded.playerHealth >> loaded.playerShield >>
+          loaded.playerEnergy >> loaded.jumpjetFuel >> loaded.dashFuel >>
+          pa0 >> pa1 >> pl0 >> pl1) ||
+        tag != "PLAYER") {
+        return false;
+    }
+    loaded.firstPerson = fp != 0;
+    loaded.playerArmDestroyed[0] = pa0 != 0;
+    loaded.playerArmDestroyed[1] = pa1 != 0;
+    loaded.playerLegDestroyed[0] = pl0 != 0;
+    loaded.playerLegDestroyed[1] = pl1 != 0;
+    if (!readParts(in, loaded.playerParts)) return false;
+
+    int invCount = 0;
+    if (!(in >> tag >> invCount) || tag != "INVENTORY" || invCount < 0) return false;
+    for (int i = 0; i < invCount; ++i) {
+        int itemId = 0;
+        float weight = 0.0f;
+        if (!(in >> itemId >> weight)) return false;
+        if (i < Inventory::kSlotCount) {
+            loaded.inventorySlots[static_cast<size_t>(i)] =
+                InventorySlot{static_cast<ItemId>(itemId), weight};
+        }
+    }
+
+    size_t aiCount = 0;
+    if (!(in >> tag >> aiCount) || tag != "AI_COUNT") return false;
+    loaded.aiRobots.reserve(aiCount);
+    for (size_t i = 0; i < aiCount; ++i) {
+        SavedAiRobot ai;
+        int cls = 0, cause = 0, vis = 1;
+        int a0 = 0, a1 = 0, l0 = 0, l1 = 0;
+        if (!(in >> cls >> ai.teamId >> ai.position.x >> ai.position.y >> ai.position.z >>
+              ai.yaw >> ai.pelvisYaw >> ai.health >> ai.shield >> ai.energy >>
+              cause >> vis >> a0 >> a1 >> l0 >> l1)) {
+            return false;
+        }
+        ai.robotClass = static_cast<RobotClass>(cls);
+        ai.deathCause = static_cast<RobotDeathCause>(cause);
+        ai.visible = vis != 0;
+        ai.armDestroyed[0] = a0 != 0;
+        ai.armDestroyed[1] = a1 != 0;
+        ai.legDestroyed[0] = l0 != 0;
+        ai.legDestroyed[1] = l1 != 0;
+        if (!readParts(in, ai.parts)) return false;
+        loaded.aiRobots.push_back(ai);
+    }
+
+    size_t wreckCount = 0;
+    if (!(in >> tag >> wreckCount) || tag != "WRECK_COUNT") return false;
+    loaded.wrecks.reserve(wreckCount);
+    for (size_t i = 0; i < wreckCount; ++i) {
+        SavedWreck w;
+        int cause = 0, col = 0;
+        if (!(in >> w.ownerIndex >> cause >> w.scrapRemaining >> col)) return false;
+        w.deathCause = static_cast<RobotDeathCause>(cause);
+        w.collected = col != 0;
+        loaded.wrecks.push_back(w);
+    }
+
+    size_t pieceCount = 0;
+    if (!(in >> tag >> pieceCount) || tag != "SALVAGE_COUNT") return false;
+    loaded.salvagePieces.reserve(pieceCount);
+    for (size_t i = 0; i < pieceCount; ++i) {
+        SavedPiece p;
+        int kind = 0, settled = 0;
+        if (!(in >> p.wreckIndex >> kind >>
+              p.position.x >> p.position.y >> p.position.z >>
+              p.velocity.x >> p.velocity.y >> p.velocity.z >>
+              p.rotation.x >> p.rotation.y >> p.rotation.z >>
+              p.spin.x >> p.spin.y >> p.spin.z >>
+              p.yaw >> p.fallPitch >> p.fallAngularVel >>
+              p.fallSign >> p.restRadius >> settled)) {
+            return false;
+        }
+        p.kind = static_cast<SalvageSystem::PieceKind>(kind);
+        p.settled = settled != 0;
+        loaded.salvagePieces.push_back(p);
+    }
+
+    size_t destroyedCount = 0;
+    if (!(in >> tag >> destroyedCount) || tag != "DESTROYED_PIECES") return false;
+    loaded.destroyedBuildingPieces.reserve(destroyedCount);
+    for (size_t i = 0; i < destroyedCount; ++i) {
+        int bIdx = -1, pIdx = -1;
+        if (!(in >> bIdx >> pIdx)) return false;
+        loaded.destroyedBuildingPieces.emplace_back(bIdx, pIdx);
+    }
+
+    outData = std::move(loaded);
+    return true;
+}

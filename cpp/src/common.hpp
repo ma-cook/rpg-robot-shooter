@@ -58,8 +58,9 @@ struct PartVitals {
  * minimap sensor frame shows the same range. It is independent of the AI's
  * search-wander radius (see AiTactics::kDefaultSearchRadius).
  */
-constexpr float kSensorRange = 75.0f;       // world units
-constexpr float kMovingThreshold = 0.5f;    // speed (u/s) that counts as moving
+constexpr float kSensorRange = 75.0f;            // world units (minimap & AI-vs-AI sensor)
+constexpr float kPlayerDetectionRange = 125.0f;  // world units (AI detection of human players)
+constexpr float kMovingThreshold = 0.5f;         // speed (u/s) that counts as moving
 
 /**
  * Laser energy pool shared by every robot (see LaserSystem::fire): bolts cost

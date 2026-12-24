@@ -1,0 +1,123 @@
+/**
+ * SaveSystem — 10-slot persistent disk save/load system for RPG matches.
+ *
+ * Saves complete match state (MatchConfig, player vitals/transform/camera,
+ * 10-slot RPG cargo inventory, all AI robots, physical salvage wreckage, and
+ * destroyed building pieces) to `saves/slot_01.sav` .. `saves/slot_10.sav`.
+ */
+
+#pragma once
+
+#include <array>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "ai/AIRobot.hpp"
+#include "common.hpp"
+#include "core/MatchConfig.hpp"
+#include "rpg/Inventory.hpp"
+#include "rpg/SalvageSystem.hpp"
+
+struct SavedAiRobot {
+    RobotClass robotClass = RobotClass::Standard;
+    int teamId = kEnemyTeam;
+    Vector3 position{};
+    float yaw = 0.0f;
+    float pelvisYaw = 0.0f;
+    float health = 0.0f;
+    float shield = 0.0f;
+    float energy = 0.0f;
+    PartVitals parts[static_cast<int>(RobotPart::Count)]{};
+    RobotDeathCause deathCause = RobotDeathCause::None;
+    bool visible = true;
+    bool armDestroyed[2] = {false, false};
+    bool legDestroyed[2] = {false, false};
+};
+
+struct SavedWreck {
+    int ownerIndex = -1;
+    RobotDeathCause deathCause = RobotDeathCause::TorsoExploded;
+    float scrapRemaining = 0.0f;
+    bool collected = false;
+};
+
+struct SavedPiece {
+    size_t wreckIndex = 0;
+    SalvageSystem::PieceKind kind = SalvageSystem::PieceKind::Legs;
+    Vector3 position{};
+    Vector3 velocity{};
+    Vector3 rotation{};
+    Vector3 spin{};
+    float yaw = 0.0f;
+    float fallPitch = 0.0f;
+    float fallAngularVel = 0.0f;
+    float fallSign = 1.0f;
+    float restRadius = 0.5f;
+    bool settled = false;
+};
+
+struct GameSaveData {
+    int version = 1;
+    std::string timestamp;
+    MatchConfig config{};
+    int aliveEnemies = 0;
+    int totalEnemies = 0;
+
+    // Player state
+    Vector3 playerPosition{};
+    float playerYaw = 0.0f;
+    float playerPelvisYaw = 0.0f;
+    float cameraPitch = 0.0f;
+    bool firstPerson = true;
+    float playerHealth = 0.0f;
+    float playerShield = 0.0f;
+    float playerEnergy = 0.0f;
+    float jumpjetFuel = 0.0f;
+    float dashFuel = 0.0f;
+    PartVitals playerParts[static_cast<int>(RobotPart::Count)]{};
+    bool playerArmDestroyed[2] = {false, false};
+    bool playerLegDestroyed[2] = {false, false};
+
+    // RPG Cargo Inventory (10 slots)
+    std::array<InventorySlot, Inventory::kSlotCount> inventorySlots{};
+
+    // AI robots, physical salvage wreckage, and destroyed building pieces
+    std::vector<SavedAiRobot> aiRobots;
+    std::vector<SavedWreck> wrecks;
+    std::vector<SavedPiece> salvagePieces;
+    std::vector<std::pair<int, int>> destroyedBuildingPieces;
+};
+
+struct SaveSlotSummary {
+    bool occupied = false;
+    int slotIndex = 0;
+    std::string timestamp;
+    MatchMode mode = MatchMode::Survival;
+    int aliveEnemies = 0;
+    int totalEnemies = 0;
+    float playerHealth = 0.0f;
+    float cargoTons = 0.0f;
+};
+
+class SaveSystem {
+public:
+    static constexpr int kSlotCount = 10;
+    static constexpr int kSaveVersion = 1;
+    static constexpr const char* kDefaultSaveDir = "saves";
+
+    [[nodiscard]] static std::string slotFilePath(int slotIndex,
+                                                  const std::string& dir = kDefaultSaveDir);
+    [[nodiscard]] static std::string currentTimestamp();
+    [[nodiscard]] static const char* modeLabel(MatchMode mode);
+
+    static bool saveToSlot(int slotIndex, const GameSaveData& data,
+                           const std::string& dir = kDefaultSaveDir);
+    static bool loadFromSlot(int slotIndex, GameSaveData& outData,
+                             const std::string& dir = kDefaultSaveDir);
+
+    [[nodiscard]] static SaveSlotSummary readSlotSummary(
+        int slotIndex, const std::string& dir = kDefaultSaveDir);
+    [[nodiscard]] static std::array<SaveSlotSummary, kSlotCount> listAllSlots(
+        const std::string& dir = kDefaultSaveDir);
+};

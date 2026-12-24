@@ -42,13 +42,15 @@ public:
     static constexpr float kBoltSpeed = 100.0f;
     /** Visible length of the glowing bolt slug. */
     static constexpr float kBoltLength = 1.2f;
-    /** Damage dealt per shot that hits the opposing robot. */
+    /** Damage dealt per pistol laser bolt. */
     static constexpr float kBeamDamage = 5.0f;
-    /**
-     * Max raycast distance: the beam (and its bolt visual) stops here — bolts
-     * that reach it without a hit simply vanish, costing no impact burst.
-     */
-    static constexpr float kBeamRange = 150.0f;
+    static constexpr float kPistolDamage = kBeamDamage;
+    /** Damage dealt per rifle laser bolt (+3 over pistol). */
+    static constexpr float kRifleDamage = kBeamDamage + 3.0f;
+    /** Max raycast distance for pistols (200u) and rifles (350u). */
+    static constexpr float kPistolRange = 200.0f;
+    static constexpr float kRifleRange = 350.0f;
+    static constexpr float kBeamRange = kPistolRange;
     /** Bolt visuals: outer coloured glow and its bright inner core. */
     static constexpr float kBoltGlowRadius = 0.075f;
     static constexpr float kBoltCoreRadius = 0.026f;
@@ -81,7 +83,8 @@ public:
      * authoritative hit test.
      */
     [[nodiscard]] BeamTrace traceBeam(const Vector3& muzzle, const Vector3& aimPoint,
-                                      const Damageable* source) const;
+                                      const Damageable* source,
+                                      float rangeOverride = -1.0f) const;
 
     /**
      * True when either firing arm's authoritative trace would hit a live
@@ -134,7 +137,9 @@ private:
      * (damage applies immediately — the bolt is the shot's visual).
      * @returns damage dealt by this shot (0 or kBeamDamage)
      */
-    float fireBolt(const Vector3& muzzle, const Vector3& aimPoint, const Damageable* source);
+    float fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
+                   const Damageable* source, float range = kBeamRange,
+                   float damage = kBeamDamage);
 
     /** Draw one glowing cylinder from `tail` to `head` with the given radius. */
     void drawSlug(const Vector3& tail, const Vector3& head, float length, float radius,

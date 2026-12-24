@@ -27,14 +27,17 @@ MainMenu::MainMenu() {
     const float subtitleW = static_cast<float>(MeasureText("Select an option", kSubtitleFontSize));
     const float columnW = std::max(kButtonWidth * 3.0f, titleW + 40.0f);
 
-    titleArea_ = Rectangle{cx - titleW * 0.5f, cy - 130.0f, titleW, 54.0f};
+    titleArea_ = Rectangle{cx - titleW * 0.5f, cy - 185.0f, titleW, 54.0f};
     subtitleArea_ = Rectangle{cx - subtitleW * 0.5f, titleArea_.y + titleArea_.height + 6.0f,
                               subtitleW, 20.0f};
 
-    float y = subtitleArea_.y + subtitleArea_.height + 14.0f;
-    for (int i = 0; i < 3; i++) {
+    static constexpr const char* kLabels[5] = {
+        "New Game (30 AI)", "Load Game", "Skirmish", "Options", "Quit",
+    };
+    float y = subtitleArea_.y + subtitleArea_.height + 16.0f;
+    for (int i = 0; i < 5; i++) {
         buttons_[i] = Button{Rectangle{cx - kButtonWidth * 0.5f, y, kButtonWidth, kButtonHeight},
-                             i == 0 ? "New Game (30 AI)" : (i == 1 ? "Skirmish" : "Options")};
+                             kLabels[i]};
         y += kButtonHeight + kGap;
     }
     (void)columnW;
@@ -50,11 +53,17 @@ MainMenuAction MainMenu::update() {
             return MainMenuAction::NewGame;
         }
         if (hovered(buttons_[1])) {
+            return MainMenuAction::LoadGame;
+        }
+        if (hovered(buttons_[2])) {
             removed_ = true;
             return MainMenuAction::Skirmish;
         }
-        if (hovered(buttons_[2])) {
+        if (hovered(buttons_[3])) {
             TraceLog(LOG_INFO, "Options — coming soon");
+        }
+        if (hovered(buttons_[4])) {
+            return MainMenuAction::Quit;
         }
     }
     return MainMenuAction::None;

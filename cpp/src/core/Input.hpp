@@ -55,6 +55,10 @@ public:
     [[nodiscard]] bool dashPressed() const { return dashPressed_; }
     /** One-frame edge: right-click while pointer-locked (rocket trigger). */
     [[nodiscard]] bool rocketPressed() const { return rocketPressed_; }
+    /** One-frame edge: E was pressed this frame (examine/salvage wreckage). */
+    [[nodiscard]] bool interactPressed() const { return interactPressed_; }
+    /** One-frame edge: I was pressed this frame (toggle inventory overlay). */
+    [[nodiscard]] bool inventoryToggled() const { return inventoryToggled_; }
 
     /** Smoke-test hook for scripted jump input. */
     void setJumpState(bool pressed, bool held) {
@@ -82,6 +86,12 @@ public:
     /** Smoke-test hook for scripted aim (Shift held = shoulder-aim stance). */
     void setAimState(bool held) { raiseArms_ = held; }
 
+    /** Smoke-test hook for scripted E (examine/salvage) press. */
+    void setInteractState(bool pressed) { interactPressed_ = pressed; }
+
+    /** Smoke-test hook for scripted I (inventory overlay toggle) press. */
+    void setInventoryToggleState(bool pressed) { inventoryToggled_ = pressed; }
+
 private:
     void reset();
 
@@ -97,6 +107,8 @@ private:
     bool fire_ = false;
     bool firePressed_ = false;
     bool rocketPressed_ = false;
+    bool interactPressed_ = false;
+    bool inventoryToggled_ = false;
     bool pointerLocked_ = false;
 
     mutable float dx_ = 0.0f;

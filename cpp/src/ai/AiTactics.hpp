@@ -37,6 +37,9 @@ public:
     /** Gunfire is audible: use the shot origin as a last-known threat position. */
     void noteHostileShot(const Vector3& position);
 
+    /** Fired upon by an attacker: immediately lock onto and counter-attack them. */
+    void noteAttackedBy(const Damageable* attacker, const Vector3& position);
+
     /** Fallback destination for Search before a hostile has been seen or heard. */
     void setSearchAnchor(const Vector3& position);
 
@@ -107,6 +110,8 @@ private:
     AiIntent intent_{};
     AiDebugInfo debug_{};
     const Damageable* targetEntity_ = nullptr;
+    const Damageable* provokedTarget_ = nullptr;
+    float provokedTimer_ = 0.0f;
 
     Vector3 lastKnown_{};
     Vector3 searchAnchor_{};

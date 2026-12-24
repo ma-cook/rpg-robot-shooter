@@ -35,6 +35,13 @@ class DebrisSystem;
 class Highway;
 struct Building;
 
+/** How an AI robot was destroyed (drives torso explosion vs head-kill topple). */
+enum class RobotDeathCause {
+    None = 0,
+    TorsoExploded,
+    HeadDestroyed,
+};
+
 class AIRobot : public Damageable {
 public:
     /** Shield flash duration when hit (seconds). */
@@ -69,6 +76,9 @@ public:
 
     /** Report an audible hostile volley; nearby shots update the last-known threat. */
     void notifyHostileShot(const Vector3& shotPosition, int sourceTeam);
+
+    /** Report direct fire / hit from an attacker: wake immediately and attack back. */
+    void notifyAttackedBy(const Damageable* attacker, const Vector3& attackerPos);
 
     /** Tell the tactics layer its last volley was stopped by a teammate. */
     void noteAllyBlockedShot();
@@ -130,6 +140,10 @@ public:
 
     /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
     [[nodiscard]] float totalPartsHealth() const;
+
+    /** Cause of death (TorsoExploded vs HeadDestroyed), or None while alive. */
+    [[nodiscard]] RobotDeathCause deathCause() const { return deathCause_; }
+    void setDeathCause(RobotDeathCause cause) { deathCause_ = cause; }
 
     [[nodiscard]] const AiDebugInfo& debugInfo() const { return tactics_.debug(); }
     [[nodiscard]] const std::vector<Vector3>& debugPath() const { return tactics_.path(); }
@@ -196,4 +210,5 @@ private:
 
     // Held crouch stance this frame (suppressed while dashing/airborne).
     bool crouching_ = false;
+    RobotDeathCause deathCause_ = RobotDeathCause::None;
 };

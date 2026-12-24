@@ -58,37 +58,53 @@ float LaserSystem::fire(const LaserShot& shot) {
     float totalDamage = 0.0f;
 
     // Energy transaction: each bolt costs kLaserCostPerBolt from the source's
-    // pool. Sources without a pool (maxEnergy <= 0) fire free. Arms the
+    // pool. Sources without a pool (maxEnergy <= 0) fire free. Barrels the
     // source cannot afford are skipped — a partial volley beats no volley.
     bool fireLeft = shot.fireLeft;
     bool fireRight = shot.fireRight;
+    bool fireShoulderLeft = shot.fireShoulderLeft;
+    bool fireShoulderRight = shot.fireShoulderRight;
     if (shot.source != nullptr && shot.source->maxEnergy > 0.0f) {
         int affordable = static_cast<int>(
             shot.source->energy / kLaserCostPerBolt + 1.0e-4f);
-        fireLeft = fireLeft && affordable > 0;
-        if (fireLeft) --affordable;
-        fireRight = fireRight && affordable > 0;
-        if (fireLeft) {
-            damageSystem_.spendEnergy(*shot.source, kLaserCostPerBolt);
-        }
-        if (fireRight) {
-            damageSystem_.spendEnergy(*shot.source, kLaserCostPerBolt);
-        }
+        const auto chargeBarrel = [&](bool& enabled) {
+            enabled = enabled && affordable > 0;
+            if (enabled) {
+                --affordable;
+                damageSystem_.spendEnergy(*shot.source, kLaserCostPerBolt);
+            }
+        };
+        chargeBarrel(fireLeft);
+        chargeBarrel(fireRight);
+        chargeBarrel(fireShoulderLeft);
+        chargeBarrel(fireShoulderRight);
     }
 
-    // One shot per surviving, affordable arm; each runs muzzle -> aimPoint.
+    const float range = shot.range > 0.0f ? shot.range : beamRange_;
+    const float damage = shot.damage > 0.0f ? shot.damage : kBeamDamage;
+
+    // One shot per surviving, affordable barrel; each runs muzzle -> aimPoint.
     if (fireLeft) {
-        totalDamage += fireBolt(shot.muzzleLeft, shot.aimPoint, shot.source);
+        totalDamage += fireBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range, damage);
     }
     if (fireRight) {
-        totalDamage += fireBolt(shot.muzzleRight, shot.aimPoint, shot.source);
+        totalDamage += fireBolt(shot.muzzleRight, shot.aimPoint, shot.source, range, damage);
+    }
+    if (fireShoulderLeft) {
+        totalDamage += fireBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source,
+                                range, damage);
+    }
+    if (fireShoulderRight) {
+        totalDamage += fireBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source,
+                                range, damage);
     }
     return totalDamage;
 }
 
 LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
                                               const Vector3& aimPoint,
-                                              const Damageable* source) const {
+                                              const Damageable* source,
+                                              float rangeOverride) const {
     BeamTrace trace{};
     trace.end = muzzle;
 
@@ -105,7 +121,7 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
     // shots the moment it dies. The ray also reports which robot body section
     // (torso/head/arm/leg) it struck so damage can be routed there.
     const Ray ray{muzzle, direction};
-    float bestT = beamRange_;
+    float bestT = rangeOverride > 0.0f ? rangeOverride : beamRange_;
     for (Damageable* entity : damageSystem_.raycastEntities()) {
         if (entity == source || !damageSystem_.isAlive(*entity)) continue;
         // Broadphase: entities that publish a conservative AABB are skipped
@@ -160,19 +176,24 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
 bool LaserSystem::wouldHitFriendly(const LaserShot& shot) const {
     if (shot.source == nullptr) return false;
 
+    const float range = shot.range > 0.0f ? shot.range : beamRange_;
     const auto hitsAlly = [&](const Vector3& muzzle) {
-        const BeamTrace trace = traceBeam(muzzle, shot.aimPoint, shot.source);
+        const BeamTrace trace = traceBeam(muzzle, shot.aimPoint, shot.source, range);
         return trace.entity != nullptr && trace.entity != shot.source &&
                trace.entity->teamId == shot.source->teamId &&
                damageSystem_.isAlive(*trace.entity);
     };
     return (shot.fireLeft && hitsAlly(shot.muzzleLeft)) ||
-           (shot.fireRight && hitsAlly(shot.muzzleRight));
+           (shot.fireRight && hitsAlly(shot.muzzleRight)) ||
+           (shot.fireShoulderLeft && hitsAlly(shot.muzzleShoulderLeft)) ||
+           (shot.fireShoulderRight && hitsAlly(shot.muzzleShoulderRight));
 }
 
 float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
-                            const Damageable* source) {
-    const BeamTrace trace = traceBeam(muzzle, aimPoint, source);
+                            const Damageable* source, float range, float damage) {
+    const float maxRange = range > 0.0f ? range : beamRange_;
+    const float boltDamage = damage > 0.0f ? damage : kBeamDamage;
+    const BeamTrace trace = traceBeam(muzzle, aimPoint, source, maxRange);
     const Vector3& end = trace.end;
 
     // --- Damage --------------------------------------------------------------
@@ -183,8 +204,8 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
     // spawned below is purely the visual of this resolved shot in flight.
     float damageDealt = 0.0f;
     if (trace.entity != nullptr && damageSystem_.isAlive(*trace.entity)) {
-        damageSystem_.applyDamage(*trace.entity, kBeamDamage, end, trace.part);
-        damageDealt = kBeamDamage;
+        damageSystem_.applyDamage(*trace.entity, boltDamage, end, trace.part);
+        damageDealt = boltDamage;
     }
 
     // --- Bolt ------------------------------------------------------------------
@@ -201,7 +222,7 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
         bolt.friendly = friendly;
         // Anything closer than max range clipped the ray (robot, building
         // piece, arena wall) — burst there when the bolt arrives.
-        bolt.impact = trace.distance < beamRange_ - 0.5f;
+        bolt.impact = trace.distance < maxRange - 0.5f;
         bolts_.push_back(bolt);
 
           // Muzzle flash exactly at the barrel tip.

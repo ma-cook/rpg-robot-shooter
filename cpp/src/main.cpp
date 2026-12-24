@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -18,8 +20,12 @@
 #include "player/PlayerRobot.hpp"
 #include "raylib.h"
 #include "rlgl.h"
+#include "rpg/Inventory.hpp"
+#include "rpg/SalvageSystem.hpp"
+#include "rpg/SaveSystem.hpp"
 #include "ui/HUD.hpp"
 #include "ui/MainMenu.hpp"
+#include "ui/PauseMenu.hpp"
 #include "ui/Reticle.hpp"
 #include "ui/SkirmishMenu.hpp"
 #include "weapons/LaserSystem.hpp"
@@ -178,7 +184,7 @@ struct CityShot {
     const char* file;
 };
 constexpr int kCityShotPhaseFrames = 12;
-constexpr int kCityShotCount = 6;
+constexpr int kCityShotCount = 7;
 constexpr CityShot kCityShots[kCityShotCount] = {
     {{-38.0f, 14.0f, -86.0f}, 14.0f, 0.30f, -0.05f, "smoke-city-ruin.png"},
     {{-82.0f, 30.0f, -85.0f}, 30.0f, 0.45f, -0.30f, "smoke-city-shapes.png"},
@@ -186,6 +192,7 @@ constexpr CityShot kCityShots[kCityShotCount] = {
     {{270.0f, 70.0f, -270.0f}, 70.0f, -0.785f, -0.35f, "smoke-city-overview.png"},
     {{92.0f, 4.0f, 0.0f}, 4.0f, -1.57f, -0.32f, "smoke-city-ramp.png"},
     {{42.0f, -11.5f, 0.0f}, -11.5f, -1.57f, -0.04f, "smoke-city-basement.png"},
+    {{96.0f, 3.0f, 10.0f}, 3.0f, 1.98f, 0.08f, "smoke-city-titan.png"},
 };
 }  // namespace
 
@@ -229,6 +236,11 @@ struct Game {
 
     Reticle reticle;
     HUD hud;
+    Inventory inventory;
+    SalvageSystem salvageSystem;
+    std::optional<SalvageSystem::ExamineTarget> examineTarget_;
+    std::string salvageToast_;
+    float salvageToastTimer_ = 0.0f;
 
     Vector3 playerSpawn{};
     std::vector<Vector3> aiSpawns;
@@ -358,12 +370,21 @@ struct Game {
             0x7a5f42,  // dirt brown
             0x4f4f56,  // graphite
         };
+        int largeIndex = 0;
         for (int i = 0; i < config.aiCount(); ++i) {
-            // A new game fields the heavy bird-class robot backed by a smaller
-            // standard humanoid; skirmish modes (team/FFA) keep the standard
-            // humanoid opponents.
-            const RobotClass robotClass =
-                config.isDuel() && i == 0 ? RobotClass::Heavy : RobotClass::Standard;
+            // New Game (Survival) and Duel field small Standard mechs, medium
+            // Heavy bird mechs, and 2 colossal wandering 4-laser Large Titans.
+            RobotClass robotClass = RobotClass::Standard;
+            if (config.isDuel()) {
+                if (i == 0) robotClass = RobotClass::Heavy;
+                else if (i >= 2) robotClass = RobotClass::Large;
+            } else if (config.isSurvival()) {
+                if (i == 0 || i == config.aiCount() / 2) {
+                    robotClass = RobotClass::Large;
+                } else if (i % 4 == 1) {
+                    robotClass = RobotClass::Heavy;
+                }
+            }
             auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem, robotClass);
             const Vector3 spawn = aiSpawns[static_cast<size_t>(i)];
             robot->teamId = config.aiTeam(i);
@@ -373,9 +394,15 @@ struct Game {
             robot->rig.pelvisYaw = robot->yaw;
               robot->rig.setShader(lighting.getShader());
               robot->rig.setMetalTexture(lighting.robotMetalTexture());
-              robot->rig.setColors(
-                  kAiBodyPalette[static_cast<size_t>(i) % 8u],
-                  0xd88a3a);  // warm hazard accent, distinct per-robot body
+              if (robotClass == RobotClass::Large) {
+                  const unsigned int titanBody = (largeIndex++ % 2 == 0) ? 0x363d47u : 0x3d463au;
+                  const unsigned int titanAccent = (largeIndex % 2 == 1) ? 0xe85a2au : 0xe08a24u;
+                  robot->rig.setColors(titanBody, titanAccent);
+              } else {
+                  robot->rig.setColors(
+                      kAiBodyPalette[static_cast<size_t>(i) % 8u],
+                      0xd88a3a);  // warm hazard accent, distinct per-robot body
+              }
               robot->rig.setVisorColor(robot->teamId == kPlayerTeam ? kAllyVisorColor
                                                                     : kEnemyVisorColor);
 
@@ -445,12 +472,23 @@ struct Game {
                 }
             }
         } else if (config.isSurvival()) {
-            // Survival hostiles are stationary sentries: each wanders only
-            // kSurvivalSearchRadius around its own spawn (search centers are
-            // set to the individual spawns above) until it sees or hears the
-            // player.
+            // Survival hostiles patrol around their spawns, while the 2 Large
+            // Titans roam widely across the entire city map.
             for (auto& robot : aiRobots) {
-                robot->setSearchRadius(kSurvivalSearchRadius);
+                if (robot->build().robotClass == RobotClass::Large) {
+                    robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
+                    robot->setSearchRadius(420.0f);
+                } else {
+                    robot->setSearchRadius(kSurvivalSearchRadius);
+                }
+            }
+        } else if (config.isDuel()) {
+            // The 2 Large Titans in Duel roam broadly across the city streets.
+            for (auto& robot : aiRobots) {
+                if (robot->build().robotClass == RobotClass::Large) {
+                    robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
+                    robot->setSearchRadius(220.0f);
+                }
             }
         }
 
@@ -915,19 +953,21 @@ struct Game {
         const auto detailGlows = [&](const RobotRig& rig, float yaw, float pelvisYaw,
                                      const Color& color) {
             const float level = 0.9f * breathe;
+            const float s = std::clamp(rig.build().torsoWidth / 2.2f, 1.0f, 2.2f);
             for (const bool left : {true, false}) {
                 lighting.drawCube(rig.thighGlowWorld(left),
-                                  Vector3{0.09f, 0.30f, 0.05f}, color, pelvisYaw,
+                                  Vector3{0.09f * s, 0.30f * s, 0.05f * s}, color, pelvisYaw,
                                   /*emissive=*/true, level);
-                lighting.drawCube(rig.chestGlowWorld(left), Vector3{0.07f, 0.07f, 0.05f},
+                lighting.drawCube(rig.chestGlowWorld(left),
+                                  Vector3{0.07f * s, 0.07f * s, 0.05f * s},
                                   color, yaw, true, level);
                 lighting.drawCube(rig.armGlowWorld(left, true),
-                                  Vector3{0.06f, 0.26f, 0.13f}, color, yaw, true, level);
+                                  Vector3{0.06f * s, 0.26f * s, 0.13f * s}, color, yaw, true, level);
                 lighting.drawCube(rig.armGlowWorld(left, false),
-                                  Vector3{0.06f, 0.22f, 0.11f}, color, yaw, true, level);
+                                  Vector3{0.06f * s, 0.22f * s, 0.11f * s}, color, yaw, true, level);
             }
             lighting.drawCube(rig.backGlowWorld(),
-                              Vector3{rig.build().torsoWidth * 0.38f, 0.09f, 0.04f},
+                              Vector3{rig.build().torsoWidth * 0.38f, 0.09f * s, 0.04f * s},
                               color, yaw, true, level);
         };
         if (!cameraController.firstPerson && playerAlive()) {
@@ -1012,6 +1052,10 @@ struct Game {
             playerSpawn = cityLayout.duelPlayerSpawn;
             aiSpawns.push_back(cityLayout.duelOpponentSpawn);
             aiSpawns.push_back(cityLayout.duelOpponentSpawn2);
+            aiSpawns.push_back(tacticalMap.snapToWalkable(cityLayout.duelLargeSpawn1)
+                                   .value_or(cityLayout.duelLargeSpawn1));
+            aiSpawns.push_back(tacticalMap.snapToWalkable(cityLayout.duelLargeSpawn2)
+                                   .value_or(cityLayout.duelLargeSpawn2));
             return;
         }
 
@@ -1231,14 +1275,24 @@ struct Game {
         if (gameOver) return;
 
         const bool playerDied = &entity == static_cast<Damageable*>(&player);
-        bool aiDied = false;
+        AIRobot* deadAi = nullptr;
         for (const auto& robot : aiRobots) {
             if (&entity == static_cast<Damageable*>(robot.get())) {
-                aiDied = true;
+                deadAi = robot.get();
                 break;
             }
         }
+        const bool aiDied = deadAi != nullptr;
         if (!playerDied && !aiDied) return;
+
+        // Destroyed enemy AI robots explode (torso) or topple to the ground
+        // (head) and leave examinable scrap metal wreckage behind.
+        if (deadAi != nullptr) {
+            deadAi->rig.visible = false;
+            if (deadAi->teamId != player.teamId) {
+                salvageSystem.spawnFromRobot(*deadAi, &arena, &debrisSystem, &lighting);
+            }
+        }
 
         if (config.isDuel()) {
             if (playerDied) {
@@ -1318,18 +1372,49 @@ struct Game {
                                       damageSystem.getShield(*robot));
         }
 
-        LaserShot shot{muzzleLeft, muzzleRight, aim, &player, leftArmAlive, rightArmAlive};
+        const RobotBuild& pb = player.rig.build();
+        LaserShot shot{muzzleLeft, muzzleRight, aim, &player, leftArmAlive, rightArmAlive,
+                       Vector3{}, Vector3{}, false, false, pb.weaponRange, pb.weaponDamage};
         laserSystem.fire(shot);
+
+        const Vector3 rayOrigin = Vector3Scale(Vector3Add(muzzleLeft, muzzleRight), 0.5f);
+        Vector3 rayDir = Vector3Subtract(aim, rayOrigin);
+        const float rayLen = Vector3Length(rayDir);
+        const bool validRay = rayLen > 1e-4f;
+        if (validRay) rayDir = Vector3Scale(rayDir, 1.0f / rayLen);
 
         for (size_t i = 0; i < aiRobots.size(); ++i) {
             AIRobot& robot = *aiRobots[i];
             const float effectiveAfter =
                 robot.totalPartsHealth() + damageSystem.getShield(robot);
-            if (effectiveAfter < effectiveBefore[i] - 1e-3f) {
+            const bool hitThisBot = effectiveAfter < effectiveBefore[i] - 1e-3f;
+            if (hitThisBot) {
                 hudTargetAi_ = &robot;
                 aiTargetTimer_ = kAiTargetLinger;
                 if (smokeMode && robot.teamId == player.teamId) {
                     smokeFriendlyFire_ = true;
+                }
+            }
+            // Immediate counter-attack: if the player hits OR fires directly at
+            // an enemy AI robot, it immediately locks onto the player and fights back.
+            if (robot.teamId != player.teamId && damageSystem.isAlive(robot)) {
+                bool firedUpon = hitThisBot;
+                if (!firedUpon && validRay) {
+                    const Vector3 chest = Vector3Add(
+                        robot.position, Vector3{0.0f, robot.build().torsoTopY, 0.0f});
+                    const Vector3 toBot = Vector3Subtract(chest, rayOrigin);
+                    const float proj = Vector3DotProduct(toBot, rayDir);
+                    if (proj > 0.0f && proj <= pb.weaponRange) {
+                        const Vector3 closest =
+                            Vector3Add(rayOrigin, Vector3Scale(rayDir, proj));
+                        const float missDist = Vector3Distance(chest, closest);
+                        if (missDist <= robot.build().radius + 6.0f) {
+                            firedUpon = true;
+                        }
+                    }
+                }
+                if (firedUpon) {
+                    robot.notifyAttackedBy(&player, player.position);
                 }
             }
         }
@@ -1351,6 +1436,19 @@ struct Game {
         }
         direction = Vector3Normalize(direction);
         rocketSystem.fire(origin, direction, &player);
+        for (const auto& robot : aiRobots) {
+            if (robot->teamId == player.teamId || !damageSystem.isAlive(*robot)) continue;
+            const Vector3 chest = Vector3Add(
+                robot->position, Vector3{0.0f, robot->build().torsoTopY, 0.0f});
+            const Vector3 toBot = Vector3Subtract(chest, origin);
+            const float proj = Vector3DotProduct(toBot, direction);
+            if (proj > 0.0f && proj <= 220.0f) {
+                const Vector3 closest = Vector3Add(origin, Vector3Scale(direction, proj));
+                if (Vector3Distance(chest, closest) <= robot->build().radius + 8.0f) {
+                    robot->notifyAttackedBy(&player, player.position);
+                }
+            }
+        }
     }
 
     void updateHud() {
@@ -1395,6 +1493,21 @@ struct Game {
         hud.setEnergy(player.energy, player.maxEnergy);
         hud.setRocketReady(rocketSystem.cooldownReady());
 
+        if (examineTarget_.has_value() && playerAlive() && !spectating_) {
+            if (inventory.isFullFor(ItemId::ScrapMetal)) {
+                hud.setExaminePrompt("[E] CARGO FULL (10.0 / 10.0 TONS)");
+            } else {
+                hud.setExaminePrompt(TextFormat(
+                    "[E] EXAMINE %s (%.1ft SCRAP METAL)",
+                    SalvageSystem::pieceLabel(examineTarget_->kind),
+                    examineTarget_->scrapTons));
+            }
+        } else {
+            hud.setExaminePrompt("");
+        }
+        const float toastAlpha = std::clamp(salvageToastTimer_ / 0.6f, 0.0f, 1.0f);
+        hud.setSalvageToast(salvageToast_, toastAlpha);
+
         if (config.isTeamMode()) {
             const int alliesAlive =
                 (playerAlive() ? 1 : 0) + aliveAiCount(kPlayerTeam);
@@ -1431,6 +1544,11 @@ struct Game {
     void frame(float dt) {
         lastFrameDt_ = dt;
         if (!smokeMode) input.update();
+
+        // Toggle right-hand-side 2D RPG inventory overlay on [I].
+        if (!gameOver && input.inventoryToggled()) {
+            inventory.toggleOpen();
+        }
 
         damageSystem.update(dt);
         cameraController.updateLook(dt);
@@ -1506,6 +1624,20 @@ struct Game {
         laserSystem.update(dt);
         rocketSystem.update(dt);
         collapseSystem.update(dt, collapseRobots);
+        salvageSystem.update(dt, &arena);
+        salvageToastTimer_ = std::max(0.0f, salvageToastTimer_ - dt);
+        if (playerAlive() && !spectating_) {
+            examineTarget_ = salvageSystem.findExamineTarget(
+                player.position, camera.position, cameraController.aimDirection);
+            if (examineTarget_.has_value() && input.interactPressed()) {
+                salvageSystem.examine(*examineTarget_, inventory, &salvageToast_);
+                salvageToastTimer_ = 2.6f;
+                examineTarget_ = salvageSystem.findExamineTarget(
+                    player.position, camera.position, cameraController.aimDirection);
+            }
+        } else {
+            examineTarget_.reset();
+        }
         if (profileEnabled_) profileSystemsTime_ += GetTime() - systemsStart;
 
         reticle.update(cameraController.hitEnemy, cameraController.hitAlly,
@@ -1612,7 +1744,179 @@ struct Game {
         }
     }
 
-    void draw() {
+    /** Capture a complete persistent snapshot of the current match for SaveSystem. */
+    [[nodiscard]] GameSaveData captureSaveData() const {
+        GameSaveData data;
+        data.version = SaveSystem::kSaveVersion;
+        data.timestamp = SaveSystem::currentTimestamp();
+        data.config = config;
+        data.aliveEnemies = aliveAiCount(kEnemyTeam);
+        int totalEnemies = 0;
+        for (const auto& bot : aiRobots) {
+            if (bot->teamId == kEnemyTeam) ++totalEnemies;
+        }
+        data.totalEnemies = totalEnemies;
+
+        data.playerPosition = player.position;
+        data.playerYaw = player.yaw;
+        data.playerPelvisYaw = player.rig.pelvisYaw;
+        data.cameraPitch = cameraController.pitch;
+        data.firstPerson = cameraController.firstPerson;
+        data.playerHealth = player.health;
+        data.playerShield = player.shield;
+        data.playerEnergy = player.energy;
+        data.jumpjetFuel = player.jumpjetFuel();
+        data.dashFuel = player.dashFuel();
+        for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+            data.playerParts[i] = player.parts[i];
+        }
+        data.playerArmDestroyed[0] = player.rig.armDestroyed[0];
+        data.playerArmDestroyed[1] = player.rig.armDestroyed[1];
+        data.playerLegDestroyed[0] = player.rig.legDestroyed[0];
+        data.playerLegDestroyed[1] = player.rig.legDestroyed[1];
+
+        data.inventorySlots = inventory.slots();
+
+        data.aiRobots.reserve(aiRobots.size());
+        for (const auto& bot : aiRobots) {
+            SavedAiRobot ai;
+            ai.robotClass = bot->build().robotClass;
+            ai.teamId = bot->teamId;
+            ai.position = bot->position;
+            ai.yaw = bot->yaw;
+            ai.pelvisYaw = bot->rig.pelvisYaw;
+            ai.health = bot->health;
+            ai.shield = bot->shield;
+            ai.energy = bot->energy;
+            ai.deathCause = bot->deathCause();
+            ai.visible = bot->rig.visible;
+            ai.armDestroyed[0] = bot->rig.armDestroyed[0];
+            ai.armDestroyed[1] = bot->rig.armDestroyed[1];
+            ai.legDestroyed[0] = bot->rig.legDestroyed[0];
+            ai.legDestroyed[1] = bot->rig.legDestroyed[1];
+            for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+                ai.parts[i] = bot->parts[i];
+            }
+            data.aiRobots.push_back(ai);
+        }
+
+        const auto ownerIndexOf = [&](const AIRobot* owner) -> int {
+            for (size_t i = 0; i < aiRobots.size(); ++i) {
+                if (aiRobots[i].get() == owner) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        for (const SalvageSystem::SalvageWreck& w : salvageSystem.wrecks()) {
+            data.wrecks.push_back(SavedWreck{
+                ownerIndexOf(w.owner), w.deathCause, w.scrapRemaining, w.collected});
+        }
+        for (const SalvageSystem::SalvagePiece& p : salvageSystem.pieces()) {
+            data.salvagePieces.push_back(SavedPiece{
+                p.wreckIndex, p.kind, p.position, p.velocity, p.rotation, p.spin,
+                p.yaw, p.fallPitch, p.fallAngularVel, p.fallSign, p.restRadius, p.settled});
+        }
+
+        for (size_t bIdx = 0; bIdx < buildings.size(); ++bIdx) {
+            const auto& pieces = buildings[bIdx].pieces;
+            for (size_t pIdx = 0; pIdx < pieces.size(); ++pIdx) {
+                if (pieces[pIdx] && pieces[pIdx]->health <= 0.0f) {
+                    data.destroyedBuildingPieces.emplace_back(
+                        static_cast<int>(bIdx), static_cast<int>(pIdx));
+                }
+            }
+        }
+        return data;
+    }
+
+    /** Restore complete match state from a loaded GameSaveData snapshot. */
+    void applySaveData(const GameSaveData& data) {
+        player.position = data.playerPosition;
+        player.yaw = data.playerYaw;
+        player.rig.position = data.playerPosition;
+        player.rig.yaw = data.playerYaw;
+        player.rig.pelvisYaw = data.playerPelvisYaw;
+        cameraController.yaw = data.playerYaw;
+        cameraController.pitch = data.cameraPitch;
+        cameraController.firstPerson = data.firstPerson;
+        player.health = data.playerHealth;
+        player.shield = data.playerShield;
+        player.energy = data.playerEnergy;
+        player.restoreMobilityFuel(data.jumpjetFuel, data.dashFuel);
+        for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+            player.parts[i] = data.playerParts[i];
+        }
+        player.rig.armDestroyed[0] = data.playerArmDestroyed[0];
+        player.rig.armDestroyed[1] = data.playerArmDestroyed[1];
+        player.rig.legDestroyed[0] = data.playerLegDestroyed[0];
+        player.rig.legDestroyed[1] = data.playerLegDestroyed[1];
+
+        inventory.clear();
+        for (int i = 0; i < Inventory::kSlotCount; ++i) {
+            const InventorySlot& s = data.inventorySlots[static_cast<size_t>(i)];
+            inventory.setSlot(i, s.id, s.weightTons);
+        }
+
+        const size_t count = std::min(aiRobots.size(), data.aiRobots.size());
+        for (size_t i = 0; i < count; ++i) {
+            AIRobot& bot = *aiRobots[i];
+            const SavedAiRobot& src = data.aiRobots[i];
+            bot.teamId = src.teamId;
+            bot.position = src.position;
+            bot.yaw = src.yaw;
+            bot.rig.position = src.position;
+            bot.rig.yaw = src.yaw;
+            bot.rig.pelvisYaw = src.pelvisYaw;
+            bot.health = src.health;
+            bot.shield = src.shield;
+            bot.energy = src.energy;
+            bot.setDeathCause(src.deathCause);
+            bot.rig.visible = src.visible;
+            bot.rig.armDestroyed[0] = src.armDestroyed[0];
+            bot.rig.armDestroyed[1] = src.armDestroyed[1];
+            bot.rig.legDestroyed[0] = src.legDestroyed[0];
+            bot.rig.legDestroyed[1] = src.legDestroyed[1];
+            for (int p = 0; p < static_cast<int>(RobotPart::Count); ++p) {
+                bot.parts[p] = src.parts[p];
+            }
+        }
+
+        std::vector<SalvageSystem::SalvageWreck> restoredWrecks;
+        restoredWrecks.reserve(data.wrecks.size());
+        for (const SavedWreck& w : data.wrecks) {
+            const AIRobot* owner =
+                (w.ownerIndex >= 0 && static_cast<size_t>(w.ownerIndex) < aiRobots.size())
+                    ? aiRobots[static_cast<size_t>(w.ownerIndex)].get()
+                    : nullptr;
+            restoredWrecks.push_back(SalvageSystem::SalvageWreck{
+                owner, w.deathCause, w.scrapRemaining, w.collected});
+        }
+        std::vector<SalvageSystem::SalvagePiece> restoredPieces;
+        restoredPieces.reserve(data.salvagePieces.size());
+        for (const SavedPiece& p : data.salvagePieces) {
+            restoredPieces.push_back(SalvageSystem::SalvagePiece{
+                p.wreckIndex, p.kind, p.position, p.velocity, p.rotation, p.spin,
+                p.yaw, p.fallPitch, p.fallAngularVel, p.fallSign, p.restRadius, p.settled});
+        }
+        salvageSystem.restoreState(std::move(restoredWrecks), std::move(restoredPieces));
+
+        bool navChanged = false;
+        for (const auto& [bIdx, pIdx] : data.destroyedBuildingPieces) {
+            if (bIdx < 0 || static_cast<size_t>(bIdx) >= buildings.size()) continue;
+            Building& bld = buildings[static_cast<size_t>(bIdx)];
+            if (pIdx < 0 || static_cast<size_t>(pIdx) >= bld.pieces.size()) continue;
+            BuildingPiece* piece = bld.pieces[static_cast<size_t>(pIdx)].get();
+            if (piece == nullptr || piece->health <= 0.0f) continue;
+            piece->health = 0.0f;
+            bld.markPieceLost(*piece);
+            if (piece->affectsNavigation) navChanged = true;
+        }
+        if (navChanged) damageSystem.notifyNavigationChanged();
+
+        cameraController.syncTransformAndAim();
+        updateHud();
+    }
+
+    void draw(const PauseMenu* overlayMenu = nullptr) {
         const double drawStart = profileEnabled_ ? GetTime() : 0.0;
         BeginDrawing();
         ClearBackground(kSkyColor);
@@ -1641,6 +1945,7 @@ struct Game {
         // folded into the world pass so they share its draw batching.
         lastFrameRigBoxes_ = 0;
         for (const auto& robot : aiRobots) {
+            if (!robot->rig.visible) continue;
             const Vector3 center = Vector3Add(
                 robot->position, Vector3{0.0f, robot->build().topHeight * 0.5f, 0.0f});
             if (!frustum.intersectsSphere(center, robot->build().topHeight)) continue;
@@ -1682,6 +1987,7 @@ struct Game {
             if (lod == RigLod::Box) continue;  // drawn as a cube in the world pass
             robot->draw(lod);
         }
+        salvageSystem.draw(&frustum);
 
         lighting.setMaterial();
         debrisSystem.draw(&frustum);
@@ -1704,12 +2010,17 @@ struct Game {
         }
 
         lighting.endLighting();
+        salvageSystem.drawEffects(player.position, lighting.time());
         drawVolumetricHeadlightCones(frustum);
 
         EndMode3D();
 
         reticle.draw();
         hud.draw();
+        inventory.drawOverlay();
+        if (overlayMenu != nullptr && overlayMenu->isOpen()) {
+            overlayMenu->draw();
+        }
         if (aiDebug) {
             if (const AIRobot* focus = debugFocusAi()) focus->drawDebugHud();
         }
@@ -1815,15 +2126,15 @@ bool runCombatSmokeTests() {
         damage.update(2.0f);
         laserEnergyRegen = std::abs(shooter.energy - 14.0f) < 1e-3f;
 
-        // Beam range: a piece at 100 is hit; one at 200 is past the 150-unit
-        // range and the bolt vanishes without reaching it.
+        // Beam range: a piece at 100 is hit; one at 250 is past the 200-unit
+        // pistol range and the bolt vanishes without reaching it.
         BuildingPiece nearPiece;
         nearPiece.type = PieceType::WallPanel;
         nearPiece.center = Vector3{0.0f, 2.0f, 100.0f};
         nearPiece.half = Vector3{2.0f, 2.0f, 0.5f};
         nearPiece.health = nearPiece.maxHealth = 100.0f;
         BuildingPiece farPiece = nearPiece;
-        farPiece.center = Vector3{0.0f, 2.0f, 200.0f};
+        farPiece.center = Vector3{0.0f, 2.0f, 250.0f};
         damage.registerEntity(nearPiece);
         damage.registerEntity(farPiece);
         shooter.energy = 50.0f;
@@ -4638,6 +4949,434 @@ bool runCombatSmokeTests() {
              "basement-smoke: spec=%d walkDown=%d walkUp=%d ceilBonk=%d ray=%d",
              basementSpecOk, basementRampWalkDown, basementRampWalkUp,
              basementCeilingBonk, basementRayOk);
+
+    // --- Large 4-laser Siege Titan class & 2 wandering Titans in match ------
+    bool largeStatsOk = false;
+    bool largeFourLasersOk = false;
+    bool largeSpawnsOk = false;
+    {
+        const RobotBuild smallB = standardBuild();
+        const RobotBuild largeB = largeBuild();
+        largeStatsOk =
+            largeB.robotClass == RobotClass::Large &&
+            std::fabs(largeB.topHeight - smallB.topHeight * 2.0f) < 0.05f &&
+            std::fabs(largeB.speed - smallB.speed * 0.5f) < 1e-3f &&
+            std::fabs(largeB.torsoHealth - smallB.torsoHealth * 2.0f) < 1e-3f &&
+            std::fabs(largeB.headHealth - smallB.headHealth * 2.0f) < 1e-3f &&
+            std::fabs(largeB.armHealth - smallB.armHealth * 2.0f) < 1e-3f &&
+            std::fabs(largeB.legHealth - smallB.legHealth * 2.0f) < 1e-3f &&
+            std::fabs(largeB.shield - smallB.shield * 2.0f) < 1e-3f &&
+            std::fabs(largeB.maxEnergy - smallB.maxEnergy * 2.0f) < 1e-3f &&
+            largeB.shoulderLasers;
+
+        DamageSystem damage;
+        LaserSystem laser(damage, nullptr);
+        AIRobot titan(damage, nullptr, RobotClass::Large);
+        titan.teamId = kEnemyTeam;
+        titan.position = Vector3{0.0f, 0.0f, 0.0f};
+        titan.rig.position = titan.position;
+        const float energyBefore = titan.energy;
+        LaserShot quadShot{
+            titan.rig.muzzleWorld(true),
+            titan.rig.muzzleWorld(false),
+            Vector3{0.0f, 8.0f, 40.0f},
+            &titan,
+            true,
+            true,
+            titan.rig.muzzleShoulderWorld(true),
+            titan.rig.muzzleShoulderWorld(false),
+            true,
+            true,
+        };
+        laser.fire(quadShot);
+        const float expectedSpend = kLaserCostPerBolt * 4.0f;
+        largeFourLasersOk =
+            laser.boltCount() == 4 &&
+            std::fabs((energyBefore - titan.energy) - expectedSpend) < 1e-3f &&
+            std::fabs(titan.maxEnergy - kLaserEnergyMax * 2.0f) < 1e-3f;
+
+        Game duelGame(MatchConfig::duel());
+        int duelLarge = 0;
+        for (const auto& bot : duelGame.aiRobots) {
+            if (bot->build().robotClass == RobotClass::Large) ++duelLarge;
+        }
+        largeSpawnsOk = duelLarge == 2;
+    }
+    passed = passed && largeStatsOk && largeFourLasersOk && largeSpawnsOk;
+    TraceLog(LOG_INFO, "large-titan-smoke: stats=%d fourLasers=%d spawns=%d",
+             largeStatsOk, largeFourLasersOk, largeSpawnsOk);
+
+    // --- RPG inventory, torso explosion vs head topple, and [E] salvage -----
+    bool invStackAndCapOk = false;
+    bool torsoExplodeSalvageOk = false;
+    bool headToppleSalvageOk = false;
+    {
+        // 1. Inventory rules: 10 slots, 10.0 ton max weight, scrap stacks up to
+        //    1.0 ton per slot (0.5 + 0.5 = 1 slot; +0.2 = 2 slots; cap at 10t).
+        Inventory inv;
+        const float a1 = inv.addItem(ItemId::ScrapMetal, 0.5f);
+        const float a2 = inv.addItem(ItemId::ScrapMetal, 0.5f);
+        const bool oneTonOneSlot =
+            std::fabs(a1 - 0.5f) < 1e-4f && std::fabs(a2 - 0.5f) < 1e-4f &&
+            inv.usedSlotCount() == 1 &&
+            std::fabs(inv.totalWeightTons() - 1.0f) < 1e-4f;
+        const float a3 = inv.addItem(ItemId::ScrapMetal, 0.2f);
+        const bool spillToSecond =
+            std::fabs(a3 - 0.2f) < 1e-4f && inv.usedSlotCount() == 2 &&
+            std::fabs(inv.totalWeightTons() - 1.2f) < 1e-4f;
+        const float rest = inv.addItem(ItemId::ScrapMetal, 20.0f);
+        const float over = inv.addItem(ItemId::ScrapMetal, 0.5f);
+        const bool cappedAtTenTons =
+            std::fabs(rest - 8.8f) < 1e-3f && std::fabs(over) < 1e-4f &&
+            inv.usedSlotCount() == Inventory::kSlotCount &&
+            std::fabs(inv.totalWeightTons() - Inventory::kMaxWeightTons) < 1e-3f;
+        invStackAndCapOk = oneTonOneSlot && spillToSecond && cappedAtTenTons;
+
+        // 2. Torso explosion: spawns fallen legs + 2 flung arms; arms fling away;
+        //    examining 1 arm or leg collects 0.2t from the entire robot once.
+        Game rpgGame(MatchConfig::duel());
+        rpgGame.smokeMode = true;
+        rpgGame.input.setInventoryToggleState(true);
+        rpgGame.frame(kSmokeDelta);
+        const bool toggledOpen = rpgGame.inventory.isOpen();
+        rpgGame.input.setInventoryToggleState(false);
+
+        AIRobot* torsoBot = rpgGame.aiRobots[0].get();
+        const Vector3 torsoStart = torsoBot->position;
+        rpgGame.damageSystem.applyDamage(*torsoBot, 1.0e6f, torsoStart, RobotPart::Torso);
+        for (int f = 0; f < 90; ++f) rpgGame.frame(kSmokeDelta);
+
+        bool hasLegs = false;
+        bool armFlung = false;
+        size_t armCount = 0;
+        for (const SalvageSystem::SalvagePiece& p : rpgGame.salvageSystem.pieces()) {
+            if (p.kind == SalvageSystem::PieceKind::Legs &&
+                std::fabs(p.fallPitch) > 1.2f) {
+                hasLegs = true;
+            }
+            if (p.kind == SalvageSystem::PieceKind::ArmLeft ||
+                p.kind == SalvageSystem::PieceKind::ArmRight) {
+                ++armCount;
+                if (distanceXz(p.position, torsoStart) > 3.0f) armFlung = true;
+            }
+        }
+        // Walk player next to the fallen legs and press [E].
+        rpgGame.player.position = Vector3{torsoStart.x, 0.0f, torsoStart.z - 2.0f};
+        rpgGame.player.rig.position = rpgGame.player.position;
+        rpgGame.input.setInteractState(true);
+        rpgGame.frame(kSmokeDelta);
+        rpgGame.input.setInteractState(false);
+        const float afterTorsoCollect = rpgGame.inventory.totalWeightTons();
+        // Examining again (or another limb of the same robot) must yield 0.
+        rpgGame.input.setInteractState(true);
+        rpgGame.frame(kSmokeDelta);
+        rpgGame.input.setInteractState(false);
+        const float afterSecondPress = rpgGame.inventory.totalWeightTons();
+        torsoExplodeSalvageOk =
+            toggledOpen && torsoBot->deathCause() == RobotDeathCause::TorsoExploded &&
+            !torsoBot->rig.visible && hasLegs && armCount == 2 && armFlung &&
+            std::fabs(afterTorsoCollect - Inventory::kTorsoExplosionScrapTons) < 1e-4f &&
+            std::fabs(afterSecondPress - afterTorsoCollect) < 1e-4f;
+
+        // 3. Head destroyed: intact headless body falls to ground; examining
+        //    collects 0.5t of scrap metal from the entire robot.
+        AIRobot* headBot = rpgGame.aiRobots[1].get();
+        const Vector3 headStart = headBot->position;
+        rpgGame.damageSystem.applyDamage(*headBot, 1.0e6f, headStart, RobotPart::Head);
+        for (int f = 0; f < 90; ++f) rpgGame.frame(kSmokeDelta);
+
+        bool hasFallenBody = false;
+        for (const SalvageSystem::SalvagePiece& p : rpgGame.salvageSystem.pieces()) {
+            if (p.kind == SalvageSystem::PieceKind::FallenBody &&
+                std::fabs(p.fallPitch) > 1.2f) {
+                hasFallenBody = true;
+            }
+        }
+        rpgGame.player.position = Vector3{headStart.x, 0.0f, headStart.z - 8.5f};
+        rpgGame.player.rig.position = rpgGame.player.position;
+        rpgGame.player.yaw = 0.0f;
+        rpgGame.cameraController.firstPerson = true;
+        rpgGame.cameraController.yaw = 0.0f;
+        rpgGame.cameraController.pitch = -0.22f;
+        rpgGame.inventory.addItem(ItemId::ScrapMetal, 1.0f);  // show 1 full stack + partial stack
+        rpgGame.frame(kSmokeDelta);
+        rpgGame.draw();
+        rpgGame.draw();
+        TakeScreenshot("smoke-rpg-inventory.png");
+        rpgGame.inventory.clear();
+        rpgGame.inventory.addItem(ItemId::ScrapMetal, Inventory::kTorsoExplosionScrapTons);
+
+        rpgGame.player.position = Vector3{headStart.x, 0.0f, headStart.z - 2.0f};
+        rpgGame.player.rig.position = rpgGame.player.position;
+        rpgGame.input.setInteractState(true);
+        rpgGame.frame(kSmokeDelta);
+        rpgGame.input.setInteractState(false);
+        const float afterHeadCollect = rpgGame.inventory.totalWeightTons();
+        headToppleSalvageOk =
+            headBot->deathCause() == RobotDeathCause::HeadDestroyed &&
+            !headBot->rig.visible && hasFallenBody &&
+            std::fabs(afterHeadCollect -
+                      (Inventory::kTorsoExplosionScrapTons +
+                       Inventory::kHeadKillScrapTons)) < 1e-4f &&
+            rpgGame.inventory.usedSlotCount() == 1;  // 0.2 + 0.5 = 0.7t stacks in 1 slot!
+    }
+    passed = passed && invStackAndCapOk && torsoExplodeSalvageOk && headToppleSalvageOk;
+    TraceLog(LOG_INFO,
+             "rpg-inventory-smoke: stackCap=%d torsoExplode=%d headTopple=%d",
+             invStackAndCapOk, torsoExplodeSalvageOk, headToppleSalvageOk);
+
+    // --- 10-slot Save / Load system + ESC Pause Menu + Startup Load Menu ----
+    bool saveSlotsOk = false;
+    bool saveLoadRoundTripOk = false;
+    {
+        const std::string testSaveDir = "build/test_saves";
+        std::error_code ec;
+        std::filesystem::remove_all(testSaveDir, ec);
+
+        Game srcGame(MatchConfig::duel());
+        srcGame.smokeMode = true;
+        srcGame.player.position = Vector3{18.5f, 0.0f, -24.0f};
+        srcGame.player.rig.position = srcGame.player.position;
+        srcGame.player.health = 74.0f;
+        srcGame.player.shield = 42.0f;
+        srcGame.player.parts[static_cast<int>(RobotPart::Torso)].health = 74.0f;
+
+        // Destroy enemy 0 via torso explosion and salvage 0.2t, destroy enemy 1
+        // via head shot leaving its 0.5t fallen body ready to salvage after load.
+        AIRobot* bot0 = srcGame.aiRobots[0].get();
+        AIRobot* bot1 = srcGame.aiRobots[1].get();
+        srcGame.damageSystem.applyDamage(*bot0, 1.0e6f, bot0->position, RobotPart::Torso);
+        srcGame.damageSystem.applyDamage(*bot1, 1.0e6f, bot1->position, RobotPart::Head);
+        for (int f = 0; f < 60; ++f) srcGame.frame(kSmokeDelta);
+        srcGame.inventory.addItem(ItemId::ScrapMetal, 1.2f);
+        // Destroy one building piece to verify world destruction persists.
+        int destroyedB = -1, destroyedP = -1;
+        for (size_t bi = 0; bi < srcGame.buildings.size() && destroyedB < 0; ++bi) {
+            for (size_t pi = 0; pi < srcGame.buildings[bi].pieces.size(); ++pi) {
+                if (srcGame.buildings[bi].pieces[pi] &&
+                    srcGame.buildings[bi].pieces[pi]->type == PieceType::WallPanel) {
+                    srcGame.damageSystem.applyDamage(
+                        *srcGame.buildings[bi].pieces[pi], 1.0e6f,
+                        srcGame.buildings[bi].pieces[pi]->center);
+                    destroyedB = static_cast<int>(bi);
+                    destroyedP = static_cast<int>(pi);
+                    break;
+                }
+            }
+        }
+
+        const GameSaveData snap = srcGame.captureSaveData();
+        const bool saved2 = SaveSystem::saveToSlot(2, snap, testSaveDir);
+        const bool saved6 = SaveSystem::saveToSlot(6, snap, testSaveDir);
+        const auto summaries = SaveSystem::listAllSlots(testSaveDir);
+        int occupiedCount = 0;
+        for (const SaveSlotSummary& s : summaries) {
+            if (s.occupied) ++occupiedCount;
+        }
+        saveSlotsOk = saved2 && saved6 && summaries.size() == SaveSystem::kSlotCount &&
+                      occupiedCount == 2 && summaries[2].occupied && summaries[6].occupied &&
+                      !summaries[0].occupied &&
+                      std::fabs(summaries[2].cargoTons - 1.2f) < 0.05f &&
+                      summaries[2].aliveEnemies == 2;
+
+        // Visual verification screenshots of Pause Menu, 10-slot Save Menu,
+        // 10-slot Load Menu, and Startup Main Menu with Load Game button.
+        {
+            PauseMenu ui;
+            ui.openPauseMenu();
+            srcGame.draw(&ui);
+            srcGame.draw(&ui);
+            TakeScreenshot("smoke-menu-pause.png");
+
+            ui.openLoadOnly(testSaveDir);
+            srcGame.draw(&ui);
+            srcGame.draw(&ui);
+            TakeScreenshot("smoke-menu-load.png");
+
+            MainMenu startMenu;
+            BeginDrawing(); ClearBackground(kSkyColor); startMenu.draw(); EndDrawing();
+            BeginDrawing(); ClearBackground(kSkyColor); startMenu.draw(); EndDrawing();
+            TakeScreenshot("smoke-menu-main.png");
+        }
+
+        // Load slot 2 into a brand-new Game and verify every saved field.
+        GameSaveData loaded;
+        const bool loadedOk = SaveSystem::loadFromSlot(2, loaded, testSaveDir);
+        Game dstGame(loaded.config);
+        dstGame.smokeMode = true;
+        dstGame.applySaveData(loaded);
+
+        const bool playerRestored =
+            Vector3Distance(dstGame.player.position, snap.playerPosition) < 0.05f &&
+            std::fabs(dstGame.player.health - snap.playerHealth) < 0.1f &&
+            std::fabs(dstGame.player.shield - snap.playerShield) < 0.1f &&
+            std::fabs(dstGame.inventory.totalWeightTons() - 1.2f) < 1e-3f &&
+            dstGame.inventory.usedSlotCount() == 2;
+        const bool aiRestored =
+            !dstGame.damageSystem.isAlive(*dstGame.aiRobots[0]) &&
+            !dstGame.damageSystem.isAlive(*dstGame.aiRobots[1]) &&
+            dstGame.aiRobots[0]->deathCause() == RobotDeathCause::TorsoExploded &&
+            dstGame.aiRobots[1]->deathCause() == RobotDeathCause::HeadDestroyed &&
+            dstGame.salvageSystem.wrecks().size() == 2 &&
+            dstGame.salvageSystem.pieces().size() == srcGame.salvageSystem.pieces().size();
+        const bool buildingRestored =
+            destroyedB >= 0 &&
+            dstGame.buildings[static_cast<size_t>(destroyedB)]
+                    .pieces[static_cast<size_t>(destroyedP)]->health <= 0.0f;
+        saveLoadRoundTripOk = loadedOk && playerRestored && aiRestored && buildingRestored;
+
+        std::filesystem::remove_all(testSaveDir, ec);
+    }
+    passed = passed && saveSlotsOk && saveLoadRoundTripOk;
+    TraceLog(LOG_INFO, "save-load-smoke: slots=%d roundTrip=%d",
+             saveSlotsOk, saveLoadRoundTripOk);
+
+    // --- Handheld weapons (pistols 200u/5dmg, rifles 350u/8dmg), 125u player
+    //     detection, and immediate counter-attack when fired upon -------------
+    bool weaponRangesDamageOk = false;
+    bool rifleStanceOk = false;
+    bool aiDetect125Ok = false;
+    bool aiCounterAttackOk = false;
+    {
+        // 1. Pistol (200u, 5 dmg) vs Rifle (350u, 8 dmg) stats & range clipping.
+        const RobotBuild smallB = standardBuild();
+        const RobotBuild medB = heavyBuild();
+        const RobotBuild largeB = largeBuild();
+        DamageSystem wDamage;
+        LaserSystem wLaser(wDamage, nullptr);
+        BuildingPiece target190, target320, target380;
+        target190.type = target320.type = target380.type = PieceType::WallPanel;
+        target190.half = target320.half = target380.half = Vector3{2.0f, 2.0f, 0.5f};
+        target190.health = target190.maxHealth = 100.0f;
+        target320.health = target320.maxHealth = 100.0f;
+        target380.health = target380.maxHealth = 100.0f;
+        target190.center = Vector3{0.0f, 2.0f, 190.0f};
+        target320.center = Vector3{10.0f, 2.0f, 320.0f};
+        target380.center = Vector3{20.0f, 2.0f, 380.0f};
+        wDamage.registerEntity(target190);
+        wDamage.registerEntity(target320);
+        wDamage.registerEntity(target380);
+
+        const float pDmg190 = wLaser.fire(LaserShot{
+            Vector3{0.0f, 2.0f, 0.0f}, Vector3{}, Vector3{0.0f, 2.0f, 250.0f},
+            nullptr, true, false, Vector3{}, Vector3{}, false, false,
+            smallB.weaponRange, smallB.weaponDamage});
+        const float pDmg320 = wLaser.fire(LaserShot{
+            Vector3{10.0f, 2.0f, 0.0f}, Vector3{}, Vector3{10.0f, 2.0f, 360.0f},
+            nullptr, true, false, Vector3{}, Vector3{}, false, false,
+            smallB.weaponRange, smallB.weaponDamage});
+        const float rDmg320 = wLaser.fire(LaserShot{
+            Vector3{10.0f, 2.0f, 0.0f}, Vector3{}, Vector3{10.0f, 2.0f, 360.0f},
+            nullptr, true, false, Vector3{}, Vector3{}, false, false,
+            medB.weaponRange, medB.weaponDamage});
+        const float rDmg380 = wLaser.fire(LaserShot{
+            Vector3{20.0f, 2.0f, 0.0f}, Vector3{}, Vector3{20.0f, 2.0f, 400.0f},
+            nullptr, true, false, Vector3{}, Vector3{}, false, false,
+            medB.weaponRange, medB.weaponDamage});
+        weaponRangesDamageOk =
+            smallB.weaponLoadout == WeaponLoadout::DualPistols &&
+            medB.weaponLoadout == WeaponLoadout::TwoHandedRifle &&
+            largeB.weaponLoadout == WeaponLoadout::DualRifles &&
+            std::fabs(pDmg190 - 5.0f) < 1e-3f &&
+            std::fabs(pDmg320) < 1e-3f &&
+            std::fabs(rDmg320 - 8.0f) < 1e-3f &&
+            std::fabs(rDmg380) < 1e-3f;
+
+        // 2. Medium robot two-handed rifle stance: hip height when walking/idle,
+        //    raised to shoulder height when aiming (armRaise = 1).
+        RobotRig medRig(medB);
+        medRig.aimArms(0.0f, 0.0f);
+        const float hipMuzzleY = medRig.muzzleWorld(false).y;
+        medRig.aimArms(0.0f, 1.0f);
+        const float shoulderMuzzleY = medRig.muzzleWorld(false).y;
+        rifleStanceOk = shoulderMuzzleY > hipMuzzleY + 0.8f;
+
+        // 3. AI detects human player at 115u (<= 125u), ignores at 150u.
+        Arena openArena(600.0f);
+        TacticalMap openMap;
+        std::vector<Building> noBuildings;
+        openMap.configure(&openArena, &noBuildings);
+        AiTactics detTactics;
+        detTactics.setMap(&openMap);
+        AiSelfSnapshot detSelf{};
+        detSelf.position = Vector3{0.0f, 0.0f, 0.0f};
+        detSelf.health = detSelf.maxHealth = 100.0f;
+        detSelf.shield = detSelf.maxShield = 100.0f;
+        detSelf.teamId = kEnemyTeam;
+        detSelf.weaponRange = 200.0f;
+        AiTargetSnapshot humanTarget{};
+        int dummyPlayer = 1;
+        humanTarget.entity = reinterpret_cast<const Damageable*>(&dummyPlayer);
+        humanTarget.teamId = kPlayerTeam;
+        humanTarget.isPlayer = true;
+        humanTarget.health = humanTarget.maxHealth = 100.0f;
+        humanTarget.position = Vector3{0.0f, 0.0f, 115.0f};
+        const AiIntent at115 =
+            detTactics.update(kSmokeDelta, detSelf, std::vector<AiTargetSnapshot>{humanTarget});
+        AiTactics farTactics;
+        farTactics.setMap(&openMap);
+        humanTarget.position = Vector3{0.0f, 0.0f, 150.0f};
+        const AiIntent at150 =
+            farTactics.update(kSmokeDelta, detSelf, std::vector<AiTargetSnapshot>{humanTarget});
+        aiDetect125Ok = at115.state != AiState::Search && at150.state == AiState::Search;
+
+        // 4. Fired upon from 160u (past normal 125u range): immediately attacks!
+        farTactics.noteAttackedBy(humanTarget.entity, humanTarget.position);
+        const AiIntent provokedIntent =
+            farTactics.update(kSmokeDelta, detSelf, std::vector<AiTargetSnapshot>{humanTarget});
+        aiCounterAttackOk = provokedIntent.state != AiState::Search && provokedIntent.fire;
+
+        // 5. Visual showcase of Small (dual pistols), Medium (2-handed hip &
+        //    shoulder rifle), and Large (dual rifles + dorsal cannons).
+        Game showGame(MatchConfig::duel());
+        showGame.smokeMode = true;
+        showGame.player.position = Vector3{-38.0f, 0.0f, -12.0f};
+        showGame.player.rig.position = showGame.player.position;
+        showGame.player.yaw = 0.0f;
+        showGame.cameraController.firstPerson = true;
+        showGame.cameraController.yaw = 0.0f;
+        showGame.cameraController.pitch = 0.06f;
+        showGame.cameraController.syncTransformAndAim();
+        showGame.updateHeadlights();
+        showGame.streetLights.update(0.5f, showGame.camera.position);
+        showGame.lighting.update(kSmokeDelta);
+        // Line up Medium (hip rifle), Small (dual pistols), and Large (dual rifles) ahead!
+        showGame.aiRobots[0]->position = Vector3{-44.0f, 0.0f, 10.0f};
+        showGame.aiRobots[0]->yaw = PI;
+        showGame.aiRobots[0]->rig.position = showGame.aiRobots[0]->position;
+        showGame.aiRobots[0]->rig.yaw = PI;
+        showGame.aiRobots[0]->rig.pelvisYaw = PI;
+        showGame.aiRobots[0]->rig.aimArms(0.0f, 0.0f);  // hip rifle stance
+
+        showGame.aiRobots[1]->position = Vector3{-38.0f, 0.0f, 8.0f};
+        showGame.aiRobots[1]->yaw = PI;
+        showGame.aiRobots[1]->rig.position = showGame.aiRobots[1]->position;
+        showGame.aiRobots[1]->rig.yaw = PI;
+        showGame.aiRobots[1]->rig.pelvisYaw = PI;
+        showGame.aiRobots[1]->rig.aimArms(0.0f, 1.0f);  // dual pistols aimed
+
+        showGame.aiRobots[2]->position = Vector3{-29.0f, 0.0f, 15.0f};
+        showGame.aiRobots[2]->yaw = PI;
+        showGame.aiRobots[2]->rig.position = showGame.aiRobots[2]->position;
+        showGame.aiRobots[2]->rig.yaw = PI;
+        showGame.aiRobots[2]->rig.pelvisYaw = PI;
+        showGame.aiRobots[2]->rig.aimArms(0.0f, 0.85f);  // dual rifles + dorsal cannons
+
+        showGame.draw();
+        showGame.draw();
+        TakeScreenshot("smoke-weapons-hip.png");
+
+        // Now raise Medium robot's two-handed rifle to shoulder-aim stance!
+        showGame.aiRobots[0]->rig.aimArms(0.0f, 1.0f);
+        showGame.draw();
+        showGame.draw();
+        TakeScreenshot("smoke-weapons-aim.png");
+    }
+    passed = passed && weaponRangesDamageOk && rifleStanceOk &&
+             aiDetect125Ok && aiCounterAttackOk;
+    TraceLog(LOG_INFO,
+             "weapons-ai-smoke: rangeDmg=%d rifleStance=%d detect125=%d counterAttack=%d",
+             weaponRangesDamageOk, rifleStanceOk, aiDetect125Ok, aiCounterAttackOk);
     return passed;
 }
 
@@ -4685,6 +5424,9 @@ int main(int argc, char** argv) {
     }
 
     InitWindow(kWindowWidth, kWindowHeight, "FPS Robot Duel");
+    // Disable raylib's default ESC-to-close so ESC opens our in-game Main Menu
+    // (Save / Load / Quit) and closes sub-menus cleanly.
+    SetExitKey(KEY_NULL);
     // Raise near clip from 0.01 -> 0.15 (15x better 24-bit depth precision at
     // distance, eliminating visor/facade z-fighting) and extend far clip past
     // kVisorGlowRange (1200u).
@@ -4706,8 +5448,10 @@ int main(int argc, char** argv) {
     Screen screen = Screen::Main;
     MainMenu menu;
     SkirmishMenu skirmishMenu;
+    PauseMenu pauseMenu;
     MatchConfig activeConfig = MatchConfig::survival();
     std::optional<Game> game;
+    bool shouldQuit = false;
     const bool smoke = smokeConfig.has_value();
     const int smokeStartFrames =
         survivalSmokeArg ? 360
@@ -4744,25 +5488,61 @@ int main(int argc, char** argv) {
         screen = Screen::Game;
     }
 
-    while (!WindowShouldClose()) {
+    const auto loadGameFromSlot = [&](int slotIndex) -> bool {
+        GameSaveData data;
+        if (!SaveSystem::loadFromSlot(slotIndex, data)) return false;
+        activeConfig = data.config;
+        game.emplace(activeConfig);
+        game->aiDebug = aiDebugArg;
+        game->profileEnabled_ = profileArg;
+        game->applySaveData(data);
+        pauseMenu.close();
+        screen = Screen::Game;
+        return true;
+    };
+
+    while (!WindowShouldClose() && !shouldQuit) {
         if (screen == Screen::Main) {
-            const MainMenuAction action = menu.update();
-            if (action == MainMenuAction::NewGame) {
-                activeConfig = MatchConfig::survival();
-                game.emplace(activeConfig);
-                game->aiDebug = aiDebugArg;
-                game->profileEnabled_ = profileArg;
-                screen = Screen::Game;
-                continue;
-            }
-            if (action == MainMenuAction::Skirmish) {
-                screen = Screen::Skirmish;
-                continue;
+            if (pauseMenu.isOpen()) {
+                const PauseMenuResult res = pauseMenu.update();
+                if (res.kind == PauseMenuResultKind::LoadSlot) {
+                    if (!loadGameFromSlot(res.slotIndex)) {
+                        pauseMenu.setStatusMessage("FAILED TO LOAD SLOT");
+                    }
+                    continue;
+                }
+                if (res.kind == PauseMenuResultKind::BackToMainMenu) {
+                    pauseMenu.close();
+                }
+            } else {
+                const MainMenuAction action = menu.update();
+                if (action == MainMenuAction::NewGame) {
+                    activeConfig = MatchConfig::survival();
+                    game.emplace(activeConfig);
+                    game->aiDebug = aiDebugArg;
+                    game->profileEnabled_ = profileArg;
+                    pauseMenu.close();
+                    screen = Screen::Game;
+                    continue;
+                }
+                if (action == MainMenuAction::LoadGame) {
+                    pauseMenu.openLoadOnly();
+                    continue;
+                }
+                if (action == MainMenuAction::Skirmish) {
+                    screen = Screen::Skirmish;
+                    continue;
+                }
+                if (action == MainMenuAction::Quit) {
+                    shouldQuit = true;
+                    continue;
+                }
             }
 
             BeginDrawing();
             ClearBackground(kSkyColor);
             menu.draw();
+            if (pauseMenu.isOpen()) pauseMenu.draw();
             EndDrawing();
             continue;
         }
@@ -4793,6 +5573,39 @@ int main(int argc, char** argv) {
         if (!game) {
             screen = Screen::Main;
             continue;
+        }
+
+        // In-game ESC opens the Pause / Main Menu (Resume, Save, Load, Quit).
+        if (!smoke && !game->gameOver) {
+            if (pauseMenu.isOpen()) {
+                const PauseMenuResult res = pauseMenu.update();
+                if (res.kind == PauseMenuResultKind::SaveSlot) {
+                    const GameSaveData snap = game->captureSaveData();
+                    if (SaveSystem::saveToSlot(res.slotIndex, snap)) {
+                        pauseMenu.refreshSlots();
+                        pauseMenu.setStatusMessage(
+                            TextFormat("SAVED TO SLOT %02d", res.slotIndex + 1));
+                    } else {
+                        pauseMenu.setStatusMessage("SAVE FAILED");
+                    }
+                } else if (res.kind == PauseMenuResultKind::LoadSlot) {
+                    if (!loadGameFromSlot(res.slotIndex)) {
+                        pauseMenu.setStatusMessage("FAILED TO LOAD SLOT");
+                    }
+                    continue;
+                } else if (res.kind == PauseMenuResultKind::QuitGame) {
+                    shouldQuit = true;
+                    continue;
+                }
+                game->draw(&pauseMenu);
+                continue;
+            }
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                game->input.releasePointerLock();
+                pauseMenu.openPauseMenu();
+                game->draw(&pauseMenu);
+                continue;
+            }
         }
 
         if (IsKeyPressed(KEY_F3)) game->aiDebug = !game->aiDebug;
@@ -5130,10 +5943,22 @@ int main(int argc, char** argv) {
             for (const Building& props : game->propsBuildings) {
                 propPieces += props.pieces.size();
             }
+            int largeCount = 0;
+            int heavyCount = 0;
+            int standardCount = 0;
+            for (const auto& bot : game->aiRobots) {
+                switch (bot->build().robotClass) {
+                    case RobotClass::Large: ++largeCount; break;
+                    case RobotClass::Heavy: ++heavyCount; break;
+                    case RobotClass::Standard: ++standardCount; break;
+                }
+            }
+            const bool classMixOk = largeCount == 2 && heavyCount > 0 && standardCount > 0;
             const bool propsPlaced =
                 game->propsBuildings.size() == 4 && propPieces > 400 &&
                 game->aiRobots.front()->rig.build().colors.accent != 0x4da3ff;
-            passed = validSpawns && rampClimb && anyMoved && lodEngaged && propsPlaced;
+            passed = validSpawns && rampClimb && anyMoved && lodEngaged &&
+                     propsPlaced && classMixOk;
         } else {
             passed = anyMoved;
         }

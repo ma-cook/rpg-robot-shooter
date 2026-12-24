@@ -1,5 +1,6 @@
 #include "ai/AIRobot.hpp"
 
+#include "core/MatchConfig.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
@@ -48,8 +49,8 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
     const RobotBuild& profile = build();
     health = profile.torsoHealth;
     shield = maxShield = profile.shield;
-    energy = maxEnergy = kLaserEnergyMax;
-    energyRegenRate = kLaserEnergyRegen;
+    energy = maxEnergy = profile.maxEnergy;
+    energyRegenRate = profile.energyRegen;
 
     // Sectional health from the class profile (heavy has +30% on each part).
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
@@ -78,11 +79,22 @@ void AIRobot::onFire(std::function<void(const LaserShot&)> callback) {
 }
 
 void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
-    // Gunfire is audible across the shared detection distance (kSensorRange).
+    // Gunfire is audible across the player detection distance (kPlayerDetectionRange).
     if (sourceTeam == teamId) return;
-    if (Vector3Distance(shotPosition, position) <= kSensorRange) {
+    const float hearRange = (sourceTeam == kPlayerTeam) ? kPlayerDetectionRange : kSensorRange;
+    if (Vector3Distance(shotPosition, position) <= hearRange) {
         tactics_.noteHostileShot(shotPosition);
     }
+}
+
+void AIRobot::notifyAttackedBy(const Damageable* attacker, const Vector3& attackerPos) {
+    if (attacker == nullptr || health <= 0.0f) return;
+    // Immediately promote to Active and trigger a next-frame tactical re-think
+    // so even distant/dormant robots counter-attack the instant they are fired upon.
+    lod_ = AiLod::Active;
+    activeTimer_ = std::max(activeTimer_, 12.0f);
+    thinkAccumulator_ = kAiThinkInterval;
+    tactics_.noteAttackedBy(attacker, attackerPos);
 }
 
 namespace {
@@ -143,7 +155,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         const AiSelfSnapshot self{
             position, yaw, health, maxHealth, shield, maxShield, speedScale(), teamId,
             this, grounded_, dashing_, position.y > 0.5f, dashFuel_, jumpjetFuel_,
-            build().radius,
+            build().radius, build().weaponRange,
         };
         cachedIntent_ = tactics_.update(thinkDt, self, targets, lod_);
         hasThinkIntent_ = true;
@@ -481,7 +493,12 @@ void AIRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     if (amount > 0.0f && health > 0.0f) rig.flashTimer = kDamageFlashTime;
     activeTimer_ = kLodCombatMemory;  // took a hit: full sim
     parts[static_cast<int>(RobotPart::Torso)].health = health;
-    if (health <= 0.0f) parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
+    if (health <= 0.0f) {
+        parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
+        if (deathCause_ == RobotDeathCause::None) {
+            deathCause_ = RobotDeathCause::TorsoExploded;
+        }
+    }
 }
 
 void AIRobot::takeShieldDamage(float /*absorbed*/, const Vector3& /*hitPoint*/) {
@@ -507,7 +524,11 @@ void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitP
     vital.destroyed = true;
     switch (part) {
         case RobotPart::Torso:
+            deathCause_ = RobotDeathCause::TorsoExploded;
+            health = 0.0f;
+            break;
         case RobotPart::Head:
+            deathCause_ = RobotDeathCause::HeadDestroyed;
             health = 0.0f;
             break;
         case RobotPart::ArmL:
@@ -547,13 +568,25 @@ float AIRobot::totalPartsHealth() const {
 void AIRobot::fire() {
     if (fireCallbacks_.empty()) return;
 
+    const RobotBuild& b = build();
+    const bool twoHandRifle = b.weaponLoadout == WeaponLoadout::TwoHandedRifle;
+    const bool leftAlive = !parts[static_cast<int>(RobotPart::ArmL)].destroyed;
+    const bool rightAlive = !parts[static_cast<int>(RobotPart::ArmR)].destroyed;
+    const bool hasShoulderLasers = b.shoulderLasers && health > 0.0f;
+
     const LaserShot shot{
         rig.muzzleWorld(true),
         rig.muzzleWorld(false),
         aimTarget_,
         this,
-        !parts[static_cast<int>(RobotPart::ArmL)].destroyed,
-        !parts[static_cast<int>(RobotPart::ArmR)].destroyed,
+        twoHandRifle ? false : leftAlive,
+        rightAlive,
+        hasShoulderLasers ? rig.muzzleShoulderWorld(true) : Vector3{},
+        hasShoulderLasers ? rig.muzzleShoulderWorld(false) : Vector3{},
+        hasShoulderLasers,
+        hasShoulderLasers,
+        b.weaponRange,
+        b.weaponDamage,
     };
     for (const auto& callback : fireCallbacks_) {
         callback(shot);

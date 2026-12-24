@@ -15,6 +15,12 @@ struct LaserShot {
     Vector3 muzzleRight{};
     Vector3 aimPoint{};
     Damageable* source = nullptr;
-    bool fireLeft = true;   // false when the left arm is destroyed
-    bool fireRight = true;  // false when the right arm is destroyed
+    bool fireLeft = true;           // false when the left arm is destroyed
+    bool fireRight = true;          // false when the right arm is destroyed
+    Vector3 muzzleShoulderLeft{};   // dorsal left laser cannon (Large class)
+    Vector3 muzzleShoulderRight{};  // dorsal right laser cannon (Large class)
+    bool fireShoulderLeft = false;  // true on 4-laser Large mechs
+    bool fireShoulderRight = false; // true on 4-laser Large mechs
+    float range = 200.0f;           // 200u for pistols, 350u for rifles
+    float damage = 5.0f;            // 5 for pistols, 8 (+3) for rifles
 };
