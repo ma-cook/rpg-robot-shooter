@@ -88,12 +88,18 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
         const Ray ray{prev, dir};
         hitDirection = dir;
 
-        // Ground plane: a descending segment crossing y = 0 (no direct target).
+        // Ground plane: a descending segment crossing y = 0 (outside the
+        // open basement ramp cutout). Basement floor/walls/pillars/ramp are
+        // tested accurately via arena_->rayHitBasement below.
         if (dir.y < -1e-6f && prev.y > 0.0f) {
             const float tGround = -prev.y / dir.y;
             if (tGround <= segLen) {
-                bestT = tGround;
-                hit = true;
+                const float gx = prev.x + dir.x * tGround;
+                const float gz = prev.z + dir.z * tGround;
+                if (arena_ == nullptr || !arena_->inBasementRampOpening(gx, gz)) {
+                    bestT = tGround;
+                    hit = true;
+                }
             }
         }
 
@@ -133,7 +139,7 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
                     hit = true;
                 }
             }
-            // Boundary walls.
+            // Boundary walls & central underground basement geometry.
             for (const BoundingBox& box : arena_->obstacles()) {
                 const float t = geom::rayAabb(prev, dir, box, bestT);
                 if (t >= 0.0f && t < bestT) {
@@ -142,6 +148,13 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
                     hitPart = RobotPart::None;
                     hit = true;
                 }
+            }
+            float basementT = 0.0f;
+            if (arena_->rayHitBasement(ray, bestT, basementT) && basementT < bestT) {
+                bestT = basementT;
+                hitEntity = nullptr;
+                hitPart = RobotPart::None;
+                hit = true;
             }
         }
     }
@@ -237,7 +250,7 @@ void RocketSystem::update(float dt) {
 
         integrate(rocket, dt);
 
-        if (rocket.age >= kMaxAge || rocket.position.y < -10.0f) {
+        if (rocket.age >= kMaxAge || rocket.position.y < -25.0f) {
             rockets_.erase(rockets_.begin() + static_cast<long>(i));
             continue;
         }

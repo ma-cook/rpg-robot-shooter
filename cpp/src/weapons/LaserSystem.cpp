@@ -144,6 +144,12 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
                 trace.part = RobotPart::None;
             }
         }
+        float basementT = 0.0f;
+        if (arena_->rayHitBasement(ray, bestT, basementT) && basementT < bestT) {
+            bestT = basementT;
+            trace.entity = nullptr;
+            trace.part = RobotPart::None;
+        }
     }
 
     trace.end = Vector3Add(muzzle, Vector3Scale(direction, bestT));

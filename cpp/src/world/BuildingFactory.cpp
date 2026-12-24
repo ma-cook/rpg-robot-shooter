@@ -258,24 +258,65 @@ void drawFixtureMount(const BuildingPiece& piece, const LightingSystem* lighting
 struct FrameBar {
     Vector3 offset;  // local-space bar center relative to the piece center
     Vector3 half;    // bar half extents
+    bool isTrim = true;  // true = dark metal frame trim, false = facade wall body
 };
 
-/** Fill `out` with the four border bars; returns the bar count (0 = solid). */
-int frameBars(const BuildingPiece& piece, FrameBar out[4]) {
-    const float border = frameBorderFor(piece.type);
+/**
+ * Fill `out` with the sub-boxes of a hollow framed piece; returns bar count
+ * (0 = solid).
+ *
+ * Full-height WindowFrame pieces are unified framed-wall sections: a solid
+ * spandrel wall below, solid header wall above, solid left/right wall jambs,
+ * and four recessed dark-metal inner frame bars lining a square/rectangular
+ * hollow opening. DoorFrames (and compact standalone frames) use the four-bar
+ * perimeter border.
+ */
+int frameBars(const BuildingPiece& piece, FrameBar out[8]) {
     const float hx = piece.half.x;
     const float hy = piece.half.y;
     const float hz = piece.half.z;
+
+    if (piece.type == PieceType::WindowFrame && hy >= 1.15f && hx >= 0.75f) {
+        const float openHalfY = hy * 0.50f;  // 25% solid spandrel, 50% opening, 25% solid header
+        const float spandrelH = hy - openHalfY;
+        const float jambW = std::clamp(hx * 0.16f, 0.14f, 0.36f);
+        const float openHalfX = std::max(0.25f, hx - jambW);
+        const float trimT = std::clamp(std::min(openHalfX, openHalfY) * 0.14f, 0.06f, 0.12f);
+        const float trimHz = hz + 0.035f;
+
+        // 1-4: Solid facade wall body surrounding the square window cutout.
+        out[0] = FrameBar{{0.0f, -hy + spandrelH * 0.5f, 0.0f},
+                          Vector3{hx, spandrelH * 0.5f, hz}, false};
+        out[1] = FrameBar{{0.0f, hy - spandrelH * 0.5f, 0.0f},
+                          Vector3{hx, spandrelH * 0.5f, hz}, false};
+        out[2] = FrameBar{{-hx + jambW * 0.5f, 0.0f, 0.0f},
+                          Vector3{jambW * 0.5f, openHalfY, hz}, false};
+        out[3] = FrameBar{{hx - jambW * 0.5f, 0.0f, 0.0f},
+                          Vector3{jambW * 0.5f, openHalfY, hz}, false};
+
+        // 5-8: Inner dark-metal window frame lining the hollow square opening.
+        out[4] = FrameBar{{0.0f, -openHalfY + trimT * 0.5f, 0.0f},
+                          Vector3{openHalfX + 0.04f, trimT * 0.65f, trimHz + 0.03f}, true};
+        out[5] = FrameBar{{0.0f, openHalfY - trimT * 0.5f, 0.0f},
+                          Vector3{openHalfX + 0.04f, trimT * 0.6f, trimHz + 0.02f}, true};
+        out[6] = FrameBar{{-openHalfX + trimT * 0.5f, 0.0f, 0.0f},
+                          Vector3{trimT * 0.5f, openHalfY - trimT, trimHz}, true};
+        out[7] = FrameBar{{openHalfX - trimT * 0.5f, 0.0f, 0.0f},
+                          Vector3{trimT * 0.5f, openHalfY - trimT, trimHz}, true};
+        return 8;
+    }
+
+    const float border = frameBorderFor(piece.type);
     if (border <= 0.0f || hx <= border || hy <= border) return 0;
 
     out[0] = FrameBar{{0.0f, hy - border * 0.5f, 0.0f},
-                      Vector3{hx, border * 0.5f, hz}};
+                      Vector3{hx, border * 0.5f, hz}, true};
     out[1] = FrameBar{{0.0f, -hy + border * 0.5f, 0.0f},
-                      Vector3{hx, border * 0.5f, hz}};
+                      Vector3{hx, border * 0.5f, hz}, true};
     out[2] = FrameBar{{-hx + border * 0.5f, 0.0f, 0.0f},
-                      Vector3{border * 0.5f, hy - border, hz}};
+                      Vector3{border * 0.5f, hy - border, hz}, true};
     out[3] = FrameBar{{hx - border * 0.5f, 0.0f, 0.0f},
-                      Vector3{border * 0.5f, hy - border, hz}};
+                      Vector3{border * 0.5f, hy - border, hz}, true};
     return 4;
 }
 
@@ -387,16 +428,25 @@ void Building::bakeRenderCache() const {
         const SurfaceKind surface = surfaceForPiece(*piece);
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
 
-        FrameBar bars[4];
+        FrameBar bars[8];
         const int barCount = isFramePiece(piece->type) ? frameBars(*piece, bars) : 0;
         if (barCount > 0) {
+            Color trimTint = ColorLerp(ColorHex(kColFrame), Color{178, 45, 45, 255},
+                                       0.35f * (1.0f - ratio));
+            trimTint = Color{static_cast<unsigned char>(trimTint.r * piece->scorch),
+                             static_cast<unsigned char>(trimTint.g * piece->scorch),
+                             static_cast<unsigned char>(trimTint.b * piece->scorch),
+                             trimTint.a};
             for (int i = 0; i < barCount; ++i) {
                 const Vector3 barCenter = Vector3Add(
                     piece->center,
                     rotatePieceOffset(bars[i].offset, piece->yaw, piece->fallPitch,
                                       piece->fallRoll));
-                appendCube(barCenter, Vector3Scale(bars[i].half, 2.0f), tint,
-                           piece->yaw, piece->fallPitch, piece->fallRoll, surface,
+                const SurfaceKind barSurface =
+                    bars[i].isTrim ? SurfaceKind::Metal : surface;
+                const Color barTint = bars[i].isTrim ? trimTint : tint;
+                appendCube(barCenter, Vector3Scale(bars[i].half, 2.0f), barTint,
+                           piece->yaw, piece->fallPitch, piece->fallRoll, barSurface,
                            piece->taper);
             }
         } else {
@@ -469,7 +519,7 @@ void BuildingPiece::takeDamage(float amount, const Vector3& /*hitPoint*/) {
 float BuildingPiece::rayHit(const Ray& ray, float maxDist, RobotPart* /*partOut*/) const {
     if (health <= 0.0f) return -1.0f;
     if (isFramePiece(type)) {
-        FrameBar bars[4];
+        FrameBar bars[8];
         const int barCount = frameBars(*this, bars);
         if (barCount > 0) {
             float best = -1.0f;
@@ -764,23 +814,32 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
         const SurfaceKind surface = surfaceForPiece(*piece);
 
-        // Window/door frames draw as four border bars so the opening stays
-        // hollow: breaking the glass/door leaves a visible hole instead of a
-        // solid backing slab.
-        FrameBar bars[4];
+        // Unified framed-window walls & door frames draw as solid wall
+        // spandrel/header/jambs + inner metal frame bars so the central square
+        // opening stays hollow and no frame ever floats in mid-air.
+        FrameBar bars[8];
         const int barCount = isFramePiece(piece->type) ? frameBars(*piece, bars) : 0;
         if (barCount > 0) {
+            Color trimTint = ColorLerp(ColorHex(kColFrame), Color{178, 45, 45, 255},
+                                       0.35f * (1.0f - ratio));
+            trimTint = Color{static_cast<unsigned char>(trimTint.r * piece->scorch),
+                             static_cast<unsigned char>(trimTint.g * piece->scorch),
+                             static_cast<unsigned char>(trimTint.b * piece->scorch),
+                             trimTint.a};
             for (int i = 0; i < barCount; ++i) {
                 const Vector3 barCenter = Vector3Add(
                     piece->center,
                     rotatePieceOffset(bars[i].offset, piece->yaw, piece->fallPitch,
                                       piece->fallRoll));
                 const Vector3 barSize = Vector3Scale(bars[i].half, 2.0f);
+                const SurfaceKind barSurface =
+                    bars[i].isTrim ? SurfaceKind::Metal : surface;
+                const Color barTint = bars[i].isTrim ? trimTint : tint;
                 if (lighting != nullptr) {
-                    lighting->drawCube(barCenter, barSize, tint, piece->yaw, false, 1.0f,
-                                       piece->fallPitch, piece->fallRoll, surface);
+                    lighting->drawCube(barCenter, barSize, barTint, piece->yaw, false, 1.0f,
+                                       piece->fallPitch, piece->fallRoll, barSurface);
                 } else {
-                    DrawCube(barCenter, barSize.x, barSize.y, barSize.z, tint);
+                    DrawCube(barCenter, barSize.x, barSize.y, barSize.z, barTint);
                 }
             }
         } else if (lighting != nullptr) {
@@ -1413,12 +1472,6 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             }
         }
 
-        const float windowBottom = floorY + floorH * 0.18f;
-        const float windowTop = floorY + floorH * 0.82f;
-        const float windowHeight = windowTop - windowBottom;
-        const float windowCenterY = (windowBottom + windowTop) * 0.5f;
-        const float frameOuterHeight = windowHeight + kWindowFrameBorder * 2.0f;
-
         for (int side = 0; side < edgeCount; ++side) {
             const FootEdge& e = edges[static_cast<size_t>(side)];
             const EdgeFacade& lay = facades[static_cast<size_t>(side)];
@@ -1512,12 +1565,13 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             } else {
                 wallSurvived[static_cast<size_t>(seg)] = 1;
             }
-            along += lay.wallW;
+            along += lay.wallW + lay.winW;
         }  // wall segments done
 
-    // Facade layout, pass 2: window openings. A window requires both
-        // flanking wall segments to have survived, so decayed buildings never
-        // show frames hanging in mid-air over a missing wall.
+        // Facade layout, pass 2: unified framed-window wall bays (each
+        // WindowFrame piece is a full-height wall section with a square framed
+        // opening cut through it, seated directly on the floor slab so frames
+        // never hang in mid-air).
         along = -lay.usable * 0.5f;
         for (int seg = 0; seg < lay.windows; ++seg) {
             along += lay.wallW;
@@ -1560,48 +1614,20 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 seg >= lay.windows / 2 - 1 && seg <= lay.windows / 2) {
                 skipWindow = true;  // open grand lobby portal
             }
-            const bool flanked = wallSurvived[static_cast<size_t>(seg)] != 0 &&
-                                 wallSurvived[static_cast<size_t>(seg) + 1] != 0;
-            if (!flanked) skipWindow = true;
 
             if (!skipWindow) {
+                const float wallThick =
+                    spec.isLandmark ? kWallThickness * 2.2f : kWallThickness;
                 const Vector3 fcenter =
-                    edgePoint(e, cxAlong, kFrameDepth * 0.5f, windowCenterY);
-                addPiece(building, damageSystem,
-                         PieceType::WindowFrame, f, fcenter,
-                         Vector3{lay.winW, frameOuterHeight,
-                                 spec.isLandmark ? kFrameDepth * 1.8f : kFrameDepth},
-                         sideYaw, ColorHex(kColFrame),
-                         floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
-
-                // Trim: tapered sill below and lintel above the opening.
-                const uint32_t trimSeed =
-                    floorSeed ^ (0xA00u + static_cast<uint32_t>(side * 11 + seg));
-                const bool skipTrim =
-                    decayed && rand01FromSeed(trimSeed ^ 0x7Du) < 0.30f * wearBoost;
-                if (!skipTrim) {
-                    const Color trim =
-                        weatherColor(ColorHex(0x989ea4), trimSeed);
-                    BuildingPiece* sill = addPiece(
-                        building, damageSystem, PieceType::Cladding, f,
-                        edgePoint(e, cxAlong, 0.18f, windowBottom - 0.12f),
-                        Vector3{lay.winW + 0.25f, spec.isLandmark ? 0.28f : 0.18f,
-                                spec.isLandmark ? 0.45f : 0.28f},
-                        sideYaw, trim, trimSeed);
-                    if (sill != nullptr) {
-                        sill->taper = 0.55f;
-                        sill->surfaceOverride = SurfaceKind::Concrete;
-                    }
-                    BuildingPiece* lintel = addPiece(
-                        building, damageSystem, PieceType::Cladding, f,
-                        edgePoint(e, cxAlong, 0.18f, windowTop + 0.12f),
-                        Vector3{lay.winW + 0.25f, spec.isLandmark ? 0.28f : 0.18f,
-                                spec.isLandmark ? 0.45f : 0.28f},
-                        sideYaw, trim, trimSeed ^ 0x9u);
-                    if (lintel != nullptr) {
-                        lintel->taper = 0.55f;
-                        lintel->surfaceOverride = SurfaceKind::Concrete;
-                    }
+                    edgePoint(e, cxAlong, 0.0f, floorY + floorH * 0.5f);
+                BuildingPiece* framePiece = addPiece(
+                    building, damageSystem,
+                    PieceType::WindowFrame, f, fcenter,
+                    Vector3{lay.winW, floorH, wallThick},
+                    sideYaw, wallBaseColor,
+                    floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
+                if (framePiece != nullptr) {
+                    framePiece->surfaceOverride = wallSurface;
                 }
             }
             along += lay.winW;

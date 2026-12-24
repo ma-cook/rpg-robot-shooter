@@ -123,6 +123,11 @@ bool TacticalMap::lineOfSight(const Vector3& from, const Vector3& to) const {
             const float t = geom::rayAabb(from, dir, box, distance);
             if (t >= 0.0f && t < distance - kEps) return false;
         }
+        float basementT = 0.0f;
+        if (arena_->rayHitBasement(Ray{from, dir}, distance - kEps, basementT) &&
+            basementT < distance - kEps) {
+            return false;
+        }
     }
 
     if (arena_ == nullptr) return true;

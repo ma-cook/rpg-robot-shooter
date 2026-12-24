@@ -41,8 +41,44 @@ public:
      */
     void init(LightingSystem* lighting);
 
-    /** Copy roads and grass patches from the deterministic city layout. */
+    /** Copy roads, terrain hills, and basement layout from CityLayout. */
     void configureLayout(const CityLayout& layout);
+
+    /** Central underground basement specification (disabled on isolated arenas). */
+    [[nodiscard]] const BasementSpec& basement() const { return basement_; }
+
+    /** True when (x, z) falls inside the open street ramp trench into the basement. */
+    [[nodiscard]] bool inBasementRampOpening(float x, float z,
+                                             float margin = 0.0f) const;
+
+    /** Linear elevation of the basement ramp roadway at world x. */
+    [[nodiscard]] float basementRampY(float x) const;
+
+    /**
+     * Walkable ground height considering the underground basement and its single
+     * access ramp. Returns 0 on normal street ground, the sloped ramp height
+     * inside the trench, or `basement.floorY` when already underground.
+     * Sets `*blockedOut` true if a body attempts to clip into the underside of
+     * the ramp from below.
+     */
+    [[nodiscard]] float basementGroundHeight(const Vector3& pos, float bodyY,
+                                             float stepUp,
+                                             bool* blockedOut = nullptr) const;
+
+    /**
+     * Lowest basement ceiling underside above `fromY` at `(pos.x, pos.z)`
+     * (`1e30f` when above ground or inside the open ramp trench).
+     */
+    [[nodiscard]] float basementCeilingAbove(const Vector3& pos,
+                                             float fromY) const;
+
+    /**
+     * Raycast against basement floor, ceiling slab (respecting the ramp cutout),
+     * perimeter walls, support pillars, ramp roadway, and ramp retaining walls.
+     */
+    [[nodiscard]] bool rayHitBasement(const Ray& ray, float maxDistance,
+                                      float& hitDistOut,
+                                      Vector3* normalOut = nullptr) const;
 
     /**
      * Terrain height of the traversable hills at `pos` (0 away from hills).
@@ -194,6 +230,8 @@ private:
 
     /** Traversable terrain hills (from the city layout). */
     std::vector<HillSpec> hills_;
+    /** Central 4-block underground basement with single ramp access. */
+    BasementSpec basement_;
     /** Terrain cell size: physical ground and rendered cubes share it. */
     static constexpr float kHillCellSize = 2.0f;
 };

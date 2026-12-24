@@ -215,13 +215,21 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
 
     // 4. Ground-height gate: ramp sides and deck rails wall off moves that
     //    would need to climb more than kMaxStepUp (same as the player).
-    if ((dashing_ || Vector3LengthSqr(move) > 1e-6f) && highway_ != nullptr) {
+    if ((dashing_ || Vector3LengthSqr(move) > 1e-6f) &&
+        (highway_ != nullptr || arena_ != nullptr)) {
         const auto walled = [&](float x, float z) {
             bool blocked = false;
-            // Only the blocked flag matters here; the ground height is not used.
-            (void)highway_->groundHeight(Vector3{x, position.y, z}, position.y,
-                                         robotMove::kMaxStepUp, &blocked);
-            return blocked;
+            if (highway_ != nullptr) {
+                (void)highway_->groundHeight(Vector3{x, position.y, z}, position.y,
+                                             robotMove::kMaxStepUp, &blocked);
+                if (blocked) return true;
+            }
+            if (arena_ != nullptr) {
+                (void)arena_->basementGroundHeight(Vector3{x, position.y, z}, position.y,
+                                                   robotMove::kMaxStepUp, &blocked);
+                if (blocked) return true;
+            }
+            return false;
         };
         if (walled(position.x, position.z)) {
             const float newX = position.x;
@@ -354,18 +362,28 @@ bool AIRobot::tryActivateJumpjet() {
 }
 
 void AIRobot::updateVerticalMotion(float dt) {
-    // Ground under the feet: the highway's walkable surface when attached plus
-    // any Standing FloorPanel top within step range (same as the player).
+    // Ground under the feet: basement + ramp when underground, or highway /
+    // walkable building floors / sand dunes on the surface (same as player).
     float ground = 0.0f;
-    if (highway_ != nullptr) {
-        ground = highway_->groundHeight(position, position.y, robotMove::kMaxStepUp,
-                                        nullptr);
+    if (arena_ != nullptr) {
+        ground = arena_->basementGroundHeight(position, position.y,
+                                              robotMove::kMaxStepUp, nullptr);
     }
-      if (arena_ != nullptr) {
-          ground = std::max(ground, arena_->floorGroundHeight(position, position.y,
-                                                              robotMove::kMaxStepUp));
-          ground = std::max(ground, arena_->hillGroundHeight(position));
-      }
+    if (position.y >= -0.45f &&
+        (arena_ == nullptr || !arena_->inBasementRampOpening(position.x, position.z, 0.35f))) {
+        if (highway_ != nullptr) {
+            const float h = highway_->groundHeight(position, position.y,
+                                                   robotMove::kMaxStepUp, nullptr);
+            if (h > 1e-4f) ground = std::max(ground, h);
+        }
+        if (arena_ != nullptr) {
+            const float f = arena_->floorGroundHeight(position, position.y,
+                                                      robotMove::kMaxStepUp);
+            if (f > 1e-4f) ground = std::max(ground, f);
+            const float hill = arena_->hillGroundHeight(position);
+            if (hill > 1e-4f) ground = std::max(ground, hill);
+        }
+    }
 
     if (grounded_) {
         if (position.y - ground > robotMove::kMaxStepUp) {
@@ -399,11 +417,19 @@ void AIRobot::updateVerticalMotion(float dt) {
         }
     }
 
-    // Ceiling bonk: rising into the deck underside stops the climb.
+    // Ceiling bonk: rising into the deck underside or basement roof stops climb.
     if (highway_ != nullptr && verticalVelocity_ > 0.0f) {
         const float ceiling = highway_->ceilingAbove(position, previousY);
         if (position.y >= ceiling - 0.05f) {
             position.y = ceiling - 0.05f;
+            verticalVelocity_ = 0.0f;
+        }
+    }
+    if (arena_ != nullptr && verticalVelocity_ > 0.0f) {
+        const float bCeiling = arena_->basementCeilingAbove(position, previousY);
+        const float maxFootY = bCeiling - build().topHeight - 0.05f;
+        if (bCeiling < 1.0e20f && position.y >= maxFootY) {
+            position.y = std::max(ground, maxFootY);
             verticalVelocity_ = 0.0f;
         }
     }

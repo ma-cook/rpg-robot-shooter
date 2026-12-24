@@ -61,6 +61,8 @@ void Arena::configureLayout(const CityLayout& layout) {
     roads_.clear();
     grassPatches_.clear();
     hills_ = layout.hills;
+    basement_ = layout.basement;
+    drawCache_.reset();
     roads_.reserve(layout.roads.size());
     grassPatches_.reserve(layout.grass.size());
     for (const CityRoad& road : layout.roads) {
@@ -69,6 +71,152 @@ void Arena::configureLayout(const CityLayout& layout) {
     for (const CityGrassPatch& patch : layout.grass) {
         grassPatches_.push_back(GrassPatch{patch.center, patch.half});
     }
+}
+
+bool Arena::inBasementRampOpening(float x, float z, float margin) const {
+    if (!basement_.enabled) return false;
+    return x >= basement_.rampBottomX - margin &&
+           x <= basement_.rampTopX + margin &&
+           std::fabs(z - basement_.rampZ) <= basement_.rampHalfWidth + margin;
+}
+
+float Arena::basementRampY(float x) const {
+    if (!basement_.enabled) return 0.0f;
+    const float span = std::max(1.0f, basement_.rampTopX - basement_.rampBottomX);
+    const float t = std::clamp((x - basement_.rampBottomX) / span, 0.0f, 1.0f);
+    return basement_.floorY * (1.0f - t);
+}
+
+float Arena::basementGroundHeight(const Vector3& pos, float bodyY, float stepUp,
+                                  bool* blockedOut) const {
+    if (blockedOut != nullptr) *blockedOut = false;
+    if (!basement_.enabled) return 0.0f;
+
+    const bool onRampFootprint =
+        pos.x >= basement_.rampBottomX - 0.35f &&
+        pos.x <= basement_.rampTopX + 0.35f &&
+        std::fabs(pos.z - basement_.rampZ) <= basement_.rampHalfWidth + 0.25f;
+    if (onRampFootprint) {
+        const float ry = basementRampY(pos.x);
+        if (ry > bodyY + stepUp + 0.25f) {
+            if (blockedOut != nullptr) *blockedOut = true;
+            return basement_.floorY;
+        }
+        return ry;
+    }
+
+    if (bodyY < basement_.ceilingY + 0.35f) {
+        return basement_.floorY;
+    }
+    return 0.0f;
+}
+
+float Arena::basementCeilingAbove(const Vector3& pos, float fromY) const {
+    if (!basement_.enabled) return 1.0e30f;
+    if (fromY >= basement_.ceilingY) return 1.0e30f;
+    if (inBasementRampOpening(pos.x, pos.z, -0.15f)) return 1.0e30f;
+    return basement_.ceilingY;
+}
+
+bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
+                           Vector3* normalOut) const {
+    if (!basement_.enabled || maxDistance <= 0.0f) return false;
+
+    bool hit = false;
+    float bestT = maxDistance;
+    Vector3 bestNormal{0.0f, 1.0f, 0.0f};
+
+    const auto testBox = [&](const BoundingBox& box) {
+        const RayCollision col = GetRayCollisionBox(ray, box);
+        if (col.hit && col.distance >= 0.0f && col.distance < bestT) {
+            hit = true;
+            bestT = col.distance;
+            bestNormal = col.normal;
+        }
+    };
+
+    const float xMin = basement_.center.x - basement_.halfX;
+    const float xMax = basement_.center.x + basement_.halfX;
+    const float zMin = basement_.center.z - basement_.halfZ;
+    const float zMax = basement_.center.z + basement_.halfZ;
+    const float fy = basement_.floorY;
+    const float cy = basement_.ceilingY;
+    const float rx0 = basement_.rampBottomX;
+    const float rx1 = basement_.rampTopX;
+    const float rz0 = basement_.rampZ - basement_.rampHalfWidth;
+    const float rz1 = basement_.rampZ + basement_.rampHalfWidth;
+
+    // 1. Basement floor slab.
+    testBox(BoundingBox{Vector3{xMin, fy - 1.5f, zMin}, Vector3{xMax, fy, zMax}});
+
+    // 2. Ceiling slab (4 strips around the open ramp cutout).
+    testBox(BoundingBox{Vector3{xMin, cy, zMin}, Vector3{rx0, 0.0f, zMax}});
+    testBox(BoundingBox{Vector3{rx1, cy, zMin}, Vector3{xMax, 0.0f, zMax}});
+    testBox(BoundingBox{Vector3{rx0, cy, zMin}, Vector3{rx1, 0.0f, rz0}});
+    testBox(BoundingBox{Vector3{rx0, cy, rz1}, Vector3{rx1, 0.0f, zMax}});
+
+    // 3. Four concrete perimeter walls.
+    constexpr float kWallT = 1.5f;
+    testBox(BoundingBox{Vector3{xMin - kWallT, fy, zMin}, Vector3{xMin, 0.0f, zMax}});
+    testBox(BoundingBox{Vector3{xMax, fy, zMin}, Vector3{xMax + kWallT, 0.0f, zMax}});
+    testBox(BoundingBox{Vector3{xMin, fy, zMin - kWallT}, Vector3{xMax, 0.0f, zMin}});
+    testBox(BoundingBox{Vector3{xMin, fy, zMax}, Vector3{xMax, 0.0f, zMax + kWallT}});
+
+    // 4. Support pillars.
+    const float pHalf = basement_.pillarSize * 0.5f;
+    for (const Vector3& p : basement_.pillars) {
+        testBox(BoundingBox{Vector3{p.x - pHalf, fy, p.z - pHalf},
+                            Vector3{p.x + pHalf, cy, p.z + pHalf}});
+    }
+
+    // 5. Ramp retaining walls, street parapets, and east abutment.
+    constexpr float kParapetW = 0.8f;
+    constexpr float kParapetTop = 1.05f;
+    testBox(BoundingBox{Vector3{rx0 - kParapetW, fy, rz0 - kParapetW},
+                        Vector3{xMax, kParapetTop, rz0}});
+    testBox(BoundingBox{Vector3{rx0 - kParapetW, fy, rz1},
+                        Vector3{xMax, kParapetTop, rz1 + kParapetW}});
+    testBox(BoundingBox{Vector3{rx0 - kParapetW, cy, rz0 - kParapetW},
+                        Vector3{rx0, kParapetTop, rz1 + kParapetW}});
+    testBox(BoundingBox{Vector3{rx1, fy, rz0}, Vector3{xMax, cy, rz1}});
+
+    // 6. Sloped ramp roadway slab (exact tilted OBB).
+    const float run = rx1 - rx0;
+    const float rise = -fy;
+    const float slopeLen = std::sqrt(run * run + rise * rise);
+    const float pitch = std::atan2(rise, run);  // positive angle rising along +X
+    const float slabThick = 0.8f;
+    const Vector3 rampMid{(rx0 + rx1) * 0.5f, fy * 0.5f - slabThick * 0.5f,
+                          basement_.rampZ};
+    // Rotate ray into the ramp's local frame (tilted around Z by +pitch).
+    const float cp = std::cos(-pitch);
+    const float sp = std::sin(-pitch);
+    const Vector3 relO = Vector3Subtract(ray.position, rampMid);
+    const Ray localRay{
+        Vector3{relO.x * cp - relO.y * sp, relO.x * sp + relO.y * cp, relO.z},
+        Vector3{ray.direction.x * cp - ray.direction.y * sp,
+                ray.direction.x * sp + ray.direction.y * cp, ray.direction.z},
+    };
+    const BoundingBox localRampBox{
+        Vector3{-slopeLen * 0.5f, -slabThick * 0.5f, -basement_.rampHalfWidth},
+        Vector3{slopeLen * 0.5f, slabThick * 0.5f, basement_.rampHalfWidth},
+    };
+    const RayCollision rampCol = GetRayCollisionBox(localRay, localRampBox);
+    if (rampCol.hit && rampCol.distance >= 0.0f && rampCol.distance < bestT) {
+        hit = true;
+        bestT = rampCol.distance;
+        const float cpInv = std::cos(pitch);
+        const float spInv = std::sin(pitch);
+        bestNormal = Vector3{rampCol.normal.x * cpInv - rampCol.normal.y * spInv,
+                             rampCol.normal.x * spInv + rampCol.normal.y * cpInv,
+                             rampCol.normal.z};
+    }
+
+    if (hit) {
+        hitDistOut = bestT;
+        if (normalOut != nullptr) *normalOut = bestNormal;
+    }
+    return hit;
 }
 
 float Arena::hillGroundHeight(const Vector3& pos) const {
@@ -390,6 +538,7 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         if (entry.piece->health <= 0.0f) continue;
         if (entry.navOnly || entry.floorSlab || entry.sideSolid) continue;
         if (entry.top <= position.y + 0.1f) continue;
+        if (entry.bottom >= position.y + bodyTop - 0.05f) continue;
         if (geom::pushOutCircleObbXz(position, radius, entry.center,
                                      Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
             contacted = entry.piece;
@@ -431,6 +580,65 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         if (geom::pushOutCircleObbXz(position, radius, entry.center,
                                      Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
             contacted = &piece;
+        }
+    }
+
+    // 5. Underground basement walls, support pillars, ramp retaining walls,
+    //    and street-level concrete ramp safety parapets.
+    if (basement_.enabled) {
+        const float xMin = basement_.center.x - basement_.halfX;
+        const float xMax = basement_.center.x + basement_.halfX;
+        const float zMin = basement_.center.z - basement_.halfZ;
+        const float zMax = basement_.center.z + basement_.halfZ;
+        const float rx0 = basement_.rampBottomX;
+        const float rx1 = basement_.rampTopX;
+        const float rz = basement_.rampZ;
+        const float rhw = basement_.rampHalfWidth;
+        constexpr float kWallHalf = 0.4f;
+
+        if (position.y < basement_.ceilingY + 0.35f) {
+            // Underground: stay inside the 4-block concrete basement walls.
+            position.x = std::clamp(position.x, xMin + radius, xMax - radius);
+            position.z = std::clamp(position.z, zMin + radius, zMax - radius);
+
+            // Support pillars.
+            const float pHalf = basement_.pillarSize * 0.5f;
+            for (const Vector3& pillar : basement_.pillars) {
+                geom::pushOutCircleObbXz(position, radius, pillar,
+                                         Vector3{pHalf, 0.0f, pHalf}, 0.0f);
+            }
+
+            // Ramp north & south retaining walls (keep ramp users on the ramp
+            // and basement floor users out of the solid wedge under the ramp).
+            const float wallLen = (xMax - rx0) + 0.8f;
+            const float wallMidX = (rx0 - 0.8f + xMax) * 0.5f;
+            geom::pushOutCircleObbXz(
+                position, radius, Vector3{wallMidX, 0.0f, rz - rhw - kWallHalf},
+                Vector3{wallLen * 0.5f, 0.0f, kWallHalf}, 0.0f);
+            geom::pushOutCircleObbXz(
+                position, radius, Vector3{wallMidX, 0.0f, rz + rhw + kWallHalf},
+                Vector3{wallLen * 0.5f, 0.0f, kWallHalf}, 0.0f);
+
+            // Solid concrete abutment behind the top of the ramp (x in [rx1, xMax]).
+            if (position.y < -1.0f) {
+                geom::pushOutCircleObbXz(
+                    position, radius, Vector3{(rx1 + xMax) * 0.5f, 0.0f, rz},
+                    Vector3{(xMax - rx1) * 0.5f, 0.0f, rhw + kWallHalf * 2.0f}, 0.0f);
+            }
+        } else if (position.y < 1.15f) {
+            // Street level: concrete safety parapets around the 3 drop-off sides
+            // of the ramp trench (north, south, and west; east mouth at rx1 is open).
+            const float wallLen = (rx1 - rx0) + 0.8f;
+            const float wallMidX = (rx0 - 0.8f + rx1) * 0.5f;
+            geom::pushOutCircleObbXz(
+                position, radius, Vector3{wallMidX, 0.0f, rz - rhw - kWallHalf},
+                Vector3{wallLen * 0.5f, 0.0f, kWallHalf}, 0.0f);
+            geom::pushOutCircleObbXz(
+                position, radius, Vector3{wallMidX, 0.0f, rz + rhw + kWallHalf},
+                Vector3{wallLen * 0.5f, 0.0f, kWallHalf}, 0.0f);
+            geom::pushOutCircleObbXz(
+                position, radius, Vector3{rx0 - kWallHalf, 0.0f, rz},
+                Vector3{kWallHalf, 0.0f, rhw + kWallHalf * 2.0f}, 0.0f);
         }
     }
     return contacted;
@@ -610,6 +818,7 @@ void Arena::draw(const LightingSystem* lighting) const {
 
             const auto appendTopQuad = [&](SurfaceKind sk, float x0, float x1,
                                            float z0, float z1, float y, Color c) {
+                if (x1 - x0 <= 1e-4f || z1 - z0 <= 1e-4f) return;
                 MeshAccum& a = acc[static_cast<int>(sk)];
                 if (a.pos.size() / 3 + 4 >= 65500) return;
                 const float tile = LightingSystem::tileSizeFor(sk);
@@ -620,6 +829,48 @@ void Arena::draw(const LightingSystem* lighting) const {
                 const unsigned short v3 = pushVert(sk, {x0, y, z0}, up, x0 / tile, z0 / tile, c);
                 a.idx.push_back(v0); a.idx.push_back(v1); a.idx.push_back(v2);
                 a.idx.push_back(v0); a.idx.push_back(v2); a.idx.push_back(v3);
+            };
+
+            const auto appendBottomQuad = [&](SurfaceKind sk, float x0, float x1,
+                                              float z0, float z1, float y, Color c) {
+                if (x1 - x0 <= 1e-4f || z1 - z0 <= 1e-4f) return;
+                MeshAccum& a = acc[static_cast<int>(sk)];
+                if (a.pos.size() / 3 + 4 >= 65500) return;
+                const float tile = LightingSystem::tileSizeFor(sk);
+                const Vector3 dn{0.0f, -1.0f, 0.0f};
+                const unsigned short v0 = pushVert(sk, {x0, y, z0}, dn, x0 / tile, z0 / tile, c);
+                const unsigned short v1 = pushVert(sk, {x1, y, z0}, dn, x1 / tile, z0 / tile, c);
+                const unsigned short v2 = pushVert(sk, {x1, y, z1}, dn, x1 / tile, z1 / tile, c);
+                const unsigned short v3 = pushVert(sk, {x0, y, z1}, dn, x0 / tile, z1 / tile, c);
+                a.idx.push_back(v0); a.idx.push_back(v1); a.idx.push_back(v2);
+                a.idx.push_back(v0); a.idx.push_back(v2); a.idx.push_back(v3);
+            };
+
+            // Splits a horizontal rect [x0,x1]x[z0,z1] around the basement ramp
+            // opening when enabled so sand, asphalt roads, and ceiling cleanly
+            // expose the ramp trench without Z-fighting.
+            const auto emitRectAroundRamp = [&](float x0, float x1, float z0, float z1,
+                                                auto&& emitFn) {
+                if (!basement_.enabled) {
+                    emitFn(x0, x1, z0, z1);
+                    return;
+                }
+                const float hx0 = basement_.rampBottomX;
+                const float hx1 = basement_.rampTopX;
+                const float hz0 = basement_.rampZ - basement_.rampHalfWidth;
+                const float hz1 = basement_.rampZ + basement_.rampHalfWidth;
+                const float ox0 = std::max(x0, hx0);
+                const float ox1 = std::min(x1, hx1);
+                const float oz0 = std::max(z0, hz0);
+                const float oz1 = std::min(z1, hz1);
+                if (ox0 >= ox1 || oz0 >= oz1) {
+                    emitFn(x0, x1, z0, z1);
+                    return;
+                }
+                if (ox0 > x0) emitFn(x0, ox0, z0, z1);
+                if (x1 > ox1) emitFn(ox1, x1, z0, z1);
+                if (oz0 > z0) emitFn(ox0, ox1, z0, oz0);
+                if (z1 > oz1) emitFn(ox0, ox1, oz1, z1);
             };
 
             // 1. Brownish sand base ground with subtle large-scale tonal drift
@@ -653,7 +904,27 @@ void Arena::draw(const LightingSystem* lighting) const {
                 const int stride = gridN + 1;
                 auto& sIdx = acc[static_cast<int>(SurfaceKind::Sand)].idx;
                 for (int iz = 0; iz < gridN; ++iz) {
+                    const float cz0 = -half + static_cast<float>(iz) * step;
+                    const float cz1 = cz0 + step;
                     for (int ix = 0; ix < gridN; ++ix) {
+                        const float cx0 = -half + static_cast<float>(ix) * step;
+                        const float cx1 = cx0 + step;
+                        const bool hitsRamp =
+                            basement_.enabled &&
+                            cx1 > basement_.rampBottomX && cx0 < basement_.rampTopX &&
+                            cz1 > basement_.rampZ - basement_.rampHalfWidth &&
+                            cz0 < basement_.rampZ + basement_.rampHalfWidth;
+                        if (hitsRamp) {
+                            emitRectAroundRamp(cx0, cx1, cz0, cz1,
+                                               [&](float sx0, float sx1, float sz0, float sz1) {
+                                                   const float mx = (sx0 + sx1) * 0.5f;
+                                                   const float mz = (sz0 + sz1) * 0.5f;
+                                                   appendTopQuad(SurfaceKind::Sand, sx0, sx1,
+                                                                 sz0, sz1, 0.0f,
+                                                                 sandColorAt(mx, mz));
+                                               });
+                            continue;
+                        }
                         const unsigned short v00 = static_cast<unsigned short>(baseV + iz * stride + ix);
                         const unsigned short v10 = static_cast<unsigned short>(v00 + 1);
                         const unsigned short v01 = static_cast<unsigned short>(v00 + stride);
@@ -742,15 +1013,18 @@ void Arena::draw(const LightingSystem* lighting) const {
                 // Subtle 4mm height separation prevents coplanar Z-fighting at
                 // perpendicular intersections.
                 const float roadY = alongX ? 0.026f : 0.030f;
-                appendTopQuad(SurfaceKind::Asphalt,
-                              road.center.x - road.half.x, road.center.x + road.half.x,
-                              road.center.z - road.half.z, road.center.z + road.half.z,
-                              roadY, roadColor);
+                emitRectAroundRamp(
+                    road.center.x - road.half.x, road.center.x + road.half.x,
+                    road.center.z - road.half.z, road.center.z + road.half.z,
+                    [&](float sx0, float sx1, float sz0, float sz1) {
+                        appendTopQuad(SurfaceKind::Asphalt, sx0, sx1, sz0, sz1,
+                                      roadY, roadColor);
+                    });
 
                 const float length = (alongX ? road.half.x : road.half.z) * 2.0f;
                 const float halfW = alongX ? road.half.z : road.half.x;
 
-                // Flush dashed centerlines (outside intersections).
+                // Flush dashed centerlines (outside intersections and ramp cutout).
                 if (length >= 24.0f) {
                     const float markY = roadY + 0.008f;
                     for (float a = -length * 0.5f + 4.5f; a < length * 0.5f - 4.5f;
@@ -758,6 +1032,7 @@ void Arena::draw(const LightingSystem* lighting) const {
                         const float mx = alongX ? road.center.x + a : road.center.x;
                         const float mz = alongX ? road.center.z : road.center.z + a;
                         if (inOtherRoad(mx, mz, 2.2f, &road)) continue;
+                        if (inBasementRampOpening(mx, mz, 2.0f)) continue;
                         if (alongX) {
                             appendTopQuad(SurfaceKind::Default, mx - 1.5f, mx + 1.5f,
                                           mz - 0.14f, mz + 0.14f, markY, markColor);
@@ -850,6 +1125,210 @@ void Arena::draw(const LightingSystem* lighting) const {
                       Vector3{wallOff, kWallHeight * 0.5f, 0.0f},
                       Vector3{kWallThickness, kWallHeight, wallLen}, wallColor);
 
+            // 5. Central 4-block underground basement (160x120, 12u tall) with
+            //    single asphalt access ramp, concrete walls, ceiling beams, and
+            //    spaced support pillars.
+            if (basement_.enabled) {
+                const float xMin = basement_.center.x - basement_.halfX;
+                const float xMax = basement_.center.x + basement_.halfX;
+                const float zMin = basement_.center.z - basement_.halfZ;
+                const float zMax = basement_.center.z + basement_.halfZ;
+                const float fy = basement_.floorY;
+                const float cy = basement_.ceilingY;
+                const float clearH = cy - fy;
+                const float rx0 = basement_.rampBottomX;
+                const float rx1 = basement_.rampTopX;
+                const float rz = basement_.rampZ;
+                const float rhw = basement_.rampHalfWidth;
+
+                const Color floorCol = ColorHex(0x9a9ea4);
+                const Color ceilCol = ColorHex(0x7d838b);
+                const Color wallCol = ColorHex(0x888e96);
+                const Color ribCol = ColorHex(0x6e747c);
+                const Color pillarCol = ColorHex(0x9ea4ac);
+                const Color stripeCol = ColorHex(0xc48c2c);
+                const Color laneCol = ColorHex(0xb8a878);
+
+                // Floor slab + subtle central aisle markings.
+                appendTopQuad(SurfaceKind::Concrete, xMin, xMax, zMin, zMax, fy, floorCol);
+                appendTopQuad(SurfaceKind::Default, xMin + 8.0f, rx0 + 2.0f,
+                              rz - rhw, rz - rhw + 0.25f, fy + 0.015f, laneCol);
+                appendTopQuad(SurfaceKind::Default, xMin + 8.0f, rx0 + 2.0f,
+                              rz + rhw - 0.25f, rz + rhw, fy + 0.015f, laneCol);
+
+                // Ceiling underside (split cleanly around the ramp cutout).
+                emitRectAroundRamp(
+                    xMin, xMax, zMin, zMax,
+                    [&](float sx0, float sx1, float sz0, float sz1) {
+                        appendBottomQuad(SurfaceKind::Concrete, sx0, sx1, sz0, sz1,
+                                         cy, ceilCol);
+                    });
+
+                // Heavy reinforced concrete ceiling beams connecting pillar rows.
+                static constexpr float kBeamZs[4] = {-38.0f, -14.0f, 14.0f, 38.0f};
+                for (float bz : kBeamZs) {
+                    appendBox(SurfaceKind::Concrete,
+                              Vector3{basement_.center.x, cy - 0.35f, bz},
+                              Vector3{basement_.halfX * 2.0f, 0.7f, 1.1f}, ribCol);
+                }
+                static constexpr float kBeamXs[5] = {-56.0f, -28.0f, 0.0f, 28.0f, 56.0f};
+                for (float bx : kBeamXs) {
+                    if (bx >= rx0 - 1.0f && bx <= rx1 + 1.0f) {
+                        // Split around the ramp opening.
+                        const float nLen = (rz - rhw) - zMin;
+                        const float sLen = zMax - (rz + rhw);
+                        appendBox(SurfaceKind::Concrete,
+                                  Vector3{bx, cy - 0.35f, zMin + nLen * 0.5f},
+                                  Vector3{1.1f, 0.7f, nLen}, ribCol);
+                        appendBox(SurfaceKind::Concrete,
+                                  Vector3{bx, cy - 0.35f, rz + rhw + sLen * 0.5f},
+                                  Vector3{1.1f, 0.7f, sLen}, ribCol);
+                    } else {
+                        appendBox(SurfaceKind::Concrete,
+                                  Vector3{bx, cy - 0.35f, basement_.center.z},
+                                  Vector3{1.1f, 0.7f, basement_.halfZ * 2.0f}, ribCol);
+                    }
+                }
+
+                // Four concrete perimeter walls + vertical structural buttresses.
+                const float totalWallH = -fy;
+                const float wallMidY = fy * 0.5f;
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{xMin - 0.6f, wallMidY, basement_.center.z},
+                          Vector3{1.2f, totalWallH, basement_.halfZ * 2.0f + 2.4f},
+                          wallCol);
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{xMax + 0.6f, wallMidY, basement_.center.z},
+                          Vector3{1.2f, totalWallH, basement_.halfZ * 2.0f + 2.4f},
+                          wallCol);
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{basement_.center.x, wallMidY, zMin - 0.6f},
+                          Vector3{basement_.halfX * 2.0f, totalWallH, 1.2f}, wallCol);
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{basement_.center.x, wallMidY, zMax + 0.6f},
+                          Vector3{basement_.halfX * 2.0f, totalWallH, 1.2f}, wallCol);
+
+                for (float bx = xMin + 16.0f; bx <= xMax - 16.0f; bx += 20.0f) {
+                    appendBox(SurfaceKind::Concrete, Vector3{bx, fy + clearH * 0.5f, zMin + 0.35f},
+                              Vector3{1.0f, clearH, 0.7f}, ribCol);
+                    appendBox(SurfaceKind::Concrete, Vector3{bx, fy + clearH * 0.5f, zMax - 0.35f},
+                              Vector3{1.0f, clearH, 0.7f}, ribCol);
+                }
+                for (float bz = zMin + 15.0f; bz <= zMax - 15.0f; bz += 20.0f) {
+                    appendBox(SurfaceKind::Concrete, Vector3{xMin + 0.35f, fy + clearH * 0.5f, bz},
+                              Vector3{0.7f, clearH, 1.0f}, ribCol);
+                    if (std::fabs(bz - rz) > rhw + 2.0f) {
+                        appendBox(SurfaceKind::Concrete, Vector3{xMax - 0.35f, fy + clearH * 0.5f, bz},
+                                  Vector3{0.7f, clearH, 1.0f}, ribCol);
+                    }
+                }
+
+                // Spaced concrete support pillars with chamfered plinth,
+                // hazard safety band, and flared ceiling capital.
+                const float ps = basement_.pillarSize;
+                for (const Vector3& p : basement_.pillars) {
+                    appendBox(SurfaceKind::Concrete, Vector3{p.x, fy + clearH * 0.5f, p.z},
+                              Vector3{ps, clearH, ps}, pillarCol);
+                    appendBox(SurfaceKind::Concrete, Vector3{p.x, fy + 0.45f, p.z},
+                              Vector3{ps + 0.55f, 0.9f, ps + 0.55f}, ribCol, 0.0f, 0.85f);
+                    appendBox(SurfaceKind::Concrete, Vector3{p.x, cy - 0.45f, p.z},
+                              Vector3{ps + 0.7f, 0.9f, ps + 0.7f}, ribCol);
+                    appendBox(SurfaceKind::Default, Vector3{p.x, fy + 2.0f, p.z},
+                              Vector3{ps + 0.06f, 0.45f, ps + 0.06f}, stripeCol);
+                }
+
+                // Single sloped asphalt access ramp from (rx1, 0) down to (rx0, fy).
+                {
+                    const float run = rx1 - rx0;
+                    const float rise = -fy;
+                    const float slopeLen = std::sqrt(run * run + rise * rise);
+                    const Vector3 rampNorm = Vector3Normalize(Vector3{-rise, run, 0.0f});
+                    const float tile = LightingSystem::tileSizeFor(SurfaceKind::Asphalt);
+                    auto& aAcc = acc[static_cast<int>(SurfaceKind::Asphalt)];
+                    const float yTop = 0.025f;
+                    const float yBot = fy + 0.025f;
+                    const unsigned short rv0 =
+                        pushVert(SurfaceKind::Asphalt, {rx0, yBot, rz + rhw}, rampNorm,
+                                 0.0f, (rz + rhw) / tile, roadColor);
+                    const unsigned short rv1 =
+                        pushVert(SurfaceKind::Asphalt, {rx1, yTop, rz + rhw}, rampNorm,
+                                 slopeLen / tile, (rz + rhw) / tile, roadColor);
+                    const unsigned short rv2 =
+                        pushVert(SurfaceKind::Asphalt, {rx1, yTop, rz - rhw}, rampNorm,
+                                 slopeLen / tile, (rz - rhw) / tile, roadColor);
+                    const unsigned short rv3 =
+                        pushVert(SurfaceKind::Asphalt, {rx0, yBot, rz - rhw}, rampNorm,
+                                 0.0f, (rz - rhw) / tile, roadColor);
+                    aAcc.idx.push_back(rv0); aAcc.idx.push_back(rv1); aAcc.idx.push_back(rv2);
+                    aAcc.idx.push_back(rv0); aAcc.idx.push_back(rv2); aAcc.idx.push_back(rv3);
+
+                    // Flush ramp safety stripe dashes down the center of the slope.
+                    for (int s = 0; s < 5; ++s) {
+                        const float t0 = 0.08f + static_cast<float>(s) * 0.19f;
+                        const float t1 = t0 + 0.10f;
+                        const float sx0 = rx0 + run * t0;
+                        const float sx1 = rx0 + run * t1;
+                        const float sy0 = yBot + rise * t0 + 0.03f;
+                        const float sy1 = yBot + rise * t1 + 0.03f;
+                        auto& dAcc = acc[static_cast<int>(SurfaceKind::Default)];
+                        const unsigned short mv0 = pushVert(SurfaceKind::Default,
+                            {sx0, sy0, rz + 0.16f}, rampNorm, 0.0f, 0.0f, stripeCol);
+                        const unsigned short mv1 = pushVert(SurfaceKind::Default,
+                            {sx1, sy1, rz + 0.16f}, rampNorm, 1.0f, 0.0f, stripeCol);
+                        const unsigned short mv2 = pushVert(SurfaceKind::Default,
+                            {sx1, sy1, rz - 0.16f}, rampNorm, 1.0f, 1.0f, stripeCol);
+                        const unsigned short mv3 = pushVert(SurfaceKind::Default,
+                            {sx0, sy0, rz - 0.16f}, rampNorm, 0.0f, 1.0f, stripeCol);
+                        dAcc.idx.push_back(mv0); dAcc.idx.push_back(mv1); dAcc.idx.push_back(mv2);
+                        dAcc.idx.push_back(mv0); dAcc.idx.push_back(mv2); dAcc.idx.push_back(mv3);
+                    }
+                }
+
+                // Ramp retaining walls: full height underground out to xMax,
+                // plus street-level safety parapets framing the trench [rx0..rx1].
+                const float underLen = (xMax - rx0) + 0.8f;
+                const float underMidX = (rx0 - 0.8f + xMax) * 0.5f;
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{underMidX, (cy + fy) * 0.5f, rz - rhw - 0.4f},
+                          Vector3{underLen, cy - fy, 0.8f}, wallCol);
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{underMidX, (cy + fy) * 0.5f, rz + rhw + 0.4f},
+                          Vector3{underLen, cy - fy, 0.8f}, wallCol);
+                const float paraLen = (rx1 - rx0) + 0.8f;
+                const float paraMidX = (rx0 - 0.8f + rx1) * 0.5f;
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{paraMidX, (1.05f + cy) * 0.5f, rz - rhw - 0.4f},
+                          Vector3{paraLen, 1.05f - cy, 0.8f}, wallCol);
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{paraMidX, (1.05f + cy) * 0.5f, rz + rhw + 0.4f},
+                          Vector3{paraLen, 1.05f - cy, 0.8f}, wallCol);
+                // West street-level parapet capping the trench drop-off.
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{rx0 - 0.4f, (1.05f + cy) * 0.5f, rz},
+                          Vector3{0.8f, 1.05f - cy, rhw * 2.0f + 1.6f}, wallCol);
+                // Solid concrete abutment beneath the east street mouth.
+                appendBox(SurfaceKind::Concrete,
+                          Vector3{(rx1 + xMax) * 0.5f, (cy + fy) * 0.5f, rz},
+                          Vector3{xMax - rx1, cy - fy, rhw * 2.0f + 0.2f}, ribCol);
+                // Hazard trim cap along the top of the street safety parapets.
+                appendBox(SurfaceKind::Default,
+                          Vector3{(rx0 - 0.8f + rx1) * 0.5f, 1.08f, rz - rhw - 0.4f},
+                          Vector3{(rx1 - rx0) + 0.8f, 0.12f, 0.86f}, stripeCol);
+                appendBox(SurfaceKind::Default,
+                          Vector3{(rx0 - 0.8f + rx1) * 0.5f, 1.08f, rz + rhw + 0.4f},
+                          Vector3{(rx1 - rx0) + 0.8f, 0.12f, 0.86f}, stripeCol);
+                appendBox(SurfaceKind::Default,
+                          Vector3{rx0 - 0.4f, 1.08f, rz},
+                          Vector3{0.86f, 0.12f, rhw * 2.0f + 1.66f}, stripeCol);
+                // Entrance gateway bollards flanking the east ramp mouth.
+                appendBox(SurfaceKind::Metal,
+                          Vector3{rx1 + 0.4f, 0.9f, rz - rhw - 0.6f},
+                          Vector3{0.7f, 1.8f, 0.7f}, ribCol);
+                appendBox(SurfaceKind::Metal,
+                          Vector3{rx1 + 0.4f, 0.9f, rz + rhw + 0.6f},
+                          Vector3{0.7f, 1.8f, 0.7f}, ribCol);
+            }
+
             // Upload each non-empty surface mesh.
             for (int si = 0; si < kSurfaceKindCount; ++si) {
                 const MeshAccum& a = acc[si];
@@ -889,6 +1368,25 @@ void Arena::draw(const LightingSystem* lighting) const {
             for (int si = 0; si < kSurfaceKindCount; ++si) {
                 lighting->drawStaticCubeMesh(drawCache_->meshes[si],
                                              static_cast<SurfaceKind>(si));
+            }
+            // Emissive basement ceiling strip lights, wall sconces & entrance beacons.
+            if (basement_.enabled) {
+                const Color lampCol = ColorHex(0xffe0a8);
+                const Color beaconCol = ColorHex(0xffa030);
+                for (const Vector3& lp : basement_.lights) {
+                    const bool isEntrance = lp.y > 0.0f;
+                    const bool isRampWall =
+                        !isEntrance && lp.y < basement_.ceilingY - 0.8f;
+                    const Color c = (isEntrance || isRampWall) ? beaconCol : lampCol;
+                    const Vector3 sz = isEntrance
+                                           ? Vector3{0.48f, 0.36f, 0.48f}
+                                           : (isRampWall ? Vector3{1.8f, 0.24f, 0.22f}
+                                                         : Vector3{3.6f, 0.22f, 0.75f});
+                    lighting->drawCube(lp, sz, c, /*emissive=*/true);
+                    lighting->queueLightOrb(
+                        lp, isEntrance ? 0.36f : (isRampWall ? 0.28f : 0.56f),
+                        !isEntrance);
+                }
             }
             return;
         }

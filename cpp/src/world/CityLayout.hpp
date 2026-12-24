@@ -32,6 +32,30 @@ struct HillSpec {
     float height = 2.6f;
 };
 
+/**
+ * Cavernous underground basement level beneath the center of the map:
+ * sized to ~4 city blocks (160u x 120u), 4x normal floor height (12.0u deep),
+ * with spaced concrete support pillars and 1 smooth ramp access from street
+ * level down to the basement floor.
+ */
+struct BasementSpec {
+    bool enabled = false;
+    Vector3 center{0.0f, 0.0f, 0.0f};
+    float halfX = 80.0f;          // 160u wide
+    float halfZ = 60.0f;          // 120u deep (~4 city blocks area = 19,200 u^2)
+    float floorY = -12.0f;        // 4 * kFloorHeight (3.0u) below street level
+    float ceilingY = -0.8f;       // concrete roof slab underside (0.8u thick slab)
+    // Single ramp descending along -X from street level (rampTopX, y=0) down
+    // to basement floor (rampBottomX, y=floorY), centered on rampZ.
+    float rampTopX = 82.0f;       // street-level entry mouth (east avenue)
+    float rampBottomX = 46.0f;    // meets basement floor at x = +46
+    float rampZ = 0.0f;           // centered along east central avenue
+    float rampHalfWidth = 5.0f;   // 10u wide ramp carriageway
+    float pillarSize = 2.4f;
+    std::vector<Vector3> pillars; // pillar centers at (x, 0, z)
+    std::vector<Vector3> lights;  // underground ceiling/ramp light positions
+};
+
 /** One on/off ramp attached to the oval highway. */
 struct HighwayRampSpec {
     /** Angle on the oval where the ramp merges with the deck (radians). */
@@ -90,6 +114,8 @@ struct CityLayout {
     std::vector<std::vector<PropSpec>> props;
     /** Traversable terrain hills in building-free pockets (see HillSpec). */
     std::vector<HillSpec> hills;
+    /** Central underground basement arena with 1 ramp access and pillars. */
+    BasementSpec basement;
 
     Vector3 duelPlayerSpawn{};
     Vector3 duelOpponentSpawn{};
@@ -111,6 +137,9 @@ std::vector<int> makeHighwayDestroyedSegments(int segmentCount);
 
 /** Default oval highway: deck, rails, pillars and four diagonal ramps. */
 HighwaySpec makeOvalHighwaySpec();
+
+/** Central 4-block underground basement specification (12u tall, 1 ramp). */
+BasementSpec makeCentralBasementSpec();
 
 /**
  * True when a building's footprint (plus `margin`) intersects the overhead

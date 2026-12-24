@@ -91,7 +91,15 @@ void CameraController::syncTransformAndAim() {
         camera_.position =
             Vector3Add(eyePosition, Vector3Scale(forward, -kThirdPersonDistance));
         camera_.position.y += kThirdPersonHeight;
-        camera_.position.y = std::max(camera_.position.y, 0.35f);
+        const float floorY = arena_.basementGroundHeight(
+            camera_.position, focusRig.position.y, 2.0f, nullptr);
+        camera_.position.y = std::max(camera_.position.y, floorY + 0.35f);
+        if (arena_.basement().enabled &&
+            focusRig.position.y < arena_.basement().ceilingY + 0.25f &&
+            !arena_.inBasementRampOpening(camera_.position.x, camera_.position.z, 0.5f)) {
+            camera_.position.y =
+                std::min(camera_.position.y, arena_.basement().ceilingY - 0.45f);
+        }
         camera_.target = Vector3Add(camera_.position, forward);
     }
 
@@ -144,6 +152,14 @@ void CameraController::updateAim() {
         const float t = geom::rayAabb(ray.position, ray.direction, box, 1000.0f);
         if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
             bestT = t;
+            hitRobot_ = nullptr;
+        }
+    }
+    {
+        float basementT = 0.0f;
+        if (arena_.rayHitBasement(ray, bestT < 0.0f ? 1000.0f : bestT, basementT) &&
+            (bestT < 0.0f || basementT < bestT)) {
+            bestT = basementT;
             hitRobot_ = nullptr;
         }
     }

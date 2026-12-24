@@ -178,12 +178,14 @@ struct CityShot {
     const char* file;
 };
 constexpr int kCityShotPhaseFrames = 12;
-constexpr int kCityShotCount = 4;
+constexpr int kCityShotCount = 6;
 constexpr CityShot kCityShots[kCityShotCount] = {
     {{-38.0f, 14.0f, -86.0f}, 14.0f, 0.30f, -0.05f, "smoke-city-ruin.png"},
     {{-82.0f, 30.0f, -85.0f}, 30.0f, 0.45f, -0.30f, "smoke-city-shapes.png"},
     {{40.0f, 26.0f, -225.0f}, 26.0f, -0.552f, -0.30f, "smoke-city-highway.png"},
     {{270.0f, 70.0f, -270.0f}, 70.0f, -0.785f, -0.35f, "smoke-city-overview.png"},
+    {{92.0f, 4.0f, 0.0f}, 4.0f, -1.57f, -0.32f, "smoke-city-ramp.png"},
+    {{42.0f, -11.5f, 0.0f}, -11.5f, -1.57f, -0.04f, "smoke-city-basement.png"},
 };
 }  // namespace
 
@@ -267,6 +269,7 @@ struct Game {
     /** Building light fixtures (point-light pool, refreshed 4x/s). */
     std::vector<const BuildingPiece*> lightFixtures_;
     std::unordered_map<const BuildingPiece*, int> fixtureLightOf_;
+    std::vector<int> basementLightIds_;
     float fixtureRefreshTimer_ = 0.0f;
 
     /** Player/allied headlights plus radius-activated enemy headlight spotlights. */
@@ -485,6 +488,7 @@ struct Game {
                 }
             }
         }
+        basementLightIds_.assign(cityLayout.basement.lights.size(), -1);
 
         damageSystem.addDeathListener([this](Damageable& entity) { onRobotDeath(entity); });
     }
@@ -542,6 +546,38 @@ struct Game {
                 candidate.fixture->flickers, candidate.fixture->flickerSeed,
                 /*managed=*/true);
             if (id >= 0) fixtureLightOf_.emplace(candidate.fixture, id);
+        }
+
+        // Central underground basement overhead strip lights & ramp beacons:
+        // activate when the camera is near the basement or underground.
+        if (cityLayout.basement.enabled) {
+            const float bRadius = LightingSystem::kStaticLightRadius * 0.75f;
+            const float bRadiusSq = bRadius * bRadius;
+            const float bHystSq = (bRadius * LightingSystem::kLightHysteresis) *
+                                  (bRadius * LightingSystem::kLightHysteresis);
+            const bool underground = cameraPos.y < 0.5f;
+            for (size_t i = 0; i < cityLayout.basement.lights.size(); ++i) {
+                const Vector3& lp = cityLayout.basement.lights[i];
+                const float dx = lp.x - cameraPos.x;
+                const float dz = lp.z - cameraPos.z;
+                const float dSq = dx * dx + dz * dz;
+                int& id = basementLightIds_[i];
+                if (id >= 0) {
+                    if (!underground && dSq > bHystSq) {
+                        lighting.unregisterPointLight(id);
+                        id = -1;
+                    }
+                } else if (underground || dSq <= bRadiusSq) {
+                    const bool isEntrance = lp.y > 0.0f;
+                    const Vector3 tint = isEntrance ? Vector3{1.0f, 0.62f, 0.22f}
+                                                    : Vector3{1.0f, 0.88f, 0.66f};
+                    const float intensity = isEntrance ? 2.6f : 3.8f;
+                    const float radius = isEntrance ? 18.0f : 36.0f;
+                    id = lighting.registerPointLight(
+                        lp, tint, intensity, radius, /*flickers=*/false, 0,
+                        /*managed=*/true, /*lifetime=*/0.0f, /*reserved=*/underground);
+                }
+            }
         }
     }
 
@@ -4525,6 +4561,83 @@ bool runCombatSmokeTests() {
              hipSwagger, hipNoSideStep, aimKillsSwagger, aimSideStep, idleAimSettles,
              idleSettles, crouchAimSideStep, aimSpeedPenalty, crouchAimNoStack,
              reticleHipSway, reticleAimSteady);
+    // --- Central 4-block underground basement (12u tall, 1 ramp, pillars) ---
+    bool basementSpecOk = false;
+    bool basementRampWalkDown = false;
+    bool basementRampWalkUp = false;
+    bool basementCeilingBonk = false;
+    bool basementRayOk = false;
+    {
+        CityLayout city = makeCityLayout();
+        Arena basementArena(city.arenaSize);
+        basementArena.configureLayout(city);
+        const BasementSpec& b = basementArena.basement();
+        basementSpecOk = b.enabled &&
+                         std::fabs(b.halfX * 2.0f - 160.0f) < 0.1f &&
+                         std::fabs(b.halfZ * 2.0f - 120.0f) < 0.1f &&
+                         std::fabs(b.floorY - (-12.0f)) < 0.1f &&
+                         b.pillars.size() >= 12;
+
+        // Walk player robot smoothly down the ramp from street (x=80, y=0)
+        // to basement floor (x=42, y=-12) and back up to street (x=82, y=0).
+        DamageSystem damage;
+        PlayerRobot walker(damage, &basementArena, nullptr);
+        walker.position = Vector3{80.0f, 0.0f, 0.0f};
+        walker.yaw = -PI * 0.5f;  // facing -X (west, down the ramp)
+        InputManager input;
+        input.setMoveState(true, false, false, false);
+        for (int f = 0; f < 420; ++f) {
+            walker.update(1.0f / 60.0f, input, -PI * 0.5f,
+                          Vector3{walker.position.x - 10.0f, walker.position.y, 0.0f});
+            if (walker.position.x <= 42.0f) break;
+        }
+        basementRampWalkDown = walker.position.x <= 44.0f &&
+                               std::fabs(walker.position.y - (-12.0f)) < 0.15f;
+
+        // Jump + jumpjet inside basement (away from ramp) must bonk at ceilingY.
+        walker.position = Vector3{0.0f, -12.0f, 0.0f};
+        input.setMoveState(false, false, false, false);
+        bool capped = true;
+        for (int f = 0; f < 90; ++f) {
+            // Frame 0: jump press; frame 4: release; frame 8+: hold jumpjet.
+            input.setJumpState(f == 0 || f == 8, f == 0 || f >= 8);
+            walker.update(1.0f / 60.0f, input, 0.0f, Vector3{0.0f, -6.0f, 10.0f});
+            if (walker.position.y + walker.rig.build().topHeight > b.ceilingY + 0.1f) {
+                capped = false;
+            }
+        }
+        input.setJumpState(false, false);
+        basementCeilingBonk = capped;
+
+        // Walk back east up the ramp from x=42, y=-12 to street x=82, y=0.
+        walker.position = Vector3{42.0f, -12.0f, 0.0f};
+        walker.yaw = PI * 0.5f;
+        input.setMoveState(true, false, false, false);
+        for (int f = 0; f < 340; ++f) {
+            walker.update(1.0f / 60.0f, input, PI * 0.5f,
+                          Vector3{walker.position.x + 10.0f, walker.position.y, 0.0f});
+            if (walker.position.x >= 81.0f) break;
+        }
+        basementRampWalkUp = walker.position.x >= 79.0f &&
+                             std::fabs(walker.position.y) < 0.15f;
+
+        // Raycast down into open ramp trench hits ramp (around y=-6 at x=62),
+        // while raycast straight up inside basement hits ceilingY (-0.8).
+        float tRamp = 0.0f;
+        const bool hitRamp = basementArena.rayHitBasement(
+            Ray{Vector3{62.0f, 5.0f, 0.0f}, Vector3{0.0f, -1.0f, 0.0f}}, 30.0f, tRamp);
+        float tCeil = 0.0f;
+        const bool hitCeil = basementArena.rayHitBasement(
+            Ray{Vector3{0.0f, -10.0f, 0.0f}, Vector3{0.0f, 1.0f, 0.0f}}, 30.0f, tCeil);
+        basementRayOk = hitRamp && tRamp > 8.0f && tRamp < 14.0f &&
+                        hitCeil && std::fabs((-10.0f + tCeil) - b.ceilingY) < 0.25f;
+    }
+    passed = passed && basementSpecOk && basementRampWalkDown &&
+             basementRampWalkUp && basementCeilingBonk && basementRayOk;
+    TraceLog(LOG_INFO,
+             "basement-smoke: spec=%d walkDown=%d walkUp=%d ceilBonk=%d ray=%d",
+             basementSpecOk, basementRampWalkDown, basementRampWalkUp,
+             basementCeilingBonk, basementRayOk);
     return passed;
 }
 

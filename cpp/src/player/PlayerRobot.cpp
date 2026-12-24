@@ -146,13 +146,20 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     // Ground-height gate: ramp sides and deck rails wall off moves that would
     // need to climb more than kMaxStepUp; retrying the axes separately keeps
     // the robot sliding along the wall instead of stopping dead.
-    if ((dashing_ || moving) && highway_ != nullptr) {
+    if ((dashing_ || moving) && (highway_ != nullptr || arena_ != nullptr)) {
         const auto walled = [&](float x, float z) {
             bool blocked = false;
-            // Only the blocked flag matters here; the ground height is not used.
-            (void)highway_->groundHeight(Vector3{x, position.y, z}, position.y, kMaxStepUp,
-                                         &blocked);
-            return blocked;
+            if (highway_ != nullptr) {
+                (void)highway_->groundHeight(Vector3{x, position.y, z}, position.y,
+                                             kMaxStepUp, &blocked);
+                if (blocked) return true;
+            }
+            if (arena_ != nullptr) {
+                (void)arena_->basementGroundHeight(Vector3{x, position.y, z}, position.y,
+                                                   kMaxStepUp, &blocked);
+                if (blocked) return true;
+            }
+            return false;
         };
         if (walled(position.x, position.z)) {
             const float newX = position.x;
@@ -301,18 +308,25 @@ bool PlayerRobot::canActivateJumpjet() const {
 }
 
 void PlayerRobot::updateVerticalMotion(float dt) {
-    // Ground under the feet: the highway's walkable surface when attached plus
-    // any Standing FloorPanel top within step range (walkable building floors).
-    // `blocked` is irrelevant here (the horizontal gate already kept the body
-    // off walls).
+    // Ground under the feet: the underground basement + access ramp when
+    // below street level, or the highway / walkable building floors / sand
+    // dunes on the surface.
       float ground = 0.0f;
-      if (highway_ != nullptr) {
-          ground = highway_->groundHeight(position, position.y, kMaxStepUp, nullptr);
-      }
       if (arena_ != nullptr) {
-          ground = std::max(ground,
-                            arena_->floorGroundHeight(position, position.y, kMaxStepUp));
-          ground = std::max(ground, arena_->hillGroundHeight(position));
+          ground = arena_->basementGroundHeight(position, position.y, kMaxStepUp, nullptr);
+      }
+      if (position.y >= -0.45f &&
+          (arena_ == nullptr || !arena_->inBasementRampOpening(position.x, position.z, 0.35f))) {
+          if (highway_ != nullptr) {
+              const float h = highway_->groundHeight(position, position.y, kMaxStepUp, nullptr);
+              if (h > 1e-4f) ground = std::max(ground, h);
+          }
+          if (arena_ != nullptr) {
+              const float f = arena_->floorGroundHeight(position, position.y, kMaxStepUp);
+              if (f > 1e-4f) ground = std::max(ground, f);
+              const float hill = arena_->hillGroundHeight(position);
+              if (hill > 1e-4f) ground = std::max(ground, hill);
+          }
       }
 
     if (grounded_) {
@@ -348,11 +362,20 @@ void PlayerRobot::updateVerticalMotion(float dt) {
         }
     }
 
-    // Ceiling bonk: rising into the deck underside stops the climb.
+    // Ceiling bonk: rising into the highway deck underside or basement roof
+    // slab stops the climb cleanly.
     if (highway_ != nullptr && verticalVelocity_ > 0.0f) {
         const float ceiling = highway_->ceilingAbove(position, previousY);
         if (position.y >= ceiling - 0.05f) {
             position.y = ceiling - 0.05f;
+            verticalVelocity_ = 0.0f;
+        }
+    }
+    if (arena_ != nullptr && verticalVelocity_ > 0.0f) {
+        const float bCeiling = arena_->basementCeilingAbove(position, previousY);
+        const float maxFootY = bCeiling - rig.build().topHeight - 0.05f;
+        if (bCeiling < 1.0e20f && position.y >= maxFootY) {
+            position.y = std::max(ground, maxFootY);
             verticalVelocity_ = 0.0f;
         }
     }

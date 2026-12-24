@@ -408,9 +408,13 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
     const float bound = std::min(285.0f, arenaSize * 0.5f - 14.0f);
     const auto add = [&](PropSpec::Kind kind, float x, float z, float yaw, float pitch,
                          float scale, unsigned int s) {
+        const float wx = x + offset.x;
+        const float wz = z + offset.z;
+        // Keep the central basement ramp entrance and trench clear of props.
+        if (wx >= 42.0f && wx <= 84.0f && std::fabs(wz) <= 9.5f) return;
         PropSpec prop;
         prop.kind = kind;
-        prop.position = Vector3Add(Vector3{x, 0.0f, z}, offset);
+        prop.position = Vector3{wx, 0.0f, wz};
         prop.yaw = yaw;
         prop.pitch = pitch;
         prop.scale = scale;
@@ -610,6 +614,55 @@ std::vector<int> makeHighwayDestroyedSegments(int segmentCount) {
     return destroyed;
 }
 
+BasementSpec makeCentralBasementSpec() {
+    BasementSpec b;
+    b.enabled = true;
+    b.center = Vector3{0.0f, 0.0f, 0.0f};
+    b.halfX = 80.0f;          // 160u wide x 120u deep = 19,200 u^2 (~4 city blocks)
+    b.halfZ = 60.0f;
+    b.floorY = -kFloorHeight * 4.0f;  // -12.0u (4x normal building floor height)
+    b.ceilingY = -0.8f;
+    b.rampTopX = 78.0f;       // smooth street entrance on East Central Avenue
+    b.rampBottomX = 46.0f;    // meets basement floor cleanly at x = +46
+    b.rampZ = 0.0f;
+    b.rampHalfWidth = 5.0f;
+    b.pillarSize = 2.4f;
+
+    // Occasionally spaced support pillars across the cavernous 160x120 hall
+    // (keeping a wide clear lane from the ramp mouth into the central chamber).
+    static constexpr float kPillarXs[5] = {-56.0f, -28.0f, 0.0f, 28.0f, 56.0f};
+    static constexpr float kPillarZs[4] = {-38.0f, -14.0f, 14.0f, 38.0f};
+    for (float px : kPillarXs) {
+        for (float pz : kPillarZs) {
+            // Keep the ramp landing and entry corridor wide open.
+            if (px >= 38.0f && std::fabs(pz - b.rampZ) < 16.0f) continue;
+            b.pillars.push_back(Vector3{px, 0.0f, pz});
+        }
+    }
+
+    // Overhead industrial lights illuminating the basement chamber and ramp.
+    static constexpr float kLightXs[5] = {-60.0f, -30.0f, 0.0f, 30.0f, 60.0f};
+    static constexpr float kLightZs[3] = {-36.0f, 0.0f, 36.0f};
+    for (float lx : kLightXs) {
+        for (float lz : kLightZs) {
+            // Avoid floating inside the ramp cutout opening.
+            if (lx >= b.rampBottomX - 2.0f && lx <= b.rampTopX + 2.0f &&
+                std::fabs(lz - b.rampZ) <= b.rampHalfWidth + 3.0f) {
+                continue;
+            }
+            b.lights.push_back(Vector3{lx, b.ceilingY - 0.35f, lz});
+        }
+    }
+    // Ramp approach beacons & wall-mounted descent sconce lights along the trench.
+    b.lights.push_back(Vector3{78.4f, 2.0f, b.rampZ - b.rampHalfWidth - 0.6f});
+    b.lights.push_back(Vector3{78.4f, 2.0f, b.rampZ + b.rampHalfWidth + 0.6f});
+    b.lights.push_back(Vector3{66.0f, -2.0f, b.rampZ - b.rampHalfWidth + 0.14f});
+    b.lights.push_back(Vector3{66.0f, -2.0f, b.rampZ + b.rampHalfWidth - 0.14f});
+    b.lights.push_back(Vector3{54.0f, -6.5f, b.rampZ - b.rampHalfWidth + 0.14f});
+    b.lights.push_back(Vector3{54.0f, -6.5f, b.rampZ + b.rampHalfWidth - 0.14f});
+    return b;
+}
+
 HighwaySpec makeOvalHighwaySpec() {
     HighwaySpec spec;
     spec.center = Vector3{0.0f, 0.0f, 0.0f};
@@ -678,6 +731,9 @@ CityLayout makeCityLayout() {
     layout.props.push_back(
         buildDistrictProps(layout.roads, layout.buildings, Vector3{0.0f, 0.0f, 0.0f},
                            0xC1F0u, layout.arenaSize, layout.hills));
+
+    // --- Central 4-block underground basement (12u tall, 1 ramp access) ------
+    layout.basement = makeCentralBasementSpec();
 
     // --- Spawns --------------------------------------------------------------
     // Duel spawns sit on the wide West Plaza Boulevard beside the central
@@ -816,7 +872,10 @@ CityLayout makeSurvivalCityLayout() {
         }
     }
 
-    // 9. Survival spawns: player on the South Plaza Boulevard facing the
+    // 9. Central 4-block underground basement (12u tall, 1 ramp access).
+    layout.basement = makeCentralBasementSpec();
+
+    // 10. Survival spawns: player on the South Plaza Boulevard facing the
     //    central 10-story landmark; hostile ring distributed around the city.
     layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -44.0f};
     layout.survivalAiSpawns.reserve(kMaxSurvivalAiRobots);

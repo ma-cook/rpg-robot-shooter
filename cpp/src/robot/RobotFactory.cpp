@@ -102,139 +102,159 @@ struct MeshBuilder {
         float rz = 0.5f;
         float offsetX = 0.0f;
         float offsetZ = 0.0f;
-        /** Corner chamfer shape: 0 = diamond, ~0.35 = beveled armor hex/oct, 1 = rounded ellipse. */
-        float roundness = 0.55f;
+        /** Corner chamfer fraction (0.04 = razor-sharp box, 0.25 = armored octagon). */
+        float chamfer = 0.16f;
     };
 
     /**
-     * Add a sleek multi-ring lofted armor hull along local Y (then optionally
-     * rotated/translated). Uses an N-sided chamfered/elliptical cross-section
-     * with outward-facing bevels and caps — eliminates boxy 90-degree crates.
+     * Add a crisp hard-surface chamfered-rectangle armor hull along local Y
+     * (8-vertex octagonal cross-section with flat armor planes and sharp 45-deg
+     * beveled corners — zero soft organic curves).
      */
-    void addLoftedHull(const std::vector<LoftRing>& rings, int slices = 8,
-                       const Vector3& offset = {0.0f, 0.0f, 0.0f},
-                       float rx = 0.0f, float ry = 0.0f, float rz = 0.0f,
-                       bool smoothSideNormals = false) {
-        if (rings.size() < 2 || slices < 3) return;
+    void addChamferedHull(const std::vector<LoftRing>& rings,
+                          const Vector3& offset = {0.0f, 0.0f, 0.0f},
+                          float rx = 0.0f, float ry = 0.0f, float rz = 0.0f) {
+        if (rings.size() < 2) return;
+        constexpr int kVerts = 8;
         const size_t ringCount = rings.size();
-        std::vector<std::vector<Vector3>> pts(ringCount, std::vector<Vector3>(slices));
-        std::vector<std::vector<Vector3>> radNrm(ringCount, std::vector<Vector3>(slices));
+        std::vector<std::array<Vector3, kVerts>> pts(ringCount);
 
         for (size_t r = 0; r < ringCount; ++r) {
             const LoftRing& ring = rings[r];
-            for (int s = 0; s < slices; ++s) {
-                // Shift by half-slice so flat front/back/side armor facets align cleanly.
-                const float angle = (2.0f * PI * (static_cast<float>(s) + 0.5f)) /
-                                    static_cast<float>(slices);
-                const float ca = std::cos(angle);
-                const float sa = std::sin(angle);
-                // Blend between rounded ellipse and crisp chamfered superellipse.
-                const float expPow = 1.0f - 0.35f * std::clamp(ring.roundness, 0.0f, 1.0f);
-                const float sx = std::copysign(std::pow(std::fabs(ca), expPow), ca);
-                const float sz = std::copysign(std::pow(std::fabs(sa), expPow), sa);
-                Vector3 local{ring.offsetX + sx * ring.rx, ring.y,
-                              ring.offsetZ + sz * ring.rz};
+            const float c = std::clamp(ring.chamfer, 0.02f, 0.45f);
+            const float ex = ring.rx;
+            const float ez = ring.rz;
+            const float ix = ex * (1.0f - c);
+            const float iz = ez * (1.0f - c);
+            // Clockwise in XZ (+X toward +Z) so side quads wind CCW outward.
+            const float vx[kVerts] = {ex, ix, -ix, -ex, -ex, -ix, ix, ex};
+            const float vz[kVerts] = {iz, ez, ez, iz, -iz, -ez, -ez, -iz};
+            for (int s = 0; s < kVerts; ++s) {
+                const Vector3 local{ring.offsetX + vx[s], ring.y, ring.offsetZ + vz[s]};
                 pts[r][static_cast<size_t>(s)] =
                     Vector3Add(offset, rotateVec(local, rx, ry, rz));
-                Vector3 rn{ca / std::max(ring.rx, 1e-4f), 0.0f,
-                           sa / std::max(ring.rz, 1e-4f)};
-                const float rlen = Vector3Length(rn);
-                if (rlen > 1e-5f) rn = Vector3Scale(rn, 1.0f / rlen);
-                radNrm[r][static_cast<size_t>(s)] = rotateVec(rn, rx, ry, rz);
             }
         }
 
-        // Side bands (CCW outward winding: looking from outside, s -> s+1 goes right?
-        // In XZ with angle from +X toward +Z: +X -> +Z is clockwise from +Y, so
-        // s+1 -> s on bottom to top winds CCW outward).
         for (size_t r = 0; r + 1 < ringCount; ++r) {
-            for (int s = 0; s < slices; ++s) {
-                const int sn = (s + 1) % slices;
-                const Vector3& p00 = pts[r][static_cast<size_t>(sn)];
-                const Vector3& p10 = pts[r][static_cast<size_t>(s)];
-                const Vector3& p11 = pts[r + 1][static_cast<size_t>(s)];
-                const Vector3& p01 = pts[r + 1][static_cast<size_t>(sn)];
-                if (smoothSideNormals) {
-                    const Vector3& n00 = radNrm[r][static_cast<size_t>(sn)];
-                    const Vector3& n10 = radNrm[r][static_cast<size_t>(s)];
-                    const Vector3& n11 = radNrm[r + 1][static_cast<size_t>(s)];
-                    const Vector3& n01 = radNrm[r + 1][static_cast<size_t>(sn)];
-                    addTri(p00, p10, p11, n00, n10, n11);
-                    addTri(p00, p11, p01, n00, n11, n01);
-                } else {
-                    addFlatQuad(p00, p10, p11, p01);
-                }
+            for (int s = 0; s < kVerts; ++s) {
+                const int sn = (s + 1) % kVerts;
+                addFlatQuad(pts[r][static_cast<size_t>(sn)],
+                            pts[r][static_cast<size_t>(s)],
+                            pts[r + 1][static_cast<size_t>(s)],
+                            pts[r + 1][static_cast<size_t>(sn)]);
             }
         }
 
-        // Bottom cap (facing -Y).
+        // Bottom cap (-Y) and Top cap (+Y).
         {
             const LoftRing& bot = rings.front();
             const Vector3 center = Vector3Add(
                 offset, rotateVec(Vector3{bot.offsetX, bot.y, bot.offsetZ}, rx, ry, rz));
             const Vector3 n = rotateVec(Vector3{0.0f, -1.0f, 0.0f}, rx, ry, rz);
-            for (int s = 0; s < slices; ++s) {
-                const int sn = (s + 1) % slices;
+            for (int s = 0; s < kVerts; ++s) {
+                const int sn = (s + 1) % kVerts;
                 addTri(center, pts[0][static_cast<size_t>(s)],
                        pts[0][static_cast<size_t>(sn)], n, n, n);
             }
         }
-        // Top cap (facing +Y).
         {
             const LoftRing& top = rings.back();
             const Vector3 center = Vector3Add(
                 offset, rotateVec(Vector3{top.offsetX, top.y, top.offsetZ}, rx, ry, rz));
             const Vector3 n = rotateVec(Vector3{0.0f, 1.0f, 0.0f}, rx, ry, rz);
-            for (int s = 0; s < slices; ++s) {
-                const int sn = (s + 1) % slices;
+            for (int s = 0; s < kVerts; ++s) {
+                const int sn = (s + 1) % kVerts;
                 addTri(center, pts.back()[static_cast<size_t>(sn)],
                        pts.back()[static_cast<size_t>(s)], n, n, n);
             }
         }
     }
 
-    /** Add a sleek beveled box (octagonal chamfered hull) at `center`. */
-    void addBevelBox(const Vector3& center, const Vector3& size, float bevelFrac = 0.16f,
+    /**
+     * Add a razor-sharp 4-sided tapered trapezoidal armor plate / wedge
+     * (8 vertices, 6 crisp flat-shaded quad faces) for sloped glacis armor,
+     * shoulder shields, knee blades, and mech claws.
+     */
+    void addArmorWedge(const Vector3& center, float botW, float botD,
+                       float topW, float topD, float height,
+                       float topOffX = 0.0f, float topOffZ = 0.0f,
+                       float rx = 0.0f, float ry = 0.0f, float rz = 0.0f) {
+        const float hy = height * 0.5f;
+        const float bx = botW * 0.5f;
+        const float bz = botD * 0.5f;
+        const float tx = topW * 0.5f;
+        const float tz = topD * 0.5f;
+        const auto xform = [&](float x, float y, float z) {
+            return Vector3Add(center, rotateVec(Vector3{x, y, z}, rx, ry, rz));
+        };
+        const Vector3 b0 = xform(bx, -hy, bz);
+        const Vector3 b1 = xform(-bx, -hy, bz);
+        const Vector3 b2 = xform(-bx, -hy, -bz);
+        const Vector3 b3 = xform(bx, -hy, -bz);
+        const Vector3 t0 = xform(topOffX + tx, hy, topOffZ + tz);
+        const Vector3 t1 = xform(topOffX - tx, hy, topOffZ + tz);
+        const Vector3 t2 = xform(topOffX - tx, hy, topOffZ - tz);
+        const Vector3 t3 = xform(topOffX + tx, hy, topOffZ - tz);
+        // Outward-facing CCW quads.
+        addFlatQuad(b1, b0, t0, t1);  // +Z front
+        addFlatQuad(b2, b1, t1, t2);  // -X left
+        addFlatQuad(b3, b2, t2, t3);  // -Z back
+        addFlatQuad(b0, b3, t3, t0);  // +X right
+        addFlatQuad(t0, t3, t2, t1);  // +Y top
+        addFlatQuad(b0, b1, b2, b3);  // -Y bottom
+    }
+
+    /** Add a sharp-edged beveled armor block at `center`. */
+    void addBevelBox(const Vector3& center, const Vector3& size, float bevelFrac = 0.10f,
                      float rx = 0.0f, float ry = 0.0f, float rz = 0.0f) {
         const float hx = size.x * 0.5f;
         const float hy = size.y * 0.5f;
         const float hz = size.z * 0.5f;
-        const float b = std::clamp(bevelFrac, 0.04f, 0.35f);
+        const float b = std::clamp(bevelFrac, 0.03f, 0.25f);
         const float yIn = hy * (1.0f - b);
-        const std::vector<LoftRing> rings = {
-            {-hy, hx * (1.0f - b * 0.7f), hz * (1.0f - b * 0.7f), 0.0f, 0.0f, 0.30f},
-            {-yIn, hx, hz, 0.0f, 0.0f, 0.30f},
-            {yIn, hx, hz, 0.0f, 0.0f, 0.30f},
-            {hy, hx * (1.0f - b * 0.7f), hz * (1.0f - b * 0.7f), 0.0f, 0.0f, 0.30f},
-        };
-        addLoftedHull(rings, 8, center, rx, ry, rz, false);
+        addChamferedHull({
+            {-hy, hx * (1.0f - b * 0.6f), hz * (1.0f - b * 0.6f), 0.0f, 0.0f, b},
+            {-yIn, hx, hz, 0.0f, 0.0f, b},
+            {yIn, hx, hz, 0.0f, 0.0f, b},
+            {hy, hx * (1.0f - b * 0.6f), hz * (1.0f - b * 0.6f), 0.0f, 0.0f, b},
+        }, center, rx, ry, rz);
     }
 
-    /** Add a smooth cylinder/frustum centered at `center` along local Y. */
-    void addCylinder(const Vector3& center, float rBottom, float rTop, float height,
-                     int slices = 10, float rx = 0.0f, float ry = 0.0f,
-                     float rz = 0.0f) {
+    /** Add a flat-shaded faceted mechanical drum / piston (hexagonal or octagonal). */
+    void addHexDrum(const Vector3& center, float rBottom, float rTop, float height,
+                    int slices = 6, float rx = 0.0f, float ry = 0.0f,
+                    float rz = 0.0f) {
+        if (slices < 3) return;
         const float hy = height * 0.5f;
-        const std::vector<LoftRing> rings = {
-            {-hy, rBottom, rBottom, 0.0f, 0.0f, 1.0f},
-            {hy, rTop, rTop, 0.0f, 0.0f, 1.0f},
-        };
-        addLoftedHull(rings, slices, center, rx, ry, rz, true);
-    }
-
-    /** Add a smooth low-poly ellipsoid joint centered at `center`. */
-    void addEllipsoid(const Vector3& center, float radX, float radY, float radZ,
-                      int ringsCount = 5, int slices = 10) {
-        std::vector<LoftRing> rings;
-        rings.reserve(static_cast<size_t>(ringsCount) + 2);
-        for (int i = 0; i <= ringsCount + 1; ++i) {
-            const float t = static_cast<float>(i) / static_cast<float>(ringsCount + 1);
-            const float phi = -PI * 0.5f + t * PI;
-            const float c = std::max(0.05f, std::cos(phi));
-            const float s = std::sin(phi);
-            rings.push_back(LoftRing{s * radY, c * radX, c * radZ, 0.0f, 0.0f, 1.0f});
+        std::vector<Vector3> bot(static_cast<size_t>(slices));
+        std::vector<Vector3> top(static_cast<size_t>(slices));
+        for (int s = 0; s < slices; ++s) {
+            const float angle = (2.0f * PI * (static_cast<float>(s) + 0.5f)) /
+                                static_cast<float>(slices);
+            const float ca = std::cos(angle);
+            const float sa = std::sin(angle);
+            bot[static_cast<size_t>(s)] =
+                Vector3Add(center, rotateVec(Vector3{ca * rBottom, -hy, sa * rBottom}, rx, ry, rz));
+            top[static_cast<size_t>(s)] =
+                Vector3Add(center, rotateVec(Vector3{ca * rTop, hy, sa * rTop}, rx, ry, rz));
         }
-        addLoftedHull(rings, slices, center, 0.0f, 0.0f, 0.0f, true);
+        for (int s = 0; s < slices; ++s) {
+            const int sn = (s + 1) % slices;
+            addFlatQuad(bot[static_cast<size_t>(sn)], bot[static_cast<size_t>(s)],
+                        top[static_cast<size_t>(s)], top[static_cast<size_t>(sn)]);
+        }
+        const Vector3 cBot = Vector3Add(center, rotateVec(Vector3{0.0f, -hy, 0.0f}, rx, ry, rz));
+        const Vector3 nBot = rotateVec(Vector3{0.0f, -1.0f, 0.0f}, rx, ry, rz);
+        const Vector3 cTop = Vector3Add(center, rotateVec(Vector3{0.0f, hy, 0.0f}, rx, ry, rz));
+        const Vector3 nTop = rotateVec(Vector3{0.0f, 1.0f, 0.0f}, rx, ry, rz);
+        for (int s = 0; s < slices; ++s) {
+            const int sn = (s + 1) % slices;
+            addTri(cBot, bot[static_cast<size_t>(s)], bot[static_cast<size_t>(sn)],
+                   nBot, nBot, nBot);
+            addTri(cTop, top[static_cast<size_t>(sn)], top[static_cast<size_t>(s)],
+                   nTop, nTop, nTop);
+        }
     }
 
     Mesh upload() const {
@@ -326,186 +346,248 @@ struct RobotRig::SharedMeshes {
     Mesh lowerArmBody{}, gunAccent{}, gunDetail{};
 
     explicit SharedMeshes(const RobotBuild& b) {
-        // --- Sleek Thigh (sculpted tapered armor greave + inner piston/conduit) ---
+        // --- Hard-Surface Mech Thigh (faceted angular armor + hydraulic frame) ---
         {
             MeshBuilder body, detail;
             const float hl = b.thighLen * 0.5f;
             const float r = b.thighWidth * 0.52f;
-            body.addLoftedHull({
-                {-hl, r * 0.72f, r * 0.80f, 0.0f, 0.0f, 0.60f},
-                {-hl * 0.25f, r * 0.92f, r * 1.05f, 0.0f, r * 0.08f, 0.55f},
-                {hl * 0.55f, r * 1.06f, r * 1.15f, 0.0f, r * 0.12f, 0.45f},
-                {hl, r * 0.82f, r * 0.88f, 0.0f, 0.0f, 0.55f},
-            }, 8);
-            // Front armor ridge.
-            body.addBevelBox(Vector3{0.0f, hl * 0.12f, r * 0.82f},
-                             Vector3{r * 0.85f, b.thighLen * 0.62f, r * 0.34f},
-                             0.25f, -0.06f, 0.0f, 0.0f);
-            // Rear hydraulic cylinder.
-            detail.addCylinder(Vector3{0.0f, 0.0f, -r * 0.72f},
-                               r * 0.22f, r * 0.18f, b.thighLen * 0.76f, 8);
+            // Core faceted octagonal mech leg block tapering sharply toward knee.
+            body.addChamferedHull({
+                {-hl, r * 0.68f, r * 0.78f, 0.0f, 0.0f, 0.18f},
+                {-hl * 0.25f, r * 0.94f, r * 1.06f, 0.0f, r * 0.08f, 0.16f},
+                {hl * 0.60f, r * 1.08f, r * 1.18f, 0.0f, r * 0.14f, 0.14f},
+                {hl, r * 0.80f, r * 0.88f, 0.0f, 0.0f, 0.16f},
+            });
+            // Canted angular front thigh glacis armor plate.
+            body.addArmorWedge(Vector3{0.0f, hl * 0.14f, r * 0.98f},
+                               r * 1.25f, r * 0.36f, r * 1.48f, r * 0.44f,
+                               b.thighLen * 0.68f, 0.0f, r * 0.10f, -0.08f, 0.0f, 0.0f);
+            // Sharp outer armor flange plates.
+            for (const float side : {-1.0f, 1.0f}) {
+                body.addArmorWedge(Vector3{side * r * 1.02f, hl * 0.12f, 0.0f},
+                                   r * 0.22f, r * 1.05f, r * 0.28f, r * 1.32f,
+                                   b.thighLen * 0.62f, 0.0f, 0.0f, 0.0f, 0.0f, side * 0.08f);
+            }
+            // Exposed dual rear hexagonal hydraulic pistons.
+            for (const float side : {-1.0f, 1.0f}) {
+                detail.addHexDrum(Vector3{side * r * 0.36f, 0.0f, -r * 0.82f},
+                                  r * 0.18f, r * 0.16f, b.thighLen * 0.82f, 6);
+            }
             thighBody = body.upload();
             thighDetail = detail.upload();
         }
 
-        // --- Sleek Shin (tapered greave + angled knee guard + rear thruster calf) ---
+        // --- Hard-Surface Mech Shin (flared armored greave + sharp knee blade) ---
         {
             MeshBuilder body, detail;
             const float hl = b.shinLen * 0.5f;
             const float r = b.shinWidth * 0.54f;
-            body.addLoftedHull({
-                {-hl, r * 0.62f, r * 0.68f, 0.0f, 0.0f, 0.65f},
-                {-hl * 0.15f, r * 0.95f, r * 1.12f, 0.0f, -r * 0.10f, 0.50f},
-                {hl * 0.65f, r * 1.08f, r * 1.18f, 0.0f, r * 0.10f, 0.45f},
-                {hl, r * 0.84f, r * 0.90f, 0.0f, 0.0f, 0.60f},
-            }, 8);
-            // Angled sleek knee guard crest extending above the knee joint.
-            body.addBevelBox(Vector3{0.0f, hl * 0.88f, r * 0.88f},
-                             Vector3{r * 1.15f, b.shinLen * 0.34f, r * 0.46f},
-                             0.28f, -0.22f, 0.0f, 0.0f);
-            // Twin hydraulic knee actuators on the back of the shin.
-            detail.addCylinder(Vector3{-r * 0.42f, hl * 0.30f, -r * 0.68f},
-                               r * 0.16f, r * 0.14f, b.shinLen * 0.56f, 8);
-            detail.addCylinder(Vector3{r * 0.42f, hl * 0.30f, -r * 0.68f},
-                               r * 0.16f, r * 0.14f, b.shinLen * 0.56f, 8);
+            // Heavy armored lower greave flaring outward above the ankle.
+            body.addChamferedHull({
+                {-hl, r * 0.64f, r * 0.72f, 0.0f, 0.0f, 0.18f},
+                {-hl * 0.45f, r * 1.12f, r * 1.26f, 0.0f, r * 0.14f, 0.15f},
+                {hl * 0.55f, r * 1.04f, r * 1.16f, 0.0f, r * 0.12f, 0.15f},
+                {hl, r * 0.80f, r * 0.88f, 0.0f, 0.0f, 0.18f},
+            });
+            // Razor-sharp projecting angular knee blade / prow shield.
+            body.addArmorWedge(Vector3{0.0f, hl * 0.92f, r * 1.04f},
+                               r * 1.42f, r * 0.58f, r * 0.88f, r * 0.26f,
+                               b.shinLen * 0.42f, 0.0f, r * 0.24f, -0.22f, 0.0f, 0.0f);
+            // Angled lower shin guard blade sweeping over the ankle.
+            body.addArmorWedge(Vector3{0.0f, -hl * 0.42f, r * 1.02f},
+                               r * 1.48f, r * 0.48f, r * 1.18f, r * 0.34f,
+                               b.shinLen * 0.44f, 0.0f, -r * 0.10f, 0.14f, 0.0f, 0.0f);
+            // Exposed rear calf thruster / hydraulic shock housing.
+            detail.addArmorWedge(Vector3{0.0f, hl * 0.12f, -r * 1.02f},
+                                 r * 0.95f, r * 0.42f, r * 1.18f, r * 0.56f,
+                                 b.shinLen * 0.56f, 0.0f, -r * 0.14f, 0.14f, 0.0f, 0.0f);
+            for (const float side : {-1.0f, 1.0f}) {
+                detail.addHexDrum(Vector3{side * r * 0.48f, hl * 0.32f, -r * 0.72f},
+                                  r * 0.16f, r * 0.14f, b.shinLen * 0.62f, 6);
+            }
             shinBody = body.upload();
             shinDetail = detail.upload();
         }
 
-        // --- Sleek Wedge Mecha Foot (sloped toe + heel stabilizer spur) ---
+        // --- Heavy Twin-Toe Clawed Mech Foot (two front claws + rear spur) ---
         {
             MeshBuilder accent, detail;
             const float hw = b.footWidth * 0.52f;
             const float hh = b.footHeight * 0.5f;
             const float hl = b.footLength * 0.5f;
-            // Forward armored wedge tapering smoothly toward the toe.
-            accent.addLoftedHull({
-                {-hh, hw * 1.05f, hl * 1.02f, 0.0f, 0.0f, 0.35f},
-                {0.0f, hw * 0.92f, hl * 0.86f, 0.0f, -hl * 0.06f, 0.40f},
-                {hh, hw * 0.58f, hl * 0.46f, 0.0f, -hl * 0.24f, 0.45f},
-            }, 8);
-            // Sleek rear heel spur.
-            detail.addBevelBox(Vector3{0.0f, -hh * 0.35f, -hl * 0.78f},
-                               Vector3{b.footWidth * 0.52f, b.footHeight * 0.55f,
-                                       b.footLength * 0.34f},
-                               0.22f, 0.15f, 0.0f, 0.0f);
-            // Ankle collar cylinder.
-            detail.addCylinder(Vector3{0.0f, hh * 0.85f, -b.footForward},
-                               hw * 0.55f, hw * 0.48f, b.footHeight * 0.65f, 10);
+            // Central armored ankle block.
+            detail.addArmorWedge(Vector3{0.0f, hh * 0.12f, -b.footForward * 0.55f},
+                                 b.footWidth * 0.78f, b.footLength * 0.48f,
+                                 b.footWidth * 0.58f, b.footLength * 0.36f,
+                                 b.footHeight * 0.92f);
+            // Twin articulated heavy armored front mech toes/claws.
+            for (const float side : {-1.0f, 1.0f}) {
+                accent.addArmorWedge(
+                    Vector3{side * hw * 0.54f, -hh * 0.18f, hl * 0.34f},
+                    hw * 0.76f, hl * 1.28f, hw * 0.48f, hl * 0.74f,
+                    b.footHeight * 0.78f, side * hw * 0.06f, -hl * 0.24f);
+            }
+            // Sharp rear heel stabilizer claw spur.
+            accent.addArmorWedge(Vector3{0.0f, -hh * 0.26f, -hl * 0.84f},
+                                 hw * 0.72f, hl * 0.52f, hw * 0.42f, hl * 0.26f,
+                                 b.footHeight * 0.64f, 0.0f, hl * 0.14f);
+            // Exposed hexagonal ankle axle pin.
+            detail.addHexDrum(Vector3{0.0f, hh * 0.58f, -b.footForward},
+                              hw * 0.34f, hw * 0.34f, b.footWidth * 0.96f, 6,
+                              0.0f, 0.0f, PI * 0.5f);
             footAccent = accent.upload();
             footDetail = detail.upload();
         }
 
-        // --- Rounded Articulated Ball/Barrel Joint (shoulders, elbows, knees) ---
+        // --- Hard-Surface Mechanical Hinge Drum Joint (flat-shaded hex axle) ---
         {
             MeshBuilder joint;
             const float r = b.thighWidth * 0.44f;
-            joint.addEllipsoid(Vector3{0.0f, 0.0f, 0.0f}, r * 0.95f, r * 0.85f, r * 0.95f, 4, 10);
-            joint.addCylinder(Vector3{0.0f, 0.0f, 0.0f}, r * 0.48f, r * 0.48f,
-                              r * 2.15f, 10, 0.0f, 0.0f, PI * 0.5f);
+            // Primary hexagonal mechanical drum along the hinge axis.
+            joint.addHexDrum(Vector3{0.0f, 0.0f, 0.0f}, r * 0.86f, r * 0.86f,
+                             r * 1.85f, 6, 0.0f, 0.0f, PI * 0.5f);
+            // Protruding bolt hub caps on both sides.
+            joint.addHexDrum(Vector3{0.0f, 0.0f, 0.0f}, r * 0.52f, r * 0.52f,
+                             r * 2.26f, 6, 0.0f, 0.0f, PI * 0.5f);
+            // Angular clevis yoke collar wrapping the drum.
+            joint.addBevelBox(Vector3{0.0f, 0.0f, 0.0f},
+                              Vector3{r * 1.20f, r * 1.48f, r * 1.56f}, 0.12f);
             jointAccent = joint.upload();
         }
 
-        // --- Sleek Pelvis / Lower Torso (armored waist + hip skirts) ---
+        // --- Angular Mech Pelvis (armored waist + canted hip skirts + pistons) ---
         {
             MeshBuilder body, detail;
             const float hh = b.torsoBottomHeight * 0.5f;
             const float hw = b.torsoWidth * 0.5f;
             const float hd = b.torsoDepth * 0.5f;
-            body.addLoftedHull({
-                {-hh, hw * 0.66f, hd * 0.76f, 0.0f, 0.0f, 0.42f},
-                {-hh * 0.15f, hw * 0.98f, hd * 0.98f, 0.0f, hd * 0.06f, 0.38f},
-                {hh * 0.55f, hw * 0.88f, hd * 0.90f, 0.0f, hd * 0.04f, 0.42f},
-                {hh, hw * 0.76f, hd * 0.80f, 0.0f, 0.0f, 0.48f},
-            }, 8);
-            // Central pelvic armor skirt (angled forward).
-            body.addBevelBox(Vector3{0.0f, -hh * 0.25f, hd * 0.74f},
-                             Vector3{hw * 0.64f, b.torsoBottomHeight * 0.78f, hd * 0.42f},
-                             0.24f, -0.18f, 0.0f, 0.0f);
-            // Hip actuator collars + abdominal ribbed vents.
+            // Mechanical recessed waist core.
+            detail.addChamferedHull({
+                {-hh, hw * 0.56f, hd * 0.68f, 0.0f, 0.0f, 0.16f},
+                {hh, hw * 0.68f, hd * 0.74f, 0.0f, 0.0f, 0.16f},
+            });
+            // Angular trapezoidal pelvis armor block.
+            body.addArmorWedge(Vector3{0.0f, -hh * 0.28f, 0.0f},
+                               b.torsoWidth * 0.72f, b.torsoDepth * 0.86f,
+                               b.torsoWidth * 1.02f, b.torsoDepth * 1.04f,
+                               b.torsoBottomHeight * 0.62f);
+            // Heavy angular front codpiece prow.
+            body.addArmorWedge(Vector3{0.0f, -hh * 0.24f, hd * 0.82f},
+                               hw * 0.46f, hd * 0.34f, hw * 0.76f, hd * 0.56f,
+                               b.torsoBottomHeight * 0.86f, 0.0f, hd * 0.08f, -0.14f, 0.0f, 0.0f);
+            // Canted angular side hip armor skirts flanking the leg mounts.
             for (const float side : {-1.0f, 1.0f}) {
-                detail.addCylinder(Vector3{side * b.legOffsetX * 0.85f, -hh * 0.65f, 0.0f},
-                                   hw * 0.24f, hw * 0.24f, hw * 0.42f, 10,
-                                   0.0f, 0.0f, PI * 0.5f);
-            }
-            for (int r = 0; r < 2; ++r) {
-                detail.addBevelBox(Vector3{0.0f, hh * (0.28f + r * 0.34f), hd * 0.86f},
-                                   Vector3{hw * 0.96f, b.torsoBottomHeight * 0.14f, hd * 0.20f},
-                                   0.20f);
+                body.addArmorWedge(Vector3{side * hw * 1.04f, -hh * 0.22f, 0.0f},
+                                   hw * 0.22f, hd * 1.24f, hw * 0.16f, hd * 0.96f,
+                                   b.torsoBottomHeight * 0.76f, -side * hw * 0.14f, 0.0f,
+                                   0.0f, 0.0f, side * 0.22f);
+                // Exposed hip hinge axle + oblique waist piston.
+                detail.addHexDrum(Vector3{side * b.legOffsetX * 0.86f, -hh * 0.62f, 0.0f},
+                                  hw * 0.26f, hw * 0.26f, hw * 0.48f, 6,
+                                  0.0f, 0.0f, PI * 0.5f);
+                detail.addHexDrum(Vector3{side * hw * 0.56f, hh * 0.48f, hd * 0.54f},
+                                  hw * 0.12f, hw * 0.10f, b.torsoBottomHeight * 0.58f, 6,
+                                  0.0f, 0.0f, -side * 0.18f);
             }
             torsoBottomBody = body.upload();
             torsoBottomDetail = detail.upload();
         }
 
-        // --- Sleek Upper Torso (athletic V-taper + swept pauldrons + thruster pack) ---
+        // --- Angular Combat Mech Chassis (sloped glacis prow + shield pauldrons + collar) ---
         {
             MeshBuilder body, accent, detail;
             const float hh = b.torsoTopHeight * 0.5f;
             const float hw = b.torsoTopWidth * 0.5f;
             const float hd = b.torsoTopDepth * 0.5f;
 
-            // Main sculpted V-tapered chest hull (narrow waist -> broad angled chest -> beveled collar).
-            body.addLoftedHull({
-                {-hh, b.torsoWidth * 0.39f, b.torsoDepth * 0.42f, 0.0f, 0.0f, 0.48f},
-                {-hh * 0.20f, hw * 0.96f, hd * 1.04f, 0.0f, hd * 0.09f, 0.40f},
-                {hh * 0.48f, hw * 1.08f, hd * 1.02f, 0.0f, hd * 0.10f, 0.36f},
-                {hh, hw * 0.78f, hd * 0.74f, 0.0f, -hd * 0.04f, 0.44f},
-            }, 8);
+            // Main sharp-faceted armored mech chassis hull (narrow waist -> wide aggressive chest).
+            body.addChamferedHull({
+                {-hh, b.torsoWidth * 0.38f, b.torsoDepth * 0.42f, 0.0f, 0.0f, 0.14f},
+                {-hh * 0.22f, hw * 0.98f, hd * 1.06f, 0.0f, hd * 0.12f, 0.14f},
+                {hh * 0.56f, hw * 1.12f, hd * 1.08f, 0.0f, hd * 0.14f, 0.12f},
+                {hh, hw * 0.86f, hd * 0.82f, 0.0f, -hd * 0.04f, 0.14f},
+            });
 
-            // Swept angular shoulder pauldrons (sloped outward & hugging the shoulder).
-            const float padY = (b.shoulderY - b.torsoTopY) + b.torsoTopHeight * 0.22f;
-            for (const float side : {-1.0f, 1.0f}) {
-                // Upper curved pauldron cap.
-                body.addLoftedHull({
-                    {-b.torsoTopHeight * 0.14f, b.shoulderX * 0.42f, b.shoulderX * 0.44f,
-                     0.0f, 0.0f, 0.42f},
-                    {b.torsoTopHeight * 0.05f, b.shoulderX * 0.46f, b.shoulderX * 0.46f,
-                     0.0f, 0.0f, 0.36f},
-                    {b.torsoTopHeight * 0.20f, b.shoulderX * 0.26f, b.shoulderX * 0.32f,
-                     -side * b.shoulderX * 0.12f, 0.0f, 0.45f},
-                }, 8, Vector3{side * (b.shoulderX * 0.96f), padY, b.shoulderZ},
-                    0.0f, 0.0f, -side * 0.24f);
-                // Slept outer wing guard hugging the upper arm.
+            // Heavy sloped tank-like armored cockpit glacis prow on the front chest.
+            accent.addArmorWedge(Vector3{0.0f, -b.torsoTopHeight * 0.04f, hd * 1.02f},
+                                 hw * 1.08f, hd * 0.42f, hw * 1.44f, hd * 0.68f,
+                                 b.torsoTopHeight * 0.48f, 0.0f, hd * 0.16f);
+            accent.addArmorWedge(Vector3{0.0f, b.torsoTopHeight * 0.32f, hd * 0.92f},
+                                 hw * 1.44f, hd * 0.68f, hw * 1.02f, hd * 0.28f,
+                                 b.torsoTopHeight * 0.28f, 0.0f, -hd * 0.22f);
+            // Recessed industrial front chest intake vents (3 crisp louver bars).
+            for (int v = -1; v <= 1; ++v) {
                 detail.addBevelBox(
-                    Vector3{side * (b.shoulderX * 1.24f), padY - b.torsoTopHeight * 0.12f,
-                            b.shoulderZ - 0.02f},
-                    Vector3{b.shoulderX * 0.14f, b.torsoTopHeight * 0.42f,
-                            b.shoulderX * 0.56f},
-                    0.26f, 0.0f, 0.0f, side * 0.20f);
-                // Accent crest strip atop each pauldron.
-                accent.addBevelBox(
-                    Vector3{side * (b.shoulderX * 0.92f), padY + b.torsoTopHeight * 0.16f,
-                            b.shoulderZ + 0.02f},
-                    Vector3{b.shoulderX * 0.46f, b.torsoTopHeight * 0.08f,
-                            b.shoulderX * 0.28f},
-                    0.24f, 0.0f, 0.0f, -side * 0.24f);
+                    Vector3{0.0f, b.torsoTopHeight * (-0.02f + v * 0.08f), hd * 1.38f},
+                    Vector3{hw * 0.62f, b.torsoTopHeight * 0.045f, hd * 0.14f}, 0.06f);
             }
 
-            // Sculpted angled pectoral armor shield (accent).
-            accent.addLoftedHull({
-                {-b.torsoTopHeight * 0.32f, hw * 0.46f, hd * 0.30f, 0.0f, 0.0f, 0.35f},
-                {0.0f, hw * 0.72f, hd * 0.36f, 0.0f, hd * 0.12f, 0.30f},
-                {b.torsoTopHeight * 0.28f, hw * 0.62f, hd * 0.26f, 0.0f, hd * 0.04f, 0.35f},
-            }, 8, Vector3{0.0f, -b.torsoTopHeight * 0.02f, hd * 0.94f});
-            // Central sternum intake detail.
-            detail.addBevelBox(Vector3{0.0f, -b.torsoTopHeight * 0.04f, hd * 1.26f},
-                               Vector3{hw * 0.34f, b.torsoTopHeight * 0.22f, hd * 0.14f},
-                               0.22f);
-
-            // Streamlined sloped twin-thruster backpack hugging the upper back.
-            const float packZ = -hd * 1.02f;
-            body.addLoftedHull({
-                {-b.torsoTopHeight * 0.36f, hw * 0.48f, hd * 0.38f, 0.0f, 0.0f, 0.42f},
-                {b.torsoTopHeight * 0.10f, hw * 0.56f, hd * 0.46f, 0.0f, -hd * 0.08f, 0.38f},
-                {b.torsoTopHeight * 0.42f, hw * 0.34f, hd * 0.28f, 0.0f, hd * 0.06f, 0.45f},
-            }, 8, Vector3{0.0f, b.torsoTopHeight * 0.06f, packZ});
-            // Twin angled exhaust nozzles.
+            // Angular gorget collar armor tucked below eye level so it frames
+            // the mech head in third-person without intruding into first-person.
             for (const float side : {-1.0f, 1.0f}) {
-                detail.addCylinder(
-                    Vector3{side * hw * 0.28f, -b.torsoTopHeight * 0.22f,
+                body.addArmorWedge(
+                    Vector3{side * hw * 0.62f, hh * 0.96f, -hd * 0.16f},
+                    hw * 0.24f, hd * 0.96f, hw * 0.16f, hd * 0.72f,
+                    b.torsoTopHeight * 0.22f, side * hw * 0.06f, -hd * 0.12f,
+                    0.0f, 0.0f, -side * 0.18f);
+            }
+            // Rear armored cowl behind the head turret.
+            body.addArmorWedge(Vector3{0.0f, hh * 1.04f, -hd * 0.62f},
+                               hw * 1.02f, hd * 0.42f, hw * 0.80f, hd * 0.22f,
+                               b.torsoTopHeight * 0.30f, 0.0f, -hd * 0.12f);
+
+            // Sharp multi-plane angular shoulder shield pauldrons + dorsal pods.
+            const float padY = (b.shoulderY - b.torsoTopY) + b.torsoTopHeight * 0.14f;
+            for (const float side : {-1.0f, 1.0f}) {
+                // Heavy cantilevered angular top shoulder shield block.
+                body.addArmorWedge(
+                    Vector3{side * (b.shoulderX * 1.04f), padY, b.shoulderZ},
+                    b.shoulderX * 0.94f, b.shoulderX * 0.96f,
+                    b.shoulderX * 0.70f, b.shoulderX * 0.76f,
+                    b.torsoTopHeight * 0.30f, -side * b.shoulderX * 0.10f, 0.0f,
+                    0.0f, 0.0f, -side * 0.28f);
+                // Crisp folded outer vertical armor shield flap hanging past the upper arm.
+                body.addArmorWedge(
+                    Vector3{side * (b.shoulderX * 1.40f), padY - b.torsoTopHeight * 0.22f,
+                            b.shoulderZ},
+                    b.shoulderX * 0.16f, b.shoulderX * 0.82f,
+                    b.shoulderX * 0.22f, b.shoulderX * 0.98f,
+                    b.torsoTopHeight * 0.52f, -side * b.shoulderX * 0.08f, 0.0f,
+                    0.0f, 0.0f, side * 0.16f);
+                // Sharp angular dorsal shoulder sensor/missile pod crest.
+                accent.addArmorWedge(
+                    Vector3{side * (b.shoulderX * 0.92f), padY + b.torsoTopHeight * 0.18f,
+                            b.shoulderZ - hd * 0.18f},
+                    b.shoulderX * 0.42f, b.shoulderX * 0.52f,
+                    b.shoulderX * 0.32f, b.shoulderX * 0.38f,
+                    b.torsoTopHeight * 0.18f, 0.0f, 0.0f, 0.0f, 0.0f, -side * 0.16f);
+                // Front shoulder vent intake detail.
+                detail.addBevelBox(
+                    Vector3{side * (b.shoulderX * 1.00f), padY - b.torsoTopHeight * 0.02f,
+                            b.shoulderZ + b.shoulderX * 0.48f},
+                    Vector3{b.shoulderX * 0.44f, b.torsoTopHeight * 0.16f, b.shoulderX * 0.12f},
+                    0.06f);
+            }
+
+            // Heavy angular reactor backpack + twin faceted vernier thruster pods + stabilizer fins.
+            const float packZ = -hd * 1.12f;
+            body.addArmorWedge(Vector3{0.0f, b.torsoTopHeight * 0.04f, packZ},
+                               hw * 1.18f, hd * 0.78f, hw * 0.92f, hd * 0.58f,
+                               b.torsoTopHeight * 0.84f, 0.0f, hd * 0.10f);
+            for (const float side : {-1.0f, 1.0f}) {
+                // Angled hexagonal jumpjet thruster nozzles.
+                detail.addHexDrum(
+                    Vector3{side * hw * 0.38f, -b.torsoTopHeight * 0.26f,
                             packZ - hd * 0.24f},
-                    hw * 0.16f, hw * 0.12f, b.torsoTopHeight * 0.30f, 10,
-                    0.28f, 0.0f, 0.0f);
+                    hw * 0.20f, hw * 0.14f, b.torsoTopHeight * 0.34f, 6,
+                    0.30f, 0.0f, 0.0f);
+                // Sharp swept angular dorsal stabilizer fins rising from the pack.
+                accent.addArmorWedge(
+                    Vector3{side * hw * 0.56f, b.torsoTopHeight * 0.46f,
+                            packZ - hd * 0.18f},
+                    hw * 0.12f, hd * 0.44f, hw * 0.06f, hd * 0.22f,
+                    b.torsoTopHeight * 0.52f, side * hw * 0.14f, -hd * 0.24f,
+                    -0.36f, 0.0f, -side * 0.22f);
             }
 
             torsoTopBody = body.upload();
@@ -513,67 +595,90 @@ struct RobotRig::SharedMeshes {
             torsoTopDetail = detail.upload();
         }
 
-        // --- Sleek Aerodynamic Head + Integrated Neck Collar + Visor ---
+        // --- Angular Mech Sensor Turret Head (non-humanoid faceted armored unit) ---
         {
             MeshBuilder body, accent, detail, visorBuilder;
             const float hw = b.headWidth * 0.5f;
             const float hh = b.headHeight * 0.5f;
             const float hd = b.headDepth * 0.5f;
 
-            // Tapered armored neck cylinder extending smoothly from chin into torso collar.
-            const float nSpan = neckSpan(b) + b.headHeight * 0.45f;
-            detail.addCylinder(Vector3{0.0f, -hh - neckSpan(b) * 0.45f, 0.0f},
-                               hw * 0.58f, hw * 0.48f, nSpan, 10);
+            // Armored hexagonal turret base ring.
+            const float nSpan = neckSpan(b) + b.headHeight * 0.42f;
+            detail.addHexDrum(Vector3{0.0f, -hh - neckSpan(b) * 0.45f, 0.0f},
+                              hw * 0.64f, hw * 0.54f, nSpan, 6);
 
             if (b.bird) {
-                // Heavy bird-class: sculpted low-profile angular avian cowl
-                // sweeping forward into an armored prow + swept twin crest fins.
-                body.addLoftedHull({
-                    {-hh, hw * 0.64f, hd * 0.72f, 0.0f, hd * 0.14f, 0.40f},
-                    {-hh * 0.10f, hw * 1.02f, hd * 1.06f, 0.0f, hd * 0.18f, 0.35f},
-                    {hh * 0.45f, hw * 0.94f, hd * 1.00f, 0.0f, hd * 0.06f, 0.38f},
-                    {hh, hw * 0.56f, hd * 0.72f, 0.0f, -hd * 0.14f, 0.45f},
-                }, 8);
-                // Swept aerodynamic twin crest fins.
+                // Heavy mech: razor-sharp stealth wedge turret carapace +
+                // sweeping twin radar blades + recessed angled optical slits.
+                body.addArmorWedge(Vector3{0.0f, -hh * 0.10f, hd * 0.10f},
+                                   b.headWidth * 0.86f, b.headDepth * 1.18f,
+                                   b.headWidth * 1.12f, b.headDepth * 1.30f,
+                                   b.headHeight * 0.52f, 0.0f, hd * 0.12f);
+                body.addArmorWedge(Vector3{0.0f, hh * 0.46f, -hd * 0.04f},
+                                   b.headWidth * 1.12f, b.headDepth * 1.24f,
+                                   b.headWidth * 0.64f, b.headDepth * 0.78f,
+                                   b.headHeight * 0.56f, 0.0f, -hd * 0.24f);
+                // Swept sharp radar/crest blades.
                 for (const float side : {-1.0f, 1.0f}) {
-                    accent.addBevelBox(
-                        Vector3{side * hw * 0.34f, hh * 0.96f, -hd * 0.24f},
-                        Vector3{hw * 0.16f, b.headHeight * 0.56f, b.headDepth * 0.62f},
-                        0.28f, -0.42f, 0.0f, -side * 0.18f);
+                    accent.addArmorWedge(
+                        Vector3{side * hw * 0.42f, hh * 1.05f, -hd * 0.26f},
+                        hw * 0.16f, b.headDepth * 0.68f,
+                        hw * 0.08f, b.headDepth * 0.34f,
+                        b.headHeight * 0.64f, side * hw * 0.12f, -hd * 0.26f,
+                        -0.44f, 0.0f, -side * 0.20f);
                 }
-                // Angled glowing twin avian optics.
+                // Recessed angular glowing twin sensor slits.
                 for (const float side : {-1.0f, 1.0f}) {
                     visorBuilder.addBevelBox(
-                        Vector3{side * hw * 0.46f, hh * 0.18f, hd * 1.06f},
-                        Vector3{b.headWidth * 0.22f, b.headHeight * 0.18f,
+                        Vector3{side * hw * 0.48f, hh * 0.16f, hd * 1.18f},
+                        Vector3{b.headWidth * 0.26f, b.headHeight * 0.14f,
                                 b.headDepth * 0.22f},
-                        0.25f, 0.0f, side * 0.24f, -side * 0.12f);
+                        0.06f, 0.0f, side * 0.28f, -side * 0.10f);
                 }
             } else {
-                // Standard humanoid: aerodynamic swept-back visor helmet with
-                // tapered chin, sculpted brow, and crown ridge.
-                body.addLoftedHull({
-                    {-hh, hw * 0.60f, hd * 0.66f, 0.0f, hd * 0.14f, 0.42f},
-                    {-hh * 0.20f, hw * 0.94f, hd * 0.94f, 0.0f, hd * 0.08f, 0.42f},
-                    {hh * 0.38f, hw * 1.02f, hd * 1.04f, 0.0f, -hd * 0.04f, 0.44f},
-                    {hh, hw * 0.58f, hd * 0.74f, 0.0f, -hd * 0.16f, 0.50f},
-                }, 10);
-                // Swept central crown fin (accent).
-                accent.addBevelBox(Vector3{0.0f, hh * 0.96f, -hd * 0.14f},
-                                   Vector3{hw * 0.24f, b.headHeight * 0.24f,
-                                           b.headDepth * 0.64f},
-                                   0.30f, -0.22f, 0.0f, 0.0f);
-                // Side ear-pod comms/vents (detail).
+                // Standard combat mech: low-profile wide angular sensor turret
+                // (sloped armored brow + sharp cheek plates + recessed tactical slit + twin antennae).
+                // Lower jaw / optical housing block.
+                body.addArmorWedge(Vector3{0.0f, -hh * 0.34f, hd * 0.06f},
+                                   b.headWidth * 0.82f, b.headDepth * 0.96f,
+                                   b.headWidth * 1.08f, b.headDepth * 1.08f,
+                                   b.headHeight * 0.48f);
+                // Upper sloped armored brow overhanging the recessed sensor slit.
+                body.addArmorWedge(Vector3{0.0f, hh * 0.46f, hd * 0.04f},
+                                   b.headWidth * 1.14f, b.headDepth * 1.18f,
+                                   b.headWidth * 0.74f, b.headDepth * 0.84f,
+                                   b.headHeight * 0.56f, 0.0f, -hd * 0.18f);
+                // Sharp forward-projecting cheek armor guards flanking the optic slit.
                 for (const float side : {-1.0f, 1.0f}) {
-                    detail.addCylinder(Vector3{side * hw * 0.98f, hh * 0.04f, -hd * 0.06f},
-                                       hh * 0.30f, hh * 0.24f, hw * 0.24f, 10,
-                                       0.0f, 0.0f, PI * 0.5f);
+                    body.addArmorWedge(
+                        Vector3{side * hw * 0.92f, -hh * 0.02f, hd * 0.44f},
+                        hw * 0.26f, hd * 0.74f, hw * 0.22f, hd * 0.64f,
+                        b.headHeight * 0.54f, 0.0f, 0.0f, 0.0f, side * 0.18f, 0.0f);
                 }
-                // Sleek wrap-around recessed visor bar hugging the helmet brow.
-                visorBuilder.addLoftedHull({
-                    {-b.headHeight * 0.11f, hw * 0.84f, hd * 0.30f, 0.0f, 0.0f, 0.45f},
-                    {b.headHeight * 0.11f, hw * 0.90f, hd * 0.32f, 0.0f, -hd * 0.04f, 0.45f},
-                }, 8, Vector3{0.0f, b.headHeight * 0.06f, hd * 0.86f});
+                // Flat-topped armored sensor crest + asymmetric twin blade comms antennae.
+                accent.addArmorWedge(Vector3{0.0f, hh * 0.90f, -hd * 0.12f},
+                                     hw * 0.62f, b.headDepth * 0.66f,
+                                     hw * 0.38f, b.headDepth * 0.46f,
+                                     b.headHeight * 0.22f);
+                accent.addArmorWedge(Vector3{hw * 0.68f, hh * 1.38f, -hd * 0.38f},
+                                     hw * 0.10f, hd * 0.20f, hw * 0.04f, hd * 0.08f,
+                                     b.headHeight * 0.92f, hw * 0.12f, -hd * 0.28f,
+                                     -0.28f, 0.0f, -0.10f);
+                accent.addArmorWedge(Vector3{-hw * 0.62f, hh * 1.12f, -hd * 0.32f},
+                                     hw * 0.10f, hd * 0.18f, hw * 0.05f, hd * 0.10f,
+                                     b.headHeight * 0.48f, -hw * 0.06f, -hd * 0.16f,
+                                     -0.24f, 0.0f, 0.10f);
+                // Side hexagonal laser-rangefinder turret drum pods.
+                for (const float side : {-1.0f, 1.0f}) {
+                    detail.addHexDrum(Vector3{side * hw * 1.04f, hh * 0.06f, -hd * 0.06f},
+                                      hh * 0.32f, hh * 0.26f, hw * 0.30f, 6,
+                                      0.0f, 0.0f, PI * 0.5f);
+                }
+                // Crisp wide flat tactical sensor slit nested under the armored brow.
+                visorBuilder.addBevelBox(
+                    Vector3{0.0f, b.headHeight * 0.06f, hd * 0.94f},
+                    Vector3{b.headWidth * 0.84f, b.headHeight * 0.16f, hd * 0.32f},
+                    0.06f);
             }
 
             headBody = body.upload();
@@ -582,54 +687,65 @@ struct RobotRig::SharedMeshes {
             visor = visorBuilder.upload();
         }
 
-        // --- Sleek Upper Arm (aligned along local +Z, matching armPose & rayHit) ---
+        // --- Hard-Surface Mech Upper Arm (aligned along local +Z) ---
         {
             MeshBuilder body, detail;
             const float hl = b.upperArmLen * 0.5f;
             const float r = b.upperArmWidth * 0.54f;
-            // Loft along Y then rotate +PI/2 about X so local +Y maps to +Z.
-            body.addLoftedHull({
-                {-hl, r * 0.84f, r * 0.88f, 0.0f, 0.0f, 0.55f},
-                {-hl * 0.15f, r * 1.08f, r * 1.12f, 0.0f, 0.0f, 0.46f},
-                {hl * 0.55f, r * 0.96f, r * 1.02f, 0.0f, 0.0f, 0.50f},
-                {hl, r * 0.74f, r * 0.78f, 0.0f, 0.0f, 0.60f},
-            }, 8, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
-            detail.addCylinder(Vector3{0.0f, -r * 0.70f, 0.0f},
-                               r * 0.18f, r * 0.16f, b.upperArmLen * 0.78f, 8,
-                               PI * 0.5f, 0.0f, 0.0f);
+            body.addChamferedHull({
+                {-hl, r * 0.82f, r * 0.86f, 0.0f, 0.0f, 0.14f},
+                {-hl * 0.15f, r * 1.10f, r * 1.14f, 0.0f, 0.0f, 0.14f},
+                {hl * 0.60f, r * 0.98f, r * 1.04f, 0.0f, 0.0f, 0.14f},
+                {hl, r * 0.74f, r * 0.78f, 0.0f, 0.0f, 0.16f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Outer angular bicep armor shield plate.
+            body.addArmorWedge(Vector3{0.0f, r * 0.98f, 0.0f},
+                               r * 1.24f, r * 0.28f, r * 0.96f, r * 0.22f,
+                               b.upperArmLen * 0.72f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Exposed underside hexagonal hydraulic actuator rod.
+            detail.addHexDrum(Vector3{0.0f, -r * 0.76f, 0.0f},
+                              r * 0.18f, r * 0.16f, b.upperArmLen * 0.84f, 6,
+                              PI * 0.5f, 0.0f, 0.0f);
             upperArmBody = body.upload();
             upperArmDetail = detail.upload();
         }
 
-        // --- Sleek Lower Arm + Tapered Railgun Shroud & Barrel (aligned along local +Z) ---
+        // --- Angular Mech Weapon-Pod Forearm + Twin-Rail Cannon (aligned along local +Z) ---
         {
             MeshBuilder body, gun, detail;
             const float hl = b.lowerArmLen * 0.5f;
             const float r = b.lowerArmWidth * 0.54f;
-            body.addLoftedHull({
-                {-hl, r * 0.82f, r * 0.88f, 0.0f, 0.0f, 0.55f},
-                {0.0f, r * 1.06f, r * 1.14f, 0.0f, 0.0f, 0.44f},
-                {hl, r * 0.86f, r * 0.94f, 0.0f, 0.0f, 0.50f},
-            }, 8, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Heavy faceted armored forearm housing.
+            body.addChamferedHull({
+                {-hl, r * 0.84f, r * 0.92f, 0.0f, 0.0f, 0.14f},
+                {0.0f, r * 1.12f, r * 1.20f, 0.0f, 0.0f, 0.12f},
+                {hl, r * 0.94f, r * 1.02f, 0.0f, 0.0f, 0.14f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Sharp armored wrist cowling fin on top of forearm.
+            body.addArmorWedge(Vector3{0.0f, r * 1.06f, hl * 0.10f},
+                               r * 1.10f, r * 0.34f, r * 0.78f, r * 0.24f,
+                               b.lowerArmLen * 0.78f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
 
-            // Sleek forearm weapon cowling + twin-vented cylindrical barrel
-            // centered around the wrist (z = 0) extending to +barrelLength.
-            gun.addLoftedHull({
-                {-b.lowerArmWidth * 0.45f, r * 1.02f, r * 0.98f, 0.0f, 0.0f, 0.42f},
-                {b.barrelLength * 0.35f, r * 0.86f, r * 0.82f, 0.0f, 0.0f, 0.45f},
-                {b.barrelLength * 0.65f, r * 0.54f, r * 0.54f, 0.0f, 0.0f, 0.60f},
-            }, 8, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
-            // Main energy barrel protruding cleanly to the muzzle tip.
-            gun.addCylinder(Vector3{0.0f, 0.0f, b.barrelLength * 0.52f},
-                            b.upperArmWidth * 0.24f, b.upperArmWidth * 0.20f,
-                            b.barrelLength * 1.05f, 10, PI * 0.5f, 0.0f, 0.0f);
-            // Barrel cooling shroud + elbow hydraulic rods.
-            detail.addCylinder(Vector3{0.0f, r * 0.52f, b.barrelLength * 0.25f},
-                               b.upperArmWidth * 0.11f, b.upperArmWidth * 0.10f,
-                               b.barrelLength * 0.72f, 8, PI * 0.5f, 0.0f, 0.0f);
-            detail.addCylinder(Vector3{0.0f, -r * 0.52f, b.barrelLength * 0.25f},
-                               b.upperArmWidth * 0.11f, b.upperArmWidth * 0.10f,
-                               b.barrelLength * 0.72f, 8, PI * 0.5f, 0.0f, 0.0f);
+            // Angular boxy-chamfered railgun weapon receiver extending from wrist (z = 0).
+            gun.addChamferedHull({
+                {-b.lowerArmWidth * 0.50f, r * 1.06f, r * 1.02f, 0.0f, 0.0f, 0.12f},
+                {b.barrelLength * 0.42f, r * 0.92f, r * 0.86f, 0.0f, 0.0f, 0.12f},
+                {b.barrelLength * 0.72f, r * 0.58f, r * 0.56f, 0.0f, 0.0f, 0.14f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Upper & lower flat-faceted parallel railgun rails extending to muzzle.
+            for (const float vSide : {-1.0f, 1.0f}) {
+                gun.addBevelBox(
+                    Vector3{0.0f, vSide * r * 0.42f, b.barrelLength * 0.56f},
+                    Vector3{r * 0.52f, r * 0.34f, b.barrelLength * 1.04f}, 0.08f);
+            }
+            // Heavy angular muzzle brake collar near barrel tip.
+            detail.addBevelBox(
+                Vector3{0.0f, 0.0f, b.barrelLength * 0.92f},
+                Vector3{r * 0.82f, r * 1.14f, b.barrelLength * 0.22f}, 0.08f);
+            // Central hexagonal energy core barrel + side cooling ribs.
+            detail.addHexDrum(Vector3{0.0f, 0.0f, b.barrelLength * 0.52f},
+                              b.upperArmWidth * 0.20f, b.upperArmWidth * 0.18f,
+                              b.barrelLength * 1.06f, 6, PI * 0.5f, 0.0f, 0.0f);
 
             lowerArmBody = body.upload();
             gunAccent = gun.upload();

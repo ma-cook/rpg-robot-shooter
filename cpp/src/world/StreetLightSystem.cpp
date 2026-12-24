@@ -113,6 +113,8 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
             Vector3 base = makeBase(usedSide);
             const auto invalidBase = [&](const Vector3& p) {
                 return isOnAnyRoad(p) ||
+                       (arena != nullptr &&
+                        arena->inBasementRampOpening(p.x, p.z, 4.5f)) ||
                        (arena != nullptr && arena->isBlockedXZ(p, kBaseClearance));
             };
             if (invalidBase(base)) {
