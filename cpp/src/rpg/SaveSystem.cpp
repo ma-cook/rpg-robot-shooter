@@ -139,6 +139,25 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
         out << bIdx << ' ' << pIdx << '\n';
     }
 
+    out << "REPAIR_BAYS " << data.repairBayDamaged.size() << '\n';
+    for (bool damaged : data.repairBayDamaged) {
+        out << (damaged ? 1 : 0) << '\n';
+    }
+
+    out << "MAP_REVEAL " << data.mapRevealPoints.size() << '\n';
+    for (const Vector2& pt : data.mapRevealPoints) {
+        out << pt.x << ' ' << pt.y << '\n';
+    }
+
+    out << "PLAYER_EXP " << data.playerLevel << ' ' << data.playerExp << ' '
+        << data.playerTotalExp << '\n';
+
+    out << "LOADOUT "
+        << static_cast<int>(data.playerLeftHand) << ' '
+        << static_cast<int>(data.playerRightHand) << ' '
+        << static_cast<int>(data.playerLeftShoulder) << ' '
+        << static_cast<int>(data.playerRightShoulder) << '\n';
+
     out.flush();
     return out.good();
 }
@@ -302,6 +321,43 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
         int bIdx = -1, pIdx = -1;
         if (!(in >> bIdx >> pIdx)) return false;
         loaded.destroyedBuildingPieces.emplace_back(bIdx, pIdx);
+    }
+
+    // Optional trailing sections (backward-compatible with earlier saves).
+    std::string optTag;
+    while (in >> optTag) {
+        if (optTag == "REPAIR_BAYS") {
+            size_t bayCount = 0;
+            if (!(in >> bayCount)) break;
+            loaded.repairBayDamaged.reserve(bayCount);
+            for (size_t i = 0; i < bayCount; ++i) {
+                int dmg = 1;
+                if (!(in >> dmg)) break;
+                loaded.repairBayDamaged.push_back(dmg != 0);
+            }
+        } else if (optTag == "MAP_REVEAL") {
+            size_t ptCount = 0;
+            if (!(in >> ptCount)) break;
+            loaded.mapRevealPoints.reserve(ptCount);
+            for (size_t i = 0; i < ptCount; ++i) {
+                Vector2 pt{};
+                if (!(in >> pt.x >> pt.y)) break;
+                loaded.mapRevealPoints.push_back(pt);
+            }
+        } else if (optTag == "PLAYER_EXP") {
+            if (!(in >> loaded.playerLevel >> loaded.playerExp >> loaded.playerTotalExp)) {
+                break;
+            }
+        } else if (optTag == "LOADOUT") {
+            int lh = 0, rh = 0, ls = 0, rs = 0;
+            if (!(in >> lh >> rh >> ls >> rs)) break;
+            loaded.playerLeftHand = static_cast<ItemId>(lh);
+            loaded.playerRightHand = static_cast<ItemId>(rh);
+            loaded.playerLeftShoulder = static_cast<ItemId>(ls);
+            loaded.playerRightShoulder = static_cast<ItemId>(rs);
+        } else {
+            break;
+        }
     }
 
     outData = std::move(loaded);

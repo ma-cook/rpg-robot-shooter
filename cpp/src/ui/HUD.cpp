@@ -161,6 +161,22 @@ void HUD::setEnergy(float energy, float maxEnergy) {
 
 void HUD::setRocketReady(float ready) { rocketReady_ = ready; }
 
+void HUD::setExperience(bool visible, int level, int currentExp, int nextLevelExp,
+                        bool maxLevel) {
+    expVisible_ = visible;
+    expLevel_ = level;
+    expCurrent_ = currentExp;
+    expNext_ = nextLevelExp;
+    expMaxLevel_ = maxLevel;
+}
+
+void HUD::setLevelUpBanner(const std::string& title, const std::string& subtitle,
+                           float alpha) {
+    levelUpTitle_ = title;
+    levelUpSubtitle_ = subtitle;
+    levelUpAlpha_ = std::clamp(alpha, 0.0f, 1.0f);
+}
+
 void HUD::setExaminePrompt(const std::string& prompt) { examinePrompt_ = prompt; }
 
 void HUD::setSalvageToast(const std::string& toast, float alpha) {
@@ -334,15 +350,21 @@ void HUD::draw() {
         const int fuelRows = (maxEnergy_ > 0.0f ? 1 : 0) +
                              (jumpjetMaxFuel_ > 0.0f ? 1 : 0) +
                              (dashMaxFuel_ > 0.0f ? 1 : 0) +
-                             (rocketReady_ >= 0.0f ? 1 : 0);
+                             (rocketReady_ >= 0.0f ? 1 : 0) +
+                             (expVisible_ ? 1 : 0);
         const float panelHeight = kPanelHeaderHeight + kDiagramHeight +
                                   static_cast<float>(fuelRows) * kJumpjetRowHeight;
         const float x = static_cast<float>(GetScreenWidth()) - panelWidth -
                         static_cast<float>(kBarMargin);
         const float y = static_cast<float>(GetScreenHeight()) - panelHeight -
                         static_cast<float>(kBarMargin);
-        DrawText("Player", static_cast<int>(x) + 12, static_cast<int>(y), kLabelFontSize,
-                 kLabelText);
+        if (expVisible_) {
+            DrawText(TextFormat("LVL %d", expLevel_), static_cast<int>(x) + 12,
+                     static_cast<int>(y), kLabelFontSize, Color{245, 206, 98, 255});
+        } else {
+            DrawText("Player", static_cast<int>(x) + 12, static_cast<int>(y),
+                     kLabelFontSize, kLabelText);
+        }
         drawShieldReadout(x + 12.0f, y, playerShield_, playerMaxShield_, kPlayerShield);
         drawRobotDiagram(x + 12.0f, y + kPanelHeaderHeight, playerParts_);
 
@@ -369,26 +391,57 @@ void HUD::draw() {
             }
         };
 
+        int rowIndex = 0;
         if (maxEnergy_ > 0.0f) {
-            drawFuelRow(rowsY, energy_, maxEnergy_, kEnergyBar, "NRG");
+            drawFuelRow(rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight,
+                        energy_, maxEnergy_, kEnergyBar, "NRG");
         }
         if (jumpjetMaxFuel_ > 0.0f) {
             const Color jetColor =
                 jumpjetRegenerating_ ? Fade(kJumpjetFuel, 0.42f) : kJumpjetFuel;
-            drawFuelRow(rowsY + kJumpjetRowHeight, jumpjetFuel_, jumpjetMaxFuel_,
-                        jetColor, "JET");
+            drawFuelRow(rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight,
+                        jumpjetFuel_, jumpjetMaxFuel_, jetColor, "JET");
         }
         if (dashMaxFuel_ > 0.0f) {
             const Color dashColor =
                 dashRegenerating_ ? Fade(kDashFuel, 0.42f) : kDashFuel;
-            drawFuelRow(rowsY + 2.0f * kJumpjetRowHeight, dashFuel_, dashMaxFuel_,
-                        dashColor, "DASH");
+            drawFuelRow(rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight,
+                        dashFuel_, dashMaxFuel_, dashColor, "DASH");
         }
         if (rocketReady_ >= 0.0f) {
             const Color rocketColor =
                 rocketReady_ < 1.0f ? Fade(kRocketBar, 0.42f) : kRocketBar;
-            drawFuelRow(rowsY + 3.0f * kJumpjetRowHeight,
+            drawFuelRow(rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight,
                         rocketReady_ * 100.0f, 100.0f, rocketColor, "RKT");
+        }
+        if (expVisible_) {
+            const float expRowY =
+                rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight;
+            constexpr Color kExpBarColor{245, 198, 78, 255};
+            const char* expText = expMaxLevel_
+                                      ? "EXP MAX"
+                                      : TextFormat("EXP %d/%d", expCurrent_, expNext_);
+            const int textWidth = MeasureText(expText, kShieldFontSize);
+            DrawText(expText, static_cast<int>(x + kDiagramWidth + 12.0f -
+                                               static_cast<float>(textWidth)),
+                     static_cast<int>(expRowY + kJumpjetTextOffsetY), kShieldFontSize,
+                     kExpBarColor);
+            const Rectangle track{x + 12.0f, expRowY + kJumpjetBarOffsetY, kDiagramWidth,
+                                  kShieldBarHeight};
+            DrawRectangleRec(track, kShieldTrackBg);
+            DrawRectangleLinesEx(track, 1.0f, kTrackBorder);
+            const float frac = expMaxLevel_
+                                   ? 1.0f
+                                   : (expNext_ > 0
+                                          ? std::clamp(static_cast<float>(expCurrent_) /
+                                                           static_cast<float>(expNext_),
+                                                       0.0f, 1.0f)
+                                          : 1.0f);
+            const float fill = track.width * frac;
+            if (fill > 0.5f) {
+                DrawRectangleRec(Rectangle{track.x, track.y, fill, track.height},
+                                 kExpBarColor);
+            }
         }
     }
 
@@ -419,6 +472,33 @@ void HUD::draw() {
         if (spectating_) {
             drawCenteredPanelText(TextFormat("SPECTATING ALLY %d", spectatorNumber_), 48,
                                   kSpectatorFontSize);
+        }
+    }
+
+    if (!gameOver_ && levelUpAlpha_ > 0.01f && !levelUpTitle_.empty()) {
+        const int titleFont = 24;
+        const int subFont = 13;
+        const int titleW = MeasureText(levelUpTitle_.c_str(), titleFont);
+        const int subW = MeasureText(levelUpSubtitle_.c_str(), subFont);
+        const float boxW = static_cast<float>(std::max(titleW, subW) + 56);
+        const float boxH = levelUpSubtitle_.empty() ? 46.0f : 66.0f;
+        const Rectangle box{
+            static_cast<float>(GetScreenWidth()) * 0.5f - boxW * 0.5f,
+            58.0f, boxW, boxH};
+        DrawRectangleRec(box, Fade(Color{14, 19, 28, 238}, levelUpAlpha_));
+        DrawRectangleLinesEx(box, 2.0f,
+                             Fade(Color{245, 202, 82, 245}, levelUpAlpha_));
+        DrawRectangleRec(Rectangle{box.x + 2.0f, box.y + 2.0f, box.width - 4.0f, 4.0f},
+                         Fade(Color{245, 202, 82, 245}, levelUpAlpha_));
+        DrawText(levelUpTitle_.c_str(),
+                 static_cast<int>(box.x + (box.width - static_cast<float>(titleW)) * 0.5f),
+                 static_cast<int>(box.y + 12.0f), titleFont,
+                 Fade(Color{255, 224, 118, 255}, levelUpAlpha_));
+        if (!levelUpSubtitle_.empty()) {
+            DrawText(levelUpSubtitle_.c_str(),
+                     static_cast<int>(box.x + (box.width - static_cast<float>(subW)) * 0.5f),
+                     static_cast<int>(box.y + 42.0f), subFont,
+                     Fade(Color{164, 232, 255, 245}, levelUpAlpha_));
         }
     }
 

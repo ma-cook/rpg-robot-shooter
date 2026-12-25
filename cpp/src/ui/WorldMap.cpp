@@ -1,0 +1,483 @@
+#include "ui/WorldMap.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+// Palette harmonizing with the mech tactical HUD & Repair Bay overlays.
+constexpr Color kBackdrop{6, 9, 14, 195};
+constexpr Color kPanelBg{12, 17, 25, 245};
+constexpr Color kPanelBorder{122, 224, 248, 200};
+constexpr Color kHeaderBg{18, 25, 36, 245};
+constexpr Color kTitleColor{146, 238, 255, 250};
+constexpr Color kBodyText{226, 236, 244, 238};
+constexpr Color kMutedText{152, 168, 188, 200};
+
+// Map canvas layers (visible wherever explored within 200u).
+constexpr Color kGroundSand{34, 32, 28, 255};
+constexpr Color kGridLine{56, 66, 80, 75};
+constexpr Color kRoadAsphalt{64, 72, 84, 255};
+constexpr Color kRoadStripe{166, 158, 128, 155};
+constexpr Color kHighwayDeck{86, 98, 114, 255};
+constexpr Color kHighwayRail{138, 154, 174, 220};
+constexpr Color kBuildingFill{106, 122, 142, 255};
+constexpr Color kBuildingEdge{162, 184, 208, 235};
+constexpr Color kLandmarkFill{136, 162, 194, 255};
+constexpr Color kLandmarkEdge{188, 224, 255, 250};
+constexpr Color kBasementFill{32, 54, 64, 130};
+constexpr Color kBasementOutline{92, 194, 212, 175};
+
+// Fog-of-war opaque cover (applied over unexplored areas outside 200u radius).
+constexpr Color kFogColor{9, 12, 18, 255};
+
+// Markers.
+constexpr Color kRepairOkBg{22, 68, 56, 245};
+constexpr Color kRepairOkAccent{74, 244, 178, 255};
+constexpr Color kRepairDmgBg{72, 28, 22, 245};
+constexpr Color kRepairDmgAccent{255, 112, 68, 255};
+constexpr Color kPlayerArrow{255, 255, 255, 255};
+constexpr Color kPlayerRing{118, 236, 255, 130};
+constexpr Color kCompassBg{14, 20, 30, 235};
+constexpr Color kCompassText{146, 238, 255, 245};
+
+void drawRepairBayIcon(Vector2 center, float radius, bool damaged) {
+    const Color bg = damaged ? kRepairDmgBg : kRepairOkBg;
+    const Color accent = damaged ? kRepairDmgAccent : kRepairOkAccent;
+
+    // Tactile diamond-shield badge.
+    const Vector2 top{center.x, center.y - radius};
+    const Vector2 right{center.x + radius, center.y};
+    const Vector2 bot{center.x, center.y + radius};
+    const Vector2 left{center.x - radius, center.y};
+    DrawTriangle(top, left, right, bg);
+    DrawTriangle(bot, right, left, bg);
+    DrawLineEx(top, right, 1.8f, accent);
+    DrawLineEx(right, bot, 1.8f, accent);
+    DrawLineEx(bot, left, 1.8f, accent);
+    DrawLineEx(left, top, 1.8f, accent);
+
+    // Crisp repair cross / wrench emblem inside the badge.
+    const float arm = radius * 0.44f;
+    const float thick = std::max(2.0f, radius * 0.24f);
+    DrawRectangleRec(Rectangle{center.x - arm, center.y - thick * 0.5f, arm * 2.0f, thick},
+                     accent);
+    DrawRectangleRec(Rectangle{center.x - thick * 0.5f, center.y - arm, thick, arm * 2.0f},
+                     accent);
+}
+}  // namespace
+
+WorldMap::~WorldMap() { unloadResources(); }
+
+void WorldMap::unloadResources() {
+    if (fogTextureLoaded_) {
+        UnloadTexture(fogTexture_);
+        fogTexture_ = Texture2D{};
+        fogTextureLoaded_ = false;
+    }
+}
+
+void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& buildings) {
+    arenaSize_ = std::max(100.0f, layout.arenaSize);
+    roads_ = layout.roads;
+    highway_ = layout.highway;
+    basement_ = layout.basement;
+
+    buildings_.clear();
+    buildings_.reserve(buildings.size());
+    for (size_t i = 0; i < buildings.size(); ++i) {
+        const Building& b = buildings[i];
+        const bool isLandmark = (i == 0 && b.floors >= 10);
+        buildings_.push_back(MapBuilding{
+            Vector2{b.boundsMin.x, b.boundsMin.z},
+            Vector2{b.boundsMax.x, b.boundsMax.z},
+            isLandmark,
+        });
+    }
+
+    revealPoints_.clear();
+    exploredMask_.assign(static_cast<size_t>(kFogGridSize) * static_cast<size_t>(kFogGridSize), 0);
+    exploredCellCount_ = 0;
+    fogDirty_ = true;
+    open_ = false;
+}
+
+void WorldMap::stampCircle(float worldX, float worldZ) {
+    if (exploredMask_.empty()) return;
+
+    const float half = arenaSize_ * 0.5f;
+    const float invSize = 1.0f / arenaSize_;
+    const float cellWorld = arenaSize_ / static_cast<float>(kFogGridSize);
+    // Feather 2 cells along the 200u circular rim for a clean antialiased border.
+    const float feather = cellWorld * 1.8f;
+    const float outerR = kRevealRadius + feather;
+
+    // Map coordinates: u = (half - worldX) / arenaSize (-X is East/Right),
+    //                  v = (half - worldZ) / arenaSize (+Z is North/Up).
+    const float centerU = (half - worldX) * invSize;
+    const float centerV = (half - worldZ) * invSize;
+    const float radiusCells = outerR * invSize * static_cast<float>(kFogGridSize);
+
+    const int cx = static_cast<int>(std::floor(centerU * static_cast<float>(kFogGridSize)));
+    const int cy = static_cast<int>(std::floor(centerV * static_cast<float>(kFogGridSize)));
+    const int pad = static_cast<int>(std::ceil(radiusCells)) + 1;
+
+    const int minX = std::max(0, cx - pad);
+    const int maxX = std::min(kFogGridSize - 1, cx + pad);
+    const int minY = std::max(0, cy - pad);
+    const int maxY = std::min(kFogGridSize - 1, cy + pad);
+
+    const float innerR = std::max(0.0f, kRevealRadius - feather * 0.5f);
+    const float innerRSq = innerR * innerR;
+    const float outerRSq = outerR * outerR;
+
+    for (int py = minY; py <= maxY; ++py) {
+        const float v = (static_cast<float>(py) + 0.5f) / static_cast<float>(kFogGridSize);
+        const float wz = half - v * arenaSize_;
+        const float dz = wz - worldZ;
+        const float dzSq = dz * dz;
+        const size_t rowOff = static_cast<size_t>(py) * static_cast<size_t>(kFogGridSize);
+
+        for (int px = minX; px <= maxX; ++px) {
+            uint8_t& cell = exploredMask_[rowOff + static_cast<size_t>(px)];
+            if (cell == 255) continue;
+
+            const float u = (static_cast<float>(px) + 0.5f) / static_cast<float>(kFogGridSize);
+            const float wx = half - u * arenaSize_;
+            const float dx = wx - worldX;
+            const float distSq = dx * dx + dzSq;
+            if (distSq >= outerRSq) continue;
+
+            uint8_t nextVal = 255;
+            if (distSq > innerRSq) {
+                const float dist = std::sqrt(distSq);
+                const float t = std::clamp((outerR - dist) / std::max(1e-3f, outerR - innerR),
+                                           0.0f, 1.0f);
+                nextVal = static_cast<uint8_t>(std::round(t * 255.0f));
+            }
+            if (nextVal > cell) {
+                const bool wasExplored = cell >= 128;
+                const bool nowExplored = nextVal >= 128;
+                cell = nextVal;
+                if (!wasExplored && nowExplored) ++exploredCellCount_;
+                fogDirty_ = true;
+            }
+        }
+    }
+}
+
+void WorldMap::revealAround(const Vector3& worldPos) {
+    const Vector2 p{worldPos.x, worldPos.z};
+    if (!revealPoints_.empty()) {
+        const float dx = p.x - revealPoints_.back().x;
+        const float dy = p.y - revealPoints_.back().y;
+        if (dx * dx + dy * dy < kStampSpacing * kStampSpacing) {
+            return;
+        }
+        // Also skip recording redundant breadcrumbs if already very close to an earlier stamp.
+        for (const Vector2& existing : revealPoints_) {
+            const float ex = p.x - existing.x;
+            const float ey = p.y - existing.y;
+            if (ex * ex + ey * ey < (kStampSpacing * 0.75f) * (kStampSpacing * 0.75f)) {
+                return;
+            }
+        }
+    }
+    revealPoints_.push_back(p);
+    stampCircle(p.x, p.y);
+}
+
+void WorldMap::restoreRevealPoints(const std::vector<Vector2>& points) {
+    revealPoints_.clear();
+    exploredMask_.assign(static_cast<size_t>(kFogGridSize) * static_cast<size_t>(kFogGridSize), 0);
+    exploredCellCount_ = 0;
+    fogDirty_ = true;
+
+    revealPoints_.reserve(points.size());
+    for (const Vector2& pt : points) {
+        revealPoints_.push_back(pt);
+        stampCircle(pt.x, pt.y);
+    }
+}
+
+bool WorldMap::isExplored(float worldX, float worldZ) const {
+    if (exploredMask_.empty()) return false;
+    const float half = arenaSize_ * 0.5f;
+    const float u = (half - worldX) / arenaSize_;
+    const float v = (half - worldZ) / arenaSize_;
+    const int px = std::clamp(static_cast<int>(u * static_cast<float>(kFogGridSize)),
+                              0, kFogGridSize - 1);
+    const int py = std::clamp(static_cast<int>(v * static_cast<float>(kFogGridSize)),
+                              0, kFogGridSize - 1);
+    return exploredMask_[static_cast<size_t>(py) * static_cast<size_t>(kFogGridSize) +
+                         static_cast<size_t>(px)] >= 128;
+}
+
+float WorldMap::exploredFraction() const {
+    const int total = kFogGridSize * kFogGridSize;
+    return total > 0 ? std::clamp(static_cast<float>(exploredCellCount_) /
+                                      static_cast<float>(total),
+                                  0.0f, 1.0f)
+                     : 0.0f;
+}
+
+Vector2 WorldMap::worldToMapPixel(float worldX, float worldZ,
+                                  const Rectangle& mapRect) const {
+    const float half = arenaSize_ * 0.5f;
+    const float u = (half - worldX) / arenaSize_;
+    const float v = (half - worldZ) / arenaSize_;
+    return Vector2{
+        mapRect.x + u * mapRect.width,
+        mapRect.y + v * mapRect.height,
+    };
+}
+
+void WorldMap::ensureFogTexture() const {
+    if (fogTextureLoaded_) return;
+    Image img = GenImageColor(kFogGridSize, kFogGridSize, kFogColor);
+    fogTexture_ = LoadTextureFromImage(img);
+    UnloadImage(img);
+    SetTextureFilter(fogTexture_, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(fogTexture_, TEXTURE_WRAP_CLAMP);
+    fogTextureLoaded_ = true;
+    fogDirty_ = true;
+}
+
+void WorldMap::uploadFogTextureIfDirty() const {
+    if (!fogDirty_ || !fogTextureLoaded_) return;
+    const size_t total = static_cast<size_t>(kFogGridSize) * static_cast<size_t>(kFogGridSize);
+    fogPixelsScratch_.resize(total);
+    for (size_t i = 0; i < total; ++i) {
+        const uint8_t revealed = (i < exploredMask_.size()) ? exploredMask_[i] : 0;
+        fogPixelsScratch_[i] = Color{
+            kFogColor.r,
+            kFogColor.g,
+            kFogColor.b,
+            static_cast<uint8_t>(255 - revealed),
+        };
+    }
+    UpdateTexture(fogTexture_, fogPixelsScratch_.data());
+    fogDirty_ = false;
+}
+
+void WorldMap::draw(const Vector3& playerPos, float playerYaw,
+                    const RepairBaySystem& repairBays) const {
+    if (!open_) return;
+
+    ensureFogTexture();
+    uploadFogTextureIfDirty();
+
+    const float sw = static_cast<float>(GetScreenWidth());
+    const float sh = static_cast<float>(GetScreenHeight());
+
+    // Dim backdrop.
+    DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), kBackdrop);
+
+    // Responsive centered square map inside a sleek tactical frame.
+    constexpr float kHeaderH = 42.0f;
+    constexpr float kLegendH = 44.0f;
+    constexpr float kPad = 14.0f;
+    const float maxMapSide = std::min(sw - 120.0f, sh - kHeaderH - kLegendH - kPad * 2.0f - 36.0f);
+    const float mapSide = std::clamp(maxMapSide, 340.0f, 588.0f);
+    const float panelW = mapSide + kPad * 2.0f;
+    const float panelH = kHeaderH + mapSide + kLegendH + kPad * 2.0f;
+    const float px = (sw - panelW) * 0.5f;
+    const float py = (sh - panelH) * 0.5f;
+
+    const Rectangle panel{px, py, panelW, panelH};
+    DrawRectangleRec(panel, kPanelBg);
+    DrawRectangleLinesEx(panel, 2.0f, kPanelBorder);
+
+    // Header band.
+    const Rectangle header{px + 1.0f, py + 1.0f, panelW - 2.0f, kHeaderH};
+    DrawRectangleRec(header, kHeaderBg);
+    DrawLineEx(Vector2{px, py + kHeaderH}, Vector2{px + panelW, py + kHeaderH},
+               1.0f, Fade(kPanelBorder, 0.55f));
+
+    DrawText("WORLD MAP", static_cast<int>(px + kPad),
+             static_cast<int>(py + 11.0f), 20, kTitleColor);
+
+    const char* expTxt = TextFormat("EXPLORED %d%%  |  %.0fu SCAN RADIUS",
+                                    static_cast<int>(std::round(exploredFraction() * 100.0f)),
+                                    kRevealRadius);
+    const int expW = MeasureText(expTxt, 13);
+    DrawText(expTxt, static_cast<int>(px + (panelW - static_cast<float>(expW)) * 0.5f + 12.0f),
+             static_cast<int>(py + 15.0f), 13, kMutedText);
+
+    const char* closeHint = "[M] CLOSE";
+    const int closeW = MeasureText(closeHint, 12);
+    DrawText(closeHint, static_cast<int>(px + panelW - kPad - static_cast<float>(closeW)),
+             static_cast<int>(py + 15.0f), 12, kTitleColor);
+
+    // Map canvas rectangle.
+    const Rectangle mapRect{px + kPad, py + kHeaderH + kPad, mapSide, mapSide};
+    const float scale = mapSide / arenaSize_;
+
+    BeginScissorMode(static_cast<int>(mapRect.x), static_cast<int>(mapRect.y),
+                     static_cast<int>(mapRect.width), static_cast<int>(mapRect.height));
+
+    // 1. Wasteland base ground + 100-unit coordinate grid.
+    DrawRectangleRec(mapRect, kGroundSand);
+    const float half = arenaSize_ * 0.5f;
+    for (float coord = -half + 100.0f; coord < half; coord += 100.0f) {
+        const Vector2 h0 = worldToMapPixel(-half, coord, mapRect);
+        const Vector2 h1 = worldToMapPixel(half, coord, mapRect);
+        DrawLineEx(h0, h1, 1.0f, kGridLine);
+        const Vector2 v0 = worldToMapPixel(coord, -half, mapRect);
+        const Vector2 v1 = worldToMapPixel(coord, half, mapRect);
+        DrawLineEx(v0, v1, 1.0f, kGridLine);
+    }
+
+    // 2. Central underground basement footprint (subterranean outline).
+    if (basement_.enabled) {
+        const Vector2 bTL = worldToMapPixel(basement_.halfX, basement_.halfZ, mapRect);
+        const Vector2 bBR = worldToMapPixel(-basement_.halfX, -basement_.halfZ, mapRect);
+        const Rectangle bRect{bTL.x, bTL.y, bBR.x - bTL.x, bBR.y - bTL.y};
+        DrawRectangleRec(bRect, kBasementFill);
+        DrawRectangleLinesEx(bRect, 1.2f, kBasementOutline);
+    }
+
+    // 3. Roads (asphalt ribbons + subtle center line).
+    for (const CityRoad& road : roads_) {
+        const Vector2 c = worldToMapPixel(road.center.x, road.center.z, mapRect);
+        const float w = std::max(2.0f, road.half.x * 2.0f * scale);
+        const float h = std::max(2.0f, road.half.z * 2.0f * scale);
+        const float rotDeg = -road.yaw * RAD2DEG;
+        DrawRectanglePro(Rectangle{c.x, c.y, w, h}, Vector2{w * 0.5f, h * 0.5f},
+                         rotDeg, kRoadAsphalt);
+        // Thin centerline stripe along the road's longer axis.
+        if (w >= h) {
+            DrawRectanglePro(Rectangle{c.x, c.y, w * 0.96f, std::max(1.0f, h * 0.14f)},
+                             Vector2{w * 0.48f, std::max(0.5f, h * 0.07f)},
+                             rotDeg, kRoadStripe);
+        } else {
+            DrawRectanglePro(Rectangle{c.x, c.y, std::max(1.0f, w * 0.14f), h * 0.96f},
+                             Vector2{std::max(0.5f, w * 0.07f), h * 0.48f},
+                             rotDeg, kRoadStripe);
+        }
+    }
+
+    // 4. Raised oval highway loop (segment lines).
+    if (highway_.segmentCount >= 8) {
+        const int segs = highway_.segmentCount;
+        const float deckPx = std::max(2.5f, highway_.deckWidth * scale);
+        for (int i = 0; i < segs; ++i) {
+            const float a0 = (static_cast<float>(i) / static_cast<float>(segs)) * 2.0f * PI;
+            const float a1 = (static_cast<float>(i + 1) / static_cast<float>(segs)) * 2.0f * PI;
+            const Vector2 p0 = worldToMapPixel(
+                highway_.center.x + std::cos(a0) * highway_.radiusX,
+                highway_.center.z + std::sin(a0) * highway_.radiusZ, mapRect);
+            const Vector2 p1 = worldToMapPixel(
+                highway_.center.x + std::cos(a1) * highway_.radiusX,
+                highway_.center.z + std::sin(a1) * highway_.radiusZ, mapRect);
+            DrawLineEx(p0, p1, deckPx + 1.4f, kHighwayRail);
+            DrawLineEx(p0, p1, deckPx, kHighwayDeck);
+        }
+    }
+
+    // 5. Buildings (crisp architectural footprints, landmark tower accented).
+    for (const MapBuilding& b : buildings_) {
+        // World +X maps left and +Z maps up, so (maxX, maxZ) is top-left in pixel space.
+        const Vector2 tl = worldToMapPixel(b.maxXZ.x, b.maxXZ.y, mapRect);
+        const Vector2 br = worldToMapPixel(b.minXZ.x, b.minXZ.y, mapRect);
+        const Rectangle rect{
+            tl.x,
+            tl.y,
+            std::max(2.0f, br.x - tl.x),
+            std::max(2.0f, br.y - tl.y),
+        };
+        DrawRectangleRec(rect, b.landmark ? kLandmarkFill : kBuildingFill);
+        DrawRectangleLinesEx(rect, b.landmark ? 1.5f : 1.0f,
+                             b.landmark ? kLandmarkEdge : kBuildingEdge);
+    }
+
+    // 6. Fog-of-War overlay texture: hides every unexplored region outside
+    //    the 200-unit radius of where the player has been!
+    DrawTexturePro(
+        fogTexture_,
+        Rectangle{0.0f, 0.0f, static_cast<float>(kFogGridSize),
+                  static_cast<float>(kFogGridSize)},
+        mapRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+
+    // 7. Explored Repair Bays (only shown once inside a player-visited 200u area).
+    for (const RepairBaySystem::Bay& bay : repairBays.bays()) {
+        if (!isExplored(bay.position.x, bay.position.z)) continue;
+        const Vector2 bp = worldToMapPixel(bay.position.x, bay.position.z, mapRect);
+        drawRepairBayIcon(bp, 8.5f, bay.damaged);
+        const char* tag = bay.damaged ? "BAY [DMG]" : "REPAIR BAY";
+        const int tw = MeasureText(tag, 10);
+        const float tx = std::clamp(bp.x - static_cast<float>(tw) * 0.5f,
+                                    mapRect.x + 4.0f, mapRect.x + mapRect.width - tw - 4.0f);
+        const float ty = bp.y + 11.0f;
+        DrawRectangle(static_cast<int>(tx - 3.0f), static_cast<int>(ty - 1.0f),
+                      tw + 6, 12, Color{10, 14, 20, 210});
+        DrawText(tag, static_cast<int>(tx), static_cast<int>(ty), 10,
+                 bay.damaged ? kRepairDmgAccent : kRepairOkAccent);
+    }
+
+    // 8. Live player position, 200-unit scan radius ring, and heading wedge.
+    const Vector2 pp = worldToMapPixel(playerPos.x, playerPos.z, mapRect);
+    const float revealPx = kRevealRadius * scale;
+    DrawCircleLines(static_cast<int>(pp.x), static_cast<int>(pp.y), revealPx,
+                    Fade(kPlayerRing, 0.55f));
+
+    // Player forward (sin yaw, cos yaw) -> map vector (-sin yaw, -cos yaw).
+    const Vector2 fwd{-std::sin(playerYaw), -std::cos(playerYaw)};
+    const Vector2 right{-fwd.y, fwd.x};
+    const Vector2 tip{pp.x + fwd.x * 9.5f, pp.y + fwd.y * 9.5f};
+    const Vector2 backL{pp.x - fwd.x * 6.0f - right.x * 5.5f,
+                        pp.y - fwd.y * 6.0f - right.y * 5.5f};
+    const Vector2 backR{pp.x - fwd.x * 6.0f + right.x * 5.5f,
+                        pp.y - fwd.y * 6.0f + right.y * 5.5f};
+    DrawTriangle(tip, backL, backR, kPlayerArrow);
+    DrawLineEx(tip, backL, 1.2f, kTitleColor);
+    DrawLineEx(tip, backR, 1.2f, kTitleColor);
+
+    EndScissorMode();
+
+    // Crisp outer border around the map canvas.
+    DrawRectangleLinesEx(mapRect, 1.5f, Fade(kPanelBorder, 0.85f));
+
+    // Cardinal compass badges (N / S / E / W).
+    auto drawCompassBadge = [&](const char* letter, float bx, float by) {
+        DrawCircleV(Vector2{bx, by}, 10.5f, kCompassBg);
+        DrawCircleLines(static_cast<int>(bx), static_cast<int>(by), 10.5f, kPanelBorder);
+        const int lw = MeasureText(letter, 11);
+        DrawText(letter, static_cast<int>(bx - static_cast<float>(lw) * 0.5f),
+                 static_cast<int>(by - 5.5f), 11, kCompassText);
+    };
+    drawCompassBadge("N", mapRect.x + mapRect.width * 0.5f, mapRect.y + 14.0f);
+    drawCompassBadge("S", mapRect.x + mapRect.width * 0.5f, mapRect.y + mapRect.height - 14.0f);
+    drawCompassBadge("E", mapRect.x + mapRect.width - 14.0f, mapRect.y + mapRect.height * 0.5f);
+    drawCompassBadge("W", mapRect.x + 14.0f, mapRect.y + mapRect.height * 0.5f);
+
+    // Legend strip along the bottom.
+    const float legY = mapRect.y + mapRect.height + 12.0f;
+    float lx = px + kPad + 4.0f;
+    auto drawSwatch = [&](Color fill, Color border, const char* label) {
+        DrawRectangleRec(Rectangle{lx, legY + 3.0f, 12.0f, 12.0f}, fill);
+        DrawRectangleLinesEx(Rectangle{lx, legY + 3.0f, 12.0f, 12.0f}, 1.0f, border);
+        DrawText(label, static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
+                 11, kBodyText);
+        lx += 17.0f + static_cast<float>(MeasureText(label, 11)) + 16.0f;
+    };
+
+    drawSwatch(kRoadAsphalt, kRoadStripe, "ROADS");
+    drawSwatch(kBuildingFill, kBuildingEdge, "BUILDINGS");
+
+    // Operational Repair Bay icon legend.
+    drawRepairBayIcon(Vector2{lx + 6.0f, legY + 9.0f}, 6.5f, false);
+    DrawText("REPAIR BAY", static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
+             11, kRepairOkAccent);
+    lx += 17.0f + static_cast<float>(MeasureText("REPAIR BAY", 11)) + 16.0f;
+
+    // Damaged Repair Bay icon legend.
+    drawRepairBayIcon(Vector2{lx + 6.0f, legY + 9.0f}, 6.5f, true);
+    DrawText("DAMAGED BAY", static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
+             11, kRepairDmgAccent);
+    lx += 17.0f + static_cast<float>(MeasureText("DAMAGED BAY", 11)) + 16.0f;
+
+    // Player marker legend.
+    DrawTriangle(Vector2{lx + 6.0f, legY + 3.0f}, Vector2{lx + 1.0f, legY + 14.0f},
+                 Vector2{lx + 11.0f, legY + 14.0f}, kPlayerArrow);
+    DrawText("YOU", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f), 11, kTitleColor);
+}

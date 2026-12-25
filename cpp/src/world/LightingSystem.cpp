@@ -378,7 +378,8 @@ void LightingSystem::cacheUniformLocations() {
     useTiledLightsLoc_ = GetShaderLocation(shader_, "useTiledLights");
 }
 
-void LightingSystem::beginLighting(const Camera3D& camera) const {
+void LightingSystem::beginLighting(const Camera3D& camera,
+                                   const geom::Frustum* externalFrustum) const {
     if (!ready_) return;
 
     lastCameraPos_ = camera.position;
@@ -408,7 +409,9 @@ void LightingSystem::beginLighting(const Camera3D& camera) const {
     const float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
     SetShaderValue(shader_, viewPosLoc_, viewPos, SHADER_UNIFORM_VEC3);
 
-    const geom::Frustum frustum = geom::Frustum::fromCamera(camera);
+    const geom::Frustum localFrustum =
+        externalFrustum != nullptr ? *externalFrustum : geom::Frustum::fromCamera(camera);
+    const geom::Frustum& frustum = externalFrustum != nullptr ? *externalFrustum : localFrustum;
     const Matrix viewMat = GetCameraMatrix(camera);
     const float screenW = static_cast<float>(std::max(1, GetScreenWidth()));
     const float screenH = static_cast<float>(std::max(1, GetScreenHeight()));
@@ -563,7 +566,7 @@ void LightingSystem::endWorldPass() const {
     flushQueuedOrbs();
     rlDrawRenderBatchActive();
     rlActiveTextureSlot(1);
-    rlSetTexture(0);
+    rlDisableTexture();
     rlActiveTextureSlot(0);
     rlSetTexture(rlGetTextureIdDefault());
     if (useNormalMapLoc_ != -1) {
@@ -859,8 +862,8 @@ void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& siz
              {Vector3{-1, 1, 1}, Vector3{1, 1, 1}, Vector3{1, 1, -1},
               Vector3{-1, 1, -1}});
     emitFace(0.0f, -1.0f, 0.0f,
-             {Vector3{-1, -1, -1}, Vector3{1, -1, -1}, Vector3{-1, -1, 1},
-              Vector3{1, -1, 1}});
+             {Vector3{-1, -1, -1}, Vector3{1, -1, -1}, Vector3{1, -1, 1},
+              Vector3{-1, -1, 1}});
 }
 
 float LightingSystem::tileSizeFor(SurfaceKind surface) {
@@ -903,7 +906,7 @@ void LightingSystem::bindSurfacePbrAndNormal(SurfaceKind surface) const {
             break;
         case SurfaceKind::Sand:
             roughness = 0.96f;
-            normalStrength = 0.72f;
+            normalStrength = 0.45f;
             break;
         default:
             break;
@@ -920,7 +923,11 @@ void LightingSystem::bindSurfacePbrAndNormal(SurfaceKind surface) const {
     }
     if (hasNormal) {
         rlActiveTextureSlot(1);
-        rlSetTexture(surfaceTextures_.normalFor(surface).id);
+        rlEnableTexture(surfaceTextures_.normalFor(surface).id);
+        rlActiveTextureSlot(0);
+    } else {
+        rlActiveTextureSlot(1);
+        rlDisableTexture();
         rlActiveTextureSlot(0);
     }
 }

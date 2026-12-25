@@ -168,9 +168,11 @@ struct RobotBuild {
     float shield = kRobotShield;
     float maxEnergy = kLaserEnergyMax;
     float energyRegen = kLaserEnergyRegen;
-    float weaponRange = 200.0f;   // 200u pistol, 350u rifle
-    float weaponDamage = 5.0f;    // 5 pistol, 8 (+3) rifle
-    bool shoulderLasers = false;  // true on 4-laser Large Titans
+    float weaponRange = 200.0f;       // 200u pistol, 350u rifle
+    float weaponDamage = 5.0f;        // 5 pistol, 8 (+3) rifle
+    bool shoulderLasers = false;      // true on 4-laser Large Titans
+    bool shoulderRocketRight = false; // visible shoulder-mounted rocket on right shoulder
+    bool shoulderRocketLeft = false;  // visible shoulder-mounted rocket on left shoulder
 
     // -- Skeleton dimensions (defaults = sleek standard humanoid build) --
     float legHeight = 1.4f;     // hip pivot height
@@ -345,10 +347,28 @@ public:
     float swaggerAimYaw = 0.0f;   // aim-sway yaw (rad) for the camera/reticle
     float swaggerAimPitch = 0.0f; // aim-sway pitch (rad) for the camera/reticle
 
-    // Destroyed limbs (index 0 = left, 1 = right). Destroyed arms vanish in a
-    // debris burst; destroyed legs stay visible, frozen in a neutral pose.
+    // Destroyed limbs (index 0 = left/-X right-visual, 1 = right/+X left-visual).
     bool armDestroyed[2] = {false, false};
     bool legDestroyed[2] = {false, false};
+    /** Per-arm handheld weapon visibility (index 0 = -X right arm, 1 = +X left arm). */
+    bool handWeaponVisible[2] = {true, true};
+
+    /** Update equipped handheld weapons dynamically (e.g. from MechLoadout [U]). */
+    void setEquippedHandWeapons(bool rightArmWeapon, bool leftArmWeapon, bool twoHandedRifle) {
+        handWeaponVisible[0] = rightArmWeapon;
+        handWeaponVisible[1] = leftArmWeapon;
+        if (twoHandedRifle) {
+            build_.weaponLoadout = WeaponLoadout::TwoHandedRifle;
+            build_.weaponRange = 350.0f;
+            build_.weaponDamage = 8.0f;
+        } else {
+            build_.weaponLoadout = build_.robotClass == RobotClass::Large
+                                       ? WeaponLoadout::DualRifles
+                                       : WeaponLoadout::DualPistols;
+            build_.weaponRange = build_.robotClass == RobotClass::Large ? 350.0f : 200.0f;
+            build_.weaponDamage = build_.robotClass == RobotClass::Large ? 8.0f : 5.0f;
+        }
+    }
 
     bool visible = true;  // hidden while the FP camera sits in the head
     /**
@@ -452,8 +472,23 @@ public:
     /** World-space front-of-head anchor for visor glows and head-mounted lights. */
     [[nodiscard]] Vector3 headFaceWorld() const;
 
-    /** World-space shoulder-rocket pod muzzle (above the right shoulder). */
-    [[nodiscard]] Vector3 rocketMuzzleWorld() const;
+    /** Enable or disable visible shoulder-mounted rocket pods (right / left shoulder). */
+    void setShoulderRockets(bool rightSide, bool leftSide) {
+        build_.shoulderRocketRight = rightSide;
+        build_.shoulderRocketLeft = leftSide;
+    }
+    [[nodiscard]] bool hasShoulderRocket(bool rightSide) const {
+        return rightSide ? build_.shoulderRocketRight : build_.shoulderRocketLeft;
+    }
+    /** True while a rocket warhead is seated visibly in the launcher nozzle. */
+    bool shoulderRocketLoaded = true;
+
+    /** World-space shoulder-rocket pod nozzle tip (`rightSide`=true for player's right pod). */
+    [[nodiscard]] Vector3 rocketMuzzleWorld(bool rightSide = true) const;
+
+    /** World-space two-handed rifle grip & buttstock positions (diagnostics/tests). */
+    [[nodiscard]] Vector3 rifleGripWorld() const;
+    [[nodiscard]] Vector3 rifleButtstockWorld() const;
 
     /** World-space thruster nozzle above the sole of `left`/right foot. */
     [[nodiscard]] Vector3 footWorld(bool left) const;
@@ -527,6 +562,8 @@ private:
     [[nodiscard]] Vector3 localToWorld(const Vector3& local) const;
     /** Pelvis-space variant: rotates around Y by pelvisYaw instead of yaw. */
     [[nodiscard]] Vector3 localToWorldPelvis(const Vector3& local) const;
+    [[nodiscard]] Vector3 shoulderRocketPivot(bool rightSide) const;
+    [[nodiscard]] float shoulderRocketNozzleZ() const;
     [[nodiscard]] float shoulderElevation() const;
     /** Active grounded crouch blend after airborne suppression. */
     [[nodiscard]] float crouchPoseAmount() const;

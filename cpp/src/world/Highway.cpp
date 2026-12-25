@@ -143,6 +143,15 @@ Highway createHighway(const Vector3& center, float halfLength, DamageSystem& dam
         Vector3{x - kDeckWidth * 0.5f - 1.0f, 0.0f, center.z - halfLength - 1.0f};
     building.boundsMax = Vector3{x + kDeckWidth * 0.5f + 1.0f,
                                  kDeckTop + kRailHeight + 1.0f, center.z + halfLength + 1.0f};
+    for (const auto& p : building.pieces) {
+        if (!p) continue;
+        if (p->type == PieceType::HighwayDeck) {
+            highway.surfacePieces_.push_back(p.get());
+            highway.deckPieces_.push_back(p.get());
+        } else if (p->type == PieceType::HighwayRail) {
+            highway.surfacePieces_.push_back(p.get());
+        }
+    }
     return highway;
 }
 
@@ -361,22 +370,55 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
         Vector3{cx - rx - 20.0f, 0.0f, cz - rz - 20.0f};
     building.boundsMax =
         Vector3{cx + rx + 20.0f, spec.deckTop + spec.railHeight + 1.0f, cz + rz + 20.0f};
+    highway.isOval_ = true;
+    highway.ringCenter_ = spec.center;
+    highway.ringRadiusX_ = rx;
+    highway.ringRadiusZ_ = rz;
+    highway.ringBandPad_ = spec.deckWidth + 24.0f;
+    for (const auto& p : building.pieces) {
+        if (!p) continue;
+        if (p->type == PieceType::HighwayDeck) {
+            highway.surfacePieces_.push_back(p.get());
+            highway.deckPieces_.push_back(p.get());
+        } else if (p->type == PieceType::HighwayRail) {
+            highway.surfacePieces_.push_back(p.get());
+        }
+    }
     return highway;
+}
+
+bool Highway::nearHighwayFootprint(const Vector3& pos) const {
+    if (pos.x < building.boundsMin.x - 4.0f || pos.x > building.boundsMax.x + 4.0f ||
+        pos.z < building.boundsMin.z - 4.0f || pos.z > building.boundsMax.z + 4.0f) {
+        return false;
+    }
+    if (isOval_ && ringRadiusX_ > 1.0f && ringRadiusZ_ > 1.0f) {
+        // Normalized ellipse radius: ~1.0 on the deck centerline; skip interior
+        // and exterior ground far from the ring/ramps in 4 float ops.
+        const float nx = (pos.x - ringCenter_.x) / ringRadiusX_;
+        const float nz = (pos.z - ringCenter_.z) / ringRadiusZ_;
+        const float eSq = nx * nx + nz * nz;
+        const float pad = ringBandPad_ / std::min(ringRadiusX_, ringRadiusZ_);
+        const float lo = std::max(0.0f, 1.0f - pad);
+        const float hi = 1.0f + pad;
+        if (eSq < lo * lo || eSq > hi * hi) return false;
+    }
+    return true;
 }
 
 float Highway::groundHeight(const Vector3& pos, float bodyY, float stepUp,
                             bool* blockedOut) const {
+    if (!nearHighwayFootprint(pos)) {
+        if (blockedOut != nullptr) *blockedOut = false;
+        return 0.0f;
+    }
+
     float ground = 0.0f;
     bool blocked = false;
     const float reach = bodyY + stepUp;
 
-    for (const auto& piece : building.pieces) {
-        if (!piece || piece->health <= 0.0f) continue;
-        if (piece->state != PieceState::Standing) continue;
-        if (piece->type != PieceType::HighwayDeck &&
-            piece->type != PieceType::HighwayRail) {
-            continue;
-        }
+    for (const BuildingPiece* piece : surfacePieces_) {
+        if (piece->health <= 0.0f || piece->state != PieceState::Standing) continue;
         if (!deckSurfaceContains(*piece, pos)) continue;
         const float top = piece->center.y + piece->half.y;
         const float bottom = piece->center.y - piece->half.y;
@@ -421,11 +463,10 @@ float Highway::groundHeight(const Vector3& pos, float bodyY, float stepUp,
 }
 
 float Highway::ceilingAbove(const Vector3& pos, float fromY) const {
+    if (!nearHighwayFootprint(pos)) return 1e30f;
     float ceiling = 1e30f;
-    for (const auto& piece : building.pieces) {
-        if (!piece || piece->health <= 0.0f) continue;
-        if (piece->state != PieceState::Standing) continue;
-        if (piece->type != PieceType::HighwayDeck) continue;
+    for (const BuildingPiece* piece : deckPieces_) {
+        if (piece->health <= 0.0f || piece->state != PieceState::Standing) continue;
         if (!deckSurfaceContains(*piece, pos)) continue;
         const float underside = piece->center.y - piece->half.y;
         if (underside > fromY) ceiling = std::min(ceiling, underside);

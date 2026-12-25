@@ -22,23 +22,38 @@
 #include "rpg/Inventory.hpp"
 
 class Arena;
+struct Building;
 class DebrisSystem;
 class LightingSystem;
 
 class SalvageSystem {
 public:
     static constexpr float kExamineRange = 14.0f;
+    static constexpr int kBuildingScrapChunks = 5;
 
     enum class PieceKind {
         FallenBody = 0,
         Legs,
         ArmLeft,
         ArmRight,
+        ScrapMetal,
+        DroppedRifle,
     };
+
+    SalvageSystem() = default;
+    ~SalvageSystem();
+
+    SalvageSystem(const SalvageSystem&) = delete;
+    SalvageSystem& operator=(const SalvageSystem&) = delete;
+
+    /** Route 3D building scrap-metal meshes through the PBR point-light shader. */
+    void setShader(const Shader& shader);
+    void setMetalTexture(const Texture2D& texture);
 
     struct SalvageWreck {
         const AIRobot* owner = nullptr;
         RobotDeathCause deathCause = RobotDeathCause::TorsoExploded;
+        ItemId itemId = ItemId::ScrapMetal;
         float scrapRemaining = 0.0f;
         bool collected = false;
     };
@@ -63,6 +78,7 @@ public:
         size_t pieceIndex = 0;
         Vector3 worldPos{};
         PieceKind kind = PieceKind::Legs;
+        ItemId itemId = ItemId::ScrapMetal;
         float scrapTons = 0.0f;
         float distance = 0.0f;
     };
@@ -73,6 +89,16 @@ public:
      */
     void spawnFromRobot(const AIRobot& robot, const Arena* arena,
                         DebrisSystem* debris, LightingSystem* lighting);
+
+    /**
+     * Spawn 1.0 ton of scattered physical scrap metal for a destroyed building.
+     * - `preDestroyed == false`: flings 5 scrap chunks outward through the air
+     *   to bounce and scatter on the ground near the collapsing building.
+     * - `preDestroyed == true`: scatters 5 settled scrap chunks around an
+     *   already-destroyed ruin at match start.
+     */
+    void spawnFromDestroyedBuilding(const Building& building, const Arena* arena,
+                                    LightingSystem* lighting, bool preDestroyed);
 
     /** Step tipping, ballistic fling, bounces, and explosion flash decay. */
     void update(float dt, const Arena* arena);
@@ -89,8 +115,9 @@ public:
     float examine(const ExamineTarget& target, Inventory& inventory,
                   std::string* messageOut = nullptr);
 
-    /** Draw physical fallen bodies, fallen legs, and flung arms (lit 3D pass). */
-    void draw(const geom::Frustum* frustum = nullptr) const;
+    /** Draw physical fallen bodies, legs, flung arms, and building scrap (lit 3D pass). */
+    void draw(const geom::Frustum* frustum = nullptr,
+              const Vector3* cameraPos = nullptr) const;
 
     /** Draw torso explosion fireballs + subtle salvage beacons (additive pass). */
     void drawEffects(const Vector3& playerPos, float timeSec) const;
@@ -116,7 +143,20 @@ private:
         float maxRadius = 4.2f;
     };
 
+    void ensureScrapMesh() const;
+    void ensureRifleMesh() const;
+
     std::vector<SalvageWreck> wrecks_;
     std::vector<SalvagePiece> pieces_;
     std::vector<ExplosionFlash> flashes_;
+    bool hasUnsettledPieces_ = false;
+
+    mutable Mesh scrapMesh_{};
+    mutable Material scrapMaterial_{};
+    mutable bool scrapMeshReady_ = false;
+    mutable Mesh rifleMesh_{};
+    mutable Material rifleMaterial_{};
+    mutable bool rifleMeshReady_ = false;
+    Shader shader_{};
+    Texture2D metalTexture_{};
 };

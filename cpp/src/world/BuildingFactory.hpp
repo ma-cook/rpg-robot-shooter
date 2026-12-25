@@ -141,6 +141,8 @@ struct BuildingPiece : Damageable {
     float taper = 1.0f;
     /** Optional per-piece surface override (SurfaceKind::Count = use default for type). */
     SurfaceKind surfaceOverride = SurfaceKind::Count;
+    /** Unlit glowing architectural neon/energy trim strip (baked with alpha = 0). */
+    bool emissiveStrip = false;
     /** LightFixture render shape: 0 = round orb, 1 = oval lens. */
     int fixtureShape = 0;
     /**
@@ -214,6 +216,14 @@ enum class BuildingShape {
     Count
 };
 
+/** Architectural style controlling facade materials, exo-fins, and rooftop design. */
+enum class BuildingStyle {
+    Auto = 0,    // deterministic per-building mix (Classic / Hybrid / Futuristic)
+    Classic,     // weathered urban concrete & brick
+    Hybrid,      // classic structure retrofitted with futuristic metallic fins & conduits
+    Futuristic,  // sleek titanium-alloy arcology with exo-buttresses, visors & neon strips
+};
+
 /** Placement + shape description for one city building. */
 struct BuildingSpec {
     Vector3 position{};
@@ -222,6 +232,7 @@ struct BuildingSpec {
     int variant = 0;        // shape sub-variant (e.g. quadrilateral flavour)
     int seed = 0;
     BuildingDecay decay = BuildingDecay::None;
+    BuildingStyle style = BuildingStyle::Auto;
     int floorsOverride = 0; // 0 = random 4-12; 2/3 forces a low-rise block; 10 for landmark
     /** Scale multipliers applied to the local 12x12 footprint polygon. */
     float footprintScaleX = 1.0f;
@@ -244,6 +255,7 @@ struct Building {
     /** Storey height of this building (used by collapse roof line). */
     float floorHeight = kFloorHeight;
     BuildingDecay decay = BuildingDecay::None;
+    BuildingStyle style = BuildingStyle::Classic;
     /** World-space footprint polygon (x/z), CCW, including rotation. */
     std::vector<Vector2> footprint;
     /** World-space AABB of the whole building (padded slightly). */
@@ -294,6 +306,8 @@ struct Building {
     bool allowSilhouette = true;
     bool silhouetteValid = true;
     bool runtimeDamage = false;
+    /** True once this building has scattered its 1 ton of destroyed-building scrap metal. */
+    bool scrapSpawned = false;
 
     /**
      * Mark a piece as destroyed. Lights and ground rubble do not change the

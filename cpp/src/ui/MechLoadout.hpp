@@ -1,0 +1,126 @@
+/**
+ * MechLoadout — [U] 2D mech configuration overlay with a live schematic image
+ * of the player's robot, stock chassis/internal part slots, weapon hardpoints,
+ * drag-and-drop weapon equipping from Inventory, and hover stat tooltips.
+ */
+
+#pragma once
+
+#include <string>
+
+#include "common.hpp"
+#include "rpg/Inventory.hpp"
+
+class PlayerRobot;
+
+class MechLoadout {
+public:
+    enum class Slot {
+        Head = 0,
+        Torso,
+        LeftArm,
+        RightArm,
+        LeftLeg,
+        RightLeg,
+        Reactor,
+        JumpJets,
+        LeftShoulder,
+        RightShoulder,
+        LeftHand,
+        RightHand,
+        Count
+    };
+
+    MechLoadout() { resetToStock(); }
+
+    /** Reset all weapon hardpoints to the standard starting loadout. */
+    void resetToStock();
+
+    /** Toggle / query the [U] Mech Loadout overlay. */
+    void setOpen(bool open);
+    [[nodiscard]] bool isOpen() const { return open_; }
+
+    /** Equipped weapon queries. */
+    [[nodiscard]] ItemId leftHand() const { return leftHand_; }
+    [[nodiscard]] ItemId rightHand() const { return rightHand_; }
+    [[nodiscard]] ItemId leftShoulder() const { return leftShoulder_; }
+    [[nodiscard]] ItemId rightShoulder() const { return rightShoulder_; }
+
+    [[nodiscard]] bool hasTwoHandedRifle() const {
+        return leftHand_ == ItemId::LaserRifle && rightHand_ == ItemId::LaserRifle;
+    }
+    [[nodiscard]] bool hasHandWeapon(bool rightSide) const {
+        return (rightSide ? rightHand_ : leftHand_) != ItemId::None;
+    }
+    [[nodiscard]] bool hasShoulderRocket(bool rightSide) const {
+        return (rightSide ? rightShoulder_ : leftShoulder_) == ItemId::ShoulderRocketPod;
+    }
+
+    /** Restore equipped weapon IDs when loading a saved game. */
+    void restoreWeapons(ItemId leftHand, ItemId rightHand,
+                        ItemId leftShoulder, ItemId rightShoulder);
+
+    /** Push equipped hand and shoulder weapons onto the 3D PlayerRobot rig. */
+    void syncToRobot(PlayerRobot& player) const;
+
+    /**
+     * Programmatic equip/unequip operations (used by both mouse drag-and-drop
+     * and automated smoke tests). Returns true if the loadout changed.
+     */
+    bool equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
+                                Inventory& inventory,
+                                std::string* messageOut = nullptr);
+    bool unequipToInventory(Slot sourceSlot, Inventory& inventory,
+                            std::string* messageOut = nullptr);
+    bool swapWeaponSlots(Slot fromSlot, Slot toSlot,
+                         std::string* messageOut = nullptr);
+
+    /** Handle mouse hover + drag-and-drop while the [U] overlay is open. */
+    bool updateUi(PlayerRobot& player, Inventory& inventory,
+                  std::string* messageOut = nullptr);
+
+    /** Draw the [U] Mech Loadout panel, robot schematic, slots, drag icon, and tooltip. */
+    void draw(const PlayerRobot& player, const Inventory& inventory) const;
+
+    /** Smoke-test helper: force a specific slot to display its hover tooltip. */
+    void setForcedHoverSlot(int slotIndex) { forcedHoverSlot_ = slotIndex; }
+
+    [[nodiscard]] static bool isWeaponSlot(Slot slot);
+    [[nodiscard]] static bool isHandWeaponSlot(Slot slot);
+    [[nodiscard]] static bool isShoulderWeaponSlot(Slot slot);
+    [[nodiscard]] static bool weaponFitsSlot(ItemId item, Slot slot);
+
+private:
+    enum class DragSource { None, InventorySlot, LoadoutSlot };
+
+    struct Layout {
+        Rectangle panel{};
+        Rectangle mechViewport{};
+        Rectangle slots[static_cast<int>(Slot::Count)]{};
+    };
+
+    [[nodiscard]] Layout computeLayout() const;
+    [[nodiscard]] int hitTestLoadoutSlot(const Layout& layout, Vector2 mouse) const;
+    [[nodiscard]] ItemId weaponInSlot(Slot slot) const;
+    void setWeaponInSlot(Slot slot, ItemId item);
+
+    void drawMechSchematic(const Rectangle& area, const PlayerRobot& player) const;
+    void drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot& player,
+                      bool hovered, bool dragSource, bool dragValidTarget,
+                      bool dragInvalidTarget) const;
+    void drawTooltip(const PlayerRobot& player, const Inventory& inventory,
+                     const Layout& layout, Vector2 mouse) const;
+
+    bool open_ = false;
+    ItemId leftHand_ = ItemId::LaserPistol;
+    ItemId rightHand_ = ItemId::LaserPistol;
+    ItemId leftShoulder_ = ItemId::None;
+    ItemId rightShoulder_ = ItemId::ShoulderRocketPod;
+
+    DragSource dragSource_ = DragSource::None;
+    int dragInventoryIndex_ = -1;
+    Slot dragLoadoutSlot_ = Slot::LeftHand;
+    ItemId dragItem_ = ItemId::None;
+    Vector2 dragMouse_{};
+    int forcedHoverSlot_ = -1;
+};

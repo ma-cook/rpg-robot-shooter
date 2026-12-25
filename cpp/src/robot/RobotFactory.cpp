@@ -347,6 +347,8 @@ struct RobotRig::SharedMeshes {
     Mesh gunBody{}, gunAccent{}, gunDetail{};
     Mesh twoHandRifleBody{}, twoHandRifleAccent{}, twoHandRifleDetail{};
     Mesh shoulderCannonBody{}, shoulderCannonAccent{}, shoulderCannonDetail{};
+    Mesh shoulderRocketBody{}, shoulderRocketAccent{}, shoulderRocketDetail{};
+    Mesh shoulderRocketWarhead{};
 
     explicit SharedMeshes(const RobotBuild& b) {
         const bool isLarge = b.robotClass == RobotClass::Large;
@@ -937,11 +939,12 @@ struct RobotRig::SharedMeshes {
             gunBody = body.upload();
             gunAccent = accent.upload();
             gunDetail = detail.upload();
-        } else if (b.weaponLoadout == WeaponLoadout::TwoHandedRifle) {
-            // Medium robot (Heavy): large two-handed precision railgun rifle
-            // centered on the rear pistol grip (z = 0), with buttstock behind
-            // (-Z) to brace into the right shoulder and foregrip ahead (+Z) for
-            // the left hand.
+        }
+        if (b.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
+            b.robotClass == RobotClass::Standard) {
+            // Two-handed precision railgun rifle (Medium Heavy AI + equippable
+            // by Standard player mech): centered on rear pistol grip (z = 0),
+            // with buttstock behind (-Z) to brace into shoulder and foregrip ahead (+Z).
             MeshBuilder body, accent, detail;
             const float r = b.lowerArmWidth * 0.54f;
             const float foregripZ = b.lowerArmLen * 1.02f;
@@ -1033,6 +1036,64 @@ struct RobotRig::SharedMeshes {
             shoulderCannonAccent = accent.upload();
             shoulderCannonDetail = detail.upload();
         }
+
+        // --- Visible Shoulder-Mounted Rocket Launcher (shared by Player & Large) ---
+        {
+            MeshBuilder body, accent, detail, warhead;
+            const float r = b.lowerArmWidth * 0.42f;
+            const float len = b.barrelLength * 3.10f;
+
+            // Sturdy angled mounting pylon bolted down to the shoulder pauldron.
+            detail.addArmorWedge(Vector3{0.0f, -r * 1.05f, -len * 0.04f},
+                                 r * 0.85f, len * 0.24f, r * 0.56f, len * 0.18f,
+                                 r * 1.10f, 0.0f, 0.0f);
+            detail.addBevelBox(Vector3{0.0f, -r * 1.52f, -len * 0.04f},
+                               Vector3{r * 1.08f, r * 0.24f, len * 0.30f}, 0.08f);
+
+            // Faceted armored rocket pod casing (angular chamfered launcher body).
+            body.addChamferedHull({
+                {-len * 0.34f, r * 0.96f, r * 0.92f, 0.0f, 0.0f, 0.14f},
+                {len * 0.28f, r * 1.02f, r * 0.96f, 0.0f, 0.0f, 0.14f},
+                {len * 0.62f, r * 0.86f, r * 0.82f, 0.0f, 0.0f, 0.16f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+
+            // Sloped dorsal recoil-armor shroud atop the pod.
+            body.addArmorWedge(Vector3{0.0f, r * 0.96f, len * 0.06f},
+                               r * 1.56f, r * 0.32f, r * 1.04f, r * 0.22f,
+                               len * 0.64f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+
+            // Accent side guard plates & dorsal targeting lock-on rail.
+            for (const float sSide : {-1.0f, 1.0f}) {
+                accent.addBevelBox(
+                    Vector3{sSide * r * 0.96f, 0.0f, len * 0.16f},
+                    Vector3{r * 0.22f, r * 0.72f, len * 0.58f}, 0.08f);
+            }
+            accent.addBevelBox(Vector3{0.0f, r * 1.14f, len * 0.26f},
+                               Vector3{r * 0.34f, r * 0.22f, len * 0.44f}, 0.08f);
+
+            // Heavy octagonal launch tube extending forward into the nozzle collar.
+            detail.addHexDrum(Vector3{0.0f, 0.0f, len * 0.46f},
+                              r * 0.62f, r * 0.58f, len * 0.84f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+            // Flared reinforced front launch nozzle lip at the muzzle tip.
+            detail.addHexDrum(Vector3{0.0f, 0.0f, len * 0.88f},
+                              r * 0.62f, r * 0.76f, len * 0.12f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+            // Rear exhaust blast-vent cone behind the breech.
+            detail.addHexDrum(Vector3{0.0f, 0.0f, -len * 0.42f},
+                              r * 0.70f, r * 0.48f, len * 0.20f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+
+            // Loaded rocket warhead cone seated visibly right inside the front nozzle.
+            warhead.addHexDrum(Vector3{0.0f, 0.0f, len * 0.88f},
+                               r * 0.44f, r * 0.10f, len * 0.22f, 8,
+                               PI * 0.5f, 0.0f, 0.0f);
+
+            shoulderRocketBody = body.upload();
+            shoulderRocketAccent = accent.upload();
+            shoulderRocketDetail = detail.upload();
+            shoulderRocketWarhead = warhead.upload();
+        }
     }
 
     ~SharedMeshes() {
@@ -1069,6 +1130,10 @@ struct RobotRig::SharedMeshes {
         freeMesh(shoulderCannonBody);
         freeMesh(shoulderCannonAccent);
         freeMesh(shoulderCannonDetail);
+        freeMesh(shoulderRocketBody);
+        freeMesh(shoulderRocketAccent);
+        freeMesh(shoulderRocketDetail);
+        freeMesh(shoulderRocketWarhead);
     }
 
     SharedMeshes(const SharedMeshes&) = delete;
@@ -1177,6 +1242,8 @@ RobotBuild largeBuild() {
     build.maxEnergy = kLaserEnergyMax * 2.0f;
     build.energyRegen = kLaserEnergyRegen * 2.0f;
     build.shoulderLasers = true;
+    build.shoulderRocketRight = true;
+    build.shoulderRocketLeft = true;
 
     // Broad, imposing Dreadnought / Siege Titan skeleton proportions before
     // scaling to exactly 2.0x the height of the small (Standard) robot.
@@ -1446,30 +1513,56 @@ RobotRig::LegPose RobotRig::legPose(bool left) const {
 RobotRig::RiflePose RobotRig::riflePose() const {
     RiflePose pose;
     const float aim = std::clamp(armRaise, 0.0f, 1.0f);
-    // Hip-carry stance (walking & standing still): held across the front at
-    // hip height with both hands (right hand on rear grip, left on foregrip).
-    const Vector3 hipGrip{
-        build_.shoulderX * 0.48f,
-        build_.torsoBottomY + build_.torsoBottomHeight * 0.44f,
-        build_.torsoDepth * 0.72f,
-    };
-    const float hipPitch = 0.08f;   // slight downward barrel cant
-    const float hipYaw = -0.68f;    // angled across chest toward left foregrip
 
-    // Shoulder-braced aim stance: rifle lifts cleanly into the right shoulder
-    // pocket with buttstock braced and barrel aligned along armAimPitch.
-    const Vector3 aimGrip{
-        build_.shoulderX * 0.46f,
-        build_.shoulderY - build_.torsoTopHeight * 0.08f,
-        build_.shoulderZ + build_.upperArmLen * 0.76f,
-    };
-    const float aimPitch = -armAimPitch;
-    const float aimYaw = -0.22f;
+    if (!build_.bird) {
+        // Player / Standard humanoid robot carrying a two-handed rifle:
+        // - Hip stance (armRaise = 0): held in both hands pointing forward at
+        //   hip level. Right hand (-X) holds rear grip; left hand (+X) holds foregrip.
+        // - Aim stance (armRaise = 1): raised and braced firmly against the
+        //   right shoulder (-X) directly underneath the shoulder-mounted rocket pod.
+        const Vector3 hipGrip{
+            -build_.shoulderX * 0.24f,
+            build_.torsoBottomY + build_.torsoBottomHeight * 0.44f,
+            build_.torsoDepth * 0.72f,
+        };
+        const float hipPitch = 0.02f;
+        const float hipYaw = 0.14f;
 
-    pose.grip = Vector3Lerp(hipGrip, aimGrip, aim);
-    pose.pitch = hipPitch + (aimPitch - hipPitch) * aim;
-    pose.yaw = hipYaw + (aimYaw - hipYaw) * aim;
-    pose.roll = 0.0f;
+        const Vector3 aimGrip{
+            -build_.shoulderX * 0.44f,
+            build_.shoulderY - build_.torsoTopHeight * 0.14f,
+            build_.shoulderZ + build_.upperArmLen * 0.72f,
+        };
+        const float aimPitch = -armAimPitch;
+        const float aimYaw = 0.24f;
+
+        pose.grip = Vector3Lerp(hipGrip, aimGrip, aim);
+        pose.pitch = hipPitch + (aimPitch - hipPitch) * aim;
+        pose.yaw = hipYaw + (aimYaw - hipYaw) * aim;
+        pose.roll = 0.0f;
+    } else {
+        // Medium robot (Heavy): hip-carry across chest -> shoulder-braced aim.
+        const Vector3 hipGrip{
+            build_.shoulderX * 0.48f,
+            build_.torsoBottomY + build_.torsoBottomHeight * 0.44f,
+            build_.torsoDepth * 0.72f,
+        };
+        const float hipPitch = 0.08f;
+        const float hipYaw = -0.68f;
+
+        const Vector3 aimGrip{
+            build_.shoulderX * 0.46f,
+            build_.shoulderY - build_.torsoTopHeight * 0.08f,
+            build_.shoulderZ + build_.upperArmLen * 0.76f,
+        };
+        const float aimPitch = -armAimPitch;
+        const float aimYaw = -0.22f;
+
+        pose.grip = Vector3Lerp(hipGrip, aimGrip, aim);
+        pose.pitch = hipPitch + (aimPitch - hipPitch) * aim;
+        pose.yaw = hipYaw + (aimYaw - hipYaw) * aim;
+        pose.roll = 0.0f;
+    }
 
     // Match partTransform rotation order: Rx(pitch) then Ry(yaw).
     const auto rot = [&](const Vector3& v) {
@@ -1495,12 +1588,15 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
     const float side = left ? -1.0f : 1.0f;
     pose.shoulder = Vector3{side * build_.shoulderX, build_.shoulderY, build_.shoulderZ};
 
-    // Medium robot (TwoHandedRifle): analytical 2-bone IK connects BOTH arms
-    // and mechanical hands cleanly onto the rifle's rear grip (right) and
-    // forward foregrip (left) in both hip-carry and shoulder-aim stances.
+    // Two-handed rifle IK: connects BOTH arms and mechanical hands onto the
+    // rifle's rear grip and forward foregrip in both hip-carry and shoulder-aim stances.
     if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle) {
         const RiflePose rifle = riflePose();
-        const Vector3 target = left ? rifle.foregrip : rifle.grip;
+        // On Standard (!bird), right arm (-X, left==true) grips rear trigger
+        // below right shoulder rocket; left arm (+X, left==false) grips foregrip.
+        const Vector3 target =
+            build_.bird ? (left ? rifle.foregrip : rifle.grip)
+                        : (left ? rifle.grip : rifle.foregrip);
         const Vector3 delta = Vector3Subtract(target, pose.shoulder);
         const float L1 = build_.upperArmLen;
         const float L2 = build_.lowerArmLen;
@@ -1789,15 +1885,33 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
 
     // --- Articulated dorsal shoulder laser cannons (Large 4-laser Titan) ------
     if (build_.shoulderLasers && m.shoulderCannonBody.vertexCount > 0) {
-        const float mountY = build_.torsoTopY + build_.torsoTopHeight * 0.64f;
+        const float mountY = build_.torsoTopY + build_.torsoTopHeight * 0.72f;
         const float mountZ = build_.shoulderZ - build_.torsoTopDepth * 0.08f;
         for (const int side : {-1, 1}) {
-            const Vector3 pivot{static_cast<float>(side) * (build_.shoulderX * 0.88f),
+            const Vector3 pivot{static_cast<float>(side) * (build_.shoulderX * 0.56f),
                                 mountY, mountZ};
             const Matrix cannonXf = part(pivot, -armAimPitch, 0.0f, 0.0f);
             drawPart(*this, m.shoulderCannonBody, bodyMat, cannonXf, body);
             drawPart(*this, m.shoulderCannonAccent, accentMat, cannonXf, body);
             if (detail) drawPart(*this, m.shoulderCannonDetail, detailMat, cannonXf, body);
+        }
+    }
+
+    // --- Visible shoulder-mounted rocket launcher(s) (Player: right; Large: both) -
+    if (m.shoulderRocketBody.vertexCount > 0 &&
+        (build_.shoulderRocketRight || build_.shoulderRocketLeft)) {
+        const bool mounts[2] = {build_.shoulderRocketRight, build_.shoulderRocketLeft};
+        for (int idx = 0; idx < 2; ++idx) {
+            if (!mounts[idx]) continue;
+            const bool rightSide = (idx == 0);
+            const Vector3 pivot = shoulderRocketPivot(rightSide);
+            const Matrix rocketXf = part(pivot, -armAimPitch, 0.0f, 0.0f);
+            drawPart(*this, m.shoulderRocketBody, bodyMat, rocketXf, body);
+            drawPart(*this, m.shoulderRocketAccent, accentMat, rocketXf, body);
+            if (detail) drawPart(*this, m.shoulderRocketDetail, detailMat, rocketXf, body);
+            if (shoulderRocketLoaded && m.shoulderRocketWarhead.vertexCount > 0) {
+                drawPart(*this, m.shoulderRocketWarhead, accentMat, rocketXf, body);
+            }
         }
     }
 
@@ -1836,8 +1950,9 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, m.handAccent, accentMat, wristXf, body);
         if (detail) drawPart(*this, m.handDetail, detailMat, wristXf, body);
 
-        // DualPistols (Small) and DualRifles (Large): draw weapon held in each hand.
+        // DualPistols (Small) and DualRifles (Large): draw weapon held in each equipped hand.
         if (build_.weaponLoadout != WeaponLoadout::TwoHandedRifle &&
+            handWeaponVisible[left ? 0 : 1] &&
             m.gunBody.vertexCount > 0) {
             drawPart(*this, m.gunBody, bodyMat, wristXf, body);
             drawPart(*this, m.gunAccent, accentMat, wristXf, body);
@@ -1845,10 +1960,11 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         }
     }
 
-    // Medium robot (TwoHandedRifle): draw the two-handed rifle held at the hip
-    // (walk/idle) or braced into the right shoulder (aiming).
+    // Two-handed rifle: held at the hip (walk/idle) or braced into the right shoulder (aiming).
+    const bool rifleArmAlive = build_.bird ? !armDestroyed[1]
+                                           : (!armDestroyed[0] || !armDestroyed[1]);
     if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle &&
-        !armDestroyed[1] && m.twoHandRifleBody.vertexCount > 0) {
+        rifleArmAlive && m.twoHandRifleBody.vertexCount > 0) {
         const RiflePose rifle = riflePose();
         const Matrix rifleXf = part(rifle.grip, rifle.pitch, rifle.roll, rifle.yaw);
         drawPart(*this, m.twoHandRifleBody, bodyMat, rifleXf, body);
@@ -1969,12 +2085,31 @@ Vector3 RobotRig::muzzleWorld(bool left) const {
 
 Vector3 RobotRig::muzzleShoulderWorld(bool left) const {
     const float side = left ? -1.0f : 1.0f;
-    const Vector3 pivot{side * (build_.shoulderX * 0.88f),
-                        build_.torsoTopY + build_.torsoTopHeight * 0.64f,
+    const Vector3 pivot{side * (build_.shoulderX * 0.56f),
+                        build_.torsoTopY + build_.torsoTopHeight * 0.72f,
                         build_.shoulderZ - build_.torsoTopDepth * 0.08f};
     const float len = build_.barrelLength * 3.15f;
     const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
     return localToWorld(Vector3Add(pivot, Vector3Scale(aimDir, len)));
+}
+
+Vector3 RobotRig::shoulderRocketPivot(bool rightSide) const {
+    // Right-handed +Z forward: -X is the robot's right side (right edge of FP
+    // view and right shoulder in TP view); +X is the left shoulder.
+    const float side = rightSide ? -1.0f : 1.0f;
+    if (build_.robotClass == RobotClass::Large) {
+        return Vector3{side * (build_.shoulderX * 1.08f),
+                       build_.torsoTopY + build_.torsoTopHeight * 0.58f,
+                       build_.shoulderZ + build_.torsoTopDepth * 0.10f};
+    }
+    return Vector3{side * (build_.shoulderX * 0.96f),
+                   build_.torsoTopY + build_.torsoTopHeight * 0.56f,
+                   build_.shoulderZ + build_.torsoTopDepth * 0.14f};
+}
+
+float RobotRig::shoulderRocketNozzleZ() const {
+    // Matches the front lip of the flared octagonal launch nozzle (len * 0.94).
+    return build_.barrelLength * 3.10f * 0.94f;
 }
 
 Vector3 RobotRig::eyeWorld() const {
@@ -1993,10 +2128,25 @@ Vector3 RobotRig::headFaceWorld() const {
                                 build_.headDepth * 0.58f + 0.05f});
 }
 
-Vector3 RobotRig::rocketMuzzleWorld() const {
-    // Shoulder-mounted pod above the right shoulder plate; body space tracks
-    // the aim yaw (plus walk swagger) like the arm muzzles do.
-    return localToWorld(Vector3{build_.shoulderX, build_.shoulderY + 0.35f, 0.0f});
+Vector3 RobotRig::rocketMuzzleWorld(bool rightSide) const {
+    // Exact world-space front nozzle tip of the visible shoulder-mounted rocket
+    // launcher, tracking body yaw, aim pitch, and walk swagger identically to
+    // the drawn pod geometry.
+    const Vector3 pivot = shoulderRocketPivot(rightSide);
+    const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+    return localToWorld(Vector3Add(pivot, Vector3Scale(aimDir, shoulderRocketNozzleZ())));
+}
+
+Vector3 RobotRig::rifleGripWorld() const {
+    return localToWorld(riflePose().grip);
+}
+
+Vector3 RobotRig::rifleButtstockWorld() const {
+    const RiflePose rifle = riflePose();
+    Vector3 back{0.0f, build_.lowerArmWidth * 0.54f * 0.24f, -build_.lowerArmLen * 1.06f};
+    back = Vector3RotateByAxisAngle(back, Vector3{1.0f, 0.0f, 0.0f}, rifle.pitch);
+    back = Vector3RotateByAxisAngle(back, Vector3{0.0f, 1.0f, 0.0f}, rifle.yaw);
+    return localToWorld(Vector3Add(rifle.grip, back));
 }
 
 Vector3 RobotRig::footWorld(bool left) const {
@@ -2104,17 +2254,33 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
 
     // Dorsal shoulder laser cannon pods on Large 4-laser Titans (routed to Torso).
     if (build_.shoulderLasers) {
-        const float mountY = build_.torsoTopY + build_.torsoTopHeight * 0.64f;
+        const float mountY = build_.torsoTopY + build_.torsoTopHeight * 0.72f;
         const float mountZ = build_.shoulderZ - build_.torsoTopDepth * 0.08f;
         const float len = build_.barrelLength * 3.15f;
         const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
         for (const int side : {-1, 1}) {
-            const Vector3 pivot{static_cast<float>(side) * (build_.shoulderX * 0.88f),
+            const Vector3 pivot{static_cast<float>(side) * (build_.shoulderX * 0.56f),
                                 mountY, mountZ};
             const Vector3 center = Vector3Add(pivot, Vector3Scale(aimDir, len * 0.35f));
             testObb(center,
                     Vector3{build_.lowerArmWidth * 0.52f, build_.lowerArmWidth * 0.52f,
                             len * 0.62f},
+                    -armAimPitch, RobotPart::Torso, false, swaggerRoll);
+        }
+    }
+
+    // Shoulder-mounted rocket launcher pods (Player right shoulder, Large both shoulders).
+    if (build_.shoulderRocketRight || build_.shoulderRocketLeft) {
+        const float len = build_.barrelLength * 3.10f;
+        const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+        const bool mounts[2] = {build_.shoulderRocketRight, build_.shoulderRocketLeft};
+        for (int idx = 0; idx < 2; ++idx) {
+            if (!mounts[idx]) continue;
+            const Vector3 pivot = shoulderRocketPivot(idx == 0);
+            const Vector3 center = Vector3Add(pivot, Vector3Scale(aimDir, len * 0.25f));
+            testObb(center,
+                    Vector3{build_.lowerArmWidth * 0.48f, build_.lowerArmWidth * 0.48f,
+                            len * 0.56f},
                     -armAimPitch, RobotPart::Torso, false, swaggerRoll);
         }
     }

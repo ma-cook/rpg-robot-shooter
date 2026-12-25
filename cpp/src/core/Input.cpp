@@ -5,6 +5,8 @@ void InputManager::update() {
     rocketPressed_ = false;
     interactPressed_ = false;
     inventoryToggled_ = false;
+    worldMapToggled_ = false;
+    loadoutToggled_ = false;
 
     // Window lost focus: clear every pressed key/button and pending mouse
     // movement (the JS original resets on the window blur event).
@@ -25,6 +27,8 @@ void InputManager::update() {
     dashPressed_ = IsKeyPressed(KEY_LEFT_CONTROL) || IsKeyPressed(KEY_RIGHT_CONTROL);
     interactPressed_ = IsKeyPressed(KEY_E);
     inventoryToggled_ = IsKeyPressed(KEY_I);
+    worldMapToggled_ = IsKeyPressed(KEY_M);
+    loadoutToggled_ = IsKeyPressed(KEY_U);
 
     // Pointer lock ≈ disabled cursor. Click acquires it; Escape releases it
     // (the browser exits pointer lock on Escape too).
@@ -91,6 +95,8 @@ void InputManager::reset() {
     rocketPressed_ = false;
     interactPressed_ = false;
     inventoryToggled_ = false;
+    worldMapToggled_ = false;
+    loadoutToggled_ = false;
     dx_ = 0.0f;
     dy_ = 0.0f;
 }

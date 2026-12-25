@@ -90,6 +90,27 @@ void CollapseSystem::onPieceDeath(Damageable& entity) {
     } else if (piece->floorIndex >= 0) {
         evaluateFloor(*owner, piece->floorIndex);
     }
+
+    // Also catch buildings destroyed across multiple floors without hitting
+    // the single-floor trigger yet (e.g., upper-floor destruction).
+    if (!owner->scrapSpawned && owner->floors > 0 &&
+        (highway_ == nullptr || owner != &highway_->building)) {
+        int totalStruct = 0;
+        int deadStruct = 0;
+        for (const auto& p : owner->pieces) {
+            if (!p) continue;
+            if (p->type == PieceType::Pillar || p->type == PieceType::WallPanel ||
+                p->type == PieceType::WindowFrame || p->type == PieceType::WindowGlass) {
+                ++totalStruct;
+                if (p->health <= 0.0f || p->state != PieceState::Standing) ++deadStruct;
+            }
+        }
+        if (totalStruct > 0 &&
+            static_cast<float>(deadStruct) / static_cast<float>(totalStruct) > 0.45f) {
+            owner->scrapSpawned = true;
+            if (onBuildingDestroyed_) onBuildingDestroyed_(*owner);
+        }
+    }
 }
 
 void CollapseSystem::evaluateFloor(Building& building, int floor) {
@@ -101,6 +122,15 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
     damageSystem_.notifyNavigationChanged();
     building.triggerCollapse(floor);
     activeDirty_ = true;  // newly falling pieces must join the work list
+
+    // Ground-floor collapse (or collapse of a low-rise building) destroys the
+    // building and flings out its 1 ton of salvageable scrap metal once.
+    if (!building.scrapSpawned &&
+        (highway_ == nullptr || &building != &highway_->building) &&
+        (floor == 0 || building.floors <= 2)) {
+        building.scrapSpawned = true;
+        if (onBuildingDestroyed_) onBuildingDestroyed_(building);
+    }
 }
 
 float CollapseSystem::fallDamage(const BuildingPiece& piece) const {

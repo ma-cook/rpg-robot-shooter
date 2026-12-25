@@ -78,8 +78,18 @@ public:
     [[nodiscard]] float deckTop() const { return deckTop_; }
 
 private:
+    [[nodiscard]] bool nearHighwayFootprint(const Vector3& pos) const;
+
     std::vector<RampSurface> ramps_;
+    std::vector<const BuildingPiece*> surfacePieces_;  // pre-filtered HighwayDeck + HighwayRail
+    std::vector<const BuildingPiece*> deckPieces_;     // pre-filtered HighwayDeck only
     float deckTop_ = 9.6f;
+    // Fast oval-ring / AABB early-out parameters.
+    bool isOval_ = false;
+    Vector3 ringCenter_{};
+    float ringRadiusX_ = 0.0f;
+    float ringRadiusZ_ = 0.0f;
+    float ringBandPad_ = 32.0f;
 
     friend Highway createHighway(const Vector3& center, float halfLength,
                                  DamageSystem& damageSystem);

@@ -1,0 +1,992 @@
+#include "ui/MechLoadout.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include "player/PlayerRobot.hpp"
+#include "ui/ScrapIcon.hpp"
+
+namespace {
+constexpr Color kPanelBg{11, 15, 23, 240};
+constexpr Color kPanelBorder{68, 128, 198, 225};
+constexpr Color kHeaderColor{150, 214, 255, 255};
+constexpr Color kSlotBg{20, 27, 40, 228};
+constexpr Color kSlotHoverBg{30, 44, 66, 244};
+constexpr Color kSlotWeaponBg{22, 31, 46, 236};
+constexpr Color kSlotBorder{66, 86, 114, 210};
+constexpr Color kSlotWeaponBorder{84, 154, 225, 230};
+constexpr Color kValidDropBorder{92, 245, 148, 255};
+constexpr Color kInvalidDropBorder{235, 92, 92, 235};
+
+const char* slotTitle(MechLoadout::Slot slot) {
+    switch (slot) {
+        case MechLoadout::Slot::Head:          return "HEAD";
+        case MechLoadout::Slot::Torso:         return "TORSO";
+        case MechLoadout::Slot::LeftArm:       return "LEFT ARM";
+        case MechLoadout::Slot::RightArm:      return "RIGHT ARM";
+        case MechLoadout::Slot::LeftLeg:       return "LEFT LEG";
+        case MechLoadout::Slot::RightLeg:      return "RIGHT LEG";
+        case MechLoadout::Slot::Reactor:       return "REACTOR";
+        case MechLoadout::Slot::JumpJets:      return "JUMP JETS";
+        case MechLoadout::Slot::LeftShoulder:  return "L. SHOULDER";
+        case MechLoadout::Slot::RightShoulder: return "R. SHOULDER";
+        case MechLoadout::Slot::LeftHand:      return "LEFT HAND";
+        case MechLoadout::Slot::RightHand:     return "RIGHT HAND";
+        case MechLoadout::Slot::Count:         break;
+    }
+    return "";
+}
+
+const char* stockPartName(MechLoadout::Slot slot) {
+    switch (slot) {
+        case MechLoadout::Slot::Head:     return "MK-I SENSOR HEAD";
+        case MechLoadout::Slot::Torso:    return "MK-I ARMORED CORE";
+        case MechLoadout::Slot::LeftArm:  return "MK-I MANIPULATOR";
+        case MechLoadout::Slot::RightArm: return "MK-I MANIPULATOR";
+        case MechLoadout::Slot::LeftLeg:  return "MK-I STRIDE LEG";
+        case MechLoadout::Slot::RightLeg: return "MK-I STRIDE LEG";
+        case MechLoadout::Slot::Reactor:  return "MK-I FUSION CORE";
+        case MechLoadout::Slot::JumpJets: return "MK-I THRUST PACK";
+        default: return "";
+    }
+}
+
+void drawWeaponIcon(ItemId id, Rectangle r, Color accent) {
+    const float sz = std::max(8.0f, std::min(r.width, r.height) - 6.0f);
+    const float ix = r.x + (r.width - sz) * 0.5f;
+    const float iy = r.y + (r.height - sz) * 0.5f;
+    switch (id) {
+        case ItemId::LaserPistol:
+            ui::drawPistolIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::LaserRifle:
+            ui::drawRifleIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::ShoulderRocketPod:
+            ui::drawRocketPodIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::ScrapMetal:
+            ui::drawScrapMetalIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::None:
+            break;
+    }
+}
+
+/** Crisp procedural mini-icon for stock mech chassis/internal part slots. */
+void drawStockPartIcon(MechLoadout::Slot slot, Rectangle r, Color accent) {
+    const float cx = r.x + r.width * 0.5f;
+    const float cy = r.y + r.height * 0.5f;
+    const float s = std::min(r.width, r.height);
+    const Color steel{145, 168, 196, 255};
+    const Color dark{36, 46, 62, 255};
+
+    switch (slot) {
+        case MechLoadout::Slot::Head:
+            DrawRectangleRounded(Rectangle{cx - s * 0.28f, cy - s * 0.26f, s * 0.56f, s * 0.50f},
+                                 0.22f, 4, steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.22f), static_cast<int>(cy - s * 0.08f),
+                          static_cast<int>(s * 0.44f), static_cast<int>(s * 0.14f), accent);
+            break;
+        case MechLoadout::Slot::Torso:
+            DrawRectangleRounded(Rectangle{cx - s * 0.34f, cy - s * 0.30f, s * 0.68f, s * 0.58f},
+                                 0.14f, 4, steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.14f), static_cast<int>(cy - s * 0.12f),
+                          static_cast<int>(s * 0.28f), static_cast<int>(s * 0.20f), accent);
+            break;
+        case MechLoadout::Slot::LeftArm:
+        case MechLoadout::Slot::RightArm:
+            DrawRectangle(static_cast<int>(cx - s * 0.14f), static_cast<int>(cy - s * 0.34f),
+                          static_cast<int>(s * 0.28f), static_cast<int>(s * 0.28f), steel);
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy - s * 0.02f), s * 0.12f, accent);
+            DrawRectangle(static_cast<int>(cx - s * 0.12f), static_cast<int>(cy + s * 0.06f),
+                          static_cast<int>(s * 0.24f), static_cast<int>(s * 0.28f), dark);
+            break;
+        case MechLoadout::Slot::LeftLeg:
+        case MechLoadout::Slot::RightLeg:
+            DrawRectangle(static_cast<int>(cx - s * 0.16f), static_cast<int>(cy - s * 0.34f),
+                          static_cast<int>(s * 0.30f), static_cast<int>(s * 0.28f), steel);
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.11f, accent);
+            DrawRectangle(static_cast<int>(cx - s * 0.14f), static_cast<int>(cy + s * 0.04f),
+                          static_cast<int>(s * 0.26f), static_cast<int>(s * 0.24f), steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.18f), static_cast<int>(cy + s * 0.26f),
+                          static_cast<int>(s * 0.40f), static_cast<int>(s * 0.10f), accent);
+            break;
+        case MechLoadout::Slot::Reactor:
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.34f, dark);
+            DrawCircleLines(static_cast<int>(cx), static_cast<int>(cy), s * 0.32f, steel);
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.18f, accent);
+            break;
+        case MechLoadout::Slot::JumpJets:
+            DrawRectangle(static_cast<int>(cx - s * 0.26f), static_cast<int>(cy - s * 0.26f),
+                          static_cast<int>(s * 0.20f), static_cast<int>(s * 0.44f), steel);
+            DrawRectangle(static_cast<int>(cx + s * 0.06f), static_cast<int>(cy - s * 0.26f),
+                          static_cast<int>(s * 0.20f), static_cast<int>(s * 0.44f), steel);
+            DrawTriangle(Vector2{cx - s * 0.24f, cy + s * 0.20f},
+                         Vector2{cx - s * 0.16f, cy + s * 0.38f},
+                         Vector2{cx - s * 0.08f, cy + s * 0.20f}, accent);
+            DrawTriangle(Vector2{cx + s * 0.08f, cy + s * 0.20f},
+                         Vector2{cx + s * 0.16f, cy + s * 0.38f},
+                         Vector2{cx + s * 0.24f, cy + s * 0.20f}, accent);
+            break;
+        default:
+            break;
+    }
+}
+
+Color partHealthColor(const PartVitals& pv) {
+    if (pv.destroyed || pv.health <= 0.0f) return Color{235, 86, 86, 255};
+    const float pct = pv.max > 0.0f ? (pv.health / pv.max) : 1.0f;
+    if (pct < 0.5f) return Color{245, 178, 76, 255};
+    return Color{102, 232, 160, 255};
+}
+}  // namespace
+
+void MechLoadout::resetToStock() {
+    leftHand_ = ItemId::LaserPistol;
+    rightHand_ = ItemId::LaserPistol;
+    leftShoulder_ = ItemId::None;
+    rightShoulder_ = ItemId::ShoulderRocketPod;
+    dragSource_ = DragSource::None;
+    dragItem_ = ItemId::None;
+    dragInventoryIndex_ = -1;
+}
+
+void MechLoadout::setOpen(bool open) {
+    open_ = open;
+    if (!open_) {
+        dragSource_ = DragSource::None;
+        dragItem_ = ItemId::None;
+        dragInventoryIndex_ = -1;
+    }
+}
+
+void MechLoadout::restoreWeapons(ItemId leftHand, ItemId rightHand,
+                                 ItemId leftShoulder, ItemId rightShoulder) {
+    leftHand_ = leftHand;
+    rightHand_ = rightHand;
+    // Enforce two-handed invariant cleanly.
+    if (leftHand_ == ItemId::LaserRifle || rightHand_ == ItemId::LaserRifle) {
+        leftHand_ = ItemId::LaserRifle;
+        rightHand_ = ItemId::LaserRifle;
+    }
+    leftShoulder_ = leftShoulder;
+    rightShoulder_ = rightShoulder;
+}
+
+void MechLoadout::syncToRobot(PlayerRobot& player) const {
+    const bool rifle = hasTwoHandedRifle();
+    const bool rightPistol = rightHand_ == ItemId::LaserPistol;
+    const bool leftPistol = leftHand_ == ItemId::LaserPistol;
+    player.rig.setEquippedHandWeapons(rightPistol, leftPistol, rifle);
+    player.rig.setShoulderRockets(rightShoulder_ == ItemId::ShoulderRocketPod,
+                                  leftShoulder_ == ItemId::ShoulderRocketPod);
+}
+
+bool MechLoadout::isWeaponSlot(Slot slot) {
+    return isHandWeaponSlot(slot) || isShoulderWeaponSlot(slot);
+}
+
+bool MechLoadout::isHandWeaponSlot(Slot slot) {
+    return slot == Slot::LeftHand || slot == Slot::RightHand;
+}
+
+bool MechLoadout::isShoulderWeaponSlot(Slot slot) {
+    return slot == Slot::LeftShoulder || slot == Slot::RightShoulder;
+}
+
+bool MechLoadout::weaponFitsSlot(ItemId item, Slot slot) {
+    const ItemDef& def = Inventory::itemDef(item);
+    if (!def.isWeapon) return false;
+    if (def.shoulderWeapon) return isShoulderWeaponSlot(slot);
+    return isHandWeaponSlot(slot);
+}
+
+ItemId MechLoadout::weaponInSlot(Slot slot) const {
+    switch (slot) {
+        case Slot::LeftHand:      return leftHand_;
+        case Slot::RightHand:     return rightHand_;
+        case Slot::LeftShoulder:  return leftShoulder_;
+        case Slot::RightShoulder: return rightShoulder_;
+        default:                  return ItemId::None;
+    }
+}
+
+void MechLoadout::setWeaponInSlot(Slot slot, ItemId item) {
+    switch (slot) {
+        case Slot::LeftHand:      leftHand_ = item; break;
+        case Slot::RightHand:     rightHand_ = item; break;
+        case Slot::LeftShoulder:  leftShoulder_ = item; break;
+        case Slot::RightShoulder: rightShoulder_ = item; break;
+        default: break;
+    }
+}
+
+bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
+                                         Inventory& inventory,
+                                         std::string* messageOut) {
+    if (invSlotIdx < 0 || invSlotIdx >= Inventory::kSlotCount) return false;
+    const InventorySlot src = inventory.slots()[static_cast<size_t>(invSlotIdx)];
+    if (src.empty()) return false;
+    if (!weaponFitsSlot(src.id, targetSlot)) {
+        if (messageOut != nullptr) {
+            *messageOut = "INCOMPATIBLE WEAPON SLOT";
+        }
+        return false;
+    }
+
+    const ItemId newItem = src.id;
+    const ItemDef& newDef = Inventory::itemDef(newItem);
+
+    // Gather displaced weapons that must return to Inventory.
+    ItemId displaced[2] = {ItemId::None, ItemId::None};
+    int displacedCount = 0;
+
+    if (isHandWeaponSlot(targetSlot)) {
+        if (newDef.twoHanded) {
+            // Two-handed rifle replaces BOTH hand weapon slots!
+            if (hasTwoHandedRifle()) {
+                displaced[displacedCount++] = ItemId::LaserRifle;
+            } else {
+                if (leftHand_ != ItemId::None) displaced[displacedCount++] = leftHand_;
+                if (rightHand_ != ItemId::None) displaced[displacedCount++] = rightHand_;
+            }
+        } else {
+            // One-handed pistol: if currently holding a 2H rifle, return the rifle
+            // and clear both hand slots before placing the pistol.
+            if (hasTwoHandedRifle()) {
+                displaced[displacedCount++] = ItemId::LaserRifle;
+            } else {
+                const ItemId cur = weaponInSlot(targetSlot);
+                if (cur != ItemId::None) displaced[displacedCount++] = cur;
+            }
+        }
+    } else {
+        const ItemId cur = weaponInSlot(targetSlot);
+        if (cur != ItemId::None) displaced[displacedCount++] = cur;
+    }
+
+    // Temporarily vacate source slot and verify Inventory can hold displaced items.
+    const float srcWeight = src.weightTons;
+    inventory.clearSlot(invSlotIdx);
+
+    float displacedWeight = 0.0f;
+    for (int i = 0; i < displacedCount; ++i) {
+        displacedWeight += Inventory::itemDef(displaced[i]).unitWeightTons;
+    }
+    const int freeSlots = Inventory::kSlotCount - inventory.usedSlotCount();
+    if (displacedCount > freeSlots ||
+        displacedWeight > inventory.remainingCapacityTons() + 1e-4f) {
+        // Revert cleanly so nothing is lost.
+        inventory.setSlot(invSlotIdx, src.id, srcWeight);
+        if (messageOut != nullptr) {
+            *messageOut = "NEED FREE INVENTORY SPACE TO SWAP WEAPON";
+        }
+        return false;
+    }
+
+    for (int i = 0; i < displacedCount; ++i) {
+        inventory.addItem(displaced[i], Inventory::itemDef(displaced[i]).unitWeightTons);
+    }
+
+    if (isHandWeaponSlot(targetSlot)) {
+        if (newDef.twoHanded) {
+            leftHand_ = newItem;
+            rightHand_ = newItem;
+        } else {
+            if (hasTwoHandedRifle()) {
+                leftHand_ = ItemId::None;
+                rightHand_ = ItemId::None;
+            }
+            setWeaponInSlot(targetSlot, newItem);
+        }
+    } else {
+        setWeaponInSlot(targetSlot, newItem);
+    }
+
+    if (messageOut != nullptr) {
+        if (newDef.twoHanded) {
+            *messageOut = TextFormat("EQUIPPED %s (BOTH HANDS)", newDef.shortLabel);
+        } else {
+            *messageOut = TextFormat("EQUIPPED %s -> %s", newDef.shortLabel, slotTitle(targetSlot));
+        }
+    }
+    return true;
+}
+
+bool MechLoadout::unequipToInventory(Slot sourceSlot, Inventory& inventory,
+                                     std::string* messageOut) {
+    if (!isWeaponSlot(sourceSlot)) return false;
+    const ItemId item = weaponInSlot(sourceSlot);
+    if (item == ItemId::None) return false;
+
+    const ItemDef& def = Inventory::itemDef(item);
+    if (inventory.usedSlotCount() >= Inventory::kSlotCount ||
+        inventory.remainingCapacityTons() + 1e-4f < def.unitWeightTons) {
+        if (messageOut != nullptr) {
+            *messageOut = "CARGO FULL - CANNOT UNEQUIP WEAPON";
+        }
+        return false;
+    }
+
+    inventory.addItem(item, def.unitWeightTons);
+    if (isHandWeaponSlot(sourceSlot) && hasTwoHandedRifle()) {
+        leftHand_ = ItemId::None;
+        rightHand_ = ItemId::None;
+    } else {
+        setWeaponInSlot(sourceSlot, ItemId::None);
+    }
+
+    if (messageOut != nullptr) {
+        *messageOut = TextFormat("STORED %s IN INVENTORY", def.shortLabel);
+    }
+    return true;
+}
+
+bool MechLoadout::swapWeaponSlots(Slot fromSlot, Slot toSlot, std::string* messageOut) {
+    if (fromSlot == toSlot || !isWeaponSlot(fromSlot) || !isWeaponSlot(toSlot)) return false;
+    const ItemId fromItem = weaponInSlot(fromSlot);
+    if (fromItem == ItemId::None || !weaponFitsSlot(fromItem, toSlot)) return false;
+    if (isHandWeaponSlot(fromSlot) && hasTwoHandedRifle()) return false;  // already occupies both
+
+    const ItemId toItem = weaponInSlot(toSlot);
+    setWeaponInSlot(toSlot, fromItem);
+    setWeaponInSlot(fromSlot, toItem);
+    if (messageOut != nullptr) {
+        *messageOut = TextFormat("MOVED %s -> %s",
+                                 Inventory::itemDef(fromItem).shortLabel,
+                                 slotTitle(toSlot));
+    }
+    return true;
+}
+
+MechLoadout::Layout MechLoadout::computeLayout() const {
+    Layout lay{};
+    const int sw = GetScreenWidth();
+    const int sh = GetScreenHeight();
+
+    // Keep clean clearance from the right-hand Inventory panel (304px + 16px margin).
+    const float invLeft = static_cast<float>(sw) - 328.0f;
+    const float panelX = 20.0f;
+    const float panelW = std::clamp(invLeft - panelX - 14.0f, 640.0f, 916.0f);
+    const float panelH = std::clamp(static_cast<float>(sh) - 56.0f, 540.0f, 668.0f);
+    const float panelY = (static_cast<float>(sh) - panelH) * 0.5f;
+    lay.panel = Rectangle{panelX, panelY, panelW, panelH};
+
+    const float colW = std::clamp(panelW * 0.275f, 192.0f, 248.0f);
+    const float topY = panelY + 58.0f;
+    const float usableH = panelH - 84.0f;
+    const float gap = 8.0f;
+    const float slotH = (usableH - gap * 5.0f) / 6.0f;
+
+    const float leftX = panelX + 16.0f;
+    const float rightX = panelX + panelW - 16.0f - colW;
+
+    // Left column (6 slots): Chassis + Internals
+    const Slot leftCol[6] = {
+        Slot::Head, Slot::Torso, Slot::LeftArm, Slot::LeftLeg, Slot::Reactor, Slot::JumpJets
+    };
+    for (int i = 0; i < 6; ++i) {
+        lay.slots[static_cast<int>(leftCol[i])] =
+            Rectangle{leftX, topY + static_cast<float>(i) * (slotH + gap), colW, slotH};
+    }
+
+    // Right column (6 slots): Right Chassis + Shoulder & Hand Weapon Hardpoints
+    const Slot rightCol[6] = {
+        Slot::RightArm, Slot::RightLeg,
+        Slot::LeftShoulder, Slot::RightShoulder,
+        Slot::LeftHand, Slot::RightHand
+    };
+    for (int i = 0; i < 6; ++i) {
+        lay.slots[static_cast<int>(rightCol[i])] =
+            Rectangle{rightX, topY + static_cast<float>(i) * (slotH + gap), colW, slotH};
+    }
+
+    const float mechX = leftX + colW + 14.0f;
+    const float mechW = std::max(160.0f, rightX - mechX - 14.0f);
+    lay.mechViewport = Rectangle{mechX, topY, mechW, usableH};
+    return lay;
+}
+
+int MechLoadout::hitTestLoadoutSlot(const Layout& layout, Vector2 mouse) const {
+    for (int i = 0; i < static_cast<int>(Slot::Count); ++i) {
+        if (CheckCollisionPointRec(mouse, layout.slots[i])) return i;
+    }
+    return -1;
+}
+
+bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
+                           std::string* messageOut) {
+    if (!open_) return false;
+
+    const Layout layout = computeLayout();
+    const Vector2 mouse = GetMousePosition();
+    dragMouse_ = mouse;
+
+    bool changed = false;
+
+    // Begin drag on left-mouse press over a weapon in Inventory or a weapon slot.
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        const int invHit = inventory.hitTestSlot(mouse);
+        if (invHit >= 0) {
+            const InventorySlot s = inventory.slots()[static_cast<size_t>(invHit)];
+            if (!s.empty() && Inventory::itemDef(s.id).isWeapon) {
+                dragSource_ = DragSource::InventorySlot;
+                dragInventoryIndex_ = invHit;
+                dragItem_ = s.id;
+            }
+        } else {
+            const int slotHit = hitTestLoadoutSlot(layout, mouse);
+            if (slotHit >= 0) {
+                const Slot slot = static_cast<Slot>(slotHit);
+                if (isWeaponSlot(slot)) {
+                    const ItemId item = weaponInSlot(slot);
+                    if (item != ItemId::None) {
+                        dragSource_ = DragSource::LoadoutSlot;
+                        dragLoadoutSlot_ = slot;
+                        dragItem_ = item;
+                    }
+                }
+            }
+        }
+    }
+
+    // Complete drop on left-mouse release.
+    if (dragSource_ != DragSource::None && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+        const int slotHit = hitTestLoadoutSlot(layout, mouse);
+        const bool overInventory =
+            inventory.isOpen() && CheckCollisionPointRec(mouse, inventory.overlayPanelRect());
+
+        if (dragSource_ == DragSource::InventorySlot) {
+            if (slotHit >= 0) {
+                changed = equipFromInventorySlot(
+                    dragInventoryIndex_, static_cast<Slot>(slotHit), inventory, messageOut);
+            }
+        } else if (dragSource_ == DragSource::LoadoutSlot) {
+            if (overInventory) {
+                changed = unequipToInventory(dragLoadoutSlot_, inventory, messageOut);
+            } else if (slotHit >= 0) {
+                changed = swapWeaponSlots(dragLoadoutSlot_, static_cast<Slot>(slotHit), messageOut);
+            }
+        }
+
+        dragSource_ = DragSource::None;
+        dragItem_ = ItemId::None;
+        dragInventoryIndex_ = -1;
+    }
+
+    if (changed) {
+        syncToRobot(player);
+    }
+    return changed;
+}
+
+void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& player) const {
+    // Blueprint bay background + fine holographic grid.
+    DrawRectangleRec(area, Color{14, 21, 33, 232});
+    DrawRectangleLinesEx(area, 1.5f, Color{58, 108, 168, 185});
+
+    const Color gridCol{42, 76, 118, 42};
+    for (float gx = area.x + 24.0f; gx < area.x + area.width; gx += 24.0f) {
+        DrawLine(static_cast<int>(gx), static_cast<int>(area.y),
+                 static_cast<int>(gx), static_cast<int>(area.y + area.height), gridCol);
+    }
+    for (float gy = area.y + 24.0f; gy < area.y + area.height; gy += 24.0f) {
+        DrawLine(static_cast<int>(area.x), static_cast<int>(gy),
+                 static_cast<int>(area.x + area.width), static_cast<int>(gy), gridCol);
+    }
+
+    const float cx = area.x + area.width * 0.5f;
+    const float top = area.y + 34.0f;
+    const float s = std::min(area.width / 250.0f, (area.height - 64.0f) / 420.0f);
+
+    const Color armorLight{154, 174, 200, 255};
+    const Color armorMid{114, 134, 160, 255};
+    const Color armorDark{50, 62, 82, 255};
+    const Color accentCyan{77, 172, 255, 255};
+    const Color outline{22, 30, 44, 255};
+
+    const auto partTint = [&](RobotPart part, Color base) -> Color {
+        const PartVitals& pv = player.parts[static_cast<int>(part)];
+        if (pv.destroyed) return Color{110, 44, 48, 170};
+        const float pct = pv.max > 0.0f ? (pv.health / pv.max) : 1.0f;
+        if (pct < 0.65f) return ColorLerp(Color{220, 128, 62, 255}, base, pct / 0.65f);
+        return base;
+    };
+
+    // Subtle platform ring beneath mech feet.
+    DrawEllipse(static_cast<int>(cx), static_cast<int>(top + 382.0f * s),
+                82.0f * s, 14.0f * s, Color{48, 118, 198, 45});
+    DrawEllipseLines(static_cast<int>(cx), static_cast<int>(top + 382.0f * s),
+                     82.0f * s, 14.0f * s, Color{76, 162, 240, 115});
+
+    // --- Jump Jet Thruster Pack (peeking behind upper torso) ---
+    for (const float side : {-1.0f, 1.0f}) {
+        const float jx = cx + side * 48.0f * s - 12.0f * s;
+        DrawRectangleRounded(Rectangle{jx, top + 86.0f * s, 24.0f * s, 68.0f * s},
+                             0.18f, 4, armorDark);
+        DrawTriangle(Vector2{jx + 4.0f * s, top + 154.0f * s},
+                     Vector2{jx + 12.0f * s, top + 174.0f * s},
+                     Vector2{jx + 20.0f * s, top + 154.0f * s},
+                     Color{82, 210, 255, 165});
+    }
+
+    // --- Shoulder-Mounted Rocket Pod(s) (Left = viewer left, Right = viewer right) ---
+    const auto drawPod = [&](float sideDir) {
+        const float px = cx + sideDir * 66.0f * s - 16.0f * s;
+        const float py = top + 34.0f * s;
+        // Pylon strut down into shoulder.
+        DrawRectangle(static_cast<int>(cx + sideDir * 56.0f * s - 5.0f * s),
+                      static_cast<int>(py + 34.0f * s),
+                      static_cast<int>(10.0f * s), static_cast<int>(26.0f * s), armorDark);
+        // Octagonal launcher pod casing + orange warhead glow.
+        DrawRectangleRounded(Rectangle{px, py, 32.0f * s, 38.0f * s}, 0.2f, 4, armorMid);
+        DrawRectangleLinesEx(Rectangle{px, py, 32.0f * s, 38.0f * s}, 1.5f, outline);
+        DrawCircle(static_cast<int>(px + 16.0f * s), static_cast<int>(py + 19.0f * s),
+                   10.5f * s, armorDark);
+        DrawCircle(static_cast<int>(px + 16.0f * s), static_cast<int>(py + 19.0f * s),
+                   6.5f * s, Color{255, 142, 62, 255});
+    };
+    // Viewer right (+1) = mech's Right Shoulder; viewer left (-1) = mech's Left Shoulder.
+    if (leftShoulder_ == ItemId::ShoulderRocketPod) drawPod(-1.0f);
+    if (rightShoulder_ == ItemId::ShoulderRocketPod) drawPod(1.0f);
+
+    // --- Legs (Left Leg = viewer left, Right Leg = viewer right) ---
+    const auto drawLeg = [&](float sideDir, RobotPart part) {
+        const Color col = partTint(part, armorLight);
+        const float lx = cx + sideDir * 30.0f * s;
+        // Hip + armored thigh greave.
+        DrawRectangleRounded(Rectangle{lx - 17.0f * s, top + 216.0f * s, 34.0f * s, 72.0f * s},
+                             0.16f, 4, col);
+        DrawRectangleLinesEx(Rectangle{lx - 17.0f * s, top + 216.0f * s, 34.0f * s, 72.0f * s},
+                             1.5f, outline);
+        // Knee actuator.
+        DrawRectangleRounded(Rectangle{lx - 14.0f * s, top + 284.0f * s, 28.0f * s, 18.0f * s},
+                             0.25f, 4, accentCyan);
+        // Angular shin armor.
+        DrawRectangleRounded(Rectangle{lx - 15.0f * s, top + 298.0f * s, 30.0f * s, 68.0f * s},
+                             0.14f, 4, armorMid);
+        DrawRectangleLinesEx(Rectangle{lx - 15.0f * s, top + 298.0f * s, 30.0f * s, 68.0f * s},
+                             1.5f, outline);
+        // Broad mech foot pad.
+        DrawRectangleRounded(Rectangle{lx - 21.0f * s, top + 362.0f * s, 42.0f * s, 18.0f * s},
+                             0.2f, 4, armorDark);
+        DrawRectangle(static_cast<int>(lx - 16.0f * s), static_cast<int>(top + 366.0f * s),
+                      static_cast<int>(32.0f * s), static_cast<int>(4.0f * s), accentCyan);
+    };
+    drawLeg(-1.0f, RobotPart::LegL);
+    drawLeg(1.0f, RobotPart::LegR);
+
+    // --- Pelvis / Lower Torso ---
+    const Color torsoCol = partTint(RobotPart::Torso, armorLight);
+    DrawRectangleRounded(Rectangle{cx - 42.0f * s, top + 178.0f * s, 84.0f * s, 44.0f * s},
+                         0.15f, 4, armorMid);
+    DrawRectangleLinesEx(Rectangle{cx - 42.0f * s, top + 178.0f * s, 84.0f * s, 44.0f * s},
+                         1.5f, outline);
+
+    // --- Upper Torso / Chest Core + Reactor Window ---
+    DrawRectangleRounded(Rectangle{cx - 56.0f * s, top + 82.0f * s, 112.0f * s, 102.0f * s},
+                         0.14f, 4, torsoCol);
+    DrawRectangleLinesEx(Rectangle{cx - 56.0f * s, top + 82.0f * s, 112.0f * s, 102.0f * s},
+                         1.8f, outline);
+    // Chest armor bevel plates + glowing Fusion Reactor core.
+    DrawRectangleRounded(Rectangle{cx - 34.0f * s, top + 98.0f * s, 68.0f * s, 54.0f * s},
+                         0.16f, 4, armorDark);
+    DrawCircle(static_cast<int>(cx), static_cast<int>(top + 124.0f * s), 16.0f * s,
+               Color{42, 130, 220, 120});
+    DrawCircle(static_cast<int>(cx), static_cast<int>(top + 124.0f * s), 10.0f * s,
+               Color{110, 228, 255, 255});
+
+    // --- Head + Glowing Cyan Visor ---
+    const Color headCol = partTint(RobotPart::Head, armorLight);
+    DrawRectangle(static_cast<int>(cx - 12.0f * s), static_cast<int>(top + 66.0f * s),
+                  static_cast<int>(24.0f * s), static_cast<int>(18.0f * s), armorDark);
+    DrawRectangleRounded(Rectangle{cx - 26.0f * s, top + 20.0f * s, 52.0f * s, 48.0f * s},
+                         0.22f, 4, headCol);
+    DrawRectangleLinesEx(Rectangle{cx - 26.0f * s, top + 20.0f * s, 52.0f * s, 48.0f * s},
+                         1.6f, outline);
+    // Visor slit.
+    DrawRectangleRounded(Rectangle{cx - 20.0f * s, top + 36.0f * s, 40.0f * s, 12.0f * s},
+                         0.3f, 4, accentCyan);
+    DrawRectangle(static_cast<int>(cx - 16.0f * s), static_cast<int>(top + 39.0f * s),
+                  static_cast<int>(32.0f * s), static_cast<int>(4.0f * s), Color{215, 248, 255, 255});
+
+    // --- Arms + Handheld Weapons ---
+    const auto drawArm = [&](float sideDir, RobotPart part, ItemId handWeapon) {
+        const Color col = partTint(part, armorLight);
+        const float ax = cx + sideDir * 74.0f * s;
+        // Pauldron shoulder armor.
+        DrawRectangleRounded(Rectangle{ax - 22.0f * s, top + 78.0f * s, 44.0f * s, 32.0f * s},
+                             0.2f, 4, armorMid);
+        DrawRectangleLinesEx(Rectangle{ax - 22.0f * s, top + 78.0f * s, 44.0f * s, 32.0f * s},
+                             1.5f, outline);
+        // Upper arm + elbow + forearm + mechanical hand.
+        DrawRectangleRounded(Rectangle{ax - 13.0f * s, top + 108.0f * s, 26.0f * s, 52.0f * s},
+                             0.15f, 4, col);
+        DrawCircle(static_cast<int>(ax), static_cast<int>(top + 162.0f * s), 9.0f * s, accentCyan);
+        DrawRectangleRounded(Rectangle{ax - 12.0f * s, top + 168.0f * s, 24.0f * s, 46.0f * s},
+                             0.15f, 4, armorMid);
+        DrawRectangleRounded(Rectangle{ax - 11.0f * s, top + 212.0f * s, 22.0f * s, 16.0f * s},
+                             0.2f, 4, armorDark);
+
+        // Draw pistol if equipped in this hand (when not carrying a 2H rifle).
+        if (!hasTwoHandedRifle() && handWeapon == ItemId::LaserPistol) {
+            const float gx = ax - 7.0f * s;
+            const float gy = top + 224.0f * s;
+            DrawRectangleRounded(Rectangle{gx, gy, 14.0f * s, 36.0f * s}, 0.15f, 4, armorDark);
+            DrawRectangle(static_cast<int>(gx + 3.0f * s), static_cast<int>(gy + 4.0f * s),
+                          static_cast<int>(8.0f * s), static_cast<int>(26.0f * s), accentCyan);
+        }
+    };
+    drawArm(-1.0f, RobotPart::ArmL, leftHand_);
+    drawArm(1.0f, RobotPart::ArmR, rightHand_);
+
+    // Two-handed Laser Rifle slung cleanly across the mech's front in both hands!
+    if (hasTwoHandedRifle()) {
+        const float rx = cx - 90.0f * s;
+        const float ry = top + 196.0f * s;
+        DrawRectangleRounded(Rectangle{rx, ry, 180.0f * s, 18.0f * s}, 0.2f, 4, Color{48, 62, 82, 255});
+        DrawRectangleLinesEx(Rectangle{rx, ry, 180.0f * s, 18.0f * s}, 1.6f, Color{110, 232, 255, 245});
+        DrawRectangle(static_cast<int>(rx + 26.0f * s), static_cast<int>(ry + 4.0f * s),
+                      static_cast<int>(138.0f * s), static_cast<int>(6.0f * s),
+                      Color{110, 232, 255, 255});
+        // Optic scope + energy mag.
+        DrawRectangle(static_cast<int>(cx - 22.0f * s), static_cast<int>(ry - 10.0f * s),
+                      static_cast<int>(44.0f * s), static_cast<int>(9.0f * s), Color{74, 96, 126, 255});
+        DrawRectangle(static_cast<int>(cx - 8.0f * s), static_cast<int>(ry + 17.0f * s),
+                      static_cast<int>(16.0f * s), static_cast<int>(16.0f * s), Color{245, 178, 76, 255});
+    }
+
+    // Bottom caption inside schematic viewport.
+    const char* classCaption = hasTwoHandedRifle() ? "CLASS: STANDARD MECH [2H RIFLE]"
+                                                   : "CLASS: STANDARD MECH";
+    const int tw = MeasureText(classCaption, 13);
+    DrawText(classCaption, static_cast<int>(cx - tw * 0.5f),
+             static_cast<int>(area.y + area.height - 22.0f), 13, Color{140, 188, 235, 225});
+}
+
+void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot& player,
+                               bool hovered, bool dragSource,
+                               bool dragValidTarget, bool dragInvalidTarget) const {
+    const bool weaponSlot = isWeaponSlot(slot);
+    Color bg = hovered ? kSlotHoverBg : (weaponSlot ? kSlotWeaponBg : kSlotBg);
+    Color border = weaponSlot ? kSlotWeaponBorder : kSlotBorder;
+    float borderW = hovered ? 2.0f : 1.2f;
+
+    if (dragValidTarget) {
+        bg = Color{24, 56, 44, 240};
+        border = kValidDropBorder;
+        borderW = 2.2f;
+    } else if (dragInvalidTarget) {
+        border = kInvalidDropBorder;
+        borderW = 1.6f;
+    }
+
+    DrawRectangleRec(r, bg);
+    DrawRectangleLinesEx(r, borderW, border);
+
+    // Slot title header bar.
+    DrawText(slotTitle(slot), static_cast<int>(r.x + 8.0f), static_cast<int>(r.y + 6.0f),
+             11, weaponSlot ? Color{124, 214, 255, 255} : Color{148, 172, 202, 235});
+
+    // Icon box on the left.
+    const float iconSz = std::min(44.0f, r.height - 26.0f);
+    const Rectangle iconBox{r.x + 8.0f, r.y + r.height - iconSz - 6.0f, iconSz, iconSz};
+    DrawRectangleRec(iconBox, Color{12, 17, 26, 220});
+    DrawRectangleLinesEx(iconBox, 1.0f, Color{54, 72, 98, 180});
+
+    const int textX = static_cast<int>(iconBox.x + iconBox.width + 8.0f);
+    const int nameY = static_cast<int>(r.y + 24.0f);
+    const int subY = static_cast<int>(r.y + 42.0f);
+
+    if (weaponSlot) {
+        const ItemId item = weaponInSlot(slot);
+        if (item == ItemId::None) {
+            DrawText("EMPTY", textX, nameY, 13, Color{96, 114, 140, 195});
+            DrawText(isShoulderWeaponSlot(slot) ? "DROP SHOULDER WEAPON" : "DROP HAND WEAPON",
+                     textX, subY, 10, Color{82, 102, 128, 185});
+        } else {
+            const ItemDef& def = Inventory::itemDef(item);
+            const Color iconTint = dragSource ? Fade(def.accent, 0.35f) : def.accent;
+            drawWeaponIcon(item, iconBox, iconTint);
+            DrawText(def.shortLabel, textX, nameY, 13,
+                     dragSource ? Color{140, 152, 168, 160} : Color{236, 244, 255, 255});
+            if (def.twoHanded) {
+                DrawText("2-HANDED (BOTH SLOTS)", textX, subY, 10, Color{110, 232, 255, 235});
+            } else {
+                DrawText(TextFormat("DMG %.0f | RNG %.0fu", def.weaponDamage, def.weaponRange),
+                         textX, subY, 10, Color{168, 194, 224, 225});
+            }
+        }
+        return;
+    }
+
+    // Stock mech parts (Chassis + Reactor + Jump Jets).
+    Color accent{92, 188, 255, 255};
+    const char* subText = "";
+    switch (slot) {
+        case Slot::Head: {
+            const PartVitals& pv = player.parts[static_cast<int>(RobotPart::Head)];
+            accent = partHealthColor(pv);
+            subText = TextFormat("HP %.0f / %.0f", pv.health, pv.max);
+            break;
+        }
+        case Slot::Torso: {
+            const PartVitals& pv = player.parts[static_cast<int>(RobotPart::Torso)];
+            accent = partHealthColor(pv);
+            subText = TextFormat("HP %.0f / %.0f", pv.health, pv.max);
+            break;
+        }
+        case Slot::LeftArm: {
+            const PartVitals& pv = player.parts[static_cast<int>(RobotPart::ArmL)];
+            accent = partHealthColor(pv);
+            subText = TextFormat("HP %.0f / %.0f", pv.health, pv.max);
+            break;
+        }
+        case Slot::RightArm: {
+            const PartVitals& pv = player.parts[static_cast<int>(RobotPart::ArmR)];
+            accent = partHealthColor(pv);
+            subText = TextFormat("HP %.0f / %.0f", pv.health, pv.max);
+            break;
+        }
+        case Slot::LeftLeg: {
+            const PartVitals& pv = player.parts[static_cast<int>(RobotPart::LegL)];
+            accent = partHealthColor(pv);
+            subText = TextFormat("HP %.0f / %.0f", pv.health, pv.max);
+            break;
+        }
+        case Slot::RightLeg: {
+            const PartVitals& pv = player.parts[static_cast<int>(RobotPart::LegR)];
+            accent = partHealthColor(pv);
+            subText = TextFormat("HP %.0f / %.0f", pv.health, pv.max);
+            break;
+        }
+        case Slot::Reactor:
+            accent = Color{98, 225, 255, 255};
+            subText = TextFormat("MAX %.0f | +%.1f/s", kLaserEnergyMax, kLaserEnergyRegen);
+            break;
+        case Slot::JumpJets:
+            accent = Color{245, 184, 82, 255};
+            subText = TextFormat("FUEL %.1fs | %.0f u/s^2",
+                                 PlayerRobot::kJumpjetFuelMax, PlayerRobot::kJumpjetThrust);
+            break;
+        default:
+            break;
+    }
+
+    drawStockPartIcon(slot, iconBox, accent);
+    DrawText(stockPartName(slot), textX, nameY, 12, Color{226, 236, 248, 255});
+    DrawText(subText, textX, subY, 11, accent);
+}
+
+void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& inventory,
+                              const Layout& layout, Vector2 mouse) const {
+    if (dragSource_ != DragSource::None) return;
+
+    int hoverLoadout = hitTestLoadoutSlot(layout, mouse);
+    if (hoverLoadout < 0 && forcedHoverSlot_ >= 0 &&
+        forcedHoverSlot_ < static_cast<int>(Slot::Count)) {
+        hoverLoadout = forcedHoverSlot_;
+        const Rectangle& sr = layout.slots[hoverLoadout];
+        mouse = Vector2{sr.x + sr.width * 0.5f, sr.y + sr.height * 0.5f};
+    }
+
+    int hoverInv = (hoverLoadout < 0 && inventory.isOpen()) ? inventory.hitTestSlot(mouse) : -1;
+    if (hoverLoadout < 0 && hoverInv < 0) return;
+
+    const char* title = "";
+    const char* subtitle = "";
+    std::string lines[4];
+    int lineCount = 0;
+    Color accent{112, 212, 255, 255};
+
+    const auto fillWeaponTooltip = [&](ItemId item) {
+        const ItemDef& def = Inventory::itemDef(item);
+        title = def.name;
+        subtitle = def.shoulderWeapon
+                       ? "SHOULDER WEAPON"
+                       : (def.twoHanded ? "TWO-HANDED WEAPON (BOTH HANDS)" : "ONE-HANDED WEAPON");
+        accent = def.accent;
+        if (item == ItemId::ShoulderRocketPod) {
+            lines[lineCount++] = "ENERGY USE: 0.0 (3.0s COOLDOWN)";
+            lines[lineCount++] = TextFormat("DAMAGE: %.0f DIRECT (+10 SPLASH)", def.weaponDamage);
+            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+        } else {
+            lines[lineCount++] = TextFormat("ENERGY USE: %.1f / SHOT", def.weaponEnergyUse);
+            lines[lineCount++] = TextFormat("DAMAGE: %.0f", def.weaponDamage);
+            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+        }
+        lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS", def.unitWeightTons);
+    };
+
+    if (hoverInv >= 0) {
+        const InventorySlot s = inventory.slots()[static_cast<size_t>(hoverInv)];
+        if (s.empty()) return;
+        const ItemDef& def = Inventory::itemDef(s.id);
+        if (def.isWeapon) {
+            fillWeaponTooltip(s.id);
+        } else {
+            title = def.name;
+            subtitle = "SALVAGE MATERIAL";
+            accent = def.accent;
+            lines[lineCount++] = TextFormat("STACK WEIGHT: %.1f / %.1f TONS",
+                                            s.weightTons, def.maxStackTons);
+            lines[lineCount++] = "USED AT REPAIR BAYS";
+        }
+    } else {
+        const Slot slot = static_cast<Slot>(hoverLoadout);
+        if (isWeaponSlot(slot)) {
+            const ItemId item = weaponInSlot(slot);
+            if (item == ItemId::None) {
+                title = slotTitle(slot);
+                subtitle = "EMPTY WEAPON HARDPOINT";
+                lines[lineCount++] = isShoulderWeaponSlot(slot)
+                                         ? "DRAG SHOULDER WEAPON FROM CARGO"
+                                         : "DRAG PISTOL OR RIFLE FROM CARGO";
+            } else {
+                fillWeaponTooltip(item);
+            }
+        } else {
+            title = stockPartName(slot);
+            subtitle = slotTitle(slot);
+            const auto fillLimb = [&](RobotPart part) {
+                const PartVitals& pv = player.parts[static_cast<int>(part)];
+                accent = partHealthColor(pv);
+                lines[lineCount++] = TextFormat("HIT POINTS: %.0f / %.0f HP", pv.health, pv.max);
+                lines[lineCount++] = pv.destroyed
+                                         ? "STATUS: DESTROYED (NEEDS REPAIR)"
+                                         : (pv.health < pv.max ? "STATUS: DAMAGED" : "STATUS: OPERATIONAL");
+            };
+            switch (slot) {
+                case Slot::Head:     fillLimb(RobotPart::Head); break;
+                case Slot::Torso:    fillLimb(RobotPart::Torso); break;
+                case Slot::LeftArm:  fillLimb(RobotPart::ArmL); break;
+                case Slot::RightArm: fillLimb(RobotPart::ArmR); break;
+                case Slot::LeftLeg:  fillLimb(RobotPart::LegL); break;
+                case Slot::RightLeg: fillLimb(RobotPart::LegR); break;
+                case Slot::Reactor:
+                    accent = Color{98, 225, 255, 255};
+                    lines[lineCount++] = TextFormat("MAX ENERGY: %.0f", kLaserEnergyMax);
+                    lines[lineCount++] = TextFormat("ENERGY REGEN SPEED: %.1f / SEC", kLaserEnergyRegen);
+                    lines[lineCount++] = TextFormat("CURRENT CHARGE: %.0f / %.0f",
+                                                    player.energy, player.maxEnergy);
+                    break;
+                case Slot::JumpJets:
+                    accent = Color{245, 184, 82, 255};
+                    lines[lineCount++] = TextFormat("JUMP FUEL AMOUNT: %.1f SEC",
+                                                    PlayerRobot::kJumpjetFuelMax);
+                    lines[lineCount++] = TextFormat("PROPULSION POWER: %.1f u/s^2",
+                                                    PlayerRobot::kJumpjetThrust);
+                    lines[lineCount++] = TextFormat("CURRENT FUEL: %.1f / %.1f SEC",
+                                                    player.jumpjetFuel(), PlayerRobot::kJumpjetFuelMax);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    const float tipW = 266.0f;
+    const float tipH = 54.0f + static_cast<float>(lineCount) * 20.0f;
+    float tx = mouse.x + 18.0f;
+    float ty = mouse.y + 14.0f;
+    if (tx + tipW > static_cast<float>(GetScreenWidth()) - 10.0f) {
+        tx = mouse.x - tipW - 14.0f;
+    }
+    if (ty + tipH > static_cast<float>(GetScreenHeight()) - 10.0f) {
+        ty = static_cast<float>(GetScreenHeight()) - tipH - 10.0f;
+    }
+    tx = std::max(10.0f, tx);
+    ty = std::max(10.0f, ty);
+
+    const Rectangle tipRect{tx, ty, tipW, tipH};
+    DrawRectangleRec(tipRect, Color{9, 13, 21, 248});
+    DrawRectangleLinesEx(tipRect, 1.8f, accent);
+    DrawText(title, static_cast<int>(tx + 10.0f), static_cast<int>(ty + 8.0f), 14, WHITE);
+    DrawText(subtitle, static_cast<int>(tx + 10.0f), static_cast<int>(ty + 26.0f), 11, accent);
+    DrawLine(static_cast<int>(tx + 10.0f), static_cast<int>(ty + 43.0f),
+             static_cast<int>(tx + tipW - 10.0f), static_cast<int>(ty + 43.0f),
+             Color{64, 88, 122, 170});
+
+    for (int i = 0; i < lineCount; ++i) {
+        DrawText(lines[i].c_str(), static_cast<int>(tx + 10.0f),
+                 static_cast<int>(ty + 50.0f + static_cast<float>(i) * 20.0f),
+                 12, Color{220, 232, 248, 255});
+    }
+}
+
+void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory) const {
+    if (!open_) return;
+
+    const Layout layout = computeLayout();
+    const Vector2 mouse = GetMousePosition();
+    const int hoverSlot = hitTestLoadoutSlot(layout, mouse);
+
+    // Main panel frame + header.
+    DrawRectangleRec(layout.panel, kPanelBg);
+    DrawRectangleLinesEx(layout.panel, 2.0f, kPanelBorder);
+
+    DrawText("MECH LOADOUT & PARTS", static_cast<int>(layout.panel.x + 18.0f),
+             static_cast<int>(layout.panel.y + 14.0f), 20, kHeaderColor);
+    const char* hint = "[U] / [ESC] CLOSE  |  DRAG WEAPONS FROM CARGO  |  HOVER PARTS FOR STATS";
+    const int hintW = MeasureText(hint, 12);
+    DrawText(hint, static_cast<int>(layout.panel.x + layout.panel.width - hintW - 18.0f),
+             static_cast<int>(layout.panel.y + 20.0f), 12, Color{156, 186, 218, 220});
+    DrawLine(static_cast<int>(layout.panel.x + 14.0f), static_cast<int>(layout.panel.y + 44.0f),
+             static_cast<int>(layout.panel.x + layout.panel.width - 14.0f),
+             static_cast<int>(layout.panel.y + 44.0f), Color{58, 96, 146, 180});
+
+    // Center 2D robot image schematic.
+    drawMechSchematic(layout.mechViewport, player);
+
+    // Draw all 12 slots (6 left, 6 right).
+    const bool dragging = dragSource_ != DragSource::None && dragItem_ != ItemId::None;
+    for (int i = 0; i < static_cast<int>(Slot::Count); ++i) {
+        const Slot slot = static_cast<Slot>(i);
+        const bool isSrc =
+            dragSource_ == DragSource::LoadoutSlot &&
+            (dragLoadoutSlot_ == slot ||
+             (isHandWeaponSlot(slot) && isHandWeaponSlot(dragLoadoutSlot_) && hasTwoHandedRifle()));
+        const bool validTarget = dragging && isWeaponSlot(slot) && weaponFitsSlot(dragItem_, slot);
+        const bool invalidTarget = dragging && isWeaponSlot(slot) && !weaponFitsSlot(dragItem_, slot);
+
+        drawSlotCard(layout.slots[i], slot, player, hoverSlot == i,
+                     isSrc, validTarget, invalidTarget);
+    }
+
+    // Visual link bracket between LEFT HAND and RIGHT HAND when a 2H Rifle is equipped.
+    if (hasTwoHandedRifle()) {
+        const Rectangle& lh = layout.slots[static_cast<int>(Slot::LeftHand)];
+        const Rectangle& rh = layout.slots[static_cast<int>(Slot::RightHand)];
+        const float bx = lh.x - 5.0f;
+        const float y0 = lh.y + 10.0f;
+        const float y1 = rh.y + rh.height - 10.0f;
+        DrawLineEx(Vector2{bx, y0}, Vector2{bx, y1}, 3.0f, Color{102, 232, 255, 235});
+        DrawLineEx(Vector2{bx, y0}, Vector2{lh.x, y0}, 2.5f, Color{102, 232, 255, 235});
+        DrawLineEx(Vector2{bx, y1}, Vector2{rh.x, y1}, 2.5f, Color{102, 232, 255, 235});
+    }
+
+    // Footer legend.
+    DrawText("STOCK CHASSIS & INTERNALS", static_cast<int>(layout.panel.x + 18.0f),
+             static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+             11, Color{124, 152, 186, 200});
+    const char* rightFoot = "ARMOR & WEAPON HARDPOINTS";
+    DrawText(rightFoot,
+             static_cast<int>(layout.panel.x + layout.panel.width - 18.0f - MeasureText(rightFoot, 11)),
+             static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+             11, Color{124, 204, 248, 210});
+
+    // Floating weapon card while dragging with mouse.
+    if (dragging) {
+        const ItemDef& def = Inventory::itemDef(dragItem_);
+        const Rectangle dragRect{dragMouse_.x - 30.0f, dragMouse_.y - 30.0f, 60.0f, 60.0f};
+        DrawRectangleRec(dragRect, Color{18, 28, 44, 240});
+        DrawRectangleLinesEx(dragRect, 2.0f, def.accent);
+        drawWeaponIcon(dragItem_, dragRect, def.accent);
+        DrawText(def.shortLabel, static_cast<int>(dragRect.x),
+                 static_cast<int>(dragRect.y + dragRect.height + 4.0f), 11, WHITE);
+    }
+
+    // Hover stat tooltip rendered on top of everything.
+    drawTooltip(player, inventory, layout, mouse);
+}

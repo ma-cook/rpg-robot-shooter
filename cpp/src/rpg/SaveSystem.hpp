@@ -87,6 +87,19 @@ struct GameSaveData {
     std::vector<SavedWreck> wrecks;
     std::vector<SavedPiece> salvagePieces;
     std::vector<std::pair<int, int>> destroyedBuildingPieces;
+    /** Repair bay damaged/operational flags (indexed matching CityLayout::repairBays). */
+    std::vector<bool> repairBayDamaged;
+    /** World map explored fog-of-war reveal centers (world XZ, 200u radius each). */
+    std::vector<Vector2> mapRevealPoints;
+    /** RPG Experience progression (Levels 1-50 in New Game matches). */
+    int playerLevel = 1;
+    int playerExp = 0;
+    int playerTotalExp = 0;
+    /** Player equipped hand & shoulder weapons ([U] Mech Loadout). */
+    ItemId playerLeftHand = ItemId::LaserPistol;
+    ItemId playerRightHand = ItemId::LaserPistol;
+    ItemId playerLeftShoulder = ItemId::None;
+    ItemId playerRightShoulder = ItemId::ShoulderRocketPod;
 };
 
 struct SaveSlotSummary {

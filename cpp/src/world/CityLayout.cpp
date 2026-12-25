@@ -410,8 +410,12 @@ std::vector<PropSpec> buildDistrictProps(const std::vector<CityRoad>& roads,
                          float scale, unsigned int s) {
         const float wx = x + offset.x;
         const float wz = z + offset.z;
-        // Keep the central basement ramp entrance and trench clear of props.
-        if (wx >= 42.0f && wx <= 84.0f && std::fabs(wz) <= 9.5f) return;
+        // Keep the central basement ramp entrance and North/South repair bays clear.
+        if (wx >= 42.0f && wx <= 90.0f && std::fabs(wz) <= 9.5f) return;
+        if (std::fabs(wx - 26.0f) <= 16.0f &&
+            (std::fabs(wz - 118.0f) <= 14.0f || std::fabs(wz + 118.0f) <= 14.0f)) {
+            return;
+        }
         PropSpec prop;
         prop.kind = kind;
         prop.position = Vector3{wx, 0.0f, wz};
@@ -614,34 +618,116 @@ std::vector<int> makeHighwayDestroyedSegments(int segmentCount) {
     return destroyed;
 }
 
+void addMidMapFuturisticRuins(CityLayout& layout, int& buildingIndex,
+                              const HighwaySpec& highway, unsigned int seed,
+                              float minRadius, float maxRadius, int targetCount) {
+    int placed = 0;
+    for (int attempt = 0; attempt < targetCount * 35 && placed < targetCount; ++attempt) {
+        const uint32_t s = hash32(seed ^ (static_cast<uint32_t>(attempt) * 4099u + 0x51F1u));
+        const float angle = randFromSeed(s, 0.0f, 2.0f * PI);
+        const float rFrac = std::sqrt(randFromSeed(s ^ 0x11u, 0.0f, 1.0f));
+        const float radius = minRadius + rFrac * (maxRadius - minRadius);
+        const float x = std::cos(angle) * radius;
+        const float z = std::sin(angle) * radius;
+
+        // Keep central landmark plaza, basement ramp mouth, North/South repair
+        // bays, NE highway ramp approach, and main spawn sightlines strictly clear.
+        if (std::fabs(x) < 48.0f && std::fabs(z) < 44.0f) continue;
+        if (x >= 34.0f && x <= 100.0f && std::fabs(z) <= 20.0f) continue;
+        if (std::fabs(x - 26.0f) <= 22.0f &&
+            (std::fabs(z - 118.0f) <= 22.0f || std::fabs(z + 118.0f) <= 22.0f)) {
+            continue;
+        }
+        if (std::fabs(x + 38.0f) <= 18.0f && z >= -50.0f && z <= 70.0f) continue;
+        if (x >= 155.0f && x <= 250.0f && z >= 50.0f && z <= 140.0f) continue;
+
+        bool onHill = false;
+        for (const HillSpec& hill : layout.hills) {
+            if (Vector3Distance(hill.position, Vector3{x, 0.0f, z}) < hill.radius + 14.0f) {
+                onHill = true;
+                break;
+            }
+        }
+        if (onHill) continue;
+
+        BuildingSpec spec;
+        spec.position = Vector3{x, 0.0f, z};
+        const uint32_t shapePick = (s >> 3) % 4u;
+        if (shapePick == 0u) spec.shape = BuildingShape::Octagon;
+        else if (shapePick == 1u) spec.shape = BuildingShape::HalfSquareHalfOctagon;
+        else if (shapePick == 2u) spec.shape = BuildingShape::Quadrilateral;
+        else spec.shape = BuildingShape::Square;
+        spec.variant = static_cast<int>((s >> 7) % 3u);
+        spec.yaw = ((s >> 10) % 4u) * (PI * 0.25f);
+        spec.seed = 40000 + buildingIndex * 1103;
+        spec.style = BuildingStyle::Futuristic;
+        spec.decay = BuildingDecay::TopHalfLost;  // futuristic half-destroyed structure
+        spec.floorsOverride = 5 + static_cast<int>((s >> 14) % 4u);  // 5-8 planned -> 2-4 standing
+        spec.footprintScaleX = 1.0f + randFromSeed(s ^ 0x22u, 0.0f, 0.30f);
+        spec.footprintScaleZ = 1.0f + randFromSeed(s ^ 0x33u, 0.0f, 0.30f);
+
+        if (buildingOverlapsHighway(spec, highway, 5.0f)) continue;
+        if (buildingOverlapsRoads(spec, layout.roads, 3.2f)) continue;
+        if (buildingOverlapsOthers(spec, layout.buildings, 5.0f)) continue;
+
+        layout.buildings.push_back(spec);
+        ++buildingIndex;
+        ++placed;
+    }
+
+    // Clear any previously generated street props overlapping the newly placed ruins.
+    for (std::vector<PropSpec>& group : layout.props) {
+        group.erase(
+            std::remove_if(group.begin(), group.end(),
+                           [&](const PropSpec& p) {
+                               for (size_t i = layout.buildings.size() - static_cast<size_t>(placed);
+                                    i < layout.buildings.size(); ++i) {
+                                   const BuildingSpec& b = layout.buildings[i];
+                                   const float sx = b.footprintScaleX > 0.1f ? b.footprintScaleX : 1.0f;
+                                   const float sz = b.footprintScaleZ > 0.1f ? b.footprintScaleZ : 1.0f;
+                                   if (std::fabs(p.position.x - b.position.x) < 9.5f * sx &&
+                                       std::fabs(p.position.z - b.position.z) < 9.5f * sz) {
+                                       return true;
+                                   }
+                               }
+                               return false;
+                           }),
+            group.end());
+    }
+}
+
 BasementSpec makeCentralBasementSpec() {
     BasementSpec b;
     b.enabled = true;
     b.center = Vector3{0.0f, 0.0f, 0.0f};
-    b.halfX = 80.0f;          // 160u wide x 120u deep = 19,200 u^2 (~4 city blocks)
+    b.halfX = 160.0f;                 // 320u wide (2x expanded) x 120u deep
     b.halfZ = 60.0f;
-    b.floorY = -kFloorHeight * 4.0f;  // -12.0u (4x normal building floor height)
+    b.floorY = -kFloorHeight * 4.0f * 1.2f;  // -14.4u (+20% taller than 12u)
     b.ceilingY = -0.8f;
-    b.rampTopX = 78.0f;       // smooth street entrance on East Central Avenue
-    b.rampBottomX = 46.0f;    // meets basement floor cleanly at x = +46
+    b.rampTopX = 84.0f;               // smooth street entrance on East Central Avenue
+    b.rampBottomX = 46.0f;            // 38u ramp down to -14.4u floor
     b.rampZ = 0.0f;
     b.rampHalfWidth = 5.0f;
     b.pillarSize = 2.4f;
 
-    // Occasionally spaced support pillars across the cavernous 160x120 hall
-    // (keeping a wide clear lane from the ramp mouth into the central chamber).
-    static constexpr float kPillarXs[5] = {-56.0f, -28.0f, 0.0f, 28.0f, 56.0f};
+    // Occasionally spaced support pillars across the expanded 320x120 hall
+    // (keeping clear lanes for the ramp landing and west-side repair bay).
+    static constexpr float kPillarXs[9] = {
+        -132.0f, -96.0f, -60.0f, -28.0f, 0.0f, 28.0f, 60.0f, 96.0f, 132.0f};
     static constexpr float kPillarZs[4] = {-38.0f, -14.0f, 14.0f, 38.0f};
     for (float px : kPillarXs) {
         for (float pz : kPillarZs) {
-            // Keep the ramp landing and entry corridor wide open.
-            if (px >= 38.0f && std::fabs(pz - b.rampZ) < 16.0f) continue;
+            // Keep the ramp trench and landing corridor wide open.
+            if (px >= 36.0f && px <= 94.0f && std::fabs(pz - b.rampZ) < 18.0f) continue;
+            // Keep the west-side basement repair bay (-126, -30) and portals clear.
+            if (px <= -108.0f && pz <= -10.0f) continue;
             b.pillars.push_back(Vector3{px, 0.0f, pz});
         }
     }
 
-    // Overhead industrial lights illuminating the basement chamber and ramp.
-    static constexpr float kLightXs[5] = {-60.0f, -30.0f, 0.0f, 30.0f, 60.0f};
+    // Overhead industrial lights illuminating the expanded basement chamber.
+    static constexpr float kLightXs[9] = {
+        -136.0f, -100.0f, -64.0f, -30.0f, 0.0f, 30.0f, 64.0f, 100.0f, 136.0f};
     static constexpr float kLightZs[3] = {-36.0f, 0.0f, 36.0f};
     for (float lx : kLightXs) {
         for (float lz : kLightZs) {
@@ -654,13 +740,43 @@ BasementSpec makeCentralBasementSpec() {
         }
     }
     // Ramp approach beacons & wall-mounted descent sconce lights along the trench.
-    b.lights.push_back(Vector3{78.4f, 2.0f, b.rampZ - b.rampHalfWidth - 0.6f});
-    b.lights.push_back(Vector3{78.4f, 2.0f, b.rampZ + b.rampHalfWidth + 0.6f});
-    b.lights.push_back(Vector3{66.0f, -2.0f, b.rampZ - b.rampHalfWidth + 0.14f});
-    b.lights.push_back(Vector3{66.0f, -2.0f, b.rampZ + b.rampHalfWidth - 0.14f});
-    b.lights.push_back(Vector3{54.0f, -6.5f, b.rampZ - b.rampHalfWidth + 0.14f});
-    b.lights.push_back(Vector3{54.0f, -6.5f, b.rampZ + b.rampHalfWidth - 0.14f});
+    b.lights.push_back(Vector3{84.4f, 2.0f, b.rampZ - b.rampHalfWidth - 0.6f});
+    b.lights.push_back(Vector3{84.4f, 2.0f, b.rampZ + b.rampHalfWidth + 0.6f});
+    b.lights.push_back(Vector3{71.0f, -2.6f, b.rampZ - b.rampHalfWidth + 0.14f});
+    b.lights.push_back(Vector3{71.0f, -2.6f, b.rampZ + b.rampHalfWidth - 0.14f});
+    b.lights.push_back(Vector3{56.0f, -8.2f, b.rampZ - b.rampHalfWidth + 0.14f});
+    b.lights.push_back(Vector3{56.0f, -8.2f, b.rampZ + b.rampHalfWidth - 0.14f});
     return b;
+}
+
+std::vector<RepairBaySpec> makeCityRepairBays(const BasementSpec& basement,
+                                              bool initiallyDamaged) {
+    return {
+        RepairBaySpec{Vector3{26.0f, 0.0f, 118.0f}, PI * 0.5f, initiallyDamaged,
+                      "North Repair Bay"},
+        RepairBaySpec{Vector3{26.0f, 0.0f, -118.0f}, PI * 0.5f, initiallyDamaged,
+                      "South Repair Bay"},
+        RepairBaySpec{Vector3{-126.0f, basement.floorY, -30.0f}, 0.0f, initiallyDamaged,
+                      "Basement Repair Bay"},
+    };
+}
+
+void removeBuildingsNearRepairBays(std::vector<BuildingSpec>& buildings,
+                                   const std::vector<RepairBaySpec>& bays) {
+    buildings.erase(
+        std::remove_if(buildings.begin(), buildings.end(),
+                       [&](const BuildingSpec& b) {
+                           if (b.isLandmark) return false;
+                           for (const RepairBaySpec& bay : bays) {
+                               if (bay.position.y < -1.0f) continue;  // underground
+                               if (std::fabs(b.position.x - bay.position.x) < 20.0f &&
+                                   std::fabs(b.position.z - bay.position.z) < 18.0f) {
+                                   return true;
+                               }
+                           }
+                           return false;
+                       }),
+        buildings.end());
 }
 
 HighwaySpec makeOvalHighwaySpec() {
@@ -732,8 +848,14 @@ CityLayout makeCityLayout() {
         buildDistrictProps(layout.roads, layout.buildings, Vector3{0.0f, 0.0f, 0.0f},
                            0xC1F0u, layout.arenaSize, layout.hills));
 
-    // --- Central 4-block underground basement (12u tall, 1 ramp access) ------
+    // --- Futuristic half-destroyed buildings in remaining open mid-map areas -
+    addMidMapFuturisticRuins(layout, buildingIndex, layout.highway, 0xF711u,
+                             58.0f, 155.0f, 14);
+
+    // --- Expanded central basement + 3 walk-through repair bays --------------
     layout.basement = makeCentralBasementSpec();
+    layout.repairBays = makeCityRepairBays(layout.basement, /*initiallyDamaged=*/true);
+    removeBuildingsNearRepairBays(layout.buildings, layout.repairBays);
 
     // --- Spawns --------------------------------------------------------------
     // Duel spawns sit on the wide West Plaza Boulevard beside the central
@@ -856,6 +978,11 @@ CityLayout makeSurvivalCityLayout() {
     int infillIdx = static_cast<int>(layout.buildings.size());
     addInfillBuildings(layout, infillIdx, layout.highway, 0xB913u, 140);
 
+    // 6b. Populate remaining open pockets around the middle sections of the
+    //     map with futuristic half-destroyed buildings (TopHalfLost + alloy/neon).
+    addMidMapFuturisticRuins(layout, infillIdx, layout.highway, 0xF823u,
+                             62.0f, 275.0f, 28);
+
     // 7. Smooth brownish sand dunes (before props, which avoid hills).
     layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,
                               0x71D2u, 8);
@@ -874,8 +1001,10 @@ CityLayout makeSurvivalCityLayout() {
         }
     }
 
-    // 9. Central 4-block underground basement (12u tall, 1 ramp access).
+    // 9. Expanded central underground basement + 3 half-destroyed repair bays.
     layout.basement = makeCentralBasementSpec();
+    layout.repairBays = makeCityRepairBays(layout.basement, /*initiallyDamaged=*/true);
+    removeBuildingsNearRepairBays(layout.buildings, layout.repairBays);
 
     // 10. Survival spawns: player on the South Plaza Boulevard facing the
     //    central 10-story landmark; hostile ring distributed around the city.

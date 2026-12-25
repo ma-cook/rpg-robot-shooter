@@ -49,6 +49,13 @@ public:
     /** Rocket pod readiness 0..1 (1 = ready); < 0 hides the row. */
     void setRocketReady(float ready);
 
+    /** New-game RPG experience level and bar (hidden when `visible` is false). */
+    void setExperience(bool visible, int level, int currentExp, int nextLevelExp,
+                       bool maxLevel);
+    /** Celebratory centered level-up banner (alpha 0..1). */
+    void setLevelUpBanner(const std::string& title, const std::string& subtitle,
+                          float alpha);
+
     /** Interactive [E] examine prompt for nearby robot wreckage (empty hides). */
     void setExaminePrompt(const std::string& prompt);
     /** Brief salvage pickup / cargo-full toast message (alpha 0..1). */
@@ -121,6 +128,15 @@ private:
     std::string examinePrompt_;
     std::string salvageToast_;
     float salvageToastAlpha_ = 0.0f;
+
+    bool expVisible_ = false;
+    int expLevel_ = 1;
+    int expCurrent_ = 0;
+    int expNext_ = 200;
+    bool expMaxLevel_ = false;
+    std::string levelUpTitle_;
+    std::string levelUpSubtitle_;
+    float levelUpAlpha_ = 0.0f;
 
     // Round rotating minimap (top-left): world rects + moving-robot blips.
     std::vector<MinimapRect> minimapWorld_{};

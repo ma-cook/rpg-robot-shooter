@@ -22,6 +22,7 @@ constexpr float kArmDebrisSize = 0.55f;
 
 PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris)
     : arena_(arena), debris_(debris), damageSystem_(damageSystem), rig(standardBuild()) {
+    rig.setShoulderRockets(/*rightSide=*/true, /*leftSide=*/false);
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;

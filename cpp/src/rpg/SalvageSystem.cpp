@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "world/Arena.hpp"
+#include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
 #include "world/LightingSystem.hpp"
 
@@ -14,8 +16,58 @@ constexpr float kMaxFallPitch = PI * 0.485f;
 constexpr float kExplosionDebrisSize = 0.72f;
 constexpr int kExplosionDebrisCount = 16;
 
+uint32_t scrapHash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float scrapRand01(uint32_t seed) {
+    return static_cast<float>(scrapHash(seed) & 0xFFFFu) / 65535.0f;
+}
+
+/** Append an oriented flat-shaded box to a procedural scrap-metal mesh buffer. */
+void appendScrapBox(std::vector<float>& pos, std::vector<float>& nrm,
+                    std::vector<float>& uv, std::vector<unsigned short>& idx,
+                    const Vector3& center, const Vector3& half,
+                    const Vector3& euler) {
+    const Matrix rot = MatrixRotateXYZ(euler);
+    const auto xformPt = [&](const Vector3& p) {
+        return Vector3Add(center, Vector3Transform(p, rot));
+    };
+    const auto xformN = [&](const Vector3& n) {
+        return Vector3Normalize(Vector3Transform(n, rot));
+    };
+    const auto addFace = [&](const Vector3& n, const Vector3& c0, const Vector3& c1,
+                             const Vector3& c2, const Vector3& c3) {
+        const unsigned short base = static_cast<unsigned short>(pos.size() / 3);
+        const Vector3 wn = xformN(n);
+        const Vector3 pts[4] = {xformPt(c0), xformPt(c1), xformPt(c2), xformPt(c3)};
+        const Vector2 uvs[4] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        for (int i = 0; i < 4; ++i) {
+            pos.push_back(pts[i].x); pos.push_back(pts[i].y); pos.push_back(pts[i].z);
+            nrm.push_back(wn.x);     nrm.push_back(wn.y);     nrm.push_back(wn.z);
+            uv.push_back(uvs[i].x);  uv.push_back(uvs[i].y);
+        }
+        idx.push_back(base); idx.push_back(static_cast<unsigned short>(base + 1));
+        idx.push_back(static_cast<unsigned short>(base + 2));
+        idx.push_back(base); idx.push_back(static_cast<unsigned short>(base + 2));
+        idx.push_back(static_cast<unsigned short>(base + 3));
+    };
+    const float x = half.x, y = half.y, z = half.z;
+    addFace({0, 0, 1},  {-x, -y, z},  {x, -y, z},  {x, y, z},   {-x, y, z});
+    addFace({0, 0, -1}, {x, -y, -z},  {-x, -y, -z}, {-x, y, -z}, {x, y, -z});
+    addFace({1, 0, 0},  {x, -y, z},   {x, -y, -z}, {x, y, -z},  {x, y, z});
+    addFace({-1, 0, 0}, {-x, -y, -z}, {-x, -y, z}, {-x, y, z},  {-x, y, -z});
+    addFace({0, 1, 0},  {-x, y, z},   {x, y, z},   {x, y, -z},  {-x, y, -z});
+    addFace({0, -1, 0}, {-x, -y, -z}, {x, -y, -z}, {x, -y, z},  {-x, -y, z});
+}
+
 float surfaceFloorAt(const Vector3& pos, const Arena* arena) {
-    if (arena == nullptr) return pos.y < -0.5f ? -12.0f : 0.0f;
+    if (arena == nullptr) return pos.y < -0.5f ? -14.4f : 0.0f;
     float y = arena->basementGroundHeight(pos, pos.y, 1.5f, nullptr);
     if (pos.y >= -0.45f && !arena->inBasementRampOpening(pos.x, pos.z, 0.35f)) {
         const float hill = arena->hillGroundHeight(pos);
@@ -25,12 +77,163 @@ float surfaceFloorAt(const Vector3& pos, const Arena* arena) {
 }
 }  // namespace
 
+SalvageSystem::~SalvageSystem() {
+    if (scrapMeshReady_) {
+        scrapMaterial_.shader.id = rlGetShaderIdDefault();
+        scrapMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = 0;
+        UnloadMaterial(scrapMaterial_);
+        UnloadMesh(scrapMesh_);
+        scrapMeshReady_ = false;
+    }
+    if (rifleMeshReady_) {
+        rifleMaterial_.shader.id = rlGetShaderIdDefault();
+        rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = 0;
+        UnloadMaterial(rifleMaterial_);
+        UnloadMesh(rifleMesh_);
+        rifleMeshReady_ = false;
+    }
+}
+
+void SalvageSystem::setShader(const Shader& shader) {
+    shader_ = shader;
+    if (scrapMeshReady_ && shader_.id != 0) {
+        scrapMaterial_.shader = shader_;
+    }
+    if (rifleMeshReady_ && shader_.id != 0) {
+        rifleMaterial_.shader = shader_;
+    }
+}
+
+void SalvageSystem::setMetalTexture(const Texture2D& texture) {
+    metalTexture_ = texture;
+    if (scrapMeshReady_ && metalTexture_.id != 0) {
+        scrapMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
+    }
+    if (rifleMeshReady_ && metalTexture_.id != 0) {
+        rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
+    }
+}
+
+void SalvageSystem::ensureScrapMesh() const {
+    if (scrapMeshReady_) return;
+
+    // Industrial twisted scrap metal pile: sheared steel armor plate +
+    // bent structural I-beam girder + diagonal rebar strut.
+    std::vector<float> pos, nrm, uv;
+    std::vector<unsigned short> idx;
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.0f, 0.0f}, Vector3{0.68f, 0.11f, 0.48f},
+                   Vector3{0.08f, 0.12f, -0.06f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.18f, 0.16f, -0.08f}, Vector3{0.82f, 0.13f, 0.14f},
+                   Vector3{-0.18f, 0.42f, 0.22f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{-0.22f, 0.14f, 0.16f}, Vector3{0.44f, 0.10f, 0.36f},
+                   Vector3{0.26f, -0.55f, -0.18f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{-0.06f, 0.24f, -0.12f}, Vector3{0.10f, 0.12f, 0.62f},
+                   Vector3{0.12f, 0.85f, 0.32f});
+
+    const int vCount = static_cast<int>(pos.size() / 3);
+    const int tCount = static_cast<int>(idx.size() / 3);
+    scrapMesh_ = Mesh{};
+    scrapMesh_.vertexCount = vCount;
+    scrapMesh_.triangleCount = tCount;
+    scrapMesh_.vertices = static_cast<float*>(RL_MALLOC(pos.size() * sizeof(float)));
+    scrapMesh_.normals = static_cast<float*>(RL_MALLOC(nrm.size() * sizeof(float)));
+    scrapMesh_.texcoords = static_cast<float*>(RL_MALLOC(uv.size() * sizeof(float)));
+    scrapMesh_.indices = static_cast<unsigned short*>(RL_MALLOC(idx.size() * sizeof(unsigned short)));
+    std::memcpy(scrapMesh_.vertices, pos.data(), pos.size() * sizeof(float));
+    std::memcpy(scrapMesh_.normals, nrm.data(), nrm.size() * sizeof(float));
+    std::memcpy(scrapMesh_.texcoords, uv.data(), uv.size() * sizeof(float));
+    std::memcpy(scrapMesh_.indices, idx.data(), idx.size() * sizeof(unsigned short));
+    UploadMesh(&scrapMesh_, false);
+
+    scrapMaterial_ = LoadMaterialDefault();
+    if (shader_.id != 0) scrapMaterial_.shader = shader_;
+    if (metalTexture_.id != 0) {
+        scrapMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
+    }
+    // Warm oxidized bronze-steel matching the 2D Scrap Metal icon.
+    scrapMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0xc89858);
+    scrapMeshReady_ = true;
+}
+
+void SalvageSystem::ensureRifleMesh() const {
+    if (rifleMeshReady_) return;
+
+    // Detailed dropped mech precision Laser Rifle lying along local +Z so it
+    // reads unmistakably on the asphalt when flung from a destroyed Medium/Large mech.
+    std::vector<float> pos, nrm, uv;
+    std::vector<unsigned short> idx;
+    // Shoulder buttstock (-Z) + buttpad.
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.04f, -0.92f}, Vector3{0.12f, 0.19f, 0.44f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.02f, -1.36f}, Vector3{0.14f, 0.24f, 0.07f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+    // Main armored rifle receiver & handguard shroud.
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.12f, 0.14f}, Vector3{0.15f, 0.18f, 0.72f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+    // Rear pistol grip + energy magazine + forward vertical foregrip.
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, -0.18f, -0.34f}, Vector3{0.09f, 0.22f, 0.11f},
+                   Vector3{-0.22f, 0.0f, 0.0f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, -0.18f, 0.16f}, Vector3{0.10f, 0.20f, 0.15f},
+                   Vector3{0.16f, 0.0f, 0.0f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, -0.14f, 0.62f}, Vector3{0.08f, 0.18f, 0.09f},
+                   Vector3{0.12f, 0.0f, 0.0f});
+    // Dorsal rail + armored combat optic scope.
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.36f, 0.04f}, Vector3{0.10f, 0.10f, 0.36f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+    // Twin accelerator rails + central barrel + heavy muzzle brake (+Z).
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.20f, 1.18f}, Vector3{0.09f, 0.06f, 0.56f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.04f, 1.18f}, Vector3{0.09f, 0.06f, 0.56f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+    appendScrapBox(pos, nrm, uv, idx,
+                   Vector3{0.0f, 0.12f, 1.72f}, Vector3{0.15f, 0.19f, 0.11f},
+                   Vector3{0.0f, 0.0f, 0.0f});
+
+    const int vCount = static_cast<int>(pos.size() / 3);
+    const int tCount = static_cast<int>(idx.size() / 3);
+    rifleMesh_ = Mesh{};
+    rifleMesh_.vertexCount = vCount;
+    rifleMesh_.triangleCount = tCount;
+    rifleMesh_.vertices = static_cast<float*>(RL_MALLOC(pos.size() * sizeof(float)));
+    rifleMesh_.normals = static_cast<float*>(RL_MALLOC(nrm.size() * sizeof(float)));
+    rifleMesh_.texcoords = static_cast<float*>(RL_MALLOC(uv.size() * sizeof(float)));
+    rifleMesh_.indices = static_cast<unsigned short*>(RL_MALLOC(idx.size() * sizeof(unsigned short)));
+    std::memcpy(rifleMesh_.vertices, pos.data(), pos.size() * sizeof(float));
+    std::memcpy(rifleMesh_.normals, nrm.data(), nrm.size() * sizeof(float));
+    std::memcpy(rifleMesh_.texcoords, uv.data(), uv.size() * sizeof(float));
+    std::memcpy(rifleMesh_.indices, idx.data(), idx.size() * sizeof(unsigned short));
+    UploadMesh(&rifleMesh_, false);
+
+    rifleMaterial_ = LoadMaterialDefault();
+    if (shader_.id != 0) rifleMaterial_.shader = shader_;
+    if (metalTexture_.id != 0) {
+        rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
+    }
+    rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x88c8e8);
+    rifleMeshReady_ = true;
+}
+
 const char* SalvageSystem::pieceLabel(PieceKind kind) {
     switch (kind) {
-        case PieceKind::FallenBody: return "FALLEN ROBOT";
-        case PieceKind::Legs:       return "FALLEN LEGS";
+        case PieceKind::FallenBody:   return "FALLEN ROBOT";
+        case PieceKind::Legs:         return "FALLEN LEGS";
         case PieceKind::ArmLeft:
-        case PieceKind::ArmRight:   return "DETACHED ARM";
+        case PieceKind::ArmRight:     return "DETACHED ARM";
+        case PieceKind::ScrapMetal:   return "SCRAP METAL";
+        case PieceKind::DroppedRifle: return "LASER RIFLE";
     }
     return "WRECKAGE";
 }
@@ -85,6 +288,7 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
         body.restRadius = b.torsoTopDepth * 0.55f;
         body.settled = false;
         pieces_.push_back(body);
+        hasUnsettledPieces_ = true;
         return;
     }
 
@@ -147,15 +351,146 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
         arm.restRadius = std::max(0.35f, b.upperArmWidth * 0.65f);
         arm.settled = false;
         pieces_.push_back(arm);
+        hasUnsettledPieces_ = true;
+    }
+
+    // 3. Medium (Heavy) and Large (Titan) mechs fling their Laser Rifle outward
+    //    when their torso explodes so the player can pick it up with [E].
+    if (b.robotClass == RobotClass::Heavy || b.robotClass == RobotClass::Large) {
+        const size_t rifleWreckIdx = wrecks_.size();
+        SalvageWreck rifleWreck;
+        rifleWreck.owner = nullptr;
+        rifleWreck.deathCause = cause;
+        rifleWreck.itemId = ItemId::LaserRifle;
+        rifleWreck.scrapRemaining = Inventory::itemDef(ItemId::LaserRifle).unitWeightTons;
+        rifleWreck.collected = false;
+        wrecks_.push_back(rifleWreck);
+
+        const float flingSide = (wreckIdx % 2 == 0) ? 1.0f : -1.0f;
+        const float fwdSpeed = 7.8f * std::min(1.4f, scaleRatio);
+        const float sideSpeed = 5.4f * flingSide * std::min(1.4f, scaleRatio);
+        const float upSpeed = 9.2f * std::min(1.35f, scaleRatio);
+
+        SalvagePiece rifle;
+        rifle.wreckIndex = rifleWreckIdx;
+        rifle.kind = PieceKind::DroppedRifle;
+        rifle.position = Vector3Add(torsoPos, Vector3Scale(fwdVec, b.torsoTopDepth * 0.9f));
+        rifle.velocity = Vector3{
+            fwdVec.x * fwdSpeed + rightVec.x * sideSpeed,
+            upSpeed,
+            fwdVec.z * fwdSpeed + rightVec.z * sideSpeed,
+        };
+        rifle.rotation = Vector3{0.25f, robot.yaw + 0.5f * flingSide, 0.0f};
+        rifle.spin = Vector3{4.6f * flingSide, 5.8f, -3.9f * flingSide};
+        rifle.yaw = robot.yaw;
+        rifle.restRadius = 0.24f;
+        rifle.settled = false;
+        pieces_.push_back(rifle);
+        hasUnsettledPieces_ = true;
     }
     (void)arena;
+}
+
+void SalvageSystem::spawnFromDestroyedBuilding(const Building& building,
+                                               const Arena* arena,
+                                               LightingSystem* lighting,
+                                               bool preDestroyed) {
+    const size_t wreckIdx = wrecks_.size();
+    SalvageWreck wreck;
+    wreck.owner = nullptr;
+    wreck.deathCause = RobotDeathCause::TorsoExploded;
+    wreck.scrapRemaining = Inventory::kBuildingScrapTons;  // 1.0 ton per destroyed building
+    wreck.collected = false;
+    wrecks_.push_back(wreck);
+
+    const float spanX = std::max(8.0f, building.boundsMax.x - building.boundsMin.x);
+    const float spanZ = std::max(8.0f, building.boundsMax.z - building.boundsMin.z);
+    const float footR = std::max(6.0f, 0.5f * std::max(spanX, spanZ));
+    const Vector3 center{building.origin.x, 0.0f, building.origin.z};
+
+    const uint32_t baseSeed =
+        static_cast<uint32_t>(std::fabs(center.x * 73.0f + center.z * 131.0f)) ^
+        static_cast<uint32_t>(wreckIdx * 2654435761u);
+
+    if (!preDestroyed && lighting != nullptr) {
+        lighting->registerPointLight(
+            Vector3{center.x, 4.5f, center.z}, Vector3{1.0f, 0.52f, 0.18f},
+            14.0f, footR * 2.4f, false, 0, false, 0.55f);
+    }
+
+    const float limit = arena != nullptr
+                            ? (arena->size() * 0.5f - Arena::kWallThickness - 1.5f)
+                            : 280.0f;
+
+    for (int i = 0; i < kBuildingScrapChunks; ++i) {
+        const uint32_t seed = baseSeed + static_cast<uint32_t>(i) * 977u;
+        const float baseAngle =
+            (2.0f * PI * static_cast<float>(i)) / static_cast<float>(kBuildingScrapChunks);
+        const float angle = baseAngle + (scrapRand01(seed + 1u) - 0.5f) * 0.65f;
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+
+        SalvagePiece chunk;
+        chunk.wreckIndex = wreckIdx;
+        chunk.kind = PieceKind::ScrapMetal;
+        chunk.restRadius = 0.24f;
+        chunk.yaw = scrapRand01(seed + 2u) * 2.0f * PI;
+
+        if (preDestroyed) {
+            // Already-destroyed ruin: scatter settled scrap metal around the perimeter.
+            const float dist = footR + 2.2f + scrapRand01(seed + 3u) * 6.5f;
+            float px = std::clamp(center.x + ca * dist, -limit, limit);
+            float pz = std::clamp(center.z + sa * dist, -limit, limit);
+            if (arena != nullptr && arena->inBasementRampOpening(px, pz, 1.5f)) {
+                px = std::clamp(center.x - ca * dist, -limit, limit);
+                pz = std::clamp(center.z - sa * dist, -limit, limit);
+            }
+            const float floorY = surfaceFloorAt(Vector3{px, 0.5f, pz}, arena);
+            chunk.position = Vector3{px, floorY + chunk.restRadius, pz};
+            chunk.rotation = Vector3{
+                (scrapRand01(seed + 4u) - 0.5f) * 0.22f,
+                chunk.yaw,
+                (scrapRand01(seed + 5u) - 0.5f) * 0.22f,
+            };
+            chunk.settled = true;
+        } else {
+            // Live building collapse: fling scrap metal outward and upward so it
+            // arcs through the air, bounces, and scatters on the ground near the building!
+            const float startDist = footR * (0.45f + scrapRand01(seed + 6u) * 0.45f);
+            const float startY = 2.4f + scrapRand01(seed + 7u) * 4.2f;
+            chunk.position = Vector3{
+                std::clamp(center.x + ca * startDist, -limit, limit),
+                startY,
+                std::clamp(center.z + sa * startDist, -limit, limit),
+            };
+            const float radialSpeed = 9.5f + scrapRand01(seed + 8u) * 8.0f;
+            const float upSpeed = 7.2f + scrapRand01(seed + 9u) * 5.8f;
+            chunk.velocity = Vector3{ca * radialSpeed, upSpeed, sa * radialSpeed};
+            chunk.rotation = Vector3{
+                scrapRand01(seed + 10u) * PI,
+                chunk.yaw,
+                scrapRand01(seed + 11u) * PI,
+            };
+            chunk.spin = Vector3{
+                (scrapRand01(seed + 12u) - 0.5f) * 11.0f,
+                (scrapRand01(seed + 13u) - 0.5f) * 9.0f,
+                (scrapRand01(seed + 14u) - 0.5f) * 11.0f,
+            };
+            chunk.settled = false;
+            hasUnsettledPieces_ = true;
+        }
+        pieces_.push_back(chunk);
+    }
 }
 
 void SalvageSystem::update(float dt, const Arena* arena) {
     if (dt <= 0.0f) return;
 
-    for (SalvagePiece& p : pieces_) {
-        if (p.settled) continue;
+    if (hasUnsettledPieces_) {
+        bool anyActive = false;
+        for (SalvagePiece& p : pieces_) {
+            if (p.settled) continue;
+            anyActive = true;
 
         if (p.kind == PieceKind::FallenBody || p.kind == PieceKind::Legs) {
             // Keep base resting on the local ground while tipping over.
@@ -213,15 +548,20 @@ void SalvageSystem::update(float dt, const Arena* arena) {
                 p.velocity.x *= std::exp(-8.0f * dt);
                 p.velocity.z *= std::exp(-8.0f * dt);
                 p.spin = Vector3Scale(p.spin, std::exp(-10.0f * dt));
-                // Level the arm flat along the ground as it settles.
+                // Level the arm/rifle flat along the ground as it settles.
                 if (Vector3LengthSqr(p.velocity) < 0.04f) {
                     p.velocity = Vector3{};
                     p.spin = Vector3{};
                     p.rotation.x = 0.0f;
+                    if (p.kind == PieceKind::DroppedRifle) {
+                        p.rotation.z = PI * 0.5f;  // lie flat on its side
+                    }
                     p.settled = true;
                 }
             }
         }
+        }
+        hasUnsettledPieces_ = anyActive;
     }
 
     for (size_t i = flashes_.size(); i-- > 0;) {
@@ -296,7 +636,7 @@ std::optional<SalvageSystem::ExamineTarget> SalvageSystem::findExamineTarget(
         if (score < bestScore) {
             bestScore = score;
             best = ExamineTarget{piece.wreckIndex, i, worldPos, piece.kind,
-                                 wreck.scrapRemaining, dist};
+                                 wreck.itemId, wreck.scrapRemaining, dist};
         }
     }
     return best;
@@ -308,7 +648,28 @@ float SalvageSystem::examine(const ExamineTarget& target, Inventory& inventory,
     SalvageWreck& wreck = wrecks_[target.wreckIndex];
     if (wreck.collected || wreck.scrapRemaining <= 1e-4f) return 0.0f;
 
-    const float added = inventory.addItem(ItemId::ScrapMetal, wreck.scrapRemaining);
+    const ItemDef& def = Inventory::itemDef(wreck.itemId);
+    if (def.isWeapon) {
+        if (inventory.usedSlotCount() >= Inventory::kSlotCount ||
+            inventory.remainingCapacityTons() + 1e-4f < def.unitWeightTons) {
+            if (messageOut != nullptr) {
+                *messageOut = TextFormat("CARGO FULL (NEED 1 SLOT & %.1ft FOR %s)",
+                                         def.unitWeightTons, def.shortLabel);
+            }
+            return 0.0f;
+        }
+        const float added = inventory.addItem(wreck.itemId, def.unitWeightTons);
+        if (added <= 1e-4f) return 0.0f;
+        wreck.scrapRemaining = 0.0f;
+        wreck.collected = true;
+        if (messageOut != nullptr) {
+            *messageOut = TextFormat("+1 %s (%.1ft) - PRESS [U] TO EQUIP",
+                                     def.shortLabel, added);
+        }
+        return added;
+    }
+
+    const float added = inventory.addItem(wreck.itemId, wreck.scrapRemaining);
     if (added <= 1e-4f) {
         if (messageOut != nullptr) {
             *messageOut = TextFormat("CARGO FULL (%.1f / %.1f TONS)",
@@ -331,10 +692,48 @@ float SalvageSystem::examine(const ExamineTarget& target, Inventory& inventory,
     return added;
 }
 
-void SalvageSystem::draw(const geom::Frustum* frustum) const {
+void SalvageSystem::draw(const geom::Frustum* frustum,
+                         const Vector3* cameraPos) const {
+    const float maxDistSq = LightingSystem::kFogEnd * LightingSystem::kFogEnd;
     for (const SalvagePiece& piece : pieces_) {
         if (piece.wreckIndex >= wrecks_.size()) continue;
-        const AIRobot* owner = wrecks_[piece.wreckIndex].owner;
+        const SalvageWreck& wreck = wrecks_[piece.wreckIndex];
+
+        if (piece.kind == PieceKind::ScrapMetal) {
+            if (wreck.collected || wreck.scrapRemaining <= 1e-4f) continue;
+            if (cameraPos != nullptr &&
+                Vector3DistanceSqr(*cameraPos, piece.position) > maxDistSq) {
+                continue;
+            }
+            if (frustum != nullptr && !frustum->intersectsSphere(piece.position, 1.8f)) {
+                continue;
+            }
+            ensureScrapMesh();
+            Matrix xf = MatrixRotateXYZ(piece.rotation);
+            xf = MatrixMultiply(xf, MatrixTranslate(piece.position.x, piece.position.y,
+                                                    piece.position.z));
+            DrawMesh(scrapMesh_, scrapMaterial_, xf);
+            continue;
+        }
+
+        if (piece.kind == PieceKind::DroppedRifle) {
+            if (wreck.collected || wreck.scrapRemaining <= 1e-4f) continue;
+            if (cameraPos != nullptr &&
+                Vector3DistanceSqr(*cameraPos, piece.position) > maxDistSq) {
+                continue;
+            }
+            if (frustum != nullptr && !frustum->intersectsSphere(piece.position, 2.4f)) {
+                continue;
+            }
+            ensureRifleMesh();
+            Matrix xf = MatrixRotateXYZ(piece.rotation);
+            xf = MatrixMultiply(xf, MatrixTranslate(piece.position.x, piece.position.y,
+                                                    piece.position.z));
+            DrawMesh(rifleMesh_, rifleMaterial_, xf);
+            continue;
+        }
+
+        const AIRobot* owner = wreck.owner;
         if (owner == nullptr) continue;
 
         const Vector3 center = pieceInteractPos(piece);
@@ -357,6 +756,9 @@ void SalvageSystem::draw(const geom::Frustum* frustum) const {
             case PieceKind::ArmRight:
                 owner->rig.drawDetachedArm(piece.position, piece.rotation, false);
                 break;
+            case PieceKind::ScrapMetal:
+            case PieceKind::DroppedRifle:
+                break;
         }
     }
 }
@@ -365,6 +767,7 @@ void SalvageSystem::clear() {
     wrecks_.clear();
     pieces_.clear();
     flashes_.clear();
+    hasUnsettledPieces_ = false;
 }
 
 void SalvageSystem::restoreState(std::vector<SalvageWreck> wrecks,
@@ -372,6 +775,15 @@ void SalvageSystem::restoreState(std::vector<SalvageWreck> wrecks,
     wrecks_ = std::move(wrecks);
     pieces_ = std::move(pieces);
     flashes_.clear();
+    hasUnsettledPieces_ = false;
+    for (const SalvagePiece& p : pieces_) {
+        if (p.kind == PieceKind::DroppedRifle && p.wreckIndex < wrecks_.size()) {
+            wrecks_[p.wreckIndex].itemId = ItemId::LaserRifle;
+        }
+        if (!p.settled) {
+            hasUnsettledPieces_ = true;
+        }
+    }
 }
 
 void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
@@ -403,9 +815,12 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
 
         const Vector3 beaconPos{pos.x, pos.y + 0.72f + 0.14f * pulse, pos.z};
         const unsigned char a = static_cast<unsigned char>(155.0f * pulse);
-        const Color col = wreck.deathCause == RobotDeathCause::HeadDestroyed
-                              ? Color{120, 235, 255, a}
-                              : Color{245, 178, 76, a};
+        Color col = wreck.deathCause == RobotDeathCause::HeadDestroyed
+                        ? Color{120, 235, 255, a}
+                        : Color{245, 178, 76, a};
+        if (piece.kind == PieceKind::DroppedRifle) {
+            col = Color{90, 245, 255, static_cast<unsigned char>(215.0f * pulse)};
+        }
         DrawCube(beaconPos, 0.26f, 0.26f, 0.26f, col);
         DrawSphere(beaconPos, 0.34f * pulse, Fade(col, 0.45f));
     }

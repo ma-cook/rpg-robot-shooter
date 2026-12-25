@@ -176,8 +176,8 @@ void DebrisSystem::update(float dt, const std::vector<Vector3>& robotPositions) 
             chunk.position = Vector3Add(chunk.position, Vector3Scale(chunk.velocity, dt));
             chunk.rotation = Vector3Add(chunk.rotation, Vector3Scale(chunk.spin, dt));
 
-            // Ground bounce/settle (surface at y = 0, underground basement at y = -12).
-            const float floorY = (chunk.position.y < -0.5f) ? -12.0f : 0.0f;
+            // Ground bounce/settle (surface at y = 0, underground basement at y = -14.4).
+            const float floorY = (chunk.position.y < -0.5f) ? -14.4f : 0.0f;
             if (chunk.position.y < floorY + chunk.half) {
                 chunk.position.y = floorY + chunk.half;
                 if (chunk.velocity.y < -1.5f) {

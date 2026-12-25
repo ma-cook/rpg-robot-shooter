@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "ui/ScrapIcon.hpp"
+
 namespace {
 constexpr Color kOverlayBg{11, 15, 22, 232};
 constexpr Color kOverlayBorder{140, 235, 255, 165};
@@ -24,10 +26,16 @@ constexpr float kEpsilon = 1e-4f;
 }  // namespace
 
 const ItemDef& Inventory::itemDef(ItemId id) {
-    static const ItemDef kEmptyDef{"Empty", "", 1.0f, kMutedText};
-    static const ItemDef kScrapDef{"Scrap Metal", "SCRAP", kScrapMaxStackTons, kScrapColor};
+    static const ItemDef kEmptyDef{"Empty", "", 1.0f, 0.0f, false, false, false, 0.0f, 0.0f, 0.0f, kMutedText};
+    static const ItemDef kScrapDef{"Scrap Metal", "SCRAP", kScrapMaxStackTons, 1.0f, false, false, false, 0.0f, 0.0f, 0.0f, kScrapColor};
+    static const ItemDef kPistolDef{"Laser Pistol", "PISTOL", 0.4f, 0.4f, true, false, false, 2.0f, 5.0f, 200.0f, Color{102, 218, 255, 255}};
+    static const ItemDef kRifleDef{"Laser Rifle", "RIFLE", 0.8f, 0.8f, true, true, false, 2.0f, 8.0f, 350.0f, Color{255, 162, 68, 255}};
+    static const ItemDef kRocketDef{"Rocket Pod", "ROCKET", 1.0f, 1.0f, true, false, true, 0.0f, 30.0f, 75.0f, Color{248, 112, 64, 255}};
     switch (id) {
-        case ItemId::ScrapMetal: return kScrapDef;
+        case ItemId::ScrapMetal:        return kScrapDef;
+        case ItemId::LaserPistol:       return kPistolDef;
+        case ItemId::LaserRifle:        return kRifleDef;
+        case ItemId::ShoulderRocketPod: return kRocketDef;
         case ItemId::None: break;
     }
     return kEmptyDef;
@@ -110,40 +118,109 @@ float Inventory::addItem(ItemId id, float weightTons) {
     return added;
 }
 
+float Inventory::removeItem(ItemId id, float weightTons) {
+    if (id == ItemId::None || weightTons <= kEpsilon) return 0.0f;
+    float toRemove = weightTons;
+    float removed = 0.0f;
+
+    const float maxStack = std::max(0.05f, itemDef(id).maxStackTons);
+
+    // Pass 1: drain partial stacks first (back-to-front) to keep full stacks tidy.
+    for (int i = kSlotCount - 1; i >= 0 && toRemove > kEpsilon; --i) {
+        InventorySlot& slot = slots_[static_cast<size_t>(i)];
+        if (slot.id != id || slot.empty()) continue;
+        if (slot.weightTons >= maxStack - kEpsilon) continue;
+        const float take = std::min(toRemove, slot.weightTons);
+        slot.weightTons -= take;
+        toRemove -= take;
+        removed += take;
+        if (slot.weightTons <= 1e-3f) {
+            slot = InventorySlot{};
+        }
+    }
+
+    // Pass 2: drain full stacks (back-to-front).
+    for (int i = kSlotCount - 1; i >= 0 && toRemove > kEpsilon; --i) {
+        InventorySlot& slot = slots_[static_cast<size_t>(i)];
+        if (slot.id != id || slot.empty()) continue;
+        const float take = std::min(toRemove, slot.weightTons);
+        slot.weightTons -= take;
+        toRemove -= take;
+        removed += take;
+        if (slot.weightTons <= 1e-3f) {
+            slot = InventorySlot{};
+        }
+    }
+
+    return removed;
+}
+
 void Inventory::clear() {
     for (InventorySlot& slot : slots_) {
         slot = InventorySlot{};
     }
 }
 
-void Inventory::drawOverlay() const {
-    if (!open_) return;
-
+Rectangle Inventory::overlayPanelRect() const {
     const float screenW = static_cast<float>(GetScreenWidth());
     const float screenH = static_cast<float>(GetScreenHeight());
-
-    // Docked cleanly along the right-hand side of the screen, positioned above
-    // the bottom-right player vitals diagram (which occupies the bottom ~225px).
     constexpr float kPanelW = 304.0f;
     constexpr float kMarginRight = 16.0f;
     constexpr float kHeaderH = 42.0f;
     constexpr float kWeightH = 44.0f;
     constexpr float kFooterH = 30.0f;
     constexpr float kPad = 12.0f;
-    constexpr int kCols = 2;
     constexpr int kRows = 5;
     constexpr float kGap = 8.0f;
     constexpr float kSlotH = 54.0f;
-
     const float gridH = static_cast<float>(kRows) * kSlotH +
                         static_cast<float>(kRows - 1) * kGap;
     const float panelH = kHeaderH + kWeightH + gridH + kFooterH + kPad * 2.0f;
     const float panelX = screenW - kPanelW - kMarginRight;
-    // Keep clear of bottom-right player panel while staying centered on tall screens.
     const float maxBottom = screenH - 236.0f;
     const float panelY = std::max(16.0f, std::min((screenH - panelH) * 0.5f, maxBottom - panelH));
+    return Rectangle{panelX, panelY, kPanelW, panelH};
+}
 
-    const Rectangle panel{panelX, panelY, kPanelW, panelH};
+Rectangle Inventory::overlaySlotRect(int index) const {
+    const Rectangle panel = overlayPanelRect();
+    constexpr float kHeaderH = 42.0f;
+    constexpr float kWeightH = 44.0f;
+    constexpr float kPad = 12.0f;
+    constexpr int kCols = 2;
+    constexpr float kGap = 8.0f;
+    constexpr float kSlotH = 54.0f;
+    const float gridX = panel.x + kPad;
+    const float gridY = panel.y + kHeaderH + kWeightH + 6.0f;
+    const float slotW = (panel.width - kPad * 2.0f - kGap) / static_cast<float>(kCols);
+    const int col = index % kCols;
+    const int row = index / kCols;
+    return Rectangle{gridX + static_cast<float>(col) * (slotW + kGap),
+                     gridY + static_cast<float>(row) * (kSlotH + kGap), slotW, kSlotH};
+}
+
+int Inventory::hitTestSlot(Vector2 mousePos) const {
+    if (!open_) return -1;
+    for (int i = 0; i < kSlotCount; ++i) {
+        if (CheckCollisionPointRec(mousePos, overlaySlotRect(i))) return i;
+    }
+    return -1;
+}
+
+void Inventory::drawOverlay() const {
+    if (!open_) return;
+
+    constexpr float kHeaderH = 42.0f;
+    constexpr float kWeightH = 44.0f;
+    constexpr float kFooterH = 30.0f;
+    constexpr float kPad = 12.0f;
+    constexpr float kSlotH = 54.0f;
+
+    const Rectangle panel = overlayPanelRect();
+    const float panelX = panel.x;
+    const float panelY = panel.y;
+    const float kPanelW = panel.width;
+    const float panelH = panel.height;
     DrawRectangleRec(panel, kOverlayBg);
     DrawRectangleLinesEx(panel, 1.5f, kOverlayBorder);
 
@@ -183,21 +260,19 @@ void Inventory::drawOverlay() const {
     }
 
     // 10 inventory slots (2 columns x 5 rows).
-    const float gridX = panelX + kPad;
-    const float gridY = panelY + kHeaderH + kWeightH + 6.0f;
-    const float slotW = (kPanelW - kPad * 2.0f - kGap) / static_cast<float>(kCols);
-
     for (int i = 0; i < kSlotCount; ++i) {
-        const int col = i % kCols;
-        const int row = i / kCols;
-        const float sx = gridX + static_cast<float>(col) * (slotW + kGap);
-        const float sy = gridY + static_cast<float>(row) * (kSlotH + kGap);
-        const Rectangle rect{sx, sy, slotW, kSlotH};
+        const Rectangle rect = overlaySlotRect(i);
+        const float sx = rect.x;
+        const float sy = rect.y;
+        const float slotW = rect.width;
         const InventorySlot& slot = slots_[static_cast<size_t>(i)];
         const bool filled = !slot.empty();
 
         DrawRectangleRec(rect, filled ? kSlotFilledBg : kSlotBg);
-        DrawRectangleLinesEx(rect, 1.0f, filled ? kSlotFilledBorder : kSlotBorder);
+        DrawRectangleLinesEx(rect, 1.0f,
+                             filled ? (itemDef(slot.id).isWeapon ? Fade(itemDef(slot.id).accent, 0.85f)
+                                                                 : kSlotFilledBorder)
+                                    : kSlotBorder);
 
         // Slot number badge.
         DrawText(TextFormat("%02d", i + 1), static_cast<int>(sx + 6.0f),
@@ -205,29 +280,40 @@ void Inventory::drawOverlay() const {
 
         if (filled) {
             const ItemDef& def = itemDef(slot.id);
-            // Metallic scrap icon emblem (compact beveled steel plate glyph).
-            const Rectangle icon{sx + 24.0f, sy + 6.0f, 14.0f, 12.0f};
-            DrawRectangleRec(icon, Fade(def.accent, 0.25f));
-            DrawRectangleLinesEx(icon, 1.0f, def.accent);
-            DrawLineEx(Vector2{icon.x + 3.0f, icon.y + 4.0f},
-                       Vector2{icon.x + icon.width - 3.0f, icon.y + 4.0f}, 1.5f, def.accent);
-            DrawLineEx(Vector2{icon.x + 3.0f, icon.y + 8.0f},
-                       Vector2{icon.x + icon.width - 5.0f, icon.y + 8.0f}, 1.5f, def.accent);
-
-            DrawText(def.name, static_cast<int>(sx + 44.0f),
-                     static_cast<int>(sy + 6.0f), 11, kBodyText);
-
-            const char* amt = TextFormat("%.1f / %.1ft", slot.weightTons, def.maxStackTons);
-            const int amtW = MeasureText(amt, 11);
-            DrawText(amt, static_cast<int>(sx + slotW - 6.0f - amtW),
-                     static_cast<int>(sy + 24.0f), 11, def.accent);
-
-            // Per-slot stack fill bar (up to 1.0 ton per slot).
-            const Rectangle bar{sx + 6.0f, sy + kSlotH - 11.0f, slotW - 12.0f, 5.0f};
-            DrawRectangleRec(bar, kTrackBg);
-            const float stackFrac = std::clamp(slot.weightTons / def.maxStackTons, 0.0f, 1.0f);
-            DrawRectangleRec(Rectangle{bar.x, bar.y, bar.width * stackFrac, bar.height},
-                             def.accent);
+            if (slot.id == ItemId::ScrapMetal) {
+                ui::drawScrapMetalIcon(sx + 24.0f, sy + 7.0f, 30.0f);
+                const char* amt = TextFormat("%.2f t", slot.weightTons);
+                const int amtW = MeasureText(amt, 13);
+                DrawText(amt, static_cast<int>(sx + slotW - 8.0f - amtW),
+                         static_cast<int>(sy + 11.0f), 13, def.accent);
+                const char* cap = TextFormat("/ %.1ft", def.maxStackTons);
+                const int capW = MeasureText(cap, 10);
+                DrawText(cap, static_cast<int>(sx + slotW - 8.0f - capW),
+                         static_cast<int>(sy + 26.0f), 10, kMutedText);
+                const Rectangle bar{sx + 6.0f, sy + kSlotH - 10.0f, slotW - 12.0f, 5.0f};
+                DrawRectangleRec(bar, kTrackBg);
+                const float stackFrac = std::clamp(slot.weightTons / def.maxStackTons, 0.0f, 1.0f);
+                DrawRectangleRec(Rectangle{bar.x, bar.y, bar.width * stackFrac, bar.height},
+                                 def.accent);
+            } else {
+                if (slot.id == ItemId::LaserPistol) {
+                    ui::drawPistolIcon(sx + 22.0f, sy + 8.0f, 28.0f);
+                } else if (slot.id == ItemId::LaserRifle) {
+                    ui::drawRifleIcon(sx + 20.0f, sy + 8.0f, 32.0f);
+                } else if (slot.id == ItemId::ShoulderRocketPod) {
+                    ui::drawRocketPodIcon(sx + 22.0f, sy + 8.0f, 28.0f);
+                }
+                const int lblW = MeasureText(def.shortLabel, 11);
+                DrawText(def.shortLabel, static_cast<int>(sx + slotW - 8.0f - lblW),
+                         static_cast<int>(sy + 12.0f), 11, def.accent);
+                const char* wt = TextFormat("%.1ft", slot.weightTons);
+                const int wtW = MeasureText(wt, 10);
+                DrawText(wt, static_cast<int>(sx + slotW - 8.0f - wtW),
+                         static_cast<int>(sy + 27.0f), 10, kMutedText);
+                const char* tag = def.twoHanded ? "2-HAND" : (def.shoulderWeapon ? "SHOULDER" : "1-HAND");
+                DrawText(tag, static_cast<int>(sx + 8.0f),
+                         static_cast<int>(sy + kSlotH - 13.0f), 9, Fade(kBodyText, 0.72f));
+            }
         } else {
             const char* emptyLabel = "EMPTY";
             const int emptyW = MeasureText(emptyLabel, 11);

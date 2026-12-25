@@ -287,19 +287,24 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
 
     // 5. Fuel + vertical physics + horizontal collision. Walking into a
     //    standing building piece grinds it; dashing obliterates it.
+    //    Stationary grounded Dormant bots far away skip redundant floor/arena checks.
     updateJumpjetFuel(dt);
     updateDashFuel(dt);
-    updateVerticalMotion(dt);
-    if (arena_) {
-        if (BuildingPiece* contacted = arena_->collide(position, build().radius,
-                                                       build().topHeight);
-            contacted != nullptr && intendedSpeed > 0.0f) {
-            if (dashing_) {
-                damageSystem_.applyDamage(*contacted, 1.0e6f, position);
-            } else {
-                damageSystem_.applyDamage(*contacted,
-                                          intendedSpeed * kRamDamagePerSpeedSecond * dt,
-                                          position);
+    const bool stationaryDormant =
+        lod_ == AiLod::Dormant && grounded_ && !dashing_ && intendedSpeed <= 0.0f;
+    if (!stationaryDormant) {
+        updateVerticalMotion(dt);
+        if (arena_) {
+            if (BuildingPiece* contacted = arena_->collide(position, build().radius,
+                                                           build().topHeight);
+                contacted != nullptr && intendedSpeed > 0.0f) {
+                if (dashing_) {
+                    damageSystem_.applyDamage(*contacted, 1.0e6f, position);
+                } else {
+                    damageSystem_.applyDamage(*contacted,
+                                              intendedSpeed * kRamDamagePerSpeedSecond * dt,
+                                              position);
+                }
             }
         }
     }

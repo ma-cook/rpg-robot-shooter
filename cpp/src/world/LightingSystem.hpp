@@ -18,6 +18,10 @@
 #include <algorithm>
 #include <unordered_map>
 
+namespace geom {
+struct Frustum;
+}
+
 class LightingSystem {
 public:
     /**
@@ -74,9 +78,11 @@ public:
 
     /**
      * Begin lighting frame: bind PBR shader and set global uniforms. Lit world
-     * cubes submitted after this call are batched by rlgl.
+     * cubes submitted after this call are batched by rlgl. Pass an already
+     * extracted `frustum` to avoid computing it twice per frame.
      */
-    void beginLighting(const Camera3D& camera) const;
+    void beginLighting(const Camera3D& camera,
+                       const geom::Frustum* frustum = nullptr) const;
 
     /**
      * Flush the batched world pass and switch the shader to material-color

@@ -95,6 +95,14 @@ struct HighwaySpec {
     std::vector<HighwayRampSpec> ramps;
 };
 
+/** Walk-through robot repair bay placement (surface or underground basement). */
+struct RepairBaySpec {
+    Vector3 position{};
+    float yaw = 0.0f;
+    bool initiallyDamaged = true;
+    const char* name = "Repair Bay";
+};
+
 /** Complete deterministic city description. */
 struct CityLayout {
     static constexpr float kDefaultArenaSize = 600.0f;
@@ -116,6 +124,8 @@ struct CityLayout {
     std::vector<HillSpec> hills;
     /** Central underground basement arena with 1 ramp access and pillars. */
     BasementSpec basement;
+    /** Walk-through robot repair bays (North, South, and Basement side). */
+    std::vector<RepairBaySpec> repairBays;
 
     Vector3 duelPlayerSpawn{};
     Vector3 duelOpponentSpawn{};

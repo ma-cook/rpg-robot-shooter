@@ -59,6 +59,10 @@ public:
     [[nodiscard]] bool interactPressed() const { return interactPressed_; }
     /** One-frame edge: I was pressed this frame (toggle inventory overlay). */
     [[nodiscard]] bool inventoryToggled() const { return inventoryToggled_; }
+    /** One-frame edge: M was pressed this frame (toggle world map overlay). */
+    [[nodiscard]] bool worldMapToggled() const { return worldMapToggled_; }
+    /** One-frame edge: U was pressed this frame (toggle mech loadout overlay). */
+    [[nodiscard]] bool loadoutToggled() const { return loadoutToggled_; }
 
     /** Smoke-test hook for scripted jump input. */
     void setJumpState(bool pressed, bool held) {
@@ -92,6 +96,12 @@ public:
     /** Smoke-test hook for scripted I (inventory overlay toggle) press. */
     void setInventoryToggleState(bool pressed) { inventoryToggled_ = pressed; }
 
+    /** Smoke-test hook for scripted M (world map overlay toggle) press. */
+    void setWorldMapToggleState(bool pressed) { worldMapToggled_ = pressed; }
+
+    /** Smoke-test hook for scripted U (mech loadout overlay toggle) press. */
+    void setLoadoutToggleState(bool pressed) { loadoutToggled_ = pressed; }
+
 private:
     void reset();
 
@@ -109,6 +119,8 @@ private:
     bool rocketPressed_ = false;
     bool interactPressed_ = false;
     bool inventoryToggled_ = false;
+    bool worldMapToggled_ = false;
+    bool loadoutToggled_ = false;
     bool pointerLocked_ = false;
 
     mutable float dx_ = 0.0f;

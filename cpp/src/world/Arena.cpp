@@ -169,16 +169,16 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
                             Vector3{p.x + pHalf, cy, p.z + pHalf}});
     }
 
-    // 5. Ramp retaining walls, street parapets, and east abutment.
+    // 5. Ramp retaining walls, street parapets, and east closure wall.
     constexpr float kParapetW = 0.8f;
     constexpr float kParapetTop = 1.05f;
     testBox(BoundingBox{Vector3{rx0 - kParapetW, fy, rz0 - kParapetW},
-                        Vector3{xMax, kParapetTop, rz0}});
+                        Vector3{rx1 + kParapetW, kParapetTop, rz0}});
     testBox(BoundingBox{Vector3{rx0 - kParapetW, fy, rz1},
-                        Vector3{xMax, kParapetTop, rz1 + kParapetW}});
+                        Vector3{rx1 + kParapetW, kParapetTop, rz1 + kParapetW}});
     testBox(BoundingBox{Vector3{rx0 - kParapetW, cy, rz0 - kParapetW},
                         Vector3{rx0, kParapetTop, rz1 + kParapetW}});
-    testBox(BoundingBox{Vector3{rx1, fy, rz0}, Vector3{xMax, cy, rz1}});
+    testBox(BoundingBox{Vector3{rx1, fy, rz0}, Vector3{rx1 + kParapetW, cy, rz1}});
 
     // 6. Sloped ramp roadway slab (exact tilted OBB).
     const float run = rx1 - rx0;
@@ -315,7 +315,7 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
             const size_t rayIndex = rayPieces_.size();
             rayPieces_.push_back(piece.get());
             rayVisitStamp_.push_back(0);
-            const float rayMargin = 12.0f;  // permits modest collapse drift
+            const float rayMargin = 3.5f;  // tight cell indexing (~3x fewer ray candidates)
             const float rayEx = std::fabs(std::cos(piece->yaw)) * piece->half.x +
                                 std::fabs(std::sin(piece->yaw)) * piece->half.z + rayMargin;
             const float rayEz = std::fabs(std::sin(piece->yaw)) * piece->half.x +
@@ -356,8 +356,9 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
         // Upright facade pieces (walls, glass, frames, doors, cladding and roof
         // parapets) are vertical side obstacles over their own y span so
         // robots must break them to pass (and their death leaves a visible gap
-        // in the building).
-        const bool isSideSolid = isUprightFacadePiece(piece->type);
+        // in the building). Thin unlit emissive neon trim strips stay shootable
+        // via rayGrid_ without bloating horizontal collision buckets.
+        const bool isSideSolid = !piece->emissiveStrip && isUprightFacadePiece(piece->type);
         // Highway ramps register nav-only: AI pathing avoids them, while the
         // player climbs their slope via the ground-height system.
         const bool isRamp = piece->type == PieceType::HighwayRamp;
@@ -608,10 +609,10 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                                          Vector3{pHalf, 0.0f, pHalf}, 0.0f);
             }
 
-            // Ramp north & south retaining walls (keep ramp users on the ramp
-            // and basement floor users out of the solid wedge under the ramp).
-            const float wallLen = (xMax - rx0) + 0.8f;
-            const float wallMidX = (rx0 - 0.8f + xMax) * 0.5f;
+            // Ramp north & south retaining walls (bound only the ramp wedge
+            // [rx0-0.8 .. rx1+0.8] so the expanded east wing stays wide open).
+            const float wallLen = (rx1 - rx0) + 1.6f;
+            const float wallMidX = (rx0 + rx1) * 0.5f;
             geom::pushOutCircleObbXz(
                 position, radius, Vector3{wallMidX, 0.0f, rz - rhw - kWallHalf},
                 Vector3{wallLen * 0.5f, 0.0f, kWallHalf}, 0.0f);
@@ -619,11 +620,11 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                 position, radius, Vector3{wallMidX, 0.0f, rz + rhw + kWallHalf},
                 Vector3{wallLen * 0.5f, 0.0f, kWallHalf}, 0.0f);
 
-            // Solid concrete abutment behind the top of the ramp (x in [rx1, xMax]).
-            if (position.y < -1.0f) {
+            // Solid concrete closure wall behind the top of the ramp (x in [rx1, rx1+0.8]).
+            if (position.y < -1.2f) {
                 geom::pushOutCircleObbXz(
-                    position, radius, Vector3{(rx1 + xMax) * 0.5f, 0.0f, rz},
-                    Vector3{(xMax - rx1) * 0.5f, 0.0f, rhw + kWallHalf * 2.0f}, 0.0f);
+                    position, radius, Vector3{rx1 + kWallHalf, 0.0f, rz},
+                    Vector3{kWallHalf, 0.0f, rhw + kWallHalf * 2.0f}, 0.0f);
             }
         } else if (position.y < 1.15f) {
             // Street level: concrete safety parapets around the 3 drop-off sides
@@ -1171,7 +1172,8 @@ void Arena::draw(const LightingSystem* lighting) const {
                               Vector3{basement_.center.x, cy - 0.35f, bz},
                               Vector3{basement_.halfX * 2.0f, 0.7f, 1.1f}, ribCol);
                 }
-                static constexpr float kBeamXs[5] = {-56.0f, -28.0f, 0.0f, 28.0f, 56.0f};
+                static constexpr float kBeamXs[9] = {
+                    -132.0f, -96.0f, -60.0f, -28.0f, 0.0f, 28.0f, 60.0f, 96.0f, 132.0f};
                 for (float bx : kBeamXs) {
                     if (bx >= rx0 - 1.0f && bx <= rx1 + 1.0f) {
                         // Split around the ramp opening.
@@ -1284,10 +1286,10 @@ void Arena::draw(const LightingSystem* lighting) const {
                     }
                 }
 
-                // Ramp retaining walls: full height underground out to xMax,
-                // plus street-level safety parapets framing the trench [rx0..rx1].
-                const float underLen = (xMax - rx0) + 0.8f;
-                const float underMidX = (rx0 - 0.8f + xMax) * 0.5f;
+                // Ramp retaining walls: bound the ramp wedge [rx0-0.8..rx1+0.8]
+                // so the expanded east wing stays open, plus street safety parapets.
+                const float underLen = (rx1 - rx0) + 1.6f;
+                const float underMidX = (rx0 + rx1) * 0.5f;
                 appendBox(SurfaceKind::Concrete,
                           Vector3{underMidX, (cy + fy) * 0.5f, rz - rhw - 0.4f},
                           Vector3{underLen, cy - fy, 0.8f}, wallCol);
@@ -1306,10 +1308,10 @@ void Arena::draw(const LightingSystem* lighting) const {
                 appendBox(SurfaceKind::Concrete,
                           Vector3{rx0 - 0.4f, (1.05f + cy) * 0.5f, rz},
                           Vector3{0.8f, 1.05f - cy, rhw * 2.0f + 1.6f}, wallCol);
-                // Solid concrete abutment beneath the east street mouth.
+                // Solid concrete closure wall beneath the east ramp mouth.
                 appendBox(SurfaceKind::Concrete,
-                          Vector3{(rx1 + xMax) * 0.5f, (cy + fy) * 0.5f, rz},
-                          Vector3{xMax - rx1, cy - fy, rhw * 2.0f + 0.2f}, ribCol);
+                          Vector3{rx1 + 0.4f, (cy + fy) * 0.5f, rz},
+                          Vector3{0.8f, cy - fy, rhw * 2.0f + 0.2f}, ribCol);
                 // Hazard trim cap along the top of the street safety parapets.
                 appendBox(SurfaceKind::Default,
                           Vector3{(rx0 - 0.8f + rx1) * 0.5f, 1.08f, rz - rhw - 0.4f},

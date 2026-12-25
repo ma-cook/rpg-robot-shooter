@@ -62,6 +62,14 @@ public:
      */
     void setHighway(Highway* highway);
 
+    /**
+     * Callback fired once when a standing building is structurally destroyed
+     * (ground-floor collapse or >45% total structural loss).
+     */
+    void onBuildingDestroyed(std::function<void(const Building&)> callback) {
+        onBuildingDestroyed_ = std::move(callback);
+    }
+
     /** Death-listener hook: evaluate the 40% rule for the floor that lost a piece. */
     void onPieceDeath(Damageable& entity);
 
@@ -103,4 +111,5 @@ private:
     std::vector<BuildingPiece*> activePieces_;
     bool activeDirty_ = true;
     float rescanTimer_ = 0.0f;
+    std::function<void(const Building&)> onBuildingDestroyed_;
 };

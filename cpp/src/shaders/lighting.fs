@@ -80,7 +80,11 @@ const float PI = 3.14159265359;
 // heightfield/building meshes).
 vec3 perturbNormal(vec3 N, vec3 worldPos, vec2 uv) {
     if (useNormalMap == 0 || normalStrength <= 0.001) return N;
-    vec3 mapN = texture(normalMap, uv).xyz * 2.0 - 1.0;
+    vec3 mapSample = texture(normalMap, uv).xyz;
+    vec3 mapN = mapSample * 2.0 - 1.0;
+    // Guard against an unbound or corrupt normal map (0,0,0 -> z = -1) which
+    // would otherwise invert the surface normal into the ground.
+    if (mapN.z <= 0.05) return N;
     mapN.xy *= normalStrength;
     vec3 dp1 = dFdx(worldPos);
     vec3 dp2 = dFdy(worldPos);
@@ -94,7 +98,8 @@ vec3 perturbNormal(vec3 N, vec3 worldPos, vec2 uv) {
     if (maxLenSq < 1e-10) return N;
     float invMax = inversesqrt(maxLenSq);
     mat3 TBN = mat3(T * invMax, B * invMax, N);
-    return normalize(TBN * normalize(mapN));
+    vec3 perturbed = normalize(TBN * normalize(mapN));
+    return dot(perturbed, N) > 0.05 ? perturbed : N;
 }
 
 // GGX normal distribution.
@@ -154,8 +159,10 @@ void main() {
     vec4 baseColor = useVertexColor ? VertexColor : colDiffuse;
     vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
     vec3 geomN = normalize(Normal);
-    vec3 V = normalize(viewPos - FragPos);
-    float fogFactor = smoothstep(fogStart, fogEnd, length(viewPos - FragPos));
+    vec3 viewDelta = viewPos - FragPos;
+    float fragDist = length(viewDelta);
+    vec3 V = viewDelta / max(fragDist, 0.0001);
+    float fogFactor = smoothstep(fogStart, fogEnd, fragDist);
 
     // Batched world cubes reserve alpha=0 for emissive surfaces. Material
     // meshes (robots, debris, beams) use useVertexColor=false and never take
@@ -169,7 +176,14 @@ void main() {
         return;
     }
 
-    vec3 N = perturbNormal(geomN, FragPos, TexCoord);
+    // Distance-gated normal perturbation: skip expensive cotangent-frame TBN +
+    // normal-map texture fetch beyond 95u where micro-relief is sub-pixel in fog.
+    vec3 N = geomN;
+    if (fragDist < 95.0) {
+        vec3 pN = perturbNormal(geomN, FragPos, TexCoord);
+        float nFade = 1.0 - smoothstep(65.0, 95.0, fragDist);
+        N = normalize(mix(geomN, pN, nFade));
+    }
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
@@ -218,8 +232,9 @@ void main() {
         float dist = sqrt(distSq);
 
         vec3 L = offset / max(dist, 0.0001);
+        float geomNdotL = max(dot(geomN, L), 0.0);
         float NdotL = max(dot(N, L), 0.0);
-        if (NdotL <= 0.0) continue;
+        if (geomNdotL <= 0.0 && NdotL <= 0.0) continue;
 
         vec4 spotDirFlicker = lights[i].spotDirFlicker;
         bool isSpot = spotCosActive.y > -1.5;

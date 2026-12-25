@@ -35,6 +35,12 @@ constexpr unsigned int kColPillar       = 0x9ca4ac;  // structural steel / concr
 constexpr unsigned int kColFloor        = 0xa4a8ad;  // dusty concrete slab
 constexpr unsigned int kColWall         = 0xb8bec2;  // weathered concrete panel
 constexpr unsigned int kColWallBrick    = 0xc8b4a8;  // weathered masonry brick facade
+constexpr unsigned int kColFutAlloy     = 0x728294;  // futuristic brushed titanium-slate
+constexpr unsigned int kColFutDark      = 0x465260;  // futuristic dark gunmetal armor
+constexpr unsigned int kColFutTrim      = 0x8ea6ba;  // bright alloy exo-fin trim
+constexpr unsigned int kColFutCyan      = 0x42e4f5;  // futuristic cyan energy strip
+constexpr unsigned int kColFutAmber     = 0xff9a3c;  // futuristic amber energy strip
+constexpr unsigned int kColFutBlue      = 0x5aa8ff;  // futuristic ice-blue energy strip
 constexpr unsigned int kColFrame        = 0x626870;  // dark industrial metal frame
 constexpr unsigned int kColGlass        = 0x3f7a88;  // dark teal glass
 constexpr unsigned int kColCladding     = 0x8ea4a0;  // oxidized teal architectural trim
@@ -134,11 +140,11 @@ float rand01FromSeed(uint32_t seed) {
 constexpr float kCacheScorchFloor = 0.9f;  // relative to the piece's creation scorch
 /** Bake budget per drawn frame: bounds upload hitches to ~2 buildings. */
 constexpr int kMaxCacheBakesPerFrame = 2;
-/** Bake meshes only this close to the camera; evict with hysteresis beyond. */
-constexpr float kCacheBakeDistance = 320.0f;
-constexpr float kCacheEvictDistance = 400.0f;
+/** Bake meshes only inside readable fog range; evict with hysteresis beyond. */
+constexpr float kCacheBakeDistance = 235.0f;
+constexpr float kCacheEvictDistance = 280.0f;
 /** Beyond this range even buildings with missing pieces render as their one
- *  bounds box — per-piece detail is indistinguishable and unaffordable. */
+ *  bounds box — per-piece detail is indistinguishable in deep fog. */
 constexpr float kForcedBoxDistance = 360.0f;
   int g_cacheBakesThisFrame = 0;
 
@@ -385,7 +391,8 @@ void Building::bakeRenderCache() const {
 
     const auto appendCube = [&](const Vector3& center, const Vector3& size,
                                 const Color& tint, float yaw, float pitch,
-                                float roll, SurfaceKind surface, float taper) {
+                                float roll, SurfaceKind surface, float taper,
+                                bool emissive) {
         const int si = static_cast<int>(surface);
         const float tileSize = LightingSystem::tileSizeFor(surface);
         Vector3 p[LightingSystem::kCubeVertexCount];
@@ -394,10 +401,12 @@ void Building::bakeRenderCache() const {
         LightingSystem::writeCubeVertices(center, size, yaw, pitch, roll, tileSize,
                                           taper, p, n, t);
         for (int i = 0; i < LightingSystem::kCubeVertexCount; ++i) {
-            // Subtle baked ground-contact grime & underside AO (zero runtime cost).
-            const float groundAo = 0.78f + 0.22f * std::clamp(p[i].y / 3.5f, 0.0f, 1.0f);
-            const float undersideAo = n[i].y < -0.5f ? 0.80f : 1.0f;
-            const float aoMul = groundAo * undersideAo;
+            // Emissive architectural neon strips skip AO darkening and set
+            // alpha = 0 (unlit emissive shader marker).
+            const float aoMul = emissive
+                                    ? 1.0f
+                                    : ((0.78f + 0.22f * std::clamp(p[i].y / 3.5f, 0.0f, 1.0f)) *
+                                       (n[i].y < -0.5f ? 0.80f : 1.0f));
             pos[si].push_back(p[i].x);
             pos[si].push_back(p[i].y);
             pos[si].push_back(p[i].z);
@@ -409,7 +418,7 @@ void Building::bakeRenderCache() const {
             col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
             col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
             col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
-            col[si].push_back(tint.a);
+            col[si].push_back(emissive ? static_cast<unsigned char>(0) : tint.a);
         }
         faces[si] += 6;
     };
@@ -447,11 +456,14 @@ void Building::bakeRenderCache() const {
                 const Color barTint = bars[i].isTrim ? trimTint : tint;
                 appendCube(barCenter, Vector3Scale(bars[i].half, 2.0f), barTint,
                            piece->yaw, piece->fallPitch, piece->fallRoll, barSurface,
-                           piece->taper);
+                           piece->taper, false);
             }
         } else {
-            appendCube(piece->center, size, tint, piece->yaw, piece->fallPitch,
-                       piece->fallRoll, surface, piece->taper);
+            const Color pieceTint = piece->emissiveStrip ? piece->baseColor : tint;
+            const SurfaceKind pieceSurf =
+                piece->emissiveStrip ? SurfaceKind::Default : surface;
+            appendCube(piece->center, size, pieceTint, piece->yaw, piece->fallPitch,
+                       piece->fallRoll, pieceSurf, piece->taper, piece->emissiveStrip);
         }
     }
 
@@ -843,8 +855,12 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                 }
             }
         } else if (lighting != nullptr) {
-            lighting->drawCube(piece->center, size, tint, piece->yaw, false, 1.0f,
-                               piece->fallPitch, piece->fallRoll, surface);
+            const Color drawTint = piece->emissiveStrip ? piece->baseColor : tint;
+            const SurfaceKind drawSurf =
+                piece->emissiveStrip ? SurfaceKind::Default : surface;
+            lighting->drawCube(piece->center, size, drawTint, piece->yaw,
+                               piece->emissiveStrip, piece->emissiveStrip ? 1.0f : 1.0f,
+                               piece->fallPitch, piece->fallRoll, drawSurf, piece->taper);
         } else {
             DrawCube(piece->center, size.x, size.y, size.z, tint);
         }
@@ -1219,23 +1235,62 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     // A roof survives only when every planned storey is still standing.
     const bool roofSurvives = floors > 0 && floors == plannedFloors;
 
+    // Resolve architectural style: city buildings get a rich mix of Classic
+    // concrete/brick, Hybrid futuristic-retrofitted, and full Futuristic
+    // titanium-alloy arcologies (intact unit-test baselines stay Classic).
+    BuildingStyle style = spec.style;
+    if (style == BuildingStyle::Auto) {
+        if (spec.isLandmark) {
+            style = BuildingStyle::Hybrid;
+        } else if (spec.decay == BuildingDecay::None) {
+            style = BuildingStyle::Classic;
+        } else {
+            const float styleRoll = rand01FromSeed(buildingSeed ^ 0x5A3Cu);
+            if (styleRoll < 0.34f) style = BuildingStyle::Futuristic;
+            else if (styleRoll < 0.68f) style = BuildingStyle::Hybrid;
+            else style = BuildingStyle::Classic;
+        }
+    }
+    building.style = style;
+    const bool isFuturistic = style == BuildingStyle::Futuristic;
+    const bool isHybrid = style == BuildingStyle::Hybrid;
+    const bool hasFuturisticPieces = isFuturistic || isHybrid;
+
+    // Pick futuristic energy accent color (cyan, ice-blue, or cyber-amber).
+    const uint32_t neonPick = hash32(buildingSeed ^ 0x9E37u) % 3u;
+    const Color futNeonColor =
+        neonPick == 0u ? ColorHex(kColFutCyan)
+                       : (neonPick == 1u ? ColorHex(kColFutBlue)
+                                         : ColorHex(kColFutAmber));
+
     // Per-building material & architectural style variety (weathered brick
-    // masonry vs. brutalist concrete; the central landmark uses monumental
-    // concrete + steel).
-    const bool brickFacade = !spec.isLandmark && randBoolFromSeed(buildingSeed ^ 0x77u, 0.44f);
-    const SurfaceKind wallSurface = brickFacade ? SurfaceKind::Brick : SurfaceKind::Concrete;
-    const Color wallBaseColor = brickFacade ? ColorHex(kColWallBrick) : ColorHex(kColWall);
+    // masonry, brutalist concrete, or futuristic brushed titanium-alloy).
+    const bool brickFacade =
+        !spec.isLandmark && !isFuturistic && randBoolFromSeed(buildingSeed ^ 0x77u, 0.44f);
+    const SurfaceKind wallSurface =
+        isFuturistic ? SurfaceKind::Metal
+                     : (brickFacade ? SurfaceKind::Brick : SurfaceKind::Concrete);
+    const Color wallBaseColor =
+        isFuturistic ? (randBoolFromSeed(buildingSeed ^ 0x78u, 0.5f)
+                            ? ColorHex(kColFutAlloy)
+                            : ColorHex(kColFutDark))
+                     : (brickFacade ? ColorHex(kColWallBrick) : ColorHex(kColWall));
 
     // Per-building random choices.
-    const bool hasCladding = spec.isLandmark || randBoolFromSeed(buildingSeed ^ 0x1, 0.72f);
-    const bool hasRoofFeatures = spec.isLandmark || randBoolFromSeed(buildingSeed ^ 0x2, 0.85f);
+    const bool hasCladding =
+        spec.isLandmark || hasFuturisticPieces || randBoolFromSeed(buildingSeed ^ 0x1, 0.72f);
+    const bool hasRoofFeatures =
+        spec.isLandmark || hasFuturisticPieces || randBoolFromSeed(buildingSeed ^ 0x2, 0.85f);
     const int numLightsPerFloor = randIntFromSeed(buildingSeed ^ 0x4, 1, 2);
     const int roofFeatureCount = spec.isLandmark ? 8 : randIntFromSeed(buildingSeed ^ 0x5, 2, 5);
-    const Color claddingBase = spec.isLandmark
-                                   ? ColorHex(0x88949e)
-                                   : (randBoolFromSeed(buildingSeed ^ 0x6, 0.5f)
-                                          ? ColorHex(kColCladding)
-                                          : ColorHex(kColCladdingRust));
+    const Color claddingBase =
+        spec.isLandmark
+            ? ColorHex(0x88949e)
+            : (hasFuturisticPieces
+                   ? ColorHex(kColFutTrim)
+                   : (randBoolFromSeed(buildingSeed ^ 0x6, 0.5f)
+                          ? ColorHex(kColCladding)
+                          : ColorHex(kColCladdingRust)));
 
     // Edge facade layout: scales naturally from short chamfers (0-1 windows)
     // to standard 12u facades (2 windows) to the 56u landmark (6-8 bays).
@@ -1343,11 +1398,51 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         for (int v = 0; v < vertexCount; ++v) {
             const Vector3 c = localWorldPoint(spec.position, spec.yaw, poly[v].x,
                                               poly[v].y, pillarCenterY);
-            addPiece(building, damageSystem,
-                     PieceType::Pillar, -1, c,
-                     Vector3{pillarW, pillarHeight, pillarW},
-                     spec.yaw, ColorHex(kColPillar),
-                     buildingSeed ^ (0x200u + static_cast<uint32_t>(v) * 37u));
+            BuildingPiece* p = addPiece(
+                building, damageSystem,
+                PieceType::Pillar, -1, c,
+                Vector3{pillarW, pillarHeight, pillarW},
+                spec.yaw,
+                hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(kColPillar),
+                buildingSeed ^ (0x200u + static_cast<uint32_t>(v) * 37u));
+            if (p != nullptr && hasFuturisticPieces) {
+                p->surfaceOverride = SurfaceKind::Metal;
+            }
+            // Futuristic exterior angled exo-buttress fins clamping corners.
+            if (hasFuturisticPieces && !spec.isLandmark) {
+                const float rLen = std::max(0.1f, std::hypot(poly[v].x, poly[v].y));
+                const float nx = poly[v].x / rLen;
+                const float nz = poly[v].y / rLen;
+                const float finYaw = spec.yaw + std::atan2(nx, nz);
+                const float finH = pillarHeight * (isFuturistic ? 0.94f : 0.65f);
+                const Vector3 finPos = localWorldPoint(
+                    spec.position, spec.yaw, poly[v].x + nx * 0.42f,
+                    poly[v].y + nz * 0.42f, foundH + finH * 0.5f);
+                BuildingPiece* exoFin = addPiece(
+                    building, damageSystem, PieceType::Cladding, -1, finPos,
+                    Vector3{0.34f, finH, 0.68f}, finYaw,
+                    ColorHex(kColFutTrim),
+                    buildingSeed ^ (0x240u + static_cast<uint32_t>(v) * 19u));
+                if (exoFin != nullptr) {
+                    exoFin->taper = 0.42f;
+                    exoFin->surfaceOverride = SurfaceKind::Metal;
+                }
+                // Sleek vertical glowing conduit along alternate futuristic corners.
+                if (v % 2 == 0) {
+                    const Vector3 stripPos = localWorldPoint(
+                        spec.position, spec.yaw, poly[v].x + nx * 0.72f,
+                        poly[v].y + nz * 0.72f, foundH + finH * 0.52f);
+                    BuildingPiece* strip = addPiece(
+                        building, damageSystem, PieceType::Cladding, -1, stripPos,
+                        Vector3{0.10f, finH * 0.84f, 0.10f}, finYaw,
+                        futNeonColor,
+                        buildingSeed ^ (0x260u + static_cast<uint32_t>(v) * 13u));
+                    if (strip != nullptr) {
+                        strip->emissiveStrip = true;
+                        strip->surfaceOverride = SurfaceKind::Default;
+                    }
+                }
+            }
         }
         // Monumental exterior buttress piers + interior support grid for the
         // central 10-story landmark tower.
@@ -1387,15 +1482,56 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 buildingSeed ^ (0x200u + static_cast<uint32_t>(v) * 37u);
             const float topY =
                 floors > 0
-                    ? roofTopY + randFromSeed(cornerSeed ^ 0x71u, 0.0f, 1.15f)
+                    ? roofTopY + randFromSeed(cornerSeed ^ 0x71u, 0.0f,
+                                              hasFuturisticPieces ? 2.4f : 1.15f)
                     : foundH + randFromSeed(cornerSeed ^ 0x71u, 0.45f, 1.75f);
             const float pillarHeight = std::max(0.2f, topY - foundH);
             const Vector3 c = localWorldPoint(spec.position, spec.yaw, poly[v].x,
                                               poly[v].y, foundH + pillarHeight * 0.5f);
-            addPiece(building, damageSystem,
-                     PieceType::Pillar, -1, c,
-                     Vector3{pillarW, pillarHeight, pillarW},
-                     spec.yaw, ColorHex(kColPillar), cornerSeed);
+            BuildingPiece* p = addPiece(
+                building, damageSystem,
+                PieceType::Pillar, -1, c,
+                Vector3{pillarW, pillarHeight, pillarW},
+                spec.yaw,
+                hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(kColPillar),
+                cornerSeed);
+            if (p != nullptr && hasFuturisticPieces) {
+                p->surfaceOverride = SurfaceKind::Metal;
+            }
+            // Sheared/broken futuristic exo-buttress fin along surviving corners.
+            if (hasFuturisticPieces && floors > 0) {
+                const float rLen = std::max(0.1f, std::hypot(poly[v].x, poly[v].y));
+                const float nx = poly[v].x / rLen;
+                const float nz = poly[v].y / rLen;
+                const float finYaw = spec.yaw + std::atan2(nx, nz);
+                const float finH = std::max(1.2f, pillarHeight * randFromSeed(cornerSeed ^ 0x75u, 0.72f, 1.05f));
+                const Vector3 finPos = localWorldPoint(
+                    spec.position, spec.yaw, poly[v].x + nx * 0.42f,
+                    poly[v].y + nz * 0.42f, foundH + finH * 0.5f);
+                BuildingPiece* exoFin = addPiece(
+                    building, damageSystem, PieceType::Cladding, -1, finPos,
+                    Vector3{0.34f, finH, 0.68f}, finYaw,
+                    ColorHex(kColFutTrim), cornerSeed ^ 0x240u);
+                if (exoFin != nullptr) {
+                    exoFin->taper = 0.42f;
+                    exoFin->surfaceOverride = SurfaceKind::Metal;
+                }
+                // Broken vertical energy strip stopping short of the sheared roofline.
+                if (v % 2 == 0 && randBoolFromSeed(cornerSeed ^ 0x79u, 0.75f)) {
+                    const float stripH = std::max(0.8f, finH * randFromSeed(cornerSeed ^ 0x7Au, 0.42f, 0.78f));
+                    const Vector3 stripPos = localWorldPoint(
+                        spec.position, spec.yaw, poly[v].x + nx * 0.72f,
+                        poly[v].y + nz * 0.72f, foundH + stripH * 0.5f);
+                    BuildingPiece* strip = addPiece(
+                        building, damageSystem, PieceType::Cladding, -1, stripPos,
+                        Vector3{0.10f, stripH, 0.10f}, finYaw,
+                        futNeonColor, cornerSeed ^ 0x260u);
+                    if (strip != nullptr) {
+                        strip->emissiveStrip = true;
+                        strip->surfaceOverride = SurfaceKind::Default;
+                    }
+                }
+            }
         }
     }
 
@@ -1534,30 +1670,41 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                         const Vector3 center =
                             edgePoint(e, along + lay.wallW * 0.5f, 0.0f,
                                       floorY + floorH * 0.5f);
+                        const bool hybridMetalFloor =
+                            isHybrid && !spec.isLandmark && (f % 2 == 1);
+                        const SurfaceKind segSurf =
+                            hybridMetalFloor ? SurfaceKind::Metal : wallSurface;
+                        const Color segColor =
+                            hybridMetalFloor ? ColorHex(kColFutAlloy) : wallBaseColor;
                         BuildingPiece* wallPiece = addPiece(
                             building, damageSystem,
                             PieceType::WallPanel, f, center,
                             Vector3{lay.wallW, floorH, wallThick},
-                            sideYaw, wallBaseColor, wallSeed);
-                        if (wallPiece != nullptr) wallPiece->surfaceOverride = wallSurface;
+                            sideYaw, segColor, wallSeed);
+                        if (wallPiece != nullptr) wallPiece->surfaceOverride = segSurf;
                         wallSurvived[static_cast<size_t>(seg)] = 1;
                         wallPieceIndex[static_cast<size_t>(seg)] =
                             static_cast<int>(building.pieces.size()) - 1;
-                        // Pilaster strip between openings (visual rhythm).
-                        if (spec.isLandmark || randBoolFromSeed(wallSeed ^ 0x3Cu, 0.60f)) {
+                        // Pilaster / futuristic armor rib between openings.
+                        if (spec.isLandmark || hasFuturisticPieces ||
+                            randBoolFromSeed(wallSeed ^ 0x3Cu, 0.60f)) {
+                            const bool futRib = hasFuturisticPieces && !spec.isLandmark;
                             BuildingPiece* pilaster = addPiece(
                                 building, damageSystem, PieceType::Cladding, f,
                                 edgePoint(e, along + lay.wallW * 0.5f,
-                                          spec.isLandmark ? 0.35f : 0.15f,
+                                          spec.isLandmark ? 0.35f : (futRib ? 0.28f : 0.15f),
                                           floorY + floorH * 0.5f),
-                                Vector3{spec.isLandmark ? 0.65f : 0.34f, floorH * 0.96f,
-                                        spec.isLandmark ? 0.55f : 0.28f},
+                                Vector3{spec.isLandmark ? 0.65f : (futRib ? 0.28f : 0.34f),
+                                        floorH * 0.96f,
+                                        spec.isLandmark ? 0.55f : (futRib ? 0.52f : 0.28f)},
                                 sideYaw,
-                                weatherColor(ColorHex(0x888f96), wallSeed ^ 0x3u),
+                                futRib ? ColorHex(kColFutTrim)
+                                       : weatherColor(ColorHex(0x888f96), wallSeed ^ 0x3u),
                                 wallSeed ^ 0x3u);
                             if (pilaster != nullptr) {
-                                pilaster->taper = 0.8f;
-                                pilaster->surfaceOverride = SurfaceKind::Concrete;
+                                pilaster->taper = futRib ? 0.52f : 0.8f;
+                                pilaster->surfaceOverride =
+                                    futRib ? SurfaceKind::Metal : SurfaceKind::Concrete;
                             }
                         }
                     }
@@ -1620,14 +1767,31 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     spec.isLandmark ? kWallThickness * 2.2f : kWallThickness;
                 const Vector3 fcenter =
                     edgePoint(e, cxAlong, 0.0f, floorY + floorH * 0.5f);
+                const bool hybridMetalFloor =
+                    isHybrid && !spec.isLandmark && (f % 2 == 1);
                 BuildingPiece* framePiece = addPiece(
                     building, damageSystem,
                     PieceType::WindowFrame, f, fcenter,
                     Vector3{lay.winW, floorH, wallThick},
-                    sideYaw, wallBaseColor,
+                    sideYaw,
+                    hybridMetalFloor ? ColorHex(kColFutAlloy) : wallBaseColor,
                     floorSeed ^ (0x200u + static_cast<uint32_t>(side * 11 + seg)));
                 if (framePiece != nullptr) {
-                    framePiece->surfaceOverride = wallSurface;
+                    framePiece->surfaceOverride =
+                        hybridMetalFloor ? SurfaceKind::Metal : wallSurface;
+                }
+                // Futuristic angled sun-visor cowl over window bays.
+                if (isFuturistic && !spec.isLandmark) {
+                    BuildingPiece* cowl = addPiece(
+                        building, damageSystem, PieceType::Cladding, f,
+                        edgePoint(e, cxAlong, 0.32f, floorY + floorH - 0.36f),
+                        Vector3{lay.winW * 0.96f, 0.20f, 0.52f},
+                        sideYaw, ColorHex(kColFutDark),
+                        floorSeed ^ (0x290u + static_cast<uint32_t>(side * 11 + seg)));
+                    if (cowl != nullptr) {
+                        cowl->taper = 0.45f;
+                        cowl->surfaceOverride = SurfaceKind::Metal;
+                    }
                 }
             }
             along += lay.winW;
@@ -1671,8 +1835,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         }
         }
 
-        // Floor line ledge bands: prominent tapered architectural cornice tying
-        // every storey together visually.
+        // Floor line ledge bands: cantilevered metallic visor overhangs on
+        // Futuristic/Hybrid buildings, tapered concrete cornices on Classic.
         for (int side = 0; side < edgeCount; ++side) {
             const FootEdge& e = edges[static_cast<size_t>(side)];
             const uint32_t ledgeSeed =
@@ -1681,17 +1845,38 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 !spec.isLandmark && decayed &&
                 rand01FromSeed(ledgeSeed ^ 0x8Eu) < 0.30f * wearBoost;
             if (skipLedge) continue;
+            const bool futVisor = hasFuturisticPieces && !spec.isLandmark;
             BuildingPiece* ledge = addPiece(
                 building, damageSystem, PieceType::Cladding, f,
-                edgePoint(e, 0.0f, spec.isLandmark ? 0.36f : 0.17f,
+                edgePoint(e, 0.0f,
+                          spec.isLandmark ? 0.36f : (futVisor ? 0.38f : 0.17f),
                           floorY + floorH - (spec.isLandmark ? 0.22f : 0.1f)),
-                Vector3{e.len - pillarW + 0.3f, spec.isLandmark ? 0.44f : 0.22f,
-                        spec.isLandmark ? 0.65f : 0.32f},
+                Vector3{e.len - pillarW + (futVisor ? 0.75f : 0.3f),
+                        spec.isLandmark ? 0.44f : (futVisor ? 0.26f : 0.22f),
+                        spec.isLandmark ? 0.65f : (futVisor ? 0.68f : 0.32f)},
                 spec.yaw + e.yaw,
-                weatherColor(ColorHex(0x949aa0), ledgeSeed), ledgeSeed);
+                futVisor ? ColorHex(kColFutDark)
+                         : weatherColor(ColorHex(0x949aa0), ledgeSeed),
+                ledgeSeed);
             if (ledge != nullptr) {
-                ledge->taper = 0.55f;
-                ledge->surfaceOverride = SurfaceKind::Concrete;
+                ledge->taper = futVisor ? 0.34f : 0.55f;
+                ledge->surfaceOverride =
+                    futVisor ? SurfaceKind::Metal : SurfaceKind::Concrete;
+            }
+            // Horizontal glowing edge strip on alternating futuristic floors.
+            if (hasFuturisticPieces && (f == 0 || f == floors - 1 || f % 3 == 0) &&
+                (!decayed || randBoolFromSeed(ledgeSeed ^ 0x9Au, 0.70f))) {
+                BuildingPiece* glowBand = addPiece(
+                    building, damageSystem, PieceType::Cladding, f,
+                    edgePoint(e, 0.0f,
+                              spec.isLandmark ? 0.70f : 0.74f,
+                              floorY + floorH - (spec.isLandmark ? 0.22f : 0.12f)),
+                    Vector3{(e.len - pillarW) * 0.82f, 0.09f, 0.08f},
+                    spec.yaw + e.yaw, futNeonColor, ledgeSeed ^ 0x9Bu);
+                if (glowBand != nullptr) {
+                    glowBand->emissiveStrip = true;
+                    glowBand->surfaceOverride = SurfaceKind::Default;
+                }
             }
         }
 
@@ -1741,8 +1926,71 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 building, damageSystem,
                 PieceType::RoofEdge, -1, pcenter,
                 Vector3{e.len + 0.05f, edgeHeight, parapetDepth},
-                spec.yaw + e.yaw, ColorHex(kColRoofEdge), edgeSeed);
-            if (parapet != nullptr) parapet->taper = 0.62f;
+                spec.yaw + e.yaw,
+                hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(kColRoofEdge),
+                edgeSeed);
+            if (parapet != nullptr) {
+                parapet->taper = hasFuturisticPieces ? 0.45f : 0.62f;
+                if (hasFuturisticPieces) parapet->surfaceOverride = SurfaceKind::Metal;
+            }
+        }
+
+        // Futuristic rooftop crown fins, tapered relay spire & tilted solar array.
+        if (hasFuturisticPieces && !spec.isLandmark) {
+            for (int v = 0; v < vertexCount; ++v) {
+                const float rLen = std::max(0.1f, std::hypot(poly[v].x, poly[v].y));
+                const float nx = poly[v].x / rLen;
+                const float nz = poly[v].y / rLen;
+                const float finYaw = spec.yaw + std::atan2(nx, nz);
+                BuildingPiece* crownFin = addPiece(
+                    building, damageSystem, PieceType::RoofFeature, -1,
+                    localWorldPoint(spec.position, spec.yaw, poly[v].x * 0.96f,
+                                    poly[v].y * 0.96f, roofTop + 1.35f),
+                    Vector3{0.42f, 2.7f, 1.35f}, finYaw,
+                    ColorHex(kColFutTrim),
+                    buildingSeed ^ (0x850u + static_cast<uint32_t>(v) * 17u));
+                if (crownFin != nullptr) {
+                    crownFin->taper = 0.25f;
+                    crownFin->surfaceOverride = SurfaceKind::Metal;
+                }
+            }
+            // Needle-tapered communications / energy spire + glowing tip.
+            const float spireH = isFuturistic ? 7.2f : 5.0f;
+            BuildingPiece* spire = addPiece(
+                building, damageSystem, PieceType::RoofFeature, -1,
+                localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f,
+                                roofTop + spireH * 0.5f),
+                Vector3{0.95f, spireH, 0.95f}, spec.yaw,
+                ColorHex(kColFutDark), buildingSeed ^ 0x890u);
+            if (spire != nullptr) {
+                spire->taper = 0.16f;
+                spire->surfaceOverride = SurfaceKind::Metal;
+            }
+            BuildingPiece* tip = addPiece(
+                building, damageSystem, PieceType::RoofFeature, -1,
+                localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f,
+                                roofTop + spireH + 0.35f),
+                Vector3{0.26f, 0.70f, 0.26f}, spec.yaw,
+                futNeonColor, buildingSeed ^ 0x891u);
+            if (tip != nullptr) {
+                tip->emissiveStrip = true;
+                tip->surfaceOverride = SurfaceKind::Default;
+            }
+            // Angled solar-collector / cooling wing panels.
+            for (const float sideX : {-bboxHalfX * 0.42f, bboxHalfX * 0.42f}) {
+                if (!pointInPolygon(poly, sideX, 0.0f)) continue;
+                BuildingPiece* panel = addPiece(
+                    building, damageSystem, PieceType::RoofFeature, -1,
+                    localWorldPoint(spec.position, spec.yaw, sideX, 0.0f,
+                                    roofTop + 1.05f),
+                    Vector3{2.4f, 0.18f, 3.4f}, spec.yaw,
+                    ColorHex(0x3a526e),
+                    buildingSeed ^ (sideX < 0 ? 0x892u : 0x893u));
+                if (panel != nullptr) {
+                    panel->fallPitch = 0.36f;
+                    panel->surfaceOverride = SurfaceKind::Metal;
+                }
+            }
         }
 
         // Monumental rooftop crown for the central 10-story landmark: stepped
@@ -1847,10 +2095,68 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                              (e.len - stubWidth) * 0.5f);
             const Vector3 pcenter = edgePoint(
                 e, offAlong, kRoofEdgeDepth * 0.5f, roofTop + stubHeight * 0.5f);
-            addPiece(building, damageSystem,
-                     PieceType::RoofEdge, -1, pcenter,
-                     Vector3{stubWidth, stubHeight, kRoofEdgeDepth},
-                     spec.yaw + e.yaw, ColorHex(kColRoofEdge), stubSeed);
+            BuildingPiece* stub = addPiece(
+                building, damageSystem,
+                PieceType::RoofEdge, -1, pcenter,
+                Vector3{stubWidth, stubHeight, kRoofEdgeDepth},
+                spec.yaw + e.yaw,
+                hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(kColRoofEdge),
+                stubSeed);
+            if (stub != nullptr && hasFuturisticPieces) {
+                stub->surfaceOverride = SurfaceKind::Metal;
+            }
+        }
+
+        // Half-destroyed futuristic tops: bent steel exo-ribs jutting out of
+        // the sheared roofline + a collapsed tilted communications spire!
+        if (hasFuturisticPieces) {
+            for (int v = 0; v < vertexCount; ++v) {
+                const uint32_t ribSeed =
+                    buildingSeed ^ (0xA80u + static_cast<uint32_t>(v) * 29u);
+                if (rand01FromSeed(ribSeed) < 0.25f) continue;
+                const float ribH = randFromSeed(ribSeed ^ 0x1u, 1.8f, 4.4f);
+                BuildingPiece* rib = addPiece(
+                    building, damageSystem, PieceType::RoofFeature, -1,
+                    localWorldPoint(spec.position, spec.yaw, poly[v].x * 0.92f,
+                                    poly[v].y * 0.92f, roofTop + ribH * 0.42f),
+                    Vector3{0.38f, ribH, 0.56f}, spec.yaw,
+                    ColorHex(kColFutTrim), ribSeed);
+                if (rib != nullptr) {
+                    rib->taper = 0.36f;
+                    rib->fallPitch = randFromSeed(ribSeed ^ 0x2u, -0.45f, 0.45f);
+                    rib->fallRoll = randFromSeed(ribSeed ^ 0x3u, -0.45f, 0.45f);
+                    rib->surfaceOverride = SurfaceKind::Metal;
+                }
+            }
+            // Collapsed broken futuristic spire girder lying diagonally across roof.
+            const uint32_t spireSeed = buildingSeed ^ 0xA99u;
+            BuildingPiece* fallenSpire = addPiece(
+                building, damageSystem, PieceType::RoofFeature, -1,
+                localWorldPoint(spec.position, spec.yaw,
+                                randFromSeed(spireSeed, -1.5f, 1.5f),
+                                randFromSeed(spireSeed ^ 0x1u, -1.5f, 1.5f),
+                                roofTop + 1.85f),
+                Vector3{0.78f, 6.2f, 0.78f},
+                spec.yaw + randFromSeed(spireSeed ^ 0x2u, 0.0f, PI),
+                ColorHex(kColFutDark), spireSeed);
+            if (fallenSpire != nullptr) {
+                fallenSpire->taper = 0.22f;
+                fallenSpire->fallPitch = 1.18f;  // leaning sharply across the ruins
+                fallenSpire->fallRoll = 0.28f;
+                fallenSpire->surfaceOverride = SurfaceKind::Metal;
+            }
+            // Flickering damaged cyan/amber rooftop conduit fragment.
+            BuildingPiece* brokenGlow = addPiece(
+                building, damageSystem, PieceType::RoofFeature, -1,
+                localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f, roofTop + 2.35f),
+                Vector3{0.14f, 2.2f, 0.14f}, spec.yaw,
+                futNeonColor, spireSeed ^ 0x7u);
+            if (brokenGlow != nullptr) {
+                brokenGlow->emissiveStrip = true;
+                brokenGlow->fallPitch = 0.65f;
+                brokenGlow->fallRoll = -0.35f;
+                brokenGlow->surfaceOverride = SurfaceKind::Default;
+            }
         }
 
         const float moundRadiusX =
