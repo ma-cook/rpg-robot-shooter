@@ -81,6 +81,10 @@ void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& 
     roads_ = layout.roads;
     highway_ = layout.highway;
     basement_ = layout.basement;
+    militaryBase_ = layout.militaryBase;
+    baseFacilities_.clear();
+    weaponsFactory_ = layout.weaponsFactory;
+    factoryFacilities_.clear();
 
     buildings_.clear();
     buildings_.reserve(buildings.size());
@@ -184,6 +188,22 @@ void WorldMap::revealAround(const Vector3& worldPos) {
     }
     revealPoints_.push_back(p);
     stampCircle(p.x, p.y);
+}
+
+void WorldMap::setMilitaryBase(const MilitaryBaseSystem* base) {
+    baseFacilities_.clear();
+    if (base != nullptr && base->enabled()) {
+        militaryBase_ = base->spec();
+        baseFacilities_ = base->facilityFootprints();
+    }
+}
+
+void WorldMap::setWeaponsFactory(const WeaponsFactorySystem* factory) {
+    factoryFacilities_.clear();
+    if (factory != nullptr && factory->enabled()) {
+        weaponsFactory_ = factory->spec();
+        factoryFacilities_ = factory->facilityFootprints();
+    }
 }
 
 void WorldMap::restoreRevealPoints(const std::vector<Vector2>& points) {
@@ -388,6 +408,52 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         DrawRectangleRec(rect, b.landmark ? kLandmarkFill : kBuildingFill);
         DrawRectangleLinesEx(rect, b.landmark ? 1.5f : 1.0f,
                              b.landmark ? kLandmarkEdge : kBuildingEdge);
+    }
+
+    // 5b. Fortified North AI Military Base perimeter & internal facilities.
+    if (militaryBase_.enabled) {
+        const Vector2 tl = worldToMapPixel(
+            militaryBase_.center.x + militaryBase_.halfX,
+            militaryBase_.center.z + militaryBase_.halfZ, mapRect);
+        const Vector2 br = worldToMapPixel(
+            militaryBase_.center.x - militaryBase_.halfX,
+            militaryBase_.center.z - militaryBase_.halfZ, mapRect);
+        const Rectangle baseRect{tl.x, tl.y, std::max(4.0f, br.x - tl.x),
+                                 std::max(4.0f, br.y - tl.y)};
+        DrawRectangleRec(baseRect, Color{48, 28, 30, 175});
+        DrawRectangleLinesEx(baseRect, 2.2f, Color{235, 76, 66, 235});
+
+        for (const auto& f : baseFacilities_) {
+            const Vector2 ftl = worldToMapPixel(f.maxXZ.x, f.maxXZ.y, mapRect);
+            const Vector2 fbr = worldToMapPixel(f.minXZ.x, f.minXZ.y, mapRect);
+            const Rectangle fr{ftl.x, ftl.y, std::max(3.0f, fbr.x - ftl.x),
+                               std::max(3.0f, fbr.y - ftl.y)};
+            DrawRectangleRec(fr, Fade(f.color, 0.72f));
+            DrawRectangleLinesEx(fr, 1.2f, f.color);
+        }
+    }
+
+    // 5c. Run-down East Weapons Factory compound & 3 production halls.
+    if (weaponsFactory_.enabled) {
+        const Vector2 tl = worldToMapPixel(
+            weaponsFactory_.center.x + weaponsFactory_.halfX,
+            weaponsFactory_.center.z + weaponsFactory_.halfZ, mapRect);
+        const Vector2 br = worldToMapPixel(
+            weaponsFactory_.center.x - weaponsFactory_.halfX,
+            weaponsFactory_.center.z - weaponsFactory_.halfZ, mapRect);
+        const Rectangle facRect{tl.x, tl.y, std::max(4.0f, br.x - tl.x),
+                                std::max(4.0f, br.y - tl.y)};
+        DrawRectangleRec(facRect, Color{48, 38, 26, 170});
+        DrawRectangleLinesEx(facRect, 2.0f, Color{224, 152, 68, 225});
+
+        for (const auto& f : factoryFacilities_) {
+            const Vector2 ftl = worldToMapPixel(f.maxXZ.x, f.maxXZ.y, mapRect);
+            const Vector2 fbr = worldToMapPixel(f.minXZ.x, f.minXZ.y, mapRect);
+            const Rectangle fr{ftl.x, ftl.y, std::max(3.0f, fbr.x - ftl.x),
+                               std::max(3.0f, fbr.y - ftl.y)};
+            DrawRectangleRec(fr, Fade(f.tint, 0.72f));
+            DrawRectangleLinesEx(fr, 1.2f, f.tint);
+        }
     }
 
     // 6. Fog-of-War overlay texture: hides every unexplored region outside

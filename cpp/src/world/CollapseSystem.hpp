@@ -23,6 +23,7 @@
 #include <unordered_map>
 
 #include "common.hpp"
+#include "robot/RobotFactory.hpp"
 #include "world/BuildingFactory.hpp"
 
 class DamageSystem;
@@ -44,10 +45,13 @@ public:
     /** Failsafe: pieces below this height stop simulating. */
     static constexpr float kKillY = -50.0f;
 
-    /** A damageable robot and where it currently stands. */
+    /** A damageable robot, its world position, and dimensions/class. */
     struct RobotTarget {
         Damageable* entity = nullptr;
         const Vector3* position = nullptr;
+        float height = kRobotTopHeight;
+        float radius = kRobotRadius;
+        bool isLarge = false;
     };
 
     /**

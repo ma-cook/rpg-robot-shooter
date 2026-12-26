@@ -14,7 +14,7 @@ inline constexpr int kEnemyTeam = 1;
 inline constexpr int kNeutralTeam = -1;
 /** Skirmish configuration cap. The dedicated New Game mode has its own cap. */
 inline constexpr int kMaxAiRobots = 7;
-inline constexpr int kMaxSurvivalAiRobots = 30;
+inline constexpr int kMaxSurvivalAiRobots = 40;
 
 struct MatchConfig {
     MatchMode mode = MatchMode::Duel;

@@ -150,6 +150,7 @@ LightingSystem::~LightingSystem() {
         tileUbo_ = 0;
     }
     surfaceTextures_.shutdown();
+    if (instancedShader_.id != 0) UnloadShader(instancedShader_);
     UnloadShader(shader_);
 }
 
@@ -285,10 +286,92 @@ void LightingSystem::init() {
     SetShaderValue(shader_, fogStartLoc_, &kFogStart, SHADER_UNIFORM_FLOAT);
     SetShaderValue(shader_, fogEndLoc_, &kFogEnd, SHADER_UNIFORM_FLOAT);
 
+    // Optional GPU-instanced variant sharing lighting.fs + LightBlock/TileBlock
+    // for drawing hundreds of sculpted low-poly street props in <= 6 draw calls.
+    const char* instVsCandidates[] = {"src/shaders/lighting_instanced.vs",
+                                      "shaders/lighting_instanced.vs",
+                                      "../src/shaders/lighting_instanced.vs",
+                                      "cpp/src/shaders/lighting_instanced.vs"};
+    const char* instVsPath = nullptr;
+    for (const char* candidate : instVsCandidates) {
+        if (FileExists(candidate)) {
+            instVsPath = candidate;
+            break;
+        }
+    }
+    if (instVsPath != nullptr) {
+        instancedShader_ = buildLightingShader(instVsPath, fsPath, lightCapacity_);
+        if (instancedShader_.id != 0) {
+            const int instTransformLoc =
+                GetShaderLocationAttrib(instancedShader_, "instanceTransform");
+            if (instTransformLoc != -1) {
+                instancedShader_.locs[SHADER_LOC_MATRIX_MODEL] = instTransformLoc;
+                instancedShader_.locs[SHADER_LOC_MATRIX_VIEW] =
+                    GetShaderLocation(instancedShader_, "matView");
+                instancedShader_.locs[SHADER_LOC_MATRIX_PROJECTION] =
+                    GetShaderLocation(instancedShader_, "matProjection");
+                instViewPosLoc_ = GetShaderLocation(instancedShader_, "viewPos");
+                instNumLightsLoc_ = GetShaderLocation(instancedShader_, "numPointLights");
+                instUseVertexColorLoc_ = GetShaderLocation(instancedShader_, "useVertexColor");
+                instMetallicLoc_ = GetShaderLocation(instancedShader_, "metallic");
+                instRoughnessLoc_ = GetShaderLocation(instancedShader_, "roughness");
+                instAoLoc_ = GetShaderLocation(instancedShader_, "ao");
+                instDiffuseMapLoc_ = GetShaderLocation(instancedShader_, "texture0");
+                if (instDiffuseMapLoc_ != -1) {
+                    instancedShader_.locs[SHADER_LOC_MAP_DIFFUSE] = instDiffuseMapLoc_;
+                }
+                instNormalMapLoc_ = GetShaderLocation(instancedShader_, "normalMap");
+                instUseNormalMapLoc_ = GetShaderLocation(instancedShader_, "useNormalMap");
+                instNormalStrengthLoc_ = GetShaderLocation(instancedShader_, "normalStrength");
+                instInvScreenSizeLoc_ = GetShaderLocation(instancedShader_, "invScreenSize");
+                instUseTiledLightsLoc_ = GetShaderLocation(instancedShader_, "useTiledLights");
+
+                // Bind LightBlock (0) and LightTileBlock (1) to the same UBOs.
+                const unsigned int iLightIdx =
+                    pglGetUniformBlockIndex(instancedShader_.id, "LightBlock");
+                if (iLightIdx != kGlInvalidIndex) {
+                    pglUniformBlockBinding(instancedShader_.id, iLightIdx, kLightBlockBinding);
+                }
+                if (tiledLightingReady_) {
+                    const unsigned int iTileIdx =
+                        pglGetUniformBlockIndex(instancedShader_.id, "LightTileBlock");
+                    if (iTileIdx != kGlInvalidIndex) {
+                        pglUniformBlockBinding(instancedShader_.id, iTileIdx, kTileBlockBinding);
+                    }
+                }
+                // Static uniforms (ambient, fog, texture slots, vertex color mode)
+                const int tex0 = 0;
+                const int tex1 = 1;
+                const int vCol = 1;
+                if (instDiffuseMapLoc_ != -1) {
+                    SetShaderValue(instancedShader_, instDiffuseMapLoc_, &tex0, SHADER_UNIFORM_INT);
+                }
+                if (instNormalMapLoc_ != -1) {
+                    SetShaderValue(instancedShader_, instNormalMapLoc_, &tex1, SHADER_UNIFORM_INT);
+                }
+                if (instUseVertexColorLoc_ != -1) {
+                    SetShaderValue(instancedShader_, instUseVertexColorLoc_, &vCol, SHADER_UNIFORM_INT);
+                }
+                const int iAmb = GetShaderLocation(instancedShader_, "ambientColor");
+                const int iAmbI = GetShaderLocation(instancedShader_, "ambientIntensity");
+                const int iFogC = GetShaderLocation(instancedShader_, "fogColor");
+                const int iFogS = GetShaderLocation(instancedShader_, "fogStart");
+                const int iFogE = GetShaderLocation(instancedShader_, "fogEnd");
+                if (iAmb != -1) SetShaderValue(instancedShader_, iAmb, &ambientColor_.x, SHADER_UNIFORM_VEC3);
+                if (iAmbI != -1) SetShaderValue(instancedShader_, iAmbI, &ambientIntensity_, SHADER_UNIFORM_FLOAT);
+                if (iFogC != -1) SetShaderValue(instancedShader_, iFogC, fogColor, SHADER_UNIFORM_VEC3);
+                if (iFogS != -1) SetShaderValue(instancedShader_, iFogS, &kFogStart, SHADER_UNIFORM_FLOAT);
+                if (iFogE != -1) SetShaderValue(instancedShader_, iFogE, &kFogEnd, SHADER_UNIFORM_FLOAT);
+                instancedReady_ = true;
+            }
+        }
+    }
+
     TraceLog(LOG_INFO,
              "LIGHTING: PBR point-light system initialized, capacity %d lights "
-             "(uniform block %d bytes, tiled=%d, dark ambient)",
-             lightCapacity_, blockSize, tiledLightingReady_ ? 1 : 0);
+             "(uniform block %d bytes, tiled=%d, instanced=%d, dark ambient)",
+             lightCapacity_, blockSize, tiledLightingReady_ ? 1 : 0,
+             instancedReady_ ? 1 : 0);
 }
 
 Shader LightingSystem::buildLightingShader(const char* vsPath, const char* fsPath,
@@ -379,7 +462,9 @@ void LightingSystem::cacheUniformLocations() {
 }
 
 void LightingSystem::beginLighting(const Camera3D& camera,
-                                   const geom::Frustum* externalFrustum) const {
+                                   const geom::Frustum* externalFrustum,
+                                   int viewportWidth,
+                                   int viewportHeight) const {
     if (!ready_) return;
 
     lastCameraPos_ = camera.position;
@@ -409,13 +494,15 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     const float viewPos[3] = {camera.position.x, camera.position.y, camera.position.z};
     SetShaderValue(shader_, viewPosLoc_, viewPos, SHADER_UNIFORM_VEC3);
 
+    const float screenW =
+        static_cast<float>(std::max(1, viewportWidth > 0 ? viewportWidth : GetScreenWidth()));
+    const float screenH =
+        static_cast<float>(std::max(1, viewportHeight > 0 ? viewportHeight : GetScreenHeight()));
+    const float aspect = screenW / screenH;
     const geom::Frustum localFrustum =
-        externalFrustum != nullptr ? *externalFrustum : geom::Frustum::fromCamera(camera);
+        externalFrustum != nullptr ? *externalFrustum : geom::Frustum::fromCamera(camera, aspect);
     const geom::Frustum& frustum = externalFrustum != nullptr ? *externalFrustum : localFrustum;
     const Matrix viewMat = GetCameraMatrix(camera);
-    const float screenW = static_cast<float>(std::max(1, GetScreenWidth()));
-    const float screenH = static_cast<float>(std::max(1, GetScreenHeight()));
-    const float aspect = screenW / screenH;
     const float tanHalfY = std::tan(camera.fovy * DEG2RAD * 0.5f);
     const float tanHalfX = tanHalfY * aspect;
     const float nearPlane = static_cast<float>(rlGetCullDistanceNear());
@@ -441,6 +528,22 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         const float vz = viewMat.m2 * sphereCenter.x + viewMat.m6 * sphereCenter.y +
                          viewMat.m10 * sphereCenter.z + viewMat.m14;
         const float depth = -vz;
+
+        // 2.5D radial depth-slice bitmask (16 slices over [0, kFogEnd], packed
+        // into the upper 16 bits of the 32-bit tile entry — zero extra UBO bytes):
+        // foreground fragments skip distant lights in the same tile in 1 op.
+        const float camDist = std::sqrt(vx * vx + vy * vy + vz * vz);
+        const float rMin = std::max(0.0f, camDist - sphereRadius);
+        const float rMax = camDist + sphereRadius;
+        if (rMin >= kFogEnd) return;  // entire light shell sits beyond opaque fog
+        const int s0 = std::clamp(
+            static_cast<int>(std::floor(rMin * (16.0f / kFogEnd))), 0, 15);
+        const int s1 = std::clamp(
+            static_cast<int>(std::floor(rMax * (16.0f / kFogEnd))), 0, 15);
+        uint32_t depthMask = 0u;
+        for (int s = s0; s <= s1; ++s) depthMask |= (1u << static_cast<unsigned>(s));
+        const int packedEntry =
+            (lightSlot & 0xFFFF) | static_cast<int>(depthMask << 16);
 
         int tx0 = 0, tx1 = kTileCols - 1;
         int ty0 = 0, ty1 = kTileRows - 1;
@@ -476,7 +579,7 @@ void LightingSystem::beginLighting(const Camera3D& camera,
                 if (c >= kMaxLightsPerTile) {
                     tileCounts[tile] = -1;  // fallback to full list for this tile
                 } else {
-                    tileIndices[tile * kMaxLightsPerTile + c] = lightSlot;
+                    tileIndices[tile * kMaxLightsPerTile + c] = packedEntry;
                     tileCounts[tile] = c + 1;
                 }
             }
@@ -554,6 +657,26 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     const int useVertexColor = 1;
     SetShaderValue(shader_, useVertexColorLoc_, &useVertexColor, SHADER_UNIFORM_INT);
 
+    // Mirror per-frame camera/light counts into the instanced PBR shader so
+    // instanced street props share the exact same LightBlock & LightTileBlock.
+    if (instancedReady_) {
+        if (instViewPosLoc_ != -1) {
+            SetShaderValue(instancedShader_, instViewPosLoc_, viewPos, SHADER_UNIFORM_VEC3);
+        }
+        if (instNumLightsLoc_ != -1) {
+            SetShaderValue(instancedShader_, instNumLightsLoc_, &uniformIndex, SHADER_UNIFORM_INT);
+        }
+        if (doTileCull && instInvScreenSizeLoc_ != -1 && instUseTiledLightsLoc_ != -1) {
+            const float invScreen[2] = {1.0f / screenW, 1.0f / screenH};
+            const int tiledFlag = uniformIndex > 0 ? 1 : 0;
+            SetShaderValue(instancedShader_, instInvScreenSizeLoc_, invScreen, SHADER_UNIFORM_VEC2);
+            SetShaderValue(instancedShader_, instUseTiledLightsLoc_, &tiledFlag, SHADER_UNIFORM_INT);
+        } else if (instUseTiledLightsLoc_ != -1) {
+            const int tiledFlag = 0;
+            SetShaderValue(instancedShader_, instUseTiledLightsLoc_, &tiledFlag, SHADER_UNIFORM_INT);
+        }
+    }
+
     // Route all following immediate-mode primitives through the batch using
     // this shader instead of issuing one draw call per cube.
     rlSetShader(shader_.id, shader_.locs);
@@ -562,6 +685,7 @@ void LightingSystem::beginLighting(const Camera3D& camera,
 void LightingSystem::endWorldPass() const {
     if (!ready_) return;
 
+    flushStaticCubeMeshes();
     flushWorldDraws();
     flushQueuedOrbs();
     rlDrawRenderBatchActive();
@@ -779,12 +903,13 @@ void LightingSystem::drawCube(const Vector3& center, const Vector3& size, Color 
     pendingBySurface_[static_cast<int>(surface)].push_back(cube);
 }
 
-void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& size,
-                                       float yaw, float pitch, float roll,
-                                       float tileSize, float taper,
-                                       Vector3 outPos[kCubeVertexCount],
-                                       Vector3 outNormal[kCubeVertexCount],
-                                       Vector2 outUv[kCubeVertexCount]) {
+int LightingSystem::writeCubeVerticesMasked(const Vector3& center, const Vector3& size,
+                                            float yaw, float pitch, float roll,
+                                            float tileSize, float taper, uint8_t faceMask,
+                                            Vector3 outPos[kCubeVertexCount],
+                                            Vector3 outNormal[kCubeVertexCount],
+                                            Vector2 outUv[kCubeVertexCount]) {
+    if (faceMask == 0) return 0;
     const Vector3 half = Vector3Scale(size, 0.5f);
     const bool hasRotation = (yaw != 0.0f || pitch != 0.0f || roll != 0.0f);
     const float cosYaw = hasRotation ? std::cos(yaw) : 1.0f;
@@ -817,8 +942,9 @@ void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& siz
         return Vector3{x * cosYaw + z * sinYaw, y, -x * sinYaw + z * cosYaw};
     };
     int vertexIndex = 0;
-    const auto emitFace = [&](float nx, float ny, float nz,
+    const auto emitFace = [&](uint8_t bit, float nx, float ny, float nz,
                               const std::array<Vector3, 4>& localCorners) {
+        if ((faceMask & bit) == 0) return;
         const Vector3 n = rotate(Vector3{nx, ny, nz});
         for (const Vector3& local : localCorners) {
             const float vy = local.y * half.y;
@@ -846,35 +972,47 @@ void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& siz
         }
     };
 
-    emitFace(0.0f, 0.0f, 1.0f,
+    emitFace(kFacePosZ, 0.0f, 0.0f, 1.0f,
              {Vector3{-1, -1, 1}, Vector3{1, -1, 1}, Vector3{1, 1, 1},
               Vector3{-1, 1, 1}});
-    emitFace(0.0f, 0.0f, -1.0f,
+    emitFace(kFaceNegZ, 0.0f, 0.0f, -1.0f,
              {Vector3{1, -1, -1}, Vector3{-1, -1, -1}, Vector3{-1, 1, -1},
               Vector3{1, 1, -1}});
-    emitFace(1.0f, 0.0f, 0.0f,
+    emitFace(kFacePosX, 1.0f, 0.0f, 0.0f,
              {Vector3{1, -1, 1}, Vector3{1, -1, -1}, Vector3{1, 1, -1},
               Vector3{1, 1, 1}});
-    emitFace(-1.0f, 0.0f, 0.0f,
+    emitFace(kFaceNegX, -1.0f, 0.0f, 0.0f,
              {Vector3{-1, -1, -1}, Vector3{-1, -1, 1}, Vector3{-1, 1, 1},
               Vector3{-1, 1, -1}});
-    emitFace(0.0f, 1.0f, 0.0f,
+    emitFace(kFacePosY, 0.0f, 1.0f, 0.0f,
              {Vector3{-1, 1, 1}, Vector3{1, 1, 1}, Vector3{1, 1, -1},
               Vector3{-1, 1, -1}});
-    emitFace(0.0f, -1.0f, 0.0f,
+    emitFace(kFaceNegY, 0.0f, -1.0f, 0.0f,
              {Vector3{-1, -1, -1}, Vector3{1, -1, -1}, Vector3{1, -1, 1},
               Vector3{-1, -1, 1}});
+    return vertexIndex;
+}
+
+void LightingSystem::writeCubeVertices(const Vector3& center, const Vector3& size,
+                                       float yaw, float pitch, float roll,
+                                       float tileSize, float taper,
+                                       Vector3 outPos[kCubeVertexCount],
+                                       Vector3 outNormal[kCubeVertexCount],
+                                       Vector2 outUv[kCubeVertexCount]) {
+    writeCubeVerticesMasked(center, size, yaw, pitch, roll, tileSize, taper,
+                            kFaceAll, outPos, outNormal, outUv);
 }
 
 float LightingSystem::tileSizeFor(SurfaceKind surface) {
     switch (surface) {
-        case SurfaceKind::Concrete: return 4.0f;
-        case SurfaceKind::Metal:    return 3.0f;
-        case SurfaceKind::Brick:    return 3.5f;
-        case SurfaceKind::Asphalt:  return 6.5f;
-        case SurfaceKind::Sidewalk: return 3.5f;
-        case SurfaceKind::Sand:     return 9.0f;
-        default:                    return 1.0f;
+        case SurfaceKind::Concrete:   return 4.0f;
+        case SurfaceKind::Metal:      return 3.0f;
+        case SurfaceKind::Brick:      return 3.5f;
+        case SurfaceKind::Asphalt:    return 6.5f;
+        case SurfaceKind::Sidewalk:   return 3.5f;
+        case SurfaceKind::Sand:       return 9.0f;
+        case SurfaceKind::FacadeTrim: return 3.2f;
+        default:                      return 1.0f;
     }
 }
 
@@ -908,6 +1046,11 @@ void LightingSystem::bindSurfacePbrAndNormal(SurfaceKind surface) const {
             roughness = 0.96f;
             normalStrength = 0.45f;
             break;
+        case SurfaceKind::FacadeTrim:
+            metallic = 0.34f;
+            roughness = 0.62f;
+            normalStrength = 0.95f;
+            break;
         default:
             break;
     }
@@ -940,14 +1083,15 @@ void LightingSystem::emitCube(const PendingCube& cube) const {
     writeCubeVertices(cube.center, cube.size, cube.yaw, cube.pitch, cube.roll,
                       tileSize, cube.taper, pos, normal, uv);
 
+    // Caller wraps the surface bucket in a single rlBegin(RL_QUADS)/rlEnd()
+    // bracket; check batch space before emitting 24 vertices.
+    rlCheckRenderBatchLimit(kCubeVertexCount);
     rlColor4ub(cube.color.r, cube.color.g, cube.color.b, cube.color.a);
-    rlBegin(RL_QUADS);
     for (int i = 0; i < kCubeVertexCount; ++i) {
         rlNormal3f(normal[i].x, normal[i].y, normal[i].z);
         rlTexCoord2f(uv[i].x, uv[i].y);
         rlVertex3f(pos[i].x, pos[i].y, pos[i].z);
     }
-    rlEnd();
 }
 
 void LightingSystem::ensureStaticMaterials() const {
@@ -967,6 +1111,92 @@ void LightingSystem::drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) c
 
     bindSurfacePbrAndNormal(surface);
     DrawMesh(mesh, staticMaterials_[static_cast<int>(surface)], MatrixIdentity());
+}
+
+void LightingSystem::queueStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const {
+    if (!ready_ || mesh.vertexCount == 0) return;
+    queuedStaticMeshes_[static_cast<int>(surface)].push_back(&mesh);
+}
+
+void LightingSystem::ensureInstancedMaterials() const {
+    if (instancedMaterialsReady_ || !instancedReady_) return;
+    for (int i = 0; i < kSurfaceKindCount; ++i) {
+        instancedMaterials_[i] = LoadMaterialDefault();
+        instancedMaterials_[i].shader = instancedShader_;
+        instancedMaterials_[i].maps[MATERIAL_MAP_DIFFUSE].texture =
+            surfaceTextures_.textureFor(static_cast<SurfaceKind>(i));
+    }
+    instancedMaterialsReady_ = true;
+}
+
+void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
+                                       const Matrix* transforms, int count) const {
+    if (!ready_ || !instancedReady_ || mesh.vertexCount == 0 ||
+        transforms == nullptr || count <= 0) {
+        return;
+    }
+    ensureInstancedMaterials();
+
+    float metallic = 0.0f;
+    float roughness = 0.90f;
+    float normalStrength = 0.0f;
+    switch (surface) {
+        case SurfaceKind::Concrete:   roughness = 0.90f; normalStrength = 0.85f; break;
+        case SurfaceKind::Metal:      metallic = 0.56f; roughness = 0.48f; normalStrength = 0.80f; break;
+        case SurfaceKind::Brick:      roughness = 0.92f; normalStrength = 0.95f; break;
+        case SurfaceKind::Asphalt:    roughness = 0.82f; normalStrength = 0.85f; break;
+        case SurfaceKind::Sidewalk:   roughness = 0.88f; normalStrength = 0.80f; break;
+        case SurfaceKind::Sand:       roughness = 0.96f; normalStrength = 0.45f; break;
+        case SurfaceKind::FacadeTrim: metallic = 0.34f; roughness = 0.62f; normalStrength = 0.95f; break;
+        default: break;
+    }
+    const float ao = 1.0f;
+    if (instMetallicLoc_ != -1) SetShaderValue(instancedShader_, instMetallicLoc_, &metallic, SHADER_UNIFORM_FLOAT);
+    if (instRoughnessLoc_ != -1) SetShaderValue(instancedShader_, instRoughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
+    if (instAoLoc_ != -1) SetShaderValue(instancedShader_, instAoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+
+    const bool hasNormal = normalStrength > 0.001f && surfaceTextures_.hasNormalMap(surface);
+    if (instUseNormalMapLoc_ != -1) {
+        const int flag = hasNormal ? 1 : 0;
+        SetShaderValue(instancedShader_, instUseNormalMapLoc_, &flag, SHADER_UNIFORM_INT);
+    }
+    if (instNormalStrengthLoc_ != -1) {
+        SetShaderValue(instancedShader_, instNormalStrengthLoc_, &normalStrength, SHADER_UNIFORM_FLOAT);
+    }
+    if (hasNormal) {
+        rlActiveTextureSlot(1);
+        rlEnableTexture(surfaceTextures_.normalFor(surface).id);
+        rlActiveTextureSlot(0);
+    } else {
+        rlActiveTextureSlot(1);
+        rlDisableTexture();
+        rlActiveTextureSlot(0);
+    }
+
+    DrawMeshInstanced(mesh, instancedMaterials_[static_cast<int>(surface)],
+                      transforms, count);
+
+    // Restore standard world shader so subsequent batched cubes keep working.
+    rlActiveTextureSlot(1);
+    rlDisableTexture();
+    rlActiveTextureSlot(0);
+    rlSetShader(shader_.id, shader_.locs);
+}
+
+void LightingSystem::flushStaticCubeMeshes() const {
+    if (!ready_) return;
+    ensureStaticMaterials();
+    const Matrix identity = MatrixIdentity();
+    for (int s = 0; s < kSurfaceKindCount; ++s) {
+        auto& list = queuedStaticMeshes_[s];
+        if (list.empty()) continue;
+        bindSurfacePbrAndNormal(static_cast<SurfaceKind>(s));
+        Material& mat = staticMaterials_[s];
+        for (const Mesh* mesh : list) {
+            DrawMesh(*mesh, mat, identity);
+        }
+        list.clear();
+    }
 }
 
 StaticCubeMeshCache::~StaticCubeMeshCache() {
@@ -1266,6 +1496,7 @@ void LightingSystem::flushQueuedOrbs() const {
     rlActiveTextureSlot(0);
     rlSetTexture(orbGlowTexture_.id);
     rlBegin(RL_QUADS);
+    constexpr float kOrbHaloMaxDistSq = 180.0f * 180.0f;
     for (const QueuedLightOrb& orb : queuedLightOrbs_) {
         Vector3 n = orb.normal;
         const float nLenSq = Vector3LengthSqr(n);
@@ -1281,9 +1512,12 @@ void LightingSystem::flushQueuedOrbs() const {
         const Vector3 b = Vector3CrossProduct(n, t);
         const float coreX = orb.radius * (orb.oval ? 1.25f : 1.0f);
         const float coreY = orb.radius * (orb.oval ? 0.62f : 1.0f);
-        const Vector3 haloPos = Vector3Add(orb.position, Vector3Scale(n, 0.015f));
+        const float camDistSq = Vector3DistanceSqr(lastCameraPos_, orb.position);
+        if (camDistSq < kOrbHaloMaxDistSq) {
+            const Vector3 haloPos = Vector3Add(orb.position, Vector3Scale(n, 0.015f));
+            emitOrbQuad(haloPos, t, b, n, coreX * 2.2f, coreY * 2.2f, 97, 78, 48);
+        }
         const Vector3 corePos = Vector3Add(orb.position, Vector3Scale(n, 0.035f));
-        emitOrbQuad(haloPos, t, b, n, coreX * 2.2f, coreY * 2.2f, 97, 78, 48);
         emitOrbQuad(corePos, t, b, n, coreX, coreY, 255, 244, 208);
     }
     for (const QueuedVisorOrb& visor : queuedVisorOrbs_) {
@@ -1314,8 +1548,8 @@ void LightingSystem::flushQueuedOrbs() const {
 void LightingSystem::flushWorldDraws() const {
     const SurfaceKind order[] = {
         SurfaceKind::Concrete, SurfaceKind::Brick, SurfaceKind::Metal,
-        SurfaceKind::Asphalt,  SurfaceKind::Sidewalk, SurfaceKind::Sand,
-        SurfaceKind::Default};
+        SurfaceKind::FacadeTrim, SurfaceKind::Asphalt, SurfaceKind::Sidewalk,
+        SurfaceKind::Sand, SurfaceKind::Default};
     int surfaceGroups = 0;
     int concreteCubes = 0;
     int metalCubes = 0;
@@ -1335,7 +1569,9 @@ void LightingSystem::flushWorldDraws() const {
         rlActiveTextureSlot(0);
         rlSetTexture(textureId);
 
+        rlBegin(RL_QUADS);
         for (const PendingCube& cube : bucket) emitCube(cube);
+        rlEnd();
         rlDrawRenderBatchActive();
         bucket.clear();
     }

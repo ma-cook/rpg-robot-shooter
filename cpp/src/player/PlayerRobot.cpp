@@ -1,6 +1,7 @@
 #include "player/PlayerRobot.hpp"
 
 #include "core/Input.hpp"
+#include "rpg/SkillSystem.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
@@ -112,10 +113,10 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     float intendedSpeed = 0.0f;
     if (dashing_) {
         // Dash movement: the locked direction at 2.5x base speed (leg damage
-        // still scales it), bypassing the crouch/aim walk modifiers. The
-        // timer decrements after moving so the ignition frame is dash frame
-        // one and the dash covers exactly kDashDuration of dash motion.
-        const float dashSpeed = kPlayerSpeed * kDashSpeedScale * speedScale();
+        // and Leg Circuits still scale it), bypassing the crouch/aim walk
+        // modifiers. The timer decrements after moving so the ignition frame is
+        // dash frame one and the dash covers exactly kDashDuration of motion.
+        const float dashSpeed = kPlayerSpeed * speedBonusScale_ * kDashSpeedScale * speedScale();
         position.x += dashDir_.x * dashSpeed * dt;
         position.z += dashDir_.z * dashSpeed * dt;
         intendedSpeed = dashSpeed;
@@ -130,7 +131,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         const float dirX = (sinY * moveZ - cosY * moveX) / len;
         const float dirZ = (cosY * moveZ + sinY * moveX) / len;
         const bool crouchWalking = input.crouchHeld() && grounded_;
-        float speed = kPlayerSpeed * speedScale();
+        float speed = kPlayerSpeed * speedBonusScale_ * speedScale();
         if (crouchWalking) {
             speed *= kCrouchSpeedScale;
         } else if (input.raiseArms()) {
@@ -253,6 +254,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         const float forwardWeight = moveDirX * sinP + moveDirZ * cosP;
         const float strafeWeight = -moveDirX * cosP + moveDirZ * sinP;
         rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight);
+        rig.swaggerAimYaw *= swayScale_;
+        rig.swaggerAimPitch *= swayScale_;
     } else {
         rig.settleWalk(dt);
     }
@@ -390,6 +393,46 @@ void PlayerRobot::updateVerticalMotion(float dt) {
     verticalVelocity_ = 0.0f;
 }
 
+void PlayerRobot::applySkills(const SkillSystem& skills, bool preserveCurrentHp) {
+    speedBonusScale_ = skills.speedMultiplier();
+    swayScale_ = skills.armSwayMultiplier();
+    dashRegenSpeedScale_ = skills.dashRegenMultiplier();
+    energyRegenRate = kLaserEnergyRegen * skills.energyRegenMultiplier();
+
+    const float nextMaxFuel = kJumpjetFuelMax * skills.jumpFuelMultiplier();
+    if (!preserveCurrentHp && nextMaxFuel > maxJumpjetFuel_) {
+        jumpjetFuel_ = std::min(nextMaxFuel, jumpjetFuel_ + (nextMaxFuel - maxJumpjetFuel_));
+    } else {
+        jumpjetFuel_ = std::min(jumpjetFuel_, nextMaxFuel);
+    }
+    maxJumpjetFuel_ = nextMaxFuel;
+
+    // Brace Defence (+10% health per point across every body section).
+    const float hpMult = skills.healthMultiplier();
+    float baseMax[static_cast<int>(RobotPart::Count)]{};
+    baseMax[static_cast<int>(RobotPart::Torso)] = kPlayerHealth;
+    baseMax[static_cast<int>(RobotPart::Head)] = robotVitals::kHeadHealth;
+    baseMax[static_cast<int>(RobotPart::ArmL)] = robotVitals::kArmHealth;
+    baseMax[static_cast<int>(RobotPart::ArmR)] = robotVitals::kArmHealth;
+    baseMax[static_cast<int>(RobotPart::LegL)] = robotVitals::kLegHealth;
+    baseMax[static_cast<int>(RobotPart::LegR)] = robotVitals::kLegHealth;
+    for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+        const float newMax = baseMax[i] * hpMult;
+        PartVitals& pv = parts[i];
+        if (!preserveCurrentHp && !pv.destroyed && newMax > pv.max) {
+            pv.health = std::min(newMax, pv.health + (newMax - pv.max));
+        } else if (pv.health > newMax) {
+            pv.health = newMax;
+        }
+        pv.max = newMax;
+    }
+    maxHealth = parts[static_cast<int>(RobotPart::Torso)].max;
+    if (!parts[static_cast<int>(RobotPart::Torso)].destroyed &&
+        !parts[static_cast<int>(RobotPart::Head)].destroyed) {
+        health = parts[static_cast<int>(RobotPart::Torso)].health;
+    }
+}
+
 void PlayerRobot::updateJumpjetFuel(float dt) {
     if (jumpjetActive_) {
         jumpjetFuel_ = std::max(0.0f, jumpjetFuel_ - dt);
@@ -401,8 +444,8 @@ void PlayerRobot::updateJumpjetFuel(float dt) {
     if (jumpjetRegenTimer_ > 0.0f) {
         jumpjetRegenTimer_ = std::max(0.0f, jumpjetRegenTimer_ - dt);
     }
-    if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < kJumpjetFuelMax) {
-        jumpjetFuel_ = std::min(kJumpjetFuelMax, jumpjetFuel_ + kJumpjetRegenRate * dt);
+    if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < maxJumpjetFuel_) {
+        jumpjetFuel_ = std::min(maxJumpjetFuel_, jumpjetFuel_ + kJumpjetRegenRate * dt);
     }
 }
 
@@ -411,9 +454,10 @@ void PlayerRobot::updateDashFuel(float dt) {
                            // starts when the dash ends
 
     if (dashRegenTimer_ > 0.0f) {
-        dashRegenTimer_ = std::max(0.0f, dashRegenTimer_ - dt);
+        const float effDt = dt * dashRegenSpeedScale_;
+        dashRegenTimer_ = std::max(0.0f, dashRegenTimer_ - effDt);
         dashFuel_ = std::min(kDashFuelMax,
-                             dashFuel_ + (kDashFuelMax / kDashCooldown) * dt);
+                             dashFuel_ + (kDashFuelMax / kDashCooldown) * effDt);
         if (dashRegenTimer_ <= 0.0f) dashFuel_ = kDashFuelMax;  // snap ready
     }
 }

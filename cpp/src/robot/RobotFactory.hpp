@@ -87,7 +87,7 @@ constexpr float kRobotShoulderHeight = 2.4f;
 constexpr float kRobotBaseSpeed = 12.0f;
 constexpr float kRobotOneLegSpeedScale = 0.5f;
 constexpr float kRobotNoLegSpeedScale = 0.0f;
-constexpr float kRobotTorsoHealth = 100.0f;
+constexpr float kRobotTorsoHealth = 125.0f;  // +25% (was 100)
 constexpr float kRobotShield = 100.0f;
 
 /**
@@ -128,11 +128,11 @@ struct RobotColors {
     unsigned int accent = 0x4da3ff;
 };
 
-/** Sectional health values shared by both robots (torso differs per robot). */
+/** Sectional health values shared by both robots (+25% across all classes). */
 namespace robotVitals {
-constexpr float kHeadHealth = 30.0f;
-constexpr float kArmHealth = 40.0f;
-constexpr float kLegHealth = 50.0f;
+constexpr float kHeadHealth = 37.5f;  // +25% (was 30)
+constexpr float kArmHealth = 50.0f;   // +25% (was 40)
+constexpr float kLegHealth = 62.5f;   // +25% (was 50)
 }  // namespace robotVitals
 
 /** Robot classes: small standard mech, medium heavy bird mech, and colossal quad-laser Titan. */

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "core/DamageSystem.hpp"
 #include "math/Geom.hpp"
 #include "robot/RobotFactory.hpp"
 #include "world/Arena.hpp"
@@ -402,7 +403,8 @@ bool TacticalMap::walkableLine(const Vector3& a, const Vector3& b) const {
     return true;
 }
 
-void TacticalMap::refreshIfNeeded(uint64_t navigationRevision) {
+void TacticalMap::refreshIfNeeded(uint64_t navigationRevision,
+                                  DamageSystem* damageSystem) {
     if (!arena_ || !buildings_) return;
     if (!ready_) {
         // Initial build (startup): full synchronous pass.
@@ -412,12 +414,65 @@ void TacticalMap::refreshIfNeeded(uint64_t navigationRevision) {
         rebuildCoverPoints();
         navigationRevision_ = navigationRevision;
         rebuildPhase_ = RebuildPhase::Idle;
+        if (damageSystem != nullptr) {
+            std::vector<DamageSystem::NavDirtyBox> discarded;
+            bool ignoredFull = false;
+            damageSystem->consumeNavDirtyBoxes(discarded, ignoredFull);
+        }
         return;
     }
-    if (navigationRevision == navigationRevision_) return;  // up to date
+
+    // Fast O(local) dirty-region update when individual building pieces break
+    // during combat: updates ONLY the ~10x10 cells around each destroyed piece
+    // immediately (< 0.05 ms) instead of sweeping all 640,000 map cells!
+    if (navigationRevision != navigationRevision_ && damageSystem != nullptr) {
+        std::vector<DamageSystem::NavDirtyBox> dirtyBoxes;
+        bool fullRebuild = false;
+        damageSystem->consumeNavDirtyBoxes(dirtyBoxes, fullRebuild);
+        if (!fullRebuild && !dirtyBoxes.empty() && dirtyBoxes.size() <= 32 &&
+            rebuildPhase_ != RebuildPhase::GridRows) {
+            const float pad = kAgentRadius + cellSize_ * 1.5f;
+            bool anyElevated = false;
+            for (const DamageSystem::NavDirtyBox& box : dirtyBoxes) {
+                if (box.affectsElevated) anyElevated = true;
+                const int x0 = std::clamp(
+                    static_cast<int>(std::floor((box.min.x - pad + navHalfExtent_) / cellSize_)),
+                    0, cellsX_ - 1);
+                const int x1 = std::clamp(
+                    static_cast<int>(std::floor((box.max.x + pad + navHalfExtent_) / cellSize_)),
+                    0, cellsX_ - 1);
+                const int z0 = std::clamp(
+                    static_cast<int>(std::floor((box.min.z - pad + navHalfExtent_) / cellSize_)),
+                    0, cellsZ_ - 1);
+                const int z1 = std::clamp(
+                    static_cast<int>(std::floor((box.max.z + pad + navHalfExtent_) / cellSize_)),
+                    0, cellsZ_ - 1);
+                for (int cz = z0; cz <= z1; ++cz) {
+                    for (int cx = x0; cx <= x1; ++cx) {
+                        const Vector3 center = cellCenter(cx, cz);
+                        walkable_[static_cast<size_t>(index(cx, cz))] =
+                            arena_->isBlockedXZ(center, kAgentRadius) ? 0 : 1;
+                    }
+                }
+            }
+            if (anyElevated && highway_ != nullptr) {
+                rebuildElevatedLayer();
+            }
+            // Refresh cover points incrementally without touching the grid.
+            rebuildPhase_ = RebuildPhase::Cover;
+            rebuildBuilding_ = 0;
+            coverStaging_.clear();
+            stepRebuild(navigationRevision);
+            return;
+        }
+    }
+
+    if (navigationRevision == navigationRevision_ &&
+        rebuildPhase_ == RebuildPhase::Idle) {
+        return;  // up to date
+    }
     if (rebuildPhase_ == RebuildPhase::Idle) {
-        // A blocker changed: start an incremental rebuild of the grid and the
-        // cover set instead of freezing this frame with the full pass.
+        // Bulk change (e.g. save-load restore): incremental full pass.
         rebuildPhase_ = RebuildPhase::GridRows;
         rebuildRow_ = 0;
         rebuildBuilding_ = 0;

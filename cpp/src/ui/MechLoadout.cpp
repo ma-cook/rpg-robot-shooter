@@ -161,6 +161,14 @@ void MechLoadout::setOpen(bool open) {
     }
 }
 
+void MechLoadout::setActiveTab(Tab tab) {
+    if (activeTab_ == tab) return;
+    activeTab_ = tab;
+    dragSource_ = DragSource::None;
+    dragItem_ = ItemId::None;
+    dragInventoryIndex_ = -1;
+}
+
 void MechLoadout::restoreWeapons(ItemId leftHand, ItemId rightHand,
                                  ItemId leftShoulder, ItemId rightShoulder) {
     leftHand_ = leftHand;
@@ -365,13 +373,19 @@ MechLoadout::Layout MechLoadout::computeLayout() const {
     const int sw = GetScreenWidth();
     const int sh = GetScreenHeight();
 
-    // Keep clean clearance from the right-hand Inventory panel (304px + 16px margin).
+    // Keep clean clearance from the right-hand Inventory panel (304px + 16px margin),
+    // centering smoothly on wide 1920x1080 displays while staying snug on 1280x720.
     const float invLeft = static_cast<float>(sw) - 328.0f;
-    const float panelX = 20.0f;
-    const float panelW = std::clamp(invLeft - panelX - 14.0f, 640.0f, 916.0f);
-    const float panelH = std::clamp(static_cast<float>(sh) - 56.0f, 540.0f, 668.0f);
+    const float availW = std::max(640.0f, invLeft - 34.0f);
+    const float panelW = std::clamp(availW, 640.0f, 1080.0f);
+    const float panelX = std::max(20.0f, (invLeft - panelW) * 0.5f);
+    const float panelH = std::clamp(static_cast<float>(sh) - 56.0f, 540.0f, 780.0f);
     const float panelY = (static_cast<float>(sh) - panelH) * 0.5f;
     lay.panel = Rectangle{panelX, panelY, panelW, panelH};
+
+    // Two top-bar tab buttons: [ LOADOUT ] and [ SKILLS ].
+    lay.loadoutTab = Rectangle{panelX + 16.0f, panelY + 10.0f, 134.0f, 30.0f};
+    lay.skillsTab = Rectangle{panelX + 158.0f, panelY + 10.0f, 162.0f, 30.0f};
 
     const float colW = std::clamp(panelW * 0.275f, 192.0f, 248.0f);
     const float topY = panelY + 58.0f;
@@ -405,6 +419,27 @@ MechLoadout::Layout MechLoadout::computeLayout() const {
     const float mechX = leftX + colW + 14.0f;
     const float mechW = std::max(160.0f, rightX - mechX - 14.0f);
     lay.mechViewport = Rectangle{mechX, topY, mechW, usableH};
+
+    // Skills tab layout: summary banner + 9 full-width skill upgrade rows.
+    const float innerW = panelW - 32.0f;
+    lay.skillsBanner = Rectangle{leftX, topY, innerW, 42.0f};
+    const float listTop = lay.skillsBanner.y + lay.skillsBanner.height + 10.0f;
+    const float listH = std::max(360.0f, (topY + usableH) - listTop);
+    const float rowGap = 6.0f;
+    const float rowH =
+        (listH - rowGap * static_cast<float>(SkillSystem::kSkillCount - 1)) /
+        static_cast<float>(SkillSystem::kSkillCount);
+    for (int i = 0; i < SkillSystem::kSkillCount; ++i) {
+        const Rectangle row{leftX, listTop + static_cast<float>(i) * (rowH + rowGap),
+                            innerW, rowH};
+        lay.skillRows[i] = row;
+        const float btnH = std::min(34.0f, rowH - 10.0f);
+        const float btnW = 74.0f;
+        lay.skillPlusBtns[i] = Rectangle{
+            row.x + row.width - btnW - 10.0f,
+            row.y + (row.height - btnH) * 0.5f,
+            btnW, btnH};
+    }
     return lay;
 }
 
@@ -416,12 +451,49 @@ int MechLoadout::hitTestLoadoutSlot(const Layout& layout, Vector2 mouse) const {
 }
 
 bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
-                           std::string* messageOut) {
+                           std::string* messageOut, SkillSystem* skills) {
     if (!open_) return false;
 
     const Layout layout = computeLayout();
     const Vector2 mouse = GetMousePosition();
     dragMouse_ = mouse;
+
+    // Top-bar Loadout / Skills tab switching.
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        if (CheckCollisionPointRec(mouse, layout.loadoutTab)) {
+            setActiveTab(Tab::Loadout);
+            return false;
+        }
+        if (CheckCollisionPointRec(mouse, layout.skillsTab)) {
+            setActiveTab(Tab::Skills);
+            return false;
+        }
+    }
+
+    // Skills tab interaction: click [+] on any skill row to invest 1 point.
+    if (activeTab_ == Tab::Skills) {
+        if (skills != nullptr && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+            for (int i = 0; i < SkillSystem::kSkillCount; ++i) {
+                if (!CheckCollisionPointRec(mouse, layout.skillPlusBtns[i])) continue;
+                const SkillId id = static_cast<SkillId>(i);
+                if (skills->investPoint(id)) {
+                    if (messageOut != nullptr) {
+                        *messageOut = TextFormat("UPGRADED %s -> RANK %d",
+                                                 SkillSystem::skillDef(id).name,
+                                                 skills->points(id));
+                    }
+                    return true;
+                }
+                if (messageOut != nullptr) {
+                    *messageOut = skills->unspentPoints() <= 0
+                                      ? "NO SKILL POINTS AVAILABLE (LEVEL UP FOR +5)"
+                                      : "SKILL ALREADY AT MAXIMUM RANK";
+                }
+                return false;
+            }
+        }
+        return false;
+    }
 
     bool changed = false;
 
@@ -666,7 +738,7 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
 }
 
 void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot& player,
-                               bool hovered, bool dragSource,
+                               const SkillSystem* skills, bool hovered, bool dragSource,
                                bool dragValidTarget, bool dragInvalidTarget) const {
     const bool weaponSlot = isWeaponSlot(slot);
     Color bg = hovered ? kSlotHoverBg : (weaponSlot ? kSlotWeaponBg : kSlotBg);
@@ -714,7 +786,9 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
             if (def.twoHanded) {
                 DrawText("2-HANDED (BOTH SLOTS)", textX, subY, 10, Color{110, 232, 255, 235});
             } else {
-                DrawText(TextFormat("DMG %.0f | RNG %.0fu", def.weaponDamage, def.weaponRange),
+                const float dmg =
+                    def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+                DrawText(TextFormat("DMG %.1f | RNG %.0fu", dmg, def.weaponRange),
                          textX, subY, 10, Color{168, 194, 224, 225});
             }
         }
@@ -763,12 +837,13 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
         }
         case Slot::Reactor:
             accent = Color{98, 225, 255, 255};
-            subText = TextFormat("MAX %.0f | +%.1f/s", kLaserEnergyMax, kLaserEnergyRegen);
+            subText = TextFormat("MAX %.0f | +%.1f/s",
+                                 player.maxEnergy, player.energyRegenRate);
             break;
         case Slot::JumpJets:
             accent = Color{245, 184, 82, 255};
             subText = TextFormat("FUEL %.1fs | %.0f u/s^2",
-                                 PlayerRobot::kJumpjetFuelMax, PlayerRobot::kJumpjetThrust);
+                                 player.maxJumpjetFuel(), PlayerRobot::kJumpjetThrust);
             break;
         default:
             break;
@@ -779,8 +854,89 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
     DrawText(subText, textX, subY, 11, accent);
 }
 
+void MechLoadout::drawSkillsView(const Layout& layout, const SkillSystem* skills,
+                                 Vector2 mouse) const {
+    const int unspent = skills != nullptr ? skills->unspentPoints() : 0;
+
+    // Top summary banner showing unspent skill points and progression rules.
+    DrawRectangleRec(layout.skillsBanner, Color{16, 24, 38, 236});
+    DrawRectangleLinesEx(layout.skillsBanner, 1.5f,
+                         unspent > 0 ? Color{242, 192, 92, 235} : kSlotBorder);
+    const Color ptsCol =
+        unspent > 0 ? Color{255, 214, 102, 255} : Color{148, 168, 196, 225};
+    DrawText(TextFormat("SKILL POINTS AVAILABLE: %d", unspent),
+             static_cast<int>(layout.skillsBanner.x + 14.0f),
+             static_cast<int>(layout.skillsBanner.y + 12.0f), 17, ptsCol);
+    const char* ruleText = "+5 POINTS PER LEVEL UP  |  +/-10% EFFECT PER POINT";
+    const int ruleW = MeasureText(ruleText, 12);
+    DrawText(ruleText,
+             static_cast<int>(layout.skillsBanner.x + layout.skillsBanner.width - ruleW - 14.0f),
+             static_cast<int>(layout.skillsBanner.y + 15.0f), 12,
+             Color{154, 190, 226, 225});
+
+    // 9 skill upgrade rows.
+    for (int i = 0; i < SkillSystem::kSkillCount; ++i) {
+        const SkillId id = static_cast<SkillId>(i);
+        const SkillDef& def = SkillSystem::skillDef(id);
+        const int pts = skills != nullptr ? skills->points(id) : 0;
+        const bool canUp = skills != nullptr && skills->canInvest(id);
+        const bool maxed = pts >= def.maxPoints;
+        const Rectangle& row = layout.skillRows[i];
+        const Rectangle& btn = layout.skillPlusBtns[i];
+        const bool rowHot = CheckCollisionPointRec(mouse, row);
+        const bool btnHot = canUp && CheckCollisionPointRec(mouse, btn);
+
+        DrawRectangleRec(row, rowHot ? Color{24, 35, 54, 240} : kSlotBg);
+        DrawRectangleLinesEx(
+            row, rowHot ? 1.5f : 1.1f,
+            pts > 0 ? Color{88, 168, 235, 220} : kSlotBorder);
+
+        const int textX = static_cast<int>(row.x + 14.0f);
+        const int titleY = static_cast<int>(row.y + std::max(5.0f, row.height * 0.14f));
+        const int descY = static_cast<int>(row.y + std::max(23.0f, row.height * 0.54f));
+
+        // Skill name & description.
+        DrawText(def.name, textX, titleY, 15, Color{234, 243, 255, 255});
+        DrawText(def.description, textX, descY, 11, Color{148, 178, 212, 220});
+
+        // Right-aligned live rank + current +/-% bonus readout.
+        const std::string bonus = skills != nullptr ? skills->formatBonus(id) : "+0%";
+        const char* rankText =
+            def.maxPoints < 50 ? TextFormat("PTS: %d / %d", pts, def.maxPoints)
+                               : TextFormat("PTS: %d", pts);
+        const float statRight = btn.x - 16.0f;
+        const int rankW = MeasureText(rankText, 13);
+        const int bonusW = MeasureText(bonus.c_str(), 12);
+        DrawText(rankText, static_cast<int>(statRight - rankW), titleY, 13,
+                 pts > 0 ? Color{255, 212, 108, 255} : Color{150, 170, 198, 215});
+        DrawText(bonus.c_str(), static_cast<int>(statRight - bonusW), descY, 12,
+                 pts > 0 ? Color{104, 236, 172, 255} : Color{122, 146, 174, 200});
+
+        // [ +1 ] upgrade button.
+        const Color btnBg = maxed ? Color{26, 36, 48, 210}
+                                  : (canUp ? (btnHot ? Color{48, 152, 102, 248}
+                                                     : Color{30, 98, 68, 240})
+                                           : Color{24, 30, 42, 210});
+        const Color btnBorder = maxed ? Color{96, 152, 212, 185}
+                                      : (canUp ? (btnHot ? Color{134, 255, 184, 255}
+                                                         : Color{90, 226, 152, 235})
+                                               : Color{64, 78, 98, 165});
+        const char* btnLabel = maxed ? "MAX" : "+ 10%";
+        const Color btnText = maxed ? Color{120, 192, 245, 225}
+                                    : (canUp ? WHITE : Color{112, 126, 146, 185});
+        DrawRectangleRec(btn, btnBg);
+        DrawRectangleLinesEx(btn, canUp ? 1.6f : 1.0f, btnBorder);
+        const int bw = MeasureText(btnLabel, 13);
+        DrawText(btnLabel,
+                 static_cast<int>(btn.x + (btn.width - bw) * 0.5f),
+                 static_cast<int>(btn.y + (btn.height - 13.0f) * 0.5f),
+                 13, btnText);
+    }
+}
+
 void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& inventory,
-                              const Layout& layout, Vector2 mouse) const {
+                              const SkillSystem* skills, const Layout& layout,
+                              Vector2 mouse) const {
     if (dragSource_ != DragSource::None) return;
 
     int hoverLoadout = hitTestLoadoutSlot(layout, mouse);
@@ -808,13 +964,30 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                        : (def.twoHanded ? "TWO-HANDED WEAPON (BOTH HANDS)" : "ONE-HANDED WEAPON");
         accent = def.accent;
         if (item == ItemId::ShoulderRocketPod) {
-            lines[lineCount++] = "ENERGY USE: 0.0 (3.0s COOLDOWN)";
-            lines[lineCount++] = TextFormat("DAMAGE: %.0f DIRECT (+10 SPLASH)", def.weaponDamage);
+            const float dmg =
+                def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+            const float splash =
+                10.0f * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+            const float cd =
+                3.0f * (skills ? skills->kineticReloadMultiplier() : 1.0f);
+            lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
+            lines[lineCount++] = TextFormat("DAMAGE: %.1f DIRECT (+%.1f SPLASH)", dmg, splash);
             lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
         } else {
-            lines[lineCount++] = TextFormat("ENERGY USE: %.1f / SHOT", def.weaponEnergyUse);
-            lines[lineCount++] = TextFormat("DAMAGE: %.0f", def.weaponDamage);
-            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+            const float cost =
+                def.weaponEnergyUse * (skills ? skills->laserEnergyCostMultiplier() : 1.0f);
+            const float dmg =
+                def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+            const float aimRng =
+                def.weaponRange * (skills ? skills->aimedRangeMultiplier() : 1.0f);
+            lines[lineCount++] = TextFormat("ENERGY USE: %.2f / SHOT", cost);
+            lines[lineCount++] = TextFormat("DAMAGE: %.1f", dmg);
+            if (skills && skills->points(SkillId::ArmCircuits) > 0) {
+                lines[lineCount++] =
+                    TextFormat("RANGE: %.0fu (%.0fu AIMED)", def.weaponRange, aimRng);
+            } else {
+                lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+            }
         }
         lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS", def.unitWeightTons);
     };
@@ -866,19 +1039,21 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                 case Slot::RightLeg: fillLimb(RobotPart::LegR); break;
                 case Slot::Reactor:
                     accent = Color{98, 225, 255, 255};
-                    lines[lineCount++] = TextFormat("MAX ENERGY: %.0f", kLaserEnergyMax);
-                    lines[lineCount++] = TextFormat("ENERGY REGEN SPEED: %.1f / SEC", kLaserEnergyRegen);
+                    lines[lineCount++] = TextFormat("MAX ENERGY: %.0f", player.maxEnergy);
+                    lines[lineCount++] = TextFormat("ENERGY REGEN SPEED: %.1f / SEC",
+                                                    player.energyRegenRate);
                     lines[lineCount++] = TextFormat("CURRENT CHARGE: %.0f / %.0f",
                                                     player.energy, player.maxEnergy);
                     break;
                 case Slot::JumpJets:
                     accent = Color{245, 184, 82, 255};
                     lines[lineCount++] = TextFormat("JUMP FUEL AMOUNT: %.1f SEC",
-                                                    PlayerRobot::kJumpjetFuelMax);
+                                                    player.maxJumpjetFuel());
                     lines[lineCount++] = TextFormat("PROPULSION POWER: %.1f u/s^2",
                                                     PlayerRobot::kJumpjetThrust);
                     lines[lineCount++] = TextFormat("CURRENT FUEL: %.1f / %.1f SEC",
-                                                    player.jumpjetFuel(), PlayerRobot::kJumpjetFuelMax);
+                                                    player.jumpjetFuel(),
+                                                    player.maxJumpjetFuel());
                     break;
                 default:
                     break;
@@ -915,26 +1090,67 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
     }
 }
 
-void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory) const {
+void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory,
+                       const SkillSystem* skills) const {
     if (!open_) return;
 
     const Layout layout = computeLayout();
     const Vector2 mouse = GetMousePosition();
-    const int hoverSlot = hitTestLoadoutSlot(layout, mouse);
+    const int unspent = skills != nullptr ? skills->unspentPoints() : 0;
 
-    // Main panel frame + header.
+    // Main panel frame + top tab bar ([LOADOUT] / [SKILLS]).
     DrawRectangleRec(layout.panel, kPanelBg);
     DrawRectangleLinesEx(layout.panel, 2.0f, kPanelBorder);
 
-    DrawText("MECH LOADOUT & PARTS", static_cast<int>(layout.panel.x + 18.0f),
-             static_cast<int>(layout.panel.y + 14.0f), 20, kHeaderColor);
-    const char* hint = "[U] / [ESC] CLOSE  |  DRAG WEAPONS FROM CARGO  |  HOVER PARTS FOR STATS";
+    const auto drawTabBtn = [&](const Rectangle& r, const char* label, bool active,
+                                bool highlight) {
+        const bool hot = CheckCollisionPointRec(mouse, r);
+        const Color bg = active ? Color{36, 72, 114, 248}
+                                : (hot ? Color{26, 44, 70, 238} : Color{16, 23, 35, 230});
+        const Color border = active
+                                 ? Color{118, 214, 255, 255}
+                                 : (highlight ? Color{245, 194, 86, 240}
+                                              : (hot ? kSlotWeaponBorder : kSlotBorder));
+        const Color txtCol = active ? WHITE
+                                    : (highlight ? Color{255, 214, 108, 255}
+                                                 : Color{176, 198, 226, 230});
+        DrawRectangleRec(r, bg);
+        DrawRectangleLinesEx(r, active ? 2.0f : 1.2f, border);
+        const int tw = MeasureText(label, 14);
+        DrawText(label, static_cast<int>(r.x + (r.width - tw) * 0.5f),
+                 static_cast<int>(r.y + (r.height - 14.0f) * 0.5f), 14, txtCol);
+    };
+
+    drawTabBtn(layout.loadoutTab, "LOADOUT", activeTab_ == Tab::Loadout, false);
+    const char* skillsLabel =
+        unspent > 0 ? TextFormat("SKILLS (%d)", unspent) : "SKILLS";
+    drawTabBtn(layout.skillsTab, skillsLabel, activeTab_ == Tab::Skills, unspent > 0);
+
+    const char* hint = activeTab_ == Tab::Loadout
+                           ? "[U] / [ESC] CLOSE  |  DRAG WEAPONS  |  HOVER PARTS FOR STATS"
+                           : "[U] / [ESC] CLOSE  |  CLICK [+ 10%] TO INVEST SKILL POINTS";
     const int hintW = MeasureText(hint, 12);
     DrawText(hint, static_cast<int>(layout.panel.x + layout.panel.width - hintW - 18.0f),
-             static_cast<int>(layout.panel.y + 20.0f), 12, Color{156, 186, 218, 220});
-    DrawLine(static_cast<int>(layout.panel.x + 14.0f), static_cast<int>(layout.panel.y + 44.0f),
+             static_cast<int>(layout.panel.y + 19.0f), 12, Color{156, 186, 218, 220});
+    DrawLine(static_cast<int>(layout.panel.x + 14.0f), static_cast<int>(layout.panel.y + 46.0f),
              static_cast<int>(layout.panel.x + layout.panel.width - 14.0f),
-             static_cast<int>(layout.panel.y + 44.0f), Color{58, 96, 146, 180});
+             static_cast<int>(layout.panel.y + 46.0f), Color{58, 96, 146, 180});
+
+    if (activeTab_ == Tab::Skills) {
+        drawSkillsView(layout, skills, mouse);
+        DrawText("PILOT & CHASSIS UPGRADES", static_cast<int>(layout.panel.x + 18.0f),
+                 static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+                 11, Color{124, 152, 186, 200});
+        const char* rightFoot = "+5 SKILL POINTS PER LEVEL UP";
+        DrawText(rightFoot,
+                 static_cast<int>(layout.panel.x + layout.panel.width - 18.0f -
+                                  MeasureText(rightFoot, 11)),
+                 static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+                 11, Color{245, 198, 96, 220});
+        return;
+    }
+
+    const int hoverSlot = hitTestLoadoutSlot(layout, mouse);
 
     // Center 2D robot image schematic.
     drawMechSchematic(layout.mechViewport, player);
@@ -950,7 +1166,7 @@ void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory) co
         const bool validTarget = dragging && isWeaponSlot(slot) && weaponFitsSlot(dragItem_, slot);
         const bool invalidTarget = dragging && isWeaponSlot(slot) && !weaponFitsSlot(dragItem_, slot);
 
-        drawSlotCard(layout.slots[i], slot, player, hoverSlot == i,
+        drawSlotCard(layout.slots[i], slot, player, skills, hoverSlot == i,
                      isSrc, validTarget, invalidTarget);
     }
 
@@ -988,5 +1204,5 @@ void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory) co
     }
 
     // Hover stat tooltip rendered on top of everything.
-    drawTooltip(player, inventory, layout, mouse);
+    drawTooltip(player, inventory, skills, layout, mouse);
 }

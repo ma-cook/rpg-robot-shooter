@@ -104,6 +104,13 @@ public:
      */
     float fire(const LaserShot& shot);
 
+    /**
+     * Fire physical traveling laser bolts (used by tower turrets): no instant
+     * hitscan damage at fire time — each bolt checks live segment collisions
+     * per frame as it flies so moving or dodging out of its path avoids hits.
+     */
+    void fireProjectile(const LaserShot& shot);
+
     /** Advance bolt flight + flash decay. Call once per frame. */
     void update(float dt);
 
@@ -122,6 +129,9 @@ private:
         float traveled = 0.0f; // distance covered so far
         bool friendly = false;
         bool impact = false;   // burst at `end` when the bolt arrives
+        bool projectile = false; // true = physical bolt: hit-tests per frame in flight
+        float damage = kBeamDamage;
+        const Damageable* source = nullptr;
     };
 
     /** Expanding sphere burst; `muzzle` variants are the small barrel pop. */
@@ -140,6 +150,9 @@ private:
     float fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
                    const Damageable* source, float range = kBeamRange,
                    float damage = kBeamDamage);
+    void spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimPoint,
+                             const Damageable* source, float range = kBeamRange,
+                             float damage = kBeamDamage);
 
     /** Draw one glowing cylinder from `tail` to `head` with the given radius. */
     void drawSlug(const Vector3& tail, const Vector3& head, float length, float radius,

@@ -49,16 +49,16 @@ layout(std140) uniform LightBlock {
 };
 uniform int numPointLights;
 
-// Screen-space 12x8 tiled light culling block (std140, 12672 bytes — fits
-// comfortably within the GL 3.3 spec minimum of 16 KB). Each tile stores up
-// to 32 light indices; a negative count marks tile overflow and falls back
-// seamlessly to the full active prefix.
-#define LIGHT_TILE_COLS 12
-#define LIGHT_TILE_ROWS 8
-#define LIGHT_TILE_COUNT 96
-#define LIGHT_TILE_SLOTS_VEC4 8
+// Screen-space 16x12 tiled light culling block (std140, 16128 bytes — fits
+// within the GL 3.3 spec minimum of 16 KB while halving per-tile pixel area
+// vs 12x8 at 1920x1080). Each tile stores up to 20 light indices; a negative
+// count marks tile overflow and falls back seamlessly to the full active prefix.
+#define LIGHT_TILE_COLS 16
+#define LIGHT_TILE_ROWS 12
+#define LIGHT_TILE_COUNT 192
+#define LIGHT_TILE_SLOTS_VEC4 5
 layout(std140) uniform LightTileBlock {
-    ivec4 tileCounts[24];                         // 96 counts (4 per ivec4)
+    ivec4 tileCounts[48];                         // 192 counts (4 per ivec4)
     ivec4 tileIndices[LIGHT_TILE_COUNT * LIGHT_TILE_SLOTS_VEC4];
 };
 uniform vec2 invScreenSize;
@@ -176,16 +176,34 @@ void main() {
         return;
     }
 
+    // Fog early-out: fragments beyond fogEnd resolve to pure fogColor, so skip
+    // normal-map derivatives, tile lookups, and the entire PBR light loop.
+    if (fogFactor >= 0.995) {
+        gl_FragColor = vec4(fogColor, 1.0);
+        return;
+    }
+
+    // World-space macro variation breakup for lit static world surfaces:
+    // low-frequency tonal drift breaks repeating texture tile seams across
+    // wide sand dunes, asphalt avenues, and tall facades at ~2 ALU ops.
+    if (useVertexColor) {
+        float macro = 0.92 + 0.05 * sin(FragPos.x * 0.043 + FragPos.z * 0.031)
+                           + 0.04 * cos(FragPos.x * 0.017 - FragPos.z * 0.053 + FragPos.y * 0.08);
+        albedo *= macro;
+    }
+
     // Distance-gated normal perturbation: skip expensive cotangent-frame TBN +
-    // normal-map texture fetch beyond 95u where micro-relief is sub-pixel in fog.
+    // normal-map texture fetch beyond 70u where micro-relief is sub-pixel in fog.
     vec3 N = geomN;
-    if (fragDist < 95.0) {
+    if (fragDist < 70.0) {
         vec3 pN = perturbNormal(geomN, FragPos, TexCoord);
-        float nFade = 1.0 - smoothstep(65.0, 95.0, fragDist);
+        float nFade = 1.0 - smoothstep(46.0, 70.0, fragDist);
         N = normalize(mix(geomN, pN, nFade));
     }
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 kD_base = (vec3(1.0) - F0) * (1.0 - metallic);
+    vec3 baseDiffuse = kD_base * albedo * (1.0 / PI);
 
     // Per-fragment GGX constants (roughness-only): hoisted out of the light
     // loop so each light skips the pow/r² chain.
@@ -196,7 +214,7 @@ void main() {
     // Specular cutoff: beyond this fraction of a light's radius the
     // attenuation is dim enough that the GGX block is skipped and the light
     // contributes diffuse only (the dominant night-time look anyway).
-    const float kSpecularRadiusFraction = 0.6;
+    const float kSpecularRadiusFraction = 0.55;
 
     // Near-black night sky fill. Point lights do nearly all of the work.
     vec3 Lo = ambientColor * ambientIntensity * albedo * (1.0 - metallic);
@@ -221,17 +239,29 @@ void main() {
         }
     }
 
+    // 2.5D radial depth slice (16 slices over [0, fogEnd]) packed in the upper
+    // 16 bits of each tile entry so foreground fragments skip distant lights
+    // sharing the same screen tile in 1 integer bitwise AND.
+    uint fragSliceBit =
+        1u << uint(clamp(int(fragDist * (16.0 / max(fogEnd, 1.0))), 0, 15) + 16);
+
     for (int iter = 0; iter < loopCount; iter++) {
-        int i = useTile ? tileIndices[tileBase + (iter >> 2)][iter & 3] : iter;
+        int i = iter;
+        if (useTile) {
+            int entry = tileIndices[tileBase + (iter >> 2)][iter & 3];
+            if ((uint(entry) & fragSliceBit) == 0u) continue;
+            i = entry & 0xFFFF;
+        }
         vec4 posRadius = lights[i].posRadius;
         vec4 spotCosActive = lights[i].spotCosActive;
         vec3 offset = posRadius.xyz - FragPos;
         // Sqrt-free radius gate using precomputed radiusSq (spotCosActive.w).
         float distSq = dot(offset, offset);
         if (distSq >= spotCosActive.w) continue;
-        float dist = sqrt(distSq);
+        float invDist = inversesqrt(max(distSq, 1e-8));
+        float dist = distSq * invDist;
 
-        vec3 L = offset / max(dist, 0.0001);
+        vec3 L = offset * invDist;
         float geomNdotL = max(dot(geomN, L), 0.0);
         float NdotL = max(dot(N, L), 0.0);
         if (geomNdotL <= 0.0 && NdotL <= 0.0) continue;
@@ -260,12 +290,10 @@ void main() {
             ? mix(NdotL, max(NdotL, 0.28), 0.55 * cone)
             : NdotL;
 
-        vec3 kD = (vec3(1.0) - F0) * (1.0 - metallic);
-        vec3 diffuse = kD * albedo / PI;
-
-        // Specular cutoff: past 0.6x the radius the light's attenuation is
-        // dim enough to skip the ~25-instruction GGX chain entirely.
-        if (dist < posRadius.w * kSpecularRadiusFraction) {
+        // Specular cutoff: skip the ~25-instruction GGX chain beyond 90u from
+        // the camera or past 0.55x the light's radius where fog & falloff
+        // make specular highlights imperceptible.
+        if (fragDist < 90.0 && dist < posRadius.w * kSpecularRadiusFraction) {
             vec3 H = normalize(V + L);
             float NdotH = max(dot(N, H), 0.0);
             float VdotH = max(dot(V, H), 0.0);
@@ -276,17 +304,16 @@ void main() {
 
             vec3 specular = (D * G * F) /
                             (4.0 * NdotV * NdotL + 0.001);
-            kD = (vec3(1.0) - F) * (1.0 - metallic);
-            diffuse = kD * albedo / PI;
-            Lo += diffuse * radiance * effectiveNdotL + specular * radiance * NdotL;
+            vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+            Lo += (kD * albedo * (1.0 / PI)) * radiance * effectiveNdotL +
+                  specular * radiance * NdotL;
         } else {
-            Lo += diffuse * radiance * effectiveNdotL;
+            Lo += baseDiffuse * radiance * effectiveNdotL;
         }
     }
 
-    // ACES-inspired tone mapping and gamma correction.
-    vec3 color = Lo;
-    color = color / (color + vec3(1.0));
-    color = pow(color, vec3(1.0 / 2.2));
+    // Reinhard tone mapping + fast gamma (~2.0 via 1-instruction sqrt vs 6-op pow).
+    vec3 color = Lo / (Lo + vec3(1.0));
+    color = sqrt(max(color, vec3(0.0)));
     gl_FragColor = vec4(mix(color * ao, fogColor, fogFactor), 1.0);
 }

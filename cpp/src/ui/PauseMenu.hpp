@@ -21,6 +21,7 @@ enum class PauseMenuPage {
 enum class PauseMenuResultKind {
     None = 0,
     Resume,
+    CycleRenderScale,
     SaveSlot,
     LoadSlot,
     BackToMainMenu,
@@ -49,6 +50,9 @@ public:
     /** Display a temporary feedback banner inside the Save/Load menu. */
     void setStatusMessage(const std::string& message);
 
+    /** Set the displayed internal 3D render scale (0.50 .. 1.00). */
+    void setRenderScale(float scale) { renderScale_ = scale; }
+
     [[nodiscard]] bool isOpen() const { return page_ != PauseMenuPage::Closed; }
     [[nodiscard]] PauseMenuPage page() const { return page_; }
 
@@ -63,4 +67,5 @@ private:
     bool loadOnlyFromMain_ = false;
     std::array<SaveSlotSummary, SaveSystem::kSlotCount> slots_{};
     std::string statusMessage_;
+    float renderScale_ = 1.0f;
 };

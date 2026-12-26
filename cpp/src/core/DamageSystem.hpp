@@ -182,8 +182,24 @@ public:
     /** Registered ray targets excluding static geometry indexed by Arena. */
     [[nodiscard]] const std::vector<Damageable*>& raycastEntities() const;
     void markRaySpatiallyIndexed(Damageable& entity);
+    /** World-space AABB of a destroyed navigation blocker for O(local) nav refresh. */
+    struct NavDirtyBox {
+        Vector3 min{};
+        Vector3 max{};
+        bool affectsElevated = false;
+    };
+
     [[nodiscard]] uint64_t navigationRevision() const { return navigationRevision_; }
-    void notifyNavigationChanged() { ++navigationRevision_; }
+    void notifyNavigationChanged() {
+        ++navigationRevision_;
+        navFullRebuildRequested_ = true;
+    }
+    void consumeNavDirtyBoxes(std::vector<NavDirtyBox>& out, bool& fullRebuildOut) {
+        out.swap(navDirtyBoxes_);
+        navDirtyBoxes_.clear();
+        fullRebuildOut = navFullRebuildRequested_;
+        navFullRebuildRequested_ = false;
+    }
 
 private:
     std::vector<Damageable*> entities_;
@@ -194,4 +210,6 @@ private:
     std::unordered_set<const Damageable*> registered_;
     std::vector<std::function<void(Damageable&)>> deathListeners_;
     uint64_t navigationRevision_ = 0;
+    std::vector<NavDirtyBox> navDirtyBoxes_;
+    bool navFullRebuildRequested_ = false;
 };

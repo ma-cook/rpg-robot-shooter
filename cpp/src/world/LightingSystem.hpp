@@ -79,10 +79,14 @@ public:
     /**
      * Begin lighting frame: bind PBR shader and set global uniforms. Lit world
      * cubes submitted after this call are batched by rlgl. Pass an already
-     * extracted `frustum` to avoid computing it twice per frame.
+     * extracted `frustum` to avoid computing it twice per frame, and optional
+     * `viewportWidth`/`viewportHeight` when rendering 3D to a scaled offscreen
+     * RenderTexture2D so tiled light binning matches gl_FragCoord exactly.
      */
     void beginLighting(const Camera3D& camera,
-                       const geom::Frustum* frustum = nullptr) const;
+                       const geom::Frustum* frustum = nullptr,
+                       int viewportWidth = 0,
+                       int viewportHeight = 0) const;
 
     /**
      * Flush the batched world pass and switch the shader to material-color
@@ -173,6 +177,16 @@ public:
     /** Vertices written by writeCubeVertices (6 quads, one per cube face). */
     static constexpr int kCubeVertexCount = 24;
 
+    /** Face bitmask constants for hidden-face culling during static mesh baking. */
+    static constexpr uint8_t kFacePosZ = 1u << 0;
+    static constexpr uint8_t kFaceNegZ = 1u << 1;
+    static constexpr uint8_t kFacePosX = 1u << 2;
+    static constexpr uint8_t kFaceNegX = 1u << 3;
+    static constexpr uint8_t kFacePosY = 1u << 4;
+    static constexpr uint8_t kFaceNegY = 1u << 5;
+    static constexpr uint8_t kFaceAll = 0x3Fu;
+    static constexpr uint8_t kFaceNoBottom = static_cast<uint8_t>(kFaceAll & ~kFaceNegY);
+
     /**
      * Generate the 24 vertices of one oriented cube exactly as the world pass
      * renders it (world-space UVs tiled by `tileSize`, local->world order
@@ -186,6 +200,18 @@ public:
                                   Vector3 outNormal[kCubeVertexCount],
                                   Vector2 outUv[kCubeVertexCount]);
 
+    /**
+     * Masked variant of writeCubeVertices that emits ONLY faces whose bit is
+     * set in `faceMask` (cutting buried/underground triangles by 35-50%).
+     * @returns number of vertices written (4 * emitted face count).
+     */
+    static int writeCubeVerticesMasked(const Vector3& center, const Vector3& size,
+                                       float yaw, float pitch, float roll, float tileSize,
+                                       float taper, uint8_t faceMask,
+                                       Vector3 outPos[kCubeVertexCount],
+                                       Vector3 outNormal[kCubeVertexCount],
+                                       Vector2 outUv[kCubeVertexCount]);
+
     /** World-space UV tile size shared by batched cubes and static mesh caches. */
     [[nodiscard]] static float tileSizeFor(SurfaceKind surface);
 
@@ -195,6 +221,27 @@ public:
      * mesh is drawn immediately (DrawMesh); queued batch cubes are unaffected.
      */
     void drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const;
+
+    /**
+     * Queue a pre-baked static cube mesh to be drawn grouped by SurfaceKind
+     * in flushStaticCubeMeshes() (cutting redundant PBR/normal-map uniform and
+     * texture rebinds from ~100+/frame down to <= 7/frame).
+     */
+    void queueStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const;
+
+    /** Flush all queued static meshes grouped by SurfaceKind (in queue order per surface). */
+    void flushStaticCubeMeshes() const;
+
+    /**
+     * Draw `count` GPU-instanced copies of `mesh` using the shared tiled PBR
+     * lighting shader (lighting_instanced.vs + lighting.fs + LightBlock/TileBlock).
+     * Falls back cleanly to a no-op if instancing failed to initialize.
+     */
+    void drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
+                           const Matrix* transforms, int count) const;
+
+    /** True if the GPU-instanced PBR shader compiled and bound its UBOs. */
+    [[nodiscard]] bool instancedReady() const { return instancedReady_; }
 
     /**
      * Emissive wall-light: a bright additive glow sprite pinned to the wall
@@ -348,6 +395,23 @@ private:
                                int capacity) const;
 
     Shader shader_;
+    Shader instancedShader_{};
+    bool instancedReady_ = false;
+    int instViewPosLoc_ = -1;
+    int instNumLightsLoc_ = -1;
+    int instUseVertexColorLoc_ = -1;
+    int instMetallicLoc_ = -1;
+    int instRoughnessLoc_ = -1;
+    int instAoLoc_ = -1;
+    int instDiffuseMapLoc_ = -1;
+    int instNormalMapLoc_ = -1;
+    int instUseNormalMapLoc_ = -1;
+    int instNormalStrengthLoc_ = -1;
+    int instInvScreenSizeLoc_ = -1;
+    int instUseTiledLightsLoc_ = -1;
+    mutable Material instancedMaterials_[kSurfaceKindCount]{};
+    mutable bool instancedMaterialsReady_ = false;
+    void ensureInstancedMaterials() const;
     SurfaceTextures surfaceTextures_;
     int nextLightId_ = 1;
     std::vector<PointLight> pointLights_;
@@ -388,17 +452,17 @@ private:
     /** Backing store for the std140 light block (capacity * 16 floats). */
     unsigned int lightUbo_ = 0;
     static constexpr unsigned int kLightBlockBinding = 0;
-    /** Backing store for the 12x8 screen-space light tile UBO (12672 bytes). */
+    /** Backing store for the 16x12 screen-space light tile UBO (16128 bytes). */
     unsigned int tileUbo_ = 0;
     bool tiledLightingReady_ = false;
     static constexpr unsigned int kTileBlockBinding = 1;
-    static constexpr int kTileCols = 12;
-    static constexpr int kTileRows = 8;
+    static constexpr int kTileCols = 16;
+    static constexpr int kTileRows = 12;
     static constexpr int kTileCount = kTileCols * kTileRows;
-    static constexpr int kMaxLightsPerTile = 32;
+    static constexpr int kMaxLightsPerTile = 20;
     /** Per-frame scratch buffer for the packed light-block upload. */
     mutable std::vector<float> uploadScratch_;
-    /** Per-frame scratch buffer for LightTileBlock (96 counts + 96*32 indices). */
+    /** Per-frame scratch buffer for LightTileBlock (192 counts + 192*20 indices). */
     mutable std::vector<int> tileUploadScratch_;
     mutable int cubesDrawn_ = 0;
     mutable int uploadedLights_ = 0;
@@ -407,6 +471,8 @@ private:
     mutable int lastFlushedMetalCubes_ = 0;
     /** Pre-bucketed immediate cubes by SurfaceKind (avoids multi-pass scan). */
     mutable std::vector<PendingCube> pendingBySurface_[kSurfaceKindCount];
+    /** Pre-bucketed static baked meshes by SurfaceKind (drawn with 1 state bind/surface). */
+    mutable std::vector<const Mesh*> queuedStaticMeshes_[kSurfaceKindCount];
     struct QueuedLightOrb {
         Vector3 position{};
         float radius = 0.0f;

@@ -164,10 +164,12 @@ bool pushOutCircleObbXz(Vector3& position, float radius, const Vector3& center,
 
 namespace geom {
 
-Frustum Frustum::fromCamera(const Camera3D& camera) {
+Frustum Frustum::fromCamera(const Camera3D& camera, float aspect) {
     const Matrix view = GetCameraMatrix(camera);
-    const float aspect =
-        static_cast<float>(GetScreenWidth()) / static_cast<float>(GetScreenHeight());
+    if (aspect <= 0.0f) {
+        aspect = static_cast<float>(std::max(1, GetScreenWidth())) /
+                 static_cast<float>(std::max(1, GetScreenHeight()));
+    }
     const Matrix projection = MatrixPerspective(
         camera.fovy * DEG2RAD, aspect,
         static_cast<float>(rlGetCullDistanceNear()),

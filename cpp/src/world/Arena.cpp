@@ -5,6 +5,8 @@
 #include "world/BuildingFactory.hpp"
 #include "world/CityLayout.hpp"
 #include "world/LightingSystem.hpp"
+#include "world/MilitaryBaseSystem.hpp"
+#include "world/WeaponsFactorySystem.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -90,6 +92,17 @@ float Arena::basementRampY(float x) const {
 float Arena::basementGroundHeight(const Vector3& pos, float bodyY, float stepUp,
                                   bool* blockedOut) const {
     if (blockedOut != nullptr) *blockedOut = false;
+    // Also check HQ & Weapons Factory interior ramp side-walls.
+    if (militaryBase_ != nullptr && militaryBase_->enabled() && bodyY >= -0.45f) {
+        bool baseBlocked = false;
+        (void)militaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
+        if (baseBlocked && blockedOut != nullptr) *blockedOut = true;
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled() && bodyY >= -0.45f) {
+        bool factoryBlocked = false;
+        (void)weaponsFactory_->groundHeight(pos, bodyY, stepUp, &factoryBlocked);
+        if (factoryBlocked && blockedOut != nullptr) *blockedOut = true;
+    }
     if (!basement_.enabled) return 0.0f;
 
     const bool onRampFootprint =
@@ -112,19 +125,54 @@ float Arena::basementGroundHeight(const Vector3& pos, float bodyY, float stepUp,
 }
 
 float Arena::basementCeilingAbove(const Vector3& pos, float fromY) const {
-    if (!basement_.enabled) return 1.0e30f;
-    if (fromY >= basement_.ceilingY) return 1.0e30f;
-    if (inBasementRampOpening(pos.x, pos.z, -0.15f)) return 1.0e30f;
-    return basement_.ceilingY;
+    float best = 1.0e30f;
+    if (militaryBase_ != nullptr && militaryBase_->enabled()) {
+        best = std::min(best, militaryBase_->ceilingAbove(pos, fromY));
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) {
+        best = std::min(best, weaponsFactory_->ceilingAbove(pos, fromY));
+    }
+    if (!basement_.enabled) return best;
+    if (fromY >= basement_.ceilingY) return best;
+    if (inBasementRampOpening(pos.x, pos.z, -0.15f)) return best;
+    return std::min(best, basement_.ceilingY);
 }
 
 bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
                            Vector3* normalOut) const {
-    if (!basement_.enabled || maxDistance <= 0.0f) return false;
+    if (maxDistance <= 0.0f) return false;
 
     bool hit = false;
     float bestT = maxDistance;
     Vector3 bestNormal{0.0f, 1.0f, 0.0f};
+
+    // Test North Military Base & East Weapons Factory walls, floors, and ramps.
+    if (militaryBase_ != nullptr && militaryBase_->enabled()) {
+        float baseT = bestT;
+        Vector3 baseN{0.0f, 1.0f, 0.0f};
+        if (militaryBase_->rayHit(ray, bestT, baseT, &baseN) && baseT < bestT) {
+            hit = true;
+            bestT = baseT;
+            bestNormal = baseN;
+        }
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) {
+        float facT = bestT;
+        Vector3 facN{0.0f, 1.0f, 0.0f};
+        if (weaponsFactory_->rayHit(ray, bestT, facT, &facN) && facT < bestT) {
+            hit = true;
+            bestT = facT;
+            bestNormal = facN;
+        }
+    }
+
+    if (!basement_.enabled) {
+        if (hit) {
+            hitDistOut = bestT;
+            if (normalOut != nullptr) *normalOut = bestNormal;
+        }
+        return hit;
+    }
 
     const auto testBox = [&](const BoundingBox& box) {
         const RayCollision col = GetRayCollisionBox(ray, box);
@@ -642,11 +690,25 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                 Vector3{kWallHalf, 0.0f, rhw + kWallHalf * 2.0f}, 0.0f);
         }
     }
+
+    // 6. North AI Military Base & East Weapons Factory Compound.
+    if (militaryBase_ != nullptr && militaryBase_->enabled()) {
+        militaryBase_->collide(position, radius, bodyTop);
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) {
+        weaponsFactory_->collide(position, radius, bodyTop);
+    }
     return contacted;
 }
 
 float Arena::floorGroundHeight(const Vector3& pos, float bodyY, float stepUp) const {
     float ground = 0.0f;
+    if (militaryBase_ != nullptr && militaryBase_->enabled()) {
+        ground = std::max(ground, militaryBase_->groundHeight(pos, bodyY, stepUp, nullptr));
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) {
+        ground = std::max(ground, weaponsFactory_->groundHeight(pos, bodyY, stepUp, nullptr));
+    }
     const float reach = bodyY + stepUp;
     const std::vector<size_t>& candidates = queryCandidates(pos, kFloorSurfaceMargin);
     for (size_t index : candidates) {
@@ -697,6 +759,14 @@ bool Arena::isBlockedXZ(const Vector3& position, float radius, float bodyTop) co
         position.z > limit) {
         return true;
     }
+    if (militaryBase_ != nullptr && militaryBase_->enabled() &&
+        militaryBase_->isBlockedXZ(position, radius, 0.0f, bodyTop)) {
+        return true;
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled() &&
+        weaponsFactory_->isBlockedXZ(position, radius, 0.0f, bodyTop)) {
+        return true;
+    }
 
     const std::vector<size_t>& candidates = queryCandidates(position, radius);
     for (size_t index : candidates) {
@@ -718,6 +788,14 @@ bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY,
     const float limit = half - kWallThickness * 0.5f - radius;
     if (position.x < -limit || position.x > limit || position.z < -limit ||
         position.z > limit) {
+        return true;
+    }
+    if (militaryBase_ != nullptr && militaryBase_->enabled() &&
+        militaryBase_->isBlockedXZ(position, radius, levelY, bodyTop)) {
+        return true;
+    }
+    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled() &&
+        weaponsFactory_->isBlockedXZ(position, radius, levelY, bodyTop)) {
         return true;
     }
 
@@ -786,13 +864,23 @@ void Arena::draw(const LightingSystem* lighting) const {
                 // Guard against 16-bit index overflow on huge maps.
                 if (a.pos.size() / 3 + LightingSystem::kCubeVertexCount >= 65500) return;
                 const float tile = LightingSystem::tileSizeFor(sk);
+                // Hidden-face culling: skip underground bottom faces for ground-seated
+                // sidewalks, curbs, perimeter walls, and basement foundations.
+                const float bottomY = center.y - size.y * 0.5f;
+                const uint8_t mask = (bottomY <= 0.08f && bottomY >= -0.25f)
+                                         ? LightingSystem::kFaceNoBottom
+                                         : LightingSystem::kFaceAll;
                 Vector3 p[LightingSystem::kCubeVertexCount];
                 Vector3 n[LightingSystem::kCubeVertexCount];
                 Vector2 t[LightingSystem::kCubeVertexCount];
-                LightingSystem::writeCubeVertices(center, size, yaw, 0.0f, 0.0f,
-                                                  tile, taper, p, n, t);
+                const int vCount = LightingSystem::writeCubeVerticesMasked(
+                    center, size, yaw, 0.0f, 0.0f, tile, taper, mask, p, n, t);
                 const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
-                for (int i = 0; i < LightingSystem::kCubeVertexCount; ++i) {
+                for (int i = 0; i < vCount; ++i) {
+                    const float baseGrime =
+                        (p[i].y >= -0.05f && p[i].y < 1.8f)
+                            ? (0.86f + 0.14f * std::clamp(p[i].y / 1.8f, 0.0f, 1.0f))
+                            : 1.0f;
                     a.pos.push_back(p[i].x);
                     a.pos.push_back(p[i].y);
                     a.pos.push_back(p[i].z);
@@ -801,12 +889,13 @@ void Arena::draw(const LightingSystem* lighting) const {
                     a.nrm.push_back(n[i].z);
                     a.uv.push_back(t[i].x);
                     a.uv.push_back(t[i].y);
-                    a.col.push_back(color.r);
-                    a.col.push_back(color.g);
-                    a.col.push_back(color.b);
+                    a.col.push_back(static_cast<unsigned char>(std::clamp(color.r * baseGrime, 0.0f, 255.0f)));
+                    a.col.push_back(static_cast<unsigned char>(std::clamp(color.g * baseGrime, 0.0f, 255.0f)));
+                    a.col.push_back(static_cast<unsigned char>(std::clamp(color.b * baseGrime, 0.0f, 255.0f)));
                     a.col.push_back(color.a);
                 }
-                for (int f = 0; f < 6; ++f) {
+                const int faceCount = vCount / 4;
+                for (int f = 0; f < faceCount; ++f) {
                     const unsigned short fb = static_cast<unsigned short>(base + f * 4);
                     a.idx.push_back(fb);
                     a.idx.push_back(static_cast<unsigned short>(fb + 1));
@@ -1046,9 +1135,9 @@ void Arena::draw(const LightingSystem* lighting) const {
 
                 // Continuous raised beveled concrete sidewalks + curbstones
                 // along both sides of the road, cleanly trimmed at crossing
-                // roads so sidewalks never block intersections or look like
-                // floating bricks.
-                const float segStep = 6.0f;
+                // roads and around the basement ramp opening so sidewalks
+                // never block intersections or float across the ramp trench.
+                const float segStep = 2.0f;
                 for (const int side : {-1, 1}) {
                     const float latCenter =
                         static_cast<float>(side) * (halfW + kSidewalkW * 0.5f);
@@ -1094,7 +1183,8 @@ void Arena::draw(const LightingSystem* lighting) const {
                         const float sz = alongX ? road.center.z + latCenter
                                                 : road.center.z + aMid;
                         const bool blocked =
-                            inOtherRoad(sx, sz, kSidewalkW * 0.55f + 0.4f, &road);
+                            inOtherRoad(sx, sz, kSidewalkW * 0.55f + 0.4f, &road) ||
+                            inBasementRampOpening(sx, sz, kSidewalkW * 0.55f + 1.1f);
                         if (!blocked) {
                             if (!inRun) {
                                 runStart = a;
@@ -1165,16 +1255,17 @@ void Arena::draw(const LightingSystem* lighting) const {
                                          cy, ceilCol);
                     });
 
-                // Heavy reinforced concrete ceiling beams connecting pillar rows.
-                static constexpr float kBeamZs[4] = {-38.0f, -14.0f, 14.0f, 38.0f};
-                for (float bz : kBeamZs) {
+                // Heavy reinforced concrete ceiling beams connecting the 6x6 square pillar grid.
+                static constexpr float kBeamCoords[6] = {
+                    -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f};
+                for (float bz : kBeamCoords) {
+                    if (bz < zMin + 1.0f || bz > zMax - 1.0f) continue;
                     appendBox(SurfaceKind::Concrete,
                               Vector3{basement_.center.x, cy - 0.35f, bz},
                               Vector3{basement_.halfX * 2.0f, 0.7f, 1.1f}, ribCol);
                 }
-                static constexpr float kBeamXs[9] = {
-                    -132.0f, -96.0f, -60.0f, -28.0f, 0.0f, 28.0f, 60.0f, 96.0f, 132.0f};
-                for (float bx : kBeamXs) {
+                for (float bx : kBeamCoords) {
+                    if (bx < xMin + 1.0f || bx > xMax - 1.0f) continue;
                     if (bx >= rx0 - 1.0f && bx <= rx1 + 1.0f) {
                         // Split around the ramp opening.
                         const float nLen = (rz - rhw) - zMin;

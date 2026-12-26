@@ -64,14 +64,16 @@ float LaserSystem::fire(const LaserShot& shot) {
     bool fireRight = shot.fireRight;
     bool fireShoulderLeft = shot.fireShoulderLeft;
     bool fireShoulderRight = shot.fireShoulderRight;
-    if (shot.source != nullptr && shot.source->maxEnergy > 0.0f) {
+    const float costPerBolt =
+        shot.energyCost >= 0.0f ? shot.energyCost : kLaserCostPerBolt;
+    if (shot.source != nullptr && shot.source->maxEnergy > 0.0f && costPerBolt > 1e-4f) {
         int affordable = static_cast<int>(
-            shot.source->energy / kLaserCostPerBolt + 1.0e-4f);
+            shot.source->energy / costPerBolt + 1.0e-4f);
         const auto chargeBarrel = [&](bool& enabled) {
             enabled = enabled && affordable > 0;
             if (enabled) {
                 --affordable;
-                damageSystem_.spendEnergy(*shot.source, kLaserCostPerBolt);
+                damageSystem_.spendEnergy(*shot.source, costPerBolt);
             }
         };
         chargeBarrel(fireLeft);
@@ -99,6 +101,54 @@ float LaserSystem::fire(const LaserShot& shot) {
                                 range, damage);
     }
     return totalDamage;
+}
+
+void LaserSystem::fireProjectile(const LaserShot& shot) {
+    const float range = shot.range > 0.0f ? shot.range : beamRange_;
+    const float damage = shot.damage > 0.0f ? shot.damage : kBeamDamage;
+    if (shot.fireLeft) {
+        spawnProjectileBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range, damage);
+    }
+    if (shot.fireRight) {
+        spawnProjectileBolt(shot.muzzleRight, shot.aimPoint, shot.source, range, damage);
+    }
+    if (shot.fireShoulderLeft) {
+        spawnProjectileBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source, range, damage);
+    }
+    if (shot.fireShoulderRight) {
+        spawnProjectileBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source, range, damage);
+    }
+}
+
+void LaserSystem::spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimPoint,
+                                      const Damageable* source, float range, float damage) {
+    Vector3 dir = Vector3Subtract(aimPoint, muzzle);
+    if (Vector3LengthSqr(dir) < 1e-8f) return;
+    dir = Vector3Normalize(dir);
+
+    const float maxRange = range > 0.0f ? range : beamRange_;
+    const bool friendly = source != nullptr && source->teamId == kPlayerTeam;
+
+    Bolt bolt{};
+    bolt.origin = muzzle;
+    bolt.direction = dir;
+    bolt.end = Vector3Add(muzzle, Vector3Scale(dir, maxRange));
+    bolt.distance = maxRange;
+    bolt.traveled = 0.0f;
+    bolt.friendly = friendly;
+    bolt.impact = false;
+    bolt.projectile = true;
+    bolt.damage = damage > 0.0f ? damage : kBeamDamage;
+    bolt.source = source;
+    bolts_.push_back(bolt);
+
+    flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
+    if (lighting_ != nullptr) {
+        const Vector3 flashColor = friendly ? Vector3{0.35f, 0.62f, 1.0f}
+                                            : Vector3{1.0f, 0.3f, 0.25f};
+        lighting_->registerPointLight(muzzle, flashColor, 3.5f, 6.0f, false, 0,
+                                      false, kMuzzleFlashLifetime);
+    }
 }
 
 LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
@@ -242,7 +292,57 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
 void LaserSystem::update(float dt) {
       for (size_t i = bolts_.size(); i-- > 0;) {
           Bolt& bolt = bolts_[i];
-          bolt.traveled += kBoltSpeed * dt;
+          const float prevTraveled = bolt.traveled;
+          const float step = kBoltSpeed * dt;
+          const float nextTraveled = std::min(bolt.distance, prevTraveled + step);
+
+          if (bolt.projectile && step > 1e-5f) {
+              const Vector3 segStart =
+                  Vector3Add(bolt.origin, Vector3Scale(bolt.direction, prevTraveled));
+              const float segLen = nextTraveled - prevTraveled;
+              const Vector3 segAim =
+                  Vector3Add(segStart, Vector3Scale(bolt.direction, segLen));
+              const BeamTrace hit =
+                  traceBeam(segStart, segAim, bolt.source, segLen);
+              // Ground plane check (y = 0 outside basement ramp opening).
+              float hitDist = hit.distance;
+              Damageable* hitEntity = hit.entity;
+              RobotPart hitPart = hit.part;
+              bool hitSomething = (hit.distance < segLen - 1e-4f) || (hit.entity != nullptr);
+              if (bolt.direction.y < -1e-6f && segStart.y > 0.0f) {
+                  const float tGround = -segStart.y / bolt.direction.y;
+                  if (tGround >= 0.0f && tGround < hitDist) {
+                      const float gx = segStart.x + bolt.direction.x * tGround;
+                      const float gz = segStart.z + bolt.direction.z * tGround;
+                      if (arena_ == nullptr || !arena_->inBasementRampOpening(gx, gz)) {
+                          hitDist = tGround;
+                          hitEntity = nullptr;
+                          hitPart = RobotPart::None;
+                          hitSomething = true;
+                      }
+                  }
+              }
+
+              if (hitSomething) {
+                  const Vector3 impactPt =
+                      Vector3Add(segStart, Vector3Scale(bolt.direction, hitDist));
+                  if (hitEntity != nullptr && damageSystem_.isAlive(*hitEntity)) {
+                      damageSystem_.applyDamage(*hitEntity, bolt.damage, impactPt, hitPart);
+                  }
+                  flashes_.push_back(Flash{impactPt, bolt.friendly, false, 0.0f});
+                  if (lighting_ != nullptr) {
+                      const Vector3 flashColor = bolt.friendly
+                                                     ? Vector3{0.35f, 0.62f, 1.0f}
+                                                     : Vector3{1.0f, 0.3f, 0.25f};
+                      lighting_->registerPointLight(impactPt, flashColor, 5.0f, 8.0f,
+                                                    false, 0, false, kImpactLifetime);
+                  }
+                  bolts_.erase(bolts_.begin() + static_cast<long>(i));
+                  continue;
+              }
+          }
+
+          bolt.traveled = nextTraveled;
           if (bolt.traveled >= bolt.distance) {
               if (bolt.impact) {
                   flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f});

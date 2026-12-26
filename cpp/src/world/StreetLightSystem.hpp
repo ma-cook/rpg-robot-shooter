@@ -58,10 +58,12 @@ private:
     void generateLights(const std::vector<Arena::RoadSegment>& roads,
                         const Arena* arena);
     int registerLamp(const StreetLight& light);
+    void ensurePoleCache() const;
 
     LightingSystem* lighting_;
     std::vector<StreetLight> lights_;
     std::vector<int> lightIds_;
+    mutable std::unique_ptr<StaticCubeMeshCache> poleCache_;
     float lodRefreshTimer_ = 0.0f;
     int activeLampCount_ = 0;
     bool ready_ = false;

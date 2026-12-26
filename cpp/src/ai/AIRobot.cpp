@@ -1,5 +1,6 @@
 #include "ai/AIRobot.hpp"
 
+#include "ai/TacticalMap.hpp"
 #include "core/MatchConfig.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
@@ -67,7 +68,26 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
 
 void AIRobot::setWorld(const Arena* arena, TacticalMap* map) {
     arena_ = arena;
+    tacticalMap_ = map;
     tactics_.setMap(map);
+}
+
+void AIRobot::setMarchWaypoints(std::vector<Vector3> waypoints,
+                                const Vector3& finalSearchCenter) {
+    marchWaypoints_ = std::move(waypoints);
+    marchIndex_ = 0;
+    marchSearchCenter_ = finalSearchCenter;
+    marchNavPath_.clear();
+    marchNavIdx_ = 0;
+    marchRepathTimer_ = 0.0f;
+    setSearchAnchor(finalSearchCenter);
+    setSearchCenter(finalSearchCenter);
+    activeTimer_ = std::max(activeTimer_, 2.0f);
+}
+
+void AIRobot::setPatrolWaypoints(std::vector<Vector3> waypoints) {
+    patrolWaypoints_ = std::move(waypoints);
+    patrolIndex_ = 0;
 }
 
 void AIRobot::setSearchAnchor(const Vector3& position) {
@@ -76,6 +96,11 @@ void AIRobot::setSearchAnchor(const Vector3& position) {
 
 void AIRobot::onFire(std::function<void(const LaserShot&)> callback) {
     if (callback) fireCallbacks_.push_back(std::move(callback));
+}
+
+void AIRobot::onFireRocket(
+    std::function<void(const Vector3& origin, const Vector3& dir)> callback) {
+    if (callback) rocketCallbacks_.push_back(std::move(callback));
 }
 
 void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
@@ -155,7 +180,9 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         const AiSelfSnapshot self{
             position, yaw, health, maxHealth, shield, maxShield, speedScale(), teamId,
             this, grounded_, dashing_, position.y > 0.5f, dashFuel_, jumpjetFuel_,
-            build().radius, build().weaponRange,
+            build().radius, build().weaponRange, build().robotClass,
+            (build().shoulderRocketRight || build().shoulderRocketLeft) &&
+                rocketCooldownTimer_ <= 0.0f,
         };
         cachedIntent_ = tactics_.update(thinkDt, self, targets, lod_);
         hasThinkIntent_ = true;
@@ -163,10 +190,94 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         // fight: hold Active for a while regardless of distance.
         if (cachedIntent_.state != AiState::Search) activeTimer_ = kLodCombatMemory;
     }
+
+    // Factory-built replacement march: walk out of the factory bay, through
+    // the base blast gate, and navigate to the destroyed robot's location to
+    // take up its search area (yields immediately if engaged in combat).
+    if (marchIndex_ < marchWaypoints_.size() &&
+        (!hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
+        activeTimer_ = std::max(activeTimer_, 0.5f);
+        const bool isFinalLeg = (marchIndex_ + 1 == marchWaypoints_.size());
+        const Vector3& goal = marchWaypoints_[marchIndex_];
+        const float dxGoal = goal.x - position.x;
+        const float dzGoal = goal.z - position.z;
+        const float goalDist = std::sqrt(dxGoal * dxGoal + dzGoal * dzGoal);
+        const float arriveDist = isFinalLeg ? 9.0f : 5.0f;
+        if (goalDist <= arriveDist) {
+            ++marchIndex_;
+            marchNavPath_.clear();
+            marchNavIdx_ = 0;
+            if (marchIndex_ >= marchWaypoints_.size()) {
+                marchWaypoints_.clear();
+                marchIndex_ = 0;
+                setSearchAnchor(marchSearchCenter_);
+                setSearchCenter(marchSearchCenter_);
+            }
+        } else {
+            Vector3 steerTarget = goal;
+            if (isFinalLeg && tacticalMap_ != nullptr && tacticalMap_->ready()) {
+                marchRepathTimer_ -= dt;
+                if (marchRepathTimer_ <= 0.0f || marchNavPath_.empty()) {
+                    marchRepathTimer_ = 3.0f;
+                    marchNavPath_.clear();
+                    marchNavIdx_ = 0;
+                    const Vector3 dest =
+                        tacticalMap_->snapToWalkable(goal).value_or(goal);
+                    tacticalMap_->findPath(position, dest, marchNavPath_);
+                }
+                while (marchNavIdx_ < marchNavPath_.size()) {
+                    const Vector3& wp = marchNavPath_[marchNavIdx_];
+                    const float wdx = wp.x - position.x;
+                    const float wdz = wp.z - position.z;
+                    if (wdx * wdx + wdz * wdz <= 3.5f * 3.5f) {
+                        ++marchNavIdx_;
+                    } else {
+                        steerTarget = wp;
+                        break;
+                    }
+                }
+            }
+            Vector3 dir{steerTarget.x - position.x, 0.0f, steerTarget.z - position.z};
+            const float len = Vector3Length(dir);
+            if (len > 1e-4f) {
+                dir = Vector3Scale(dir, 1.0f / len);
+                cachedIntent_.moveDir = dir;
+                cachedIntent_.aimPoint = Vector3Add(
+                    position, Vector3{dir.x * 24.0f, build().shoulderY, dir.z * 24.0f});
+                cachedIntent_.armRaise = 0.0f;
+                cachedIntent_.crouch = false;
+            }
+        }
+    } else if (!patrolWaypoints_.empty() &&
+               (!hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
+        // Looping multi-floor interior patrol (East Weapons Factory buildings):
+        // walks smoothly across floors & interior ramps until combat engages.
+        const Vector3& goal = patrolWaypoints_[patrolIndex_ % patrolWaypoints_.size()];
+        const float dxGoal = goal.x - position.x;
+        const float dzGoal = goal.z - position.z;
+        const float distXz = std::sqrt(dxGoal * dxGoal + dzGoal * dzGoal);
+        const float dyGoal = std::fabs(goal.y - position.y);
+        if (distXz <= 3.2f && dyGoal <= 4.0f) {
+            patrolIndex_ = (patrolIndex_ + 1) % patrolWaypoints_.size();
+        }
+        const Vector3& activeGoal = patrolWaypoints_[patrolIndex_ % patrolWaypoints_.size()];
+        Vector3 dir{activeGoal.x - position.x, 0.0f, activeGoal.z - position.z};
+        const float len = Vector3Length(dir);
+        if (len > 1e-4f) {
+            dir = Vector3Scale(dir, 1.0f / len);
+            cachedIntent_.moveDir = dir;
+            cachedIntent_.aimPoint = Vector3Add(
+                position, Vector3{dir.x * 22.0f, build().shoulderY, dir.z * 22.0f});
+            cachedIntent_.armRaise = 0.0f;
+            cachedIntent_.crouch = false;
+        }
+    }
+
     applyIntent(cachedIntent_, dt);
     // These commands are edge/pulse intents. Movement, aim, jet sustain and
     // stance remain cached until the next tactical think.
     cachedIntent_.fire = false;
+    cachedIntent_.fireRocket = false;
     cachedIntent_.dash = false;
     cachedIntent_.jump = false;
 }
@@ -295,10 +406,39 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     if (!stationaryDormant) {
         updateVerticalMotion(dt);
         if (arena_) {
+            const bool isLarge = build().robotClass == RobotClass::Large;
+            if (isLarge && intendedSpeed > 0.0f) {
+                // Large Siege Titans instantly smash through every standing
+                // building piece their body contacts as they march forward!
+                const float crushR = build().radius + 1.15f;
+                const float yBot = position.y + 0.1f;
+                const float yTop = position.y + build().topHeight;
+                std::vector<BuildingPiece*> toCrush;
+                for (BuildingPiece* piece : arena_->piecesInRadius(position, crushR)) {
+                    if (piece == nullptr || piece->health <= 0.0f ||
+                        piece->state != PieceState::Standing) {
+                        continue;
+                    }
+                    const float pBot = piece->center.y - piece->half.y;
+                    const float pTop = piece->center.y + piece->half.y;
+                    if (pTop <= yBot || pBot >= yTop) continue;
+                    const float dx = position.x - piece->center.x;
+                    const float dz = position.z - piece->center.z;
+                    const float span = std::max(piece->half.x, piece->half.z) + crushR;
+                    if (dx * dx + dz * dz <= span * span) {
+                        toCrush.push_back(piece);
+                    }
+                }
+                for (BuildingPiece* piece : toCrush) {
+                    if (piece->health > 0.0f) {
+                        damageSystem_.applyDamage(*piece, 1.0e6f, position);
+                    }
+                }
+            }
             if (BuildingPiece* contacted = arena_->collide(position, build().radius,
                                                            build().topHeight);
                 contacted != nullptr && intendedSpeed > 0.0f) {
-                if (dashing_) {
+                if (dashing_ || isLarge) {
                     damageSystem_.applyDamage(*contacted, 1.0e6f, position);
                 } else {
                     damageSystem_.applyDamage(*contacted,
@@ -353,9 +493,44 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         rig.shieldFlashTimer = std::max(0.0f, rig.shieldFlashTimer - dt);
     }
 
+    if (rocketCooldownTimer_ > 0.0f) {
+        rocketCooldownTimer_ = std::max(0.0f, rocketCooldownTimer_ - dt);
+        rig.shoulderRocketLoaded = (rocketCooldownTimer_ <= 0.0f);
+    }
+
     if (intent.fire && health > 0.0f) {
         fire();
     }
+    if (intent.fireRocket && health > 0.0f && rocketCooldownTimer_ <= 0.0f &&
+        (build().shoulderRocketRight || build().shoulderRocketLeft)) {
+        fireShoulderRocket();
+    }
+}
+
+void AIRobot::fireShoulderRocket() {
+    if (rocketCallbacks_.empty() || rocketCooldownTimer_ > 0.0f) return;
+    if (parts[static_cast<int>(RobotPart::Torso)].destroyed) return;
+
+    const bool fireRight = build().shoulderRocketRight;
+    const bool fireLeft = build().shoulderRocketLeft;
+    if (!fireRight && !fireLeft) return;
+
+    rocketCooldownTimer_ = kShoulderRocketCooldown;
+    rig.shoulderRocketLoaded = false;
+
+    const auto launchPod = [&](bool rightSide) {
+        const Vector3 origin = rig.rocketMuzzleWorld(rightSide);
+        Vector3 dir = Vector3Subtract(aimTarget_, origin);
+        if (Vector3LengthSqr(dir) < 1e-6f) {
+            dir = Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+        } else {
+            dir = Vector3Normalize(dir);
+        }
+        for (auto& cb : rocketCallbacks_) cb(origin, dir);
+    };
+
+    if (fireRight) launchPod(true);
+    if (fireLeft) launchPod(false);
 }
 
 bool AIRobot::tryJump() {

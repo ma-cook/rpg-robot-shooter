@@ -158,6 +158,24 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
         << static_cast<int>(data.playerLeftShoulder) << ' '
         << static_cast<int>(data.playerRightShoulder) << '\n';
 
+    out << "MILITARY_BASE " << data.baseTurretDestroyed.size() << ' '
+        << data.factoryOrders.size() << '\n';
+    for (bool dead : data.baseTurretDestroyed) {
+        out << (dead ? 1 : 0) << '\n';
+    }
+    for (const SavedFactoryOrder& o : data.factoryOrders) {
+        out << static_cast<int>(o.robotClass) << ' '
+            << o.targetPosition.x << ' ' << o.targetPosition.y << ' ' << o.targetPosition.z << ' '
+            << o.searchCenter.x << ' ' << o.searchCenter.y << ' ' << o.searchCenter.z << ' '
+            << o.timeRemaining << '\n';
+    }
+
+    out << "SKILLS " << data.unspentSkillPoints << ' ' << SkillSystem::kSkillCount;
+    for (int pts : data.skillPoints) {
+        out << ' ' << pts;
+    }
+    out << '\n';
+
     out.flush();
     return out.good();
 }
@@ -355,6 +373,36 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
             loaded.playerRightHand = static_cast<ItemId>(rh);
             loaded.playerLeftShoulder = static_cast<ItemId>(ls);
             loaded.playerRightShoulder = static_cast<ItemId>(rs);
+        } else if (optTag == "MILITARY_BASE") {
+            size_t tCount = 0, oCount = 0;
+            if (!(in >> tCount >> oCount)) break;
+            loaded.baseTurretDestroyed.reserve(tCount);
+            for (size_t i = 0; i < tCount; ++i) {
+                int dead = 0;
+                if (!(in >> dead)) break;
+                loaded.baseTurretDestroyed.push_back(dead != 0);
+            }
+            loaded.factoryOrders.reserve(oCount);
+            for (size_t i = 0; i < oCount; ++i) {
+                SavedFactoryOrder o;
+                int cls = 0;
+                if (!(in >> cls >> o.targetPosition.x >> o.targetPosition.y >> o.targetPosition.z >>
+                      o.searchCenter.x >> o.searchCenter.y >> o.searchCenter.z >> o.timeRemaining)) {
+                    break;
+                }
+                o.robotClass = static_cast<RobotClass>(cls);
+                loaded.factoryOrders.push_back(o);
+            }
+        } else if (optTag == "SKILLS") {
+            size_t skillCount = 0;
+            if (!(in >> loaded.unspentSkillPoints >> skillCount)) break;
+            for (size_t i = 0; i < skillCount; ++i) {
+                int pts = 0;
+                if (!(in >> pts)) break;
+                if (i < static_cast<size_t>(SkillSystem::kSkillCount)) {
+                    loaded.skillPoints[i] = pts;
+                }
+            }
         } else {
             break;
         }

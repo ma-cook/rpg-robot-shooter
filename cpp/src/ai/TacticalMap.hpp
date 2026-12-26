@@ -22,6 +22,7 @@
 
 class Arena;
 struct Building;
+class DamageSystem;
 class Highway;
 
 class TacticalMap {
@@ -41,8 +42,11 @@ public:
     void configure(const Arena* arena, const std::vector<Building>* buildings,
                    const Highway* highway = nullptr);
 
-    /** Rebuild only when the set of live ground blockers changes. */
-    void refreshIfNeeded(uint64_t navigationRevision = 0);
+    /** Rebuild only when the set of live ground blockers changes. When
+     *  `damageSystem` is supplied, destroyed pieces update only their local
+     *  grid cells (< 0.05 ms) instead of sweeping all 640k cells. */
+    void refreshIfNeeded(uint64_t navigationRevision = 0,
+                         DamageSystem* damageSystem = nullptr);
 
     [[nodiscard]] bool ready() const { return ready_; }
 

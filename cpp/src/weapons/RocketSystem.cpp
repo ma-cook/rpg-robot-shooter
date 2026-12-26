@@ -45,7 +45,25 @@ RocketSystem::~RocketSystem() {
 bool RocketSystem::fire(const Vector3& origin, const Vector3& direction,
                         Damageable* source) {
     if (cooldownTimer_ > 0.0f) return false;
+    cooldownTimer_ = activeCooldown();
+    Rocket rocket;
+    rocket.position = origin;
+    Vector3 dir = direction;
+    if (Vector3LengthSqr(dir) < 1e-8f) {
+        dir = Vector3{0.0f, 0.0f, 1.0f};
+    } else {
+        dir = Vector3Normalize(dir);
+    }
+    rocket.velocity = Vector3Scale(dir, kCruiseSpeed);
+    rocket.source = source;
+    rocket.directDamage = kDirectDamage * playerDamageMult_;
+    rocket.splashDamage = kSplashDamage * playerDamageMult_;
+    rockets_.push_back(rocket);
+    return true;
+}
 
+bool RocketSystem::fireIndependent(const Vector3& origin, const Vector3& direction,
+                                   Damageable* source) {
     Rocket rocket;
     rocket.position = origin;
     Vector3 dir = direction;
@@ -57,7 +75,6 @@ bool RocketSystem::fire(const Vector3& origin, const Vector3& direction,
     rocket.velocity = Vector3Scale(dir, kCruiseSpeed);
     rocket.source = source;
     rockets_.push_back(rocket);
-    cooldownTimer_ = kCooldown;
     return true;
 }
 
@@ -161,7 +178,8 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
 
     if (hit && bestT <= segLen) {
         const Vector3 point = Vector3Add(prev, Vector3Scale(hitDirection, bestT));
-        explode(point, hitEntity, hitPart, rocket.source);
+        explode(point, hitEntity, hitPart, rocket.source,
+                rocket.directDamage, rocket.splashDamage);
         rocket.age = kMaxAge;  // flagged for removal by update()
         return;
     }
@@ -171,9 +189,10 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
 }
 
 void RocketSystem::explode(const Vector3& point, Damageable* direct,
-                           RobotPart directPart, Damageable* source) {
+                           RobotPart directPart, Damageable* source,
+                           float directDamage, float splashDamage) {
     if (direct != nullptr && damageSystem_.isAlive(*direct)) {
-        damageSystem_.applyDamage(*direct, kDirectDamage, point, directPart);
+        damageSystem_.applyDamage(*direct, directDamage, point, directPart);
     }
 
     // Splash: query spatial grid for nearby building pieces plus dynamic
@@ -212,7 +231,7 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
     }
     for (Damageable* target : splashTargets) {
         if (damageSystem_.isAlive(*target)) {
-            damageSystem_.applyDamage(*target, kSplashDamage, point, RobotPart::None);
+            damageSystem_.applyDamage(*target, splashDamage, point, RobotPart::None);
         }
     }
 

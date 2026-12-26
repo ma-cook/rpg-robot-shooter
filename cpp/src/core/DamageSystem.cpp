@@ -80,7 +80,17 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
     }
 
     if (entity.health <= 0.0f) {
-        if (healthBefore > 0.0f && entity.affectsNavigation) ++navigationRevision_;
+        if (healthBefore > 0.0f && entity.affectsNavigation) {
+            ++navigationRevision_;
+            Vector3 bMin{};
+            Vector3 bMax{};
+            if (!entity.rayBounds(bMin, bMax)) {
+                const Vector3 c = entity.worldCenter();
+                bMin = Vector3{c.x - 2.0f, c.y - 2.0f, c.z - 2.0f};
+                bMax = Vector3{c.x + 2.0f, c.y + 2.0f, c.z + 2.0f};
+            }
+            navDirtyBoxes_.push_back(NavDirtyBox{bMin, bMax, bMax.y > 4.5f});
+        }
         for (auto& listener : deathListeners_) {
             listener(entity);
         }

@@ -1,6 +1,6 @@
 #include "core/Input.hpp"
 
-void InputManager::update() {
+void InputManager::update(bool allowPointerLock) {
     firePressed_ = false;
     rocketPressed_ = false;
     interactPressed_ = false;
@@ -29,6 +29,14 @@ void InputManager::update() {
     inventoryToggled_ = IsKeyPressed(KEY_I);
     worldMapToggled_ = IsKeyPressed(KEY_M);
     loadoutToggled_ = IsKeyPressed(KEY_U);
+
+    // While an interactive 2D overlay owns the mouse, keep the cursor visible
+    // and never re-acquire pointer lock on left-click.
+    if (!allowPointerLock) {
+        if (pointerLocked_) releasePointerLock();
+        fire_ = false;
+        return;
+    }
 
     // Pointer lock ≈ disabled cursor. Click acquires it; Escape releases it
     // (the browser exits pointer lock on Escape too).

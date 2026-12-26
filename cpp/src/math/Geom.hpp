@@ -99,7 +99,7 @@ struct Frustum {
     Vector4 planes[6]{};
 
     /** Extract the six culling planes from a camera's view-projection. */
-    [[nodiscard]] static Frustum fromCamera(const Camera3D& camera);
+    [[nodiscard]] static Frustum fromCamera(const Camera3D& camera, float aspect = 0.0f);
 
     /** True when a sphere is at least partially inside the frustum. */
     [[nodiscard]] bool intersectsSphere(const Vector3& center, float radius) const;

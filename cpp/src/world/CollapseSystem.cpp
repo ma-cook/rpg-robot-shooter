@@ -142,18 +142,29 @@ float CollapseSystem::fallDamage(const BuildingPiece& piece) const {
 void CollapseSystem::damageRobotsUnder(BuildingPiece& piece,
                                        const std::vector<RobotTarget>& robots) {
     if (piece.hasHitRobot) return;
-    // Conservative test: the piece's bounding sphere against the robot capsule
-    // (kRobotRadius on x/z, 0..kRobotTopHeight on y).
+    const Building* owner = findOwner(&piece);
+    float buildingHeight = piece.center.y + piece.half.y;
+    if (owner != nullptr) {
+        const float boundsH = owner->boundsMax.y - owner->boundsMin.y;
+        const float floorsH = static_cast<float>(owner->floors) * owner->floorHeight;
+        buildingHeight = std::max(boundsH, floorsH);
+    }
+
     const float boundRadius = Vector3Length(piece.half);
-    const float reach = boundRadius + kRobotRadius;
     for (const RobotTarget& robot : robots) {
         if (robot.entity == nullptr || robot.position == nullptr) continue;
+        // Large Titans shrug off collapses from buildings shorter than themselves;
+        // only buildings taller than the Large robot deal collapse damage to it.
+        if (robot.isLarge && owner != nullptr && buildingHeight <= robot.height) {
+            continue;
+        }
+        const float reach = boundRadius + robot.radius;
         const float dx = piece.center.x - robot.position->x;
         const float dz = piece.center.z - robot.position->z;
         if (dx * dx + dz * dz > reach * reach) continue;
         const float bottom = piece.center.y - boundRadius;
         const float top = piece.center.y + boundRadius;
-        if (bottom > kRobotTopHeight || top < 0.0f) continue;
+        if (bottom > robot.position->y + robot.height || top < robot.position->y) continue;
 
         piece.hasHitRobot = true;
         damageSystem_.applyDamage(*robot.entity, fallDamage(piece), piece.center,
@@ -164,9 +175,9 @@ void CollapseSystem::damageRobotsUnder(BuildingPiece& piece,
 
 void CollapseSystem::crumbleIfSteppedOn(BuildingPiece& piece,
                                         const std::vector<RobotTarget>& robots) {
-    const float reach = std::max(piece.half.x, piece.half.z) + kRobotRadius;
     for (const RobotTarget& robot : robots) {
         if (robot.entity == nullptr || robot.position == nullptr) continue;
+        const float reach = std::max(piece.half.x, piece.half.z) + robot.radius;
         const float dx = piece.center.x - robot.position->x;
         const float dz = piece.center.z - robot.position->z;
         if (dx * dx + dz * dz > reach * reach) continue;

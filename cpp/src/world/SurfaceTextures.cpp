@@ -194,6 +194,101 @@ Texture2D makeFlatNormalTexture() {
 }
 
 /**
+ * Procedural 256x256 architectural facade trim-sheet (diffuse + matching
+ * Sobel normal map): horizontal expansion seams, vertical panel joints,
+ * recessed louvered vents, corner rivets, and vertical rain/rust streaks.
+ */
+void makeFacadeTrimPair(Texture2D& diffOut, Texture2D& norOut) {
+    constexpr int N = kTextureSize;
+    std::vector<float> height(static_cast<size_t>(N) * N, 0.5f);
+    std::vector<float> diff(static_cast<size_t>(N) * N, 0.85f);
+
+    for (int y = 0; y < N; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(N);
+        // 4 horizontal architectural panel bands per tile.
+        const float bandV = std::fmod(v * 4.0f, 1.0f);
+        const bool horizSeam = (bandV < 0.045f || bandV > 0.955f);
+        const bool isVentBand = (v > 0.76f && v < 0.94f);
+        const float louver = isVentBand ? std::sin(v * 180.0f) : 0.0f;
+
+        for (int x = 0; x < N; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(N);
+            const float colU = std::fmod(u * 2.0f, 1.0f);
+            const bool vertSeam = (colU < 0.032f || colU > 0.968f);
+
+            const float grime = fbm(u, v, 4, 4, 0x41B29Eu);
+            const float streak = periodicNoise(u, v * 0.25f, 36, 4, 0x89F31u);
+            const float fine = periodicNoise(u, v, 84, 84, 0x22C41u);
+
+            float h = 0.58f + (grime - 0.5f) * 0.14f + (fine - 0.5f) * 0.06f;
+            float d = 0.88f + (grime - 0.5f) * 0.16f + (fine - 0.5f) * 0.06f;
+
+            // Vertical weather drips hanging below horizontal seams.
+            const float drip = (1.0f - smoothStep(0.04f, 0.42f, bandV)) *
+                               smoothStep(0.56f, 0.82f, streak);
+            d -= drip * 0.18f;
+
+            // Recessed horizontal & vertical expansion panel seams.
+            if (horizSeam || vertSeam) {
+                h -= 0.34f;
+                d -= 0.28f;
+            }
+            // Corner bolt rivets near panel intersections.
+            const float du = std::min(colU, 1.0f - colU);
+            const float dv = std::min(bandV, 1.0f - bandV);
+            const float rdx = du - 0.085f;
+            const float rdy = dv - 0.11f;
+            if (rdx * rdx + rdy * rdy < 0.00045f) {
+                h += 0.24f;
+                d += 0.08f;
+            }
+            // Recessed louvered vent slats along top architectural band.
+            if (isVentBand && colU > 0.10f && colU < 0.90f) {
+                h = 0.30f + louver * 0.18f;
+                d = 0.56f + louver * 0.12f;
+            }
+
+            const size_t idx = static_cast<size_t>(y) * N + x;
+            height[idx] = std::clamp(h, 0.0f, 1.0f);
+            diff[idx] = std::clamp(d, 0.15f, 1.0f);
+        }
+    }
+
+    diffOut = makeDetailTexture(diff, 0.88f);
+
+    Image norImg = GenImageColor(N, N, Color{128, 128, 255, 255});
+    auto* px = static_cast<Color*>(norImg.data);
+    const auto hAt = [&](int x, int y) {
+        const int wx = ((x % N) + N) % N;
+        const int wy = ((y % N) + N) % N;
+        return height[static_cast<size_t>(wy) * N + wx];
+    };
+    constexpr float kBumpScale = 3.2f;
+    for (int y = 0; y < N; ++y) {
+        for (int x = 0; x < N; ++x) {
+            const float gx = (hAt(x + 1, y) - hAt(x - 1, y)) * kBumpScale;
+            const float gy = (hAt(x, y + 1) - hAt(x, y - 1)) * kBumpScale;
+            const float inv = 1.0f / std::sqrt(gx * gx + gy * gy + 1.0f);
+            const float nx = -gx * inv;
+            const float ny = -gy * inv;
+            const float nz = inv;
+            px[static_cast<size_t>(y) * N + x] = Color{
+                static_cast<unsigned char>(std::clamp((nx * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp((ny * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
+                static_cast<unsigned char>(std::clamp((nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
+                255};
+        }
+    }
+    norOut = LoadTextureFromImage(norImg);
+    UnloadImage(norImg);
+    if (norOut.id != 0) {
+        GenTextureMipmaps(&norOut);
+        SetTextureFilter(norOut, TEXTURE_FILTER_TRILINEAR);
+        SetTextureWrap(norOut, TEXTURE_WRAP_REPEAT);
+    }
+}
+
+/**
  * Load a bundled CC0 seamless texture from disk (probing multiple launch
  * directories so running from cpp/, cpp/build/, or repo root all work).
  * Returns id 0 if unavailable so the caller can fall back to procedural art.
@@ -268,6 +363,18 @@ void SurfaceTextures::init() {
         normal_[idx] = loadBundledTexture(slot.norFile);
     }
 
+    // Architectural trim-sheet PBR pair (optional CC0 override or procedural).
+    {
+        const int idx = static_cast<int>(SurfaceKind::FacadeTrim);
+        diffuse_[idx] = loadBundledTexture("facade_trim_diff.jpg");
+        normal_[idx] = loadBundledTexture("facade_trim_nor.jpg");
+        if (diffuse_[idx].id == 0 || normal_[idx].id == 0) {
+            if (diffuse_[idx].id != 0) UnloadTexture(diffuse_[idx]);
+            if (normal_[idx].id != 0) UnloadTexture(normal_[idx]);
+            makeFacadeTrimPair(diffuse_[idx], normal_[idx]);
+        }
+    }
+
     ready_ = diffuse_[static_cast<int>(SurfaceKind::Default)].id != 0 &&
              diffuse_[static_cast<int>(SurfaceKind::Concrete)].id != 0 &&
              diffuse_[static_cast<int>(SurfaceKind::Metal)].id != 0 &&
@@ -275,6 +382,7 @@ void SurfaceTextures::init() {
              diffuse_[static_cast<int>(SurfaceKind::Asphalt)].id != 0 &&
              diffuse_[static_cast<int>(SurfaceKind::Sidewalk)].id != 0 &&
              diffuse_[static_cast<int>(SurfaceKind::Sand)].id != 0 &&
+             diffuse_[static_cast<int>(SurfaceKind::FacadeTrim)].id != 0 &&
              robotMetal_.id != 0;
     if (ready_) {
         TraceLog(LOG_INFO,

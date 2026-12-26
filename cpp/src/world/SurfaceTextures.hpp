@@ -10,6 +10,7 @@ enum class SurfaceKind {
     Asphalt,
     Sidewalk,
     Sand,
+    FacadeTrim,
     Count,
 };
 
@@ -49,6 +50,9 @@ public:
     }
     [[nodiscard]] const Texture2D& sandTexture() const {
         return diffuse_[static_cast<int>(SurfaceKind::Sand)];
+    }
+    [[nodiscard]] const Texture2D& facadeTrimTexture() const {
+        return diffuse_[static_cast<int>(SurfaceKind::FacadeTrim)];
     }
     [[nodiscard]] const Texture2D& robotMetalTexture() const { return robotMetal_; }
     [[nodiscard]] const Texture2D& whiteTexture() const {

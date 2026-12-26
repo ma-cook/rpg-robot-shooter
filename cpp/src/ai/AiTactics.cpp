@@ -709,6 +709,14 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             break;
         }
         case AiState::Advance: {
+            // Large Siege Titans intentionally march straight THROUGH city
+            // buildings to reach and attack a detected player instead of detouring!
+            if (self.robotClass == RobotClass::Large && playerDetected && player.isPlayer &&
+                self.position.z < 344.0f && player.position.z < 344.0f) {
+                move = normalizeXz(Vector3Subtract(threat.position, self.position));
+                fireAllowed = playerVisible;
+                break;
+            }
             // High-ground maneuver in progress: climb the ramp.
             if (updateHighGroundSeek(self, move)) {
                 fireAllowed = playerVisible;
@@ -729,6 +737,15 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         }
         case AiState::Engage: {
             if (playerDetected) {
+                // Large Siege Titan chasing a player ducked behind a building:
+                // smash straight through the building to maintain attack!
+                if (self.robotClass == RobotClass::Large && player.isPlayer &&
+                    !playerVisible && distancePlayer > kTooCloseDistance &&
+                    self.position.z < 344.0f && player.position.z < 344.0f) {
+                    move = normalizeXz(Vector3Subtract(player.position, self.position));
+                    fireAllowed = false;
+                    break;
+                }
                 if (self.elevated && !threatElevated && distancePlayer <= kFireRange) {
                     // Hold the high ground: strafe along the deck while
                     // firing down instead of descending to orbit.
@@ -774,6 +791,8 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                     enterState(AiState::Peek, self, threat);
                 }
             }
+            // While exposed running to cover, defend self with return fire.
+            fireAllowed = playerVisible;
             break;
         }
         case AiState::Peek: {
@@ -870,8 +889,28 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         case AiState::Recharge: {
             Vector3 away = normalizeXz(Vector3Subtract(self.position, threat.position));
             if (Vector3LengthSqr(away) < 1e-5f) away = Vector3{0.0f, 0.0f, 1.0f};
-            const Vector3 retreat = Vector3Add(self.position, Vector3Scale(away, 10.0f));
-            move = navigateTo(retreat, self);
+            if (playerVisible) {
+                // Exposed with zero/low shield: weave evasively while retreating
+                // and keep firing back to defend itself instead of freezing/crouching.
+                strafeTimer_ += dt;
+                if (strafeTimer_ > 1.5f) {
+                    strafeTimer_ = 0.0f;
+                    strafeSide_ = -strafeSide_;
+                }
+                const Vector3 right{away.z, 0.0f, -away.x};
+                const Vector3 weave = normalizeXz(Vector3Add(
+                    Vector3Scale(away, 0.60f),
+                    Vector3Scale(right, static_cast<float>(strafeSide_) * 0.80f)));
+                const Vector3 evadeTarget =
+                    Vector3Add(self.position, Vector3Scale(weave, 10.0f));
+                move = navigateTo(evadeTarget, self);
+                if (Vector3LengthSqr(move) < 1e-6f) move = weave;
+                fireAllowed = true;
+            } else {
+                const Vector3 retreat = Vector3Add(self.position, Vector3Scale(away, 10.0f));
+                move = navigateTo(retreat, self);
+                fireAllowed = false;
+            }
             // Retreat dash when the threat presses too close.
             if (distancePlayer < kRetreatDashRange &&
                 self.dashFuel >= robotMove::kDashFuelCost &&
@@ -880,7 +919,6 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 intent_.dash = true;
                 dashTriggerCooldown_ = kDashTriggerCooldown;
             }
-            fireAllowed = false;
             break;
         }
     }
@@ -909,7 +947,9 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     // vertical dodge jump (breaks chest-height hitscan for a beat).
     if (playerVisible && evadeCooldown_ <= 0.0f && (state_ == AiState::Engage ||
                                                     state_ == AiState::Advance ||
-                                                    state_ == AiState::Flank)) {
+                                                    state_ == AiState::Flank ||
+                                                    state_ == AiState::TakeCover ||
+                                                    state_ == AiState::Recharge)) {
         Vector3 playerAim = normalizeXz(player.aimDirection);
         if (Vector3LengthSqr(playerAim) < 1e-5f) playerAim = horizontalForward(player.yaw);
         const Vector3 toSelf = normalizeXz(Vector3Subtract(self.position, player.position));
@@ -949,8 +989,7 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     const float maxFireRange = std::max(kFireRange, self.weaponRange * 0.92f);
     const bool canFire = playerVisible && fireAllowed && !shotBlocked &&
                          distancePlayer <= maxFireRange &&
-                         state_ != AiState::TakeCover && state_ != AiState::Reposition &&
-                         state_ != AiState::Recharge && state_ != AiState::Search;
+                         state_ != AiState::Reposition && state_ != AiState::Search;
     if (canFire && fireCooldown_ <= 0.0f) {
         intent_.fire = true;
         if (burstRemaining_ > 0) {
@@ -960,6 +999,15 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             burstRemaining_ = 1;
             fireCooldown_ = 0.14f;
         }
+    }
+
+    // Large Siege Titans fire rockets from their twin shoulder-mounted
+    // launchers at the player when in line of sight (gated by AIRobot's
+    // authoritative 5.0-second launcher cooldown passed via hasShoulderRockets).
+    if (self.hasShoulderRockets && playerVisible && player.isPlayer && !shotBlocked &&
+        state_ != AiState::Search &&
+        distancePlayer >= 8.0f && distancePlayer <= 165.0f) {
+        intent_.fireRocket = true;
     }
 
     intent_.moveDir = normalizeXz(move);
@@ -1005,18 +1053,17 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     // Shoulder-aim pose while a fire window is open; hip-fire otherwise.
     intent_.armRaise = (playerVisible && fireAllowed) ? 1.0f : 0.0f;
 
-    // Crouch when holding position behind cover or waiting out a recharge —
-    // a smaller, steadier silhouette. Stand the moment a fire window opens
-    // or the threat presses close again.
+    // Crouch ONLY when genuinely behind cover (not in enemy line of sight).
+    // If exposed with 0/low shield, stay upright, keep dodging, and return fire!
     {
         bool crouch = false;
-        if (self.grounded && !self.dashing) {
+        if (self.grounded && !self.dashing && !playerVisible) {
             if (state_ == AiState::Peek && peekCycle_ >= 1.6f && hasCover_ &&
                 distanceXz(self.position, cover_) < 2.0f) {
-                crouch = true;  // hidden phase at cover
+                crouch = true;  // hidden behind cover
             } else if (state_ == AiState::Recharge && stateTimer_ > 2.5f &&
                        distancePlayer > 12.0f) {
-                // Retreat done: plant crouched and wait out the recharge.
+                // Out of line of sight behind cover: crouch and recharge shield.
                 crouch = true;
                 intent_.moveDir = Vector3{};
             }

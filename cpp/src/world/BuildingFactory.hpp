@@ -62,6 +62,36 @@ enum class BuildingLodTier {
 constexpr float kLodNearDistance = 60.0f;
 constexpr float kLodMidDistance = 120.0f;
 constexpr float kLodFarDistance = 200.0f;
+/** Two-tier textured static-mesh LOD switch distance (Near -> Mid-LOD shell). */
+constexpr float kBuildingMidLodDistance = 155.0f;
+
+/** Per-surface vertex/attribute accumulator shared by Building caches & CityChunkRenderer. */
+struct BakedSurfaceBuffers {
+    std::vector<float> pos[kSurfaceKindCount];
+    std::vector<float> nrm[kSurfaceKindCount];
+    std::vector<float> uv[kSurfaceKindCount];
+    std::vector<unsigned char> col[kSurfaceKindCount];
+    int faces[kSurfaceKindCount]{};
+};
+
+/**
+ * Decoupled visual-only architectural detail (HVAC units, rooftop water tanks,
+ * antennas, drainpipes, wall AC units, exposed ruin rebar). Never registered
+ * in DamageSystem or Arena; anchored to `parentPieceIndex` so it automatically
+ * vanishes when its supporting wall/floor/pillar is destroyed or collapses.
+ */
+struct VisualDecor {
+    int parentPieceIndex = -1;
+    Vector3 center{};
+    Vector3 size{};
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float roll = 0.0f;
+    Color color{};
+    SurfaceKind surface = SurfaceKind::FacadeTrim;
+    bool emissive = false;
+    uint8_t faceMask = LightingSystem::kFaceNoBottom;
+};
 
 /** Piece kinds — order matters for debris material mapping. */
 enum class PieceType {
@@ -262,8 +292,16 @@ struct Building {
     Vector3 boundsMin{};
     Vector3 boundsMax{};
     std::vector<std::unique_ptr<BuildingPiece>> pieces;
+    /** Visual-only architectural decor anchored to pieces (zero physics/damage cost). */
+    std::vector<VisualDecor> visualDecors;
     /** Pre-filtered fixture list so drawFixtureGlows() never scans all pieces. */
     std::vector<const BuildingPiece*> lightFixtures;
+    /** Primary facade wall surface + color sampled at creation for Mid-LOD shells. */
+    SurfaceKind primaryWallSurface = SurfaceKind::Concrete;
+    Color primaryWallColor{184, 190, 194, 255};
+    Color primaryAccentColor{66, 228, 245, 255};
+    float localHalfX = 6.0f;
+    float localHalfZ = 6.0f;
     /** Per-floor flags: floor f already triggered a collapse of everything above. */
     std::vector<char> collapsedFloors;
 
@@ -274,11 +312,15 @@ struct Building {
      * and the exact per-piece path takes over, preserving destructibility.
      */
     mutable std::unique_ptr<StaticCubeMeshCache> renderCache;
+    /** Textured/normal-mapped 3-4 box architectural shell used at 155-305u. */
+    mutable std::unique_ptr<StaticCubeMeshCache> midLodCache;
     /** Heap-stable dirty flag shared with pieces (survives Building moves). */
     mutable std::unique_ptr<bool> cacheDirtyFlag_;
     /** Alive pieces at bake time (stale-cache detection) and diagnostics. */
     mutable int renderCacheAliveCount_ = 0;
     mutable int renderCachePieceCount_ = 0;
+    /** Cooldown timestamp after damage/death to avoid re-bake churn during gunfire. */
+    mutable double lastCacheDirtyTime_ = -10.0;
 
     /**
      * True when the current piece set can be baked: every alive piece is
@@ -288,8 +330,23 @@ struct Building {
     [[nodiscard]] bool renderCacheBakeable() const;
     /** True when an existing renderCache no longer matches the piece set. */
     [[nodiscard]] bool renderCacheStale() const;
+    /** True when this building may substitute its textured Mid-LOD shell. */
+    [[nodiscard]] bool canUseMidLod() const {
+        return allowSilhouette && silhouetteValid && !runtimeDamage && floors > 0;
+    }
+    /** Append near-tier Standing pieces + mounts + VisualDecor into `out`. Returns alive count. */
+    int appendNearGeometry(BakedSurfaceBuffers& out) const;
+    /** Append 3-4 box textured/normal-mapped Mid-LOD shell into `out`. */
+    void appendMidLodGeometry(BakedSurfaceBuffers& out) const;
     /** Merge the intact Standing pieces into renderCache (budgeted caller). */
     void bakeRenderCache() const;
+    /** Build the lightweight textured Mid-LOD shell into midLodCache. */
+    void bakeMidLodCache() const;
+    /** Emit surviving fixture glow orbs (mounts optionally baked into static VBOs). */
+    int drawFixtureGlows(const LightingSystem* lighting,
+                         const geom::Frustum* frustum,
+                         const Vector3* cameraPos,
+                         bool mountsBaked = false) const;
 
     /**
      * Silhouette-tier optimization state. While `allowSilhouette` and
@@ -326,7 +383,8 @@ struct Building {
      */
     int draw(const LightingSystem* lighting = nullptr,
              const geom::Frustum* frustum = nullptr,
-             const Vector3* cameraPos = nullptr) const;
+             const Vector3* cameraPos = nullptr,
+             bool allowStaticCache = true) const;
 
     /**
      * Destroyed/total ratio of the floor's structural metric pieces (Pillar,

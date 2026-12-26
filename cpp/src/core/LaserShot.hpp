@@ -23,4 +23,5 @@ struct LaserShot {
     bool fireShoulderRight = false; // true on 4-laser Large mechs
     float range = 200.0f;           // 200u for pistols, 350u for rifles
     float damage = 5.0f;            // 5 for pistols, 8 (+3) for rifles
+    float energyCost = -1.0f;       // < 0 uses default kLaserCostPerBolt
 };

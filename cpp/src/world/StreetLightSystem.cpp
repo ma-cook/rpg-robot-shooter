@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -34,12 +35,14 @@ constexpr Color kLensColor = ColorHex(0xffc56a);
 StreetLightSystem::StreetLightSystem(LightingSystem* lighting) : lighting_(lighting) {}
 
 StreetLightSystem::~StreetLightSystem() {
+    poleCache_.reset();
     if (lighting_ == nullptr) return;
     for (int id : lightIds_) lighting_->unregisterPointLight(id);
 }
 
 void StreetLightSystem::init(const std::vector<Arena::RoadSegment>& roads,
                              const Arena* arena) {
+    poleCache_.reset();
     generateLights(roads, arena);
     ready_ = true;
     TraceLog(LOG_INFO, "STREETLIGHTS: Generated %zu lamp posts", lights_.size());
@@ -279,39 +282,109 @@ void StreetLightSystem::update(float dt, const Vector3& cameraPos) {
     }
 }
 
+void StreetLightSystem::ensurePoleCache() const {
+    if (poleCache_ || lights_.empty() || lighting_ == nullptr || !lighting_->isReady()) {
+        return;
+    }
+
+    struct Acc {
+        std::vector<float> pos;
+        std::vector<float> nrm;
+        std::vector<float> uv;
+        std::vector<unsigned char> col;
+        std::vector<unsigned short> idx;
+    };
+    Acc acc[kSurfaceKindCount];
+
+    const auto appendCube = [&](SurfaceKind surface, const Vector3& center,
+                                const Vector3& size, Color color,
+                                float yaw, float taper) {
+        Acc& a = acc[static_cast<int>(surface)];
+        if (a.pos.size() / 3 + LightingSystem::kCubeVertexCount >= 65500) return;
+        Vector3 vPos[LightingSystem::kCubeVertexCount];
+        Vector3 vNrm[LightingSystem::kCubeVertexCount];
+        Vector2 vUv[LightingSystem::kCubeVertexCount];
+        LightingSystem::writeCubeVertices(
+            center, size, yaw, 0.0f, 0.0f,
+            LightingSystem::tileSizeFor(surface), taper, vPos, vNrm, vUv);
+        const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
+        for (int i = 0; i < LightingSystem::kCubeVertexCount; ++i) {
+            a.pos.push_back(vPos[i].x); a.pos.push_back(vPos[i].y); a.pos.push_back(vPos[i].z);
+            a.nrm.push_back(vNrm[i].x); a.nrm.push_back(vNrm[i].y); a.nrm.push_back(vNrm[i].z);
+            a.uv.push_back(vUv[i].x);   a.uv.push_back(vUv[i].y);
+            a.col.push_back(color.r);   a.col.push_back(color.g);
+            a.col.push_back(color.b);   a.col.push_back(color.a);
+        }
+        for (int face = 0; face < 6; ++face) {
+            const unsigned short fb = static_cast<unsigned short>(base + face * 4);
+            a.idx.push_back(fb);     a.idx.push_back(static_cast<unsigned short>(fb + 1));
+            a.idx.push_back(static_cast<unsigned short>(fb + 2));
+            a.idx.push_back(fb);     a.idx.push_back(static_cast<unsigned short>(fb + 2));
+            a.idx.push_back(static_cast<unsigned short>(fb + 3));
+        }
+    };
+
+    for (const StreetLight& light : lights_) {
+        appendCube(SurfaceKind::Concrete,
+                   Vector3{light.base.x, 0.24f, light.base.z},
+                   Vector3{0.46f, 0.34f, 0.46f}, ColorHex(0x888c92), 0.0f, 0.68f);
+        appendCube(SurfaceKind::Metal,
+                   Vector3{light.base.x, kPoleHeight * 0.5f, light.base.z},
+                   Vector3{kPoleHalfWidth * 2.2f, kPoleHeight, kPoleHalfWidth * 2.2f},
+                   ColorHex(0x78808a), 0.0f, 0.62f);
+        appendCube(SurfaceKind::Metal,
+                   Vector3{light.base.x + light.towardRoad.x * kArmReach * 0.5f,
+                           kLampY + 0.14f,
+                           light.base.z + light.towardRoad.z * kArmReach * 0.5f},
+                   Vector3{0.10f, 0.10f, kArmReach}, ColorHex(0x78808a), light.yaw, 0.85f);
+        appendCube(SurfaceKind::Metal, light.head, Vector3{0.58f, 0.22f, 0.42f},
+                   kHousingColor, light.yaw, 0.72f);
+    }
+
+    auto cache = std::make_unique<StaticCubeMeshCache>();
+    for (int s = 0; s < kSurfaceKindCount; ++s) {
+        const Acc& a = acc[s];
+        if (a.pos.empty()) continue;
+        Mesh m{};
+        m.vertexCount = static_cast<int>(a.pos.size() / 3);
+        m.triangleCount = static_cast<int>(a.idx.size() / 3);
+        m.vertices = static_cast<float*>(RL_MALLOC(a.pos.size() * sizeof(float)));
+        m.normals = static_cast<float*>(RL_MALLOC(a.nrm.size() * sizeof(float)));
+        m.texcoords = static_cast<float*>(RL_MALLOC(a.uv.size() * sizeof(float)));
+        m.colors = static_cast<unsigned char*>(RL_MALLOC(a.col.size()));
+        m.indices = static_cast<unsigned short*>(RL_MALLOC(a.idx.size() * sizeof(unsigned short)));
+        std::memcpy(m.vertices, a.pos.data(), a.pos.size() * sizeof(float));
+        std::memcpy(m.normals, a.nrm.data(), a.nrm.size() * sizeof(float));
+        std::memcpy(m.texcoords, a.uv.data(), a.uv.size() * sizeof(float));
+        std::memcpy(m.colors, a.col.data(), a.col.size());
+        std::memcpy(m.indices, a.idx.data(), a.idx.size() * sizeof(unsigned short));
+        UploadMesh(&m, false);
+        cache->meshes[s] = m;
+    }
+    poleCache_ = std::move(cache);
+}
+
 void StreetLightSystem::draw(const geom::Frustum* frustum) const {
     if (!ready_ || lighting_ == nullptr) return;
 
+    // Static lamp plinths, poles, arms, and housings draw from one baked
+    // StaticCubeMeshCache (~2 GPU DrawMesh calls instead of ~240 immediate cubes).
+    ensurePoleCache();
+    if (poleCache_) {
+        for (int s = 0; s < kSurfaceKindCount; ++s) {
+            if (poleCache_->meshes[s].vertexCount > 0) {
+                lighting_->queueStaticCubeMesh(poleCache_->meshes[s],
+                                               static_cast<SurfaceKind>(s));
+            }
+        }
+    }
+
+    // Only the flickering emissive lenses stay dynamic (1 cube per visible lamp).
     for (const StreetLight& light : lights_) {
-        // One bounding sphere for the whole lamp post (base to lens).
         if (frustum != nullptr &&
-            !frustum->intersectsSphere(Vector3{light.base.x, kPoleHeight * 0.5f,
-                                               light.base.z},
-                                       kPoleHeight)) {
+            !frustum->intersectsSphere(light.head, 1.5f)) {
             continue;
         }
-        // Tapered concrete plinth and tapered steel pole on the sidewalk.
-        lighting_->drawCube(
-            Vector3{light.base.x, 0.24f, light.base.z},
-            Vector3{0.46f, 0.34f, 0.46f}, ColorHex(0x888c92), 0.0f, false, 1.0f,
-            0.0f, 0.0f, SurfaceKind::Concrete, 0.68f);
-        lighting_->drawCube(
-            Vector3{light.base.x, kPoleHeight * 0.5f, light.base.z},
-            Vector3{kPoleHalfWidth * 2.2f, kPoleHeight, kPoleHalfWidth * 2.2f},
-            ColorHex(0x78808a), 0.0f, false, 1.0f, 0.0f, 0.0f,
-            SurfaceKind::Metal, 0.62f);
-
-        // Cantilever arm reaching inward over the road.
-        lighting_->drawCube(
-            Vector3{light.base.x + light.towardRoad.x * kArmReach * 0.5f, kLampY + 0.14f,
-                    light.base.z + light.towardRoad.z * kArmReach * 0.5f},
-            Vector3{0.10f, 0.10f, kArmReach}, ColorHex(0x78808a), light.yaw,
-            false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal, 0.85f);
-
-        // Sleek hooded lamp housing and downward-facing emissive lens.
-        lighting_->drawCube(light.head, Vector3{0.58f, 0.22f, 0.42f},
-                            kHousingColor, light.yaw, false, 1.0f, 0.0f, 0.0f,
-                            SurfaceKind::Metal, 0.72f);
         const float lensLevel =
             light.flickers
                 ? LightingSystem::flickerLevel(light.flickerSeed, lighting_->time())

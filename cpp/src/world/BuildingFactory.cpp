@@ -136,13 +136,16 @@ float rand01FromSeed(uint32_t seed) {
 // drops the cache and the exact per-piece path takes over, so destructibility
 // and damage feedback are preserved.
 
-/** Scorch below this (≈7 weapon hits) drops the cache for exact damage tints. */
+/** Scorch below this (≈7 weapon hits) marks cache dirty for re-bake. */
 constexpr float kCacheScorchFloor = 0.9f;  // relative to the piece's creation scorch
-/** Bake budget per drawn frame: bounds upload hitches to ~2 buildings. */
-constexpr int kMaxCacheBakesPerFrame = 2;
-/** Bake meshes only inside readable fog range; evict with hysteresis beyond. */
-constexpr float kCacheBakeDistance = 235.0f;
-constexpr float kCacheEvictDistance = 280.0f;
+/** Bake budget per drawn frame: bounds upload hitches to ~4 buildings. */
+constexpr int kMaxCacheBakesPerFrame = 4;
+/** Bake meshes across the full fog range (300u) with hysteresis beyond so the
+ *  235-300u ring never falls through to thousands of immediate-mode cubes. */
+constexpr float kCacheBakeDistance = 315.0f;
+constexpr float kCacheEvictDistance = 365.0f;
+/** Short settle delay before re-baking a damaged building (avoids per-shot churn). */
+constexpr double kCacheRebakeCooldown = 0.45;
 /** Beyond this range even buildings with missing pieces render as their one
  *  bounds box — per-piece detail is indistinguishable in deep fog. */
 constexpr float kForcedBoxDistance = 360.0f;
@@ -187,11 +190,12 @@ SurfaceKind surfaceForPiece(const BuildingPiece& piece) {
         case PieceType::WindowFrame:
         case PieceType::DoorFrame:
         case PieceType::Door:
-        case PieceType::Cladding:
-        case PieceType::RoofFeature:
         case PieceType::CarWreck:
         case PieceType::Container:
             return SurfaceKind::Metal;
+        case PieceType::Cladding:
+        case PieceType::RoofFeature:
+            return SurfaceKind::FacadeTrim;
         default:
             return SurfaceKind::Default;
     }
@@ -372,62 +376,181 @@ bool Building::renderCacheStale() const {
 bool Building::renderCacheBakeable() const {
     for (const auto& piece : pieces) {
         if (!piece || piece->health <= 0.0f) continue;
-        if (piece->state != PieceState::Standing) return false;
-        if (piece->scorch < piece->baseScorch * kCacheScorchFloor) return false;
+        // Only actively falling pieces stay dynamic; Standing and settled
+        // Fallen rubble pieces bake cleanly into the static VBO!
+        if (piece->state == PieceState::Falling) return false;
     }
     return true;
 }
 
-void Building::bakeRenderCache() const {
-    auto cache = std::make_unique<StaticCubeMeshCache>();
+namespace {
+void uploadSurfaceBuffers(const BakedSurfaceBuffers& buf, StaticCubeMeshCache& cache) {
+    for (int si = 0; si < kSurfaceKindCount; ++si) {
+        if (buf.faces[si] == 0) continue;
+        const int vertices = buf.faces[si] * 4;
+        Mesh mesh{};
+        mesh.vertexCount = vertices;
+        mesh.triangleCount = buf.faces[si] * 2;
+        mesh.vertices = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 3 * sizeof(float)));
+        mesh.normals = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 3 * sizeof(float)));
+        mesh.texcoords = static_cast<float*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 2 * sizeof(float)));
+        mesh.colors = static_cast<unsigned char*>(
+            RL_MALLOC(static_cast<size_t>(vertices) * 4 * sizeof(unsigned char)));
+        mesh.indices = static_cast<unsigned short*>(
+            RL_MALLOC(static_cast<size_t>(buf.faces[si]) * 6 * sizeof(unsigned short)));
+        std::memcpy(mesh.vertices, buf.pos[si].data(),
+                    static_cast<size_t>(vertices) * 3 * sizeof(float));
+        std::memcpy(mesh.normals, buf.nrm[si].data(),
+                    static_cast<size_t>(vertices) * 3 * sizeof(float));
+        std::memcpy(mesh.texcoords, buf.uv[si].data(),
+                    static_cast<size_t>(vertices) * 2 * sizeof(float));
+        std::memcpy(mesh.colors, buf.col[si].data(),
+                    static_cast<size_t>(vertices) * 4 * sizeof(unsigned char));
+        for (int f = 0; f < buf.faces[si]; ++f) {
+            const unsigned short base = static_cast<unsigned short>(f * 4);
+            mesh.indices[f * 6 + 0] = base;
+            mesh.indices[f * 6 + 1] = static_cast<unsigned short>(base + 1);
+            mesh.indices[f * 6 + 2] = static_cast<unsigned short>(base + 2);
+            mesh.indices[f * 6 + 3] = base;
+            mesh.indices[f * 6 + 4] = static_cast<unsigned short>(base + 2);
+            mesh.indices[f * 6 + 5] = static_cast<unsigned short>(base + 3);
+        }
+        UploadMesh(&mesh, false);
+        cache.meshes[si] = mesh;
+    }
+}
 
-    // Per-surface accumulation (indexed by SurfaceKind).
-    std::vector<float> pos[kSurfaceKindCount];
-    std::vector<float> nrm[kSurfaceKindCount];
-    std::vector<float> uv[kSurfaceKindCount];
-    std::vector<unsigned char> col[kSurfaceKindCount];
-    int faces[kSurfaceKindCount]{};
+uint8_t faceMaskForPiece(const BuildingPiece& piece) {
+    // Only cull bottom (-Y) faces on boxes that are flat and permanently seated
+    // on the ground, foundation, or roof slab. Never cull undersides of floors,
+    // highway decks/ramps, or tilted rubble!
+    const bool flat = std::fabs(piece.fallPitch) < 0.01f &&
+                      std::fabs(piece.fallRoll) < 0.01f;
+    if (!flat) return LightingSystem::kFaceAll;
+    switch (piece.type) {
+        case PieceType::Foundation:
+        case PieceType::FoundationStep:
+        case PieceType::Footpath:
+        case PieceType::RoadMarking:
+        case PieceType::Crater:
+        case PieceType::Barrier:
+        case PieceType::Container:
+        case PieceType::RoofEdge:
+        case PieceType::RoofFeature:
+            return LightingSystem::kFaceNoBottom;
+        case PieceType::Pillar:
+        case PieceType::WallPanel:
+        case PieceType::WindowFrame:
+        case PieceType::DoorFrame:
+        case PieceType::Door:
+            if (piece.center.y - piece.half.y <= kFoundationHeight + 0.15f) {
+                return LightingSystem::kFaceNoBottom;
+            }
+            return LightingSystem::kFaceAll;
+        case PieceType::Rock:
+        case PieceType::Rubble:
+            if (piece.center.y - piece.half.y <= 0.15f) {
+                return LightingSystem::kFaceNoBottom;
+            }
+            return LightingSystem::kFaceAll;
+        default:
+            return LightingSystem::kFaceAll;
+    }
+}
+}  // namespace
+
+int Building::appendNearGeometry(BakedSurfaceBuffers& out) const {
     int alive = 0;
+    const float roofLineY =
+        floors > 0 ? (kFoundationHeight + static_cast<float>(floors) * floorHeight) : -1.0f;
 
     const auto appendCube = [&](const Vector3& center, const Vector3& size,
                                 const Color& tint, float yaw, float pitch,
                                 float roll, SurfaceKind surface, float taper,
-                                bool emissive) {
+                                bool emissive, uint8_t faceMask, float panelJitter) {
         const int si = static_cast<int>(surface);
         const float tileSize = LightingSystem::tileSizeFor(surface);
         Vector3 p[LightingSystem::kCubeVertexCount];
         Vector3 n[LightingSystem::kCubeVertexCount];
         Vector2 t[LightingSystem::kCubeVertexCount];
-        LightingSystem::writeCubeVertices(center, size, yaw, pitch, roll, tileSize,
-                                          taper, p, n, t);
-        for (int i = 0; i < LightingSystem::kCubeVertexCount; ++i) {
-            // Emissive architectural neon strips skip AO darkening and set
-            // alpha = 0 (unlit emissive shader marker).
-            const float aoMul = emissive
-                                    ? 1.0f
-                                    : ((0.78f + 0.22f * std::clamp(p[i].y / 3.5f, 0.0f, 1.0f)) *
-                                       (n[i].y < -0.5f ? 0.80f : 1.0f));
-            pos[si].push_back(p[i].x);
-            pos[si].push_back(p[i].y);
-            pos[si].push_back(p[i].z);
-            nrm[si].push_back(n[i].x);
-            nrm[si].push_back(n[i].y);
-            nrm[si].push_back(n[i].z);
-            uv[si].push_back(t[i].x);
-            uv[si].push_back(t[i].y);
-            col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
-            col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
-            col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
-            col[si].push_back(emissive ? static_cast<unsigned char>(0) : tint.a);
+        const int vertCount = LightingSystem::writeCubeVerticesMasked(
+            center, size, yaw, pitch, roll, tileSize, taper, faceMask, p, n, t);
+        if (vertCount == 0) return;
+
+        for (int i = 0; i < vertCount; ++i) {
+            float aoMul = 1.0f;
+            if (!emissive) {
+                // Ground-contact soot/grime ramp (strongest at y = 0..2.2u)
+                const float groundAo =
+                    0.68f + 0.32f * std::clamp(p[i].y / 2.6f, 0.0f, 1.0f);
+                // Underside overhang AO
+                const float underAo = n[i].y < -0.5f ? 0.78f : 1.0f;
+                // Subtle under-cornice shadow just below the roofline
+                float corniceAo = 1.0f;
+                if (roofLineY > 2.0f && std::fabs(n[i].y) < 0.5f) {
+                    const float belowRoof = roofLineY - p[i].y;
+                    if (belowRoof >= 0.0f && belowRoof < 1.15f) {
+                        corniceAo = 0.87f + 0.13f * (belowRoof / 1.15f);
+                    }
+                }
+                aoMul = groundAo * underAo * corniceAo * panelJitter;
+            }
+            out.pos[si].push_back(p[i].x);
+            out.pos[si].push_back(p[i].y);
+            out.pos[si].push_back(p[i].z);
+            out.nrm[si].push_back(n[i].x);
+            out.nrm[si].push_back(n[i].y);
+            out.nrm[si].push_back(n[i].z);
+            out.uv[si].push_back(t[i].x);
+            out.uv[si].push_back(t[i].y);
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(emissive ? static_cast<unsigned char>(0) : tint.a);
         }
-        faces[si] += 6;
+        out.faces[si] += vertCount / 4;
     };
 
     for (const auto& piece : pieces) {
         if (!piece || piece->health <= 0.0f) continue;
         ++alive;
-        // Light fixtures stay dynamic: their flicker glow animates per frame.
-        if (piece->type == PieceType::LightFixture) continue;
+        // Light fixtures: bake their static metal wall/roof mount brackets
+        // directly into the GPU mesh so only the flickering emissive glow orb
+        // stays dynamic (eliminates hundreds of per-frame immediate cubes).
+        if (piece->type == PieceType::LightFixture) {
+            if (piece->supportIndex >= 0 &&
+                piece->supportIndex < static_cast<int>(pieces.size())) {
+                const auto& support = pieces[static_cast<size_t>(piece->supportIndex)];
+                if (!support || support->health <= 0.0f) continue;
+            }
+            const Vector3 normal = rotatePieceOffset(piece->orbNormal, 0.0f,
+                                                     piece->fallPitch,
+                                                     piece->fallRoll);
+            const Color mountCol = ColorHex(kColFixtureMount);
+            if (std::fabs(normal.y) < 0.5f) {
+                const float yaw = std::atan2(normal.x, normal.z);
+                appendCube(Vector3Add(piece->center, Vector3Scale(normal, -0.06f)),
+                           Vector3{0.26f, 0.26f, 0.14f}, mountCol, yaw, 0.0f, 0.0f,
+                           SurfaceKind::Metal, 1.0f, false,
+                           static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFaceNegZ),
+                           1.0f);
+                appendCube(Vector3Add(Vector3Add(piece->center, Vector3Scale(normal, -0.01f)),
+                                      Vector3{0.0f, 0.15f, 0.0f}),
+                           Vector3{0.32f, 0.06f, 0.22f}, mountCol, yaw, 0.0f, 0.0f,
+                           SurfaceKind::Metal, 1.0f, false,
+                           static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFaceNegZ),
+                           1.0f);
+            } else {
+                appendCube(Vector3Add(piece->center, Vector3Scale(normal, -0.15f)),
+                           Vector3{0.14f, 0.22f, 0.14f}, mountCol, 0.0f, 0.0f, 0.0f,
+                           SurfaceKind::Metal, 1.0f, false,
+                           LightingSystem::kFaceNoBottom, 1.0f);
+            }
+            continue;
+        }
 
         const float ratio = std::max(0.0f, piece->health / piece->maxHealth);
         Color tint = ColorLerp(piece->baseColor, Color{178, 45, 45, 255}, 0.35f * (1.0f - ratio));
@@ -436,6 +559,12 @@ void Building::bakeRenderCache() const {
                      static_cast<unsigned char>(tint.b * piece->scorch), tint.a};
         const SurfaceKind surface = surfaceForPiece(*piece);
         const Vector3 size = Vector3Scale(piece->half, 2.0f);
+        const uint32_t jSeed =
+            static_cast<uint32_t>(std::lround(piece->center.x * 3.0f)) * 73856093u ^
+            static_cast<uint32_t>(std::lround(piece->center.y * 3.0f)) * 19349663u ^
+            static_cast<uint32_t>(std::lround(piece->center.z * 3.0f)) * 83492791u;
+        const float jitter = randFromSeed(jSeed, 0.94f, 1.05f);
+        const uint8_t pieceMask = faceMaskForPiece(*piece);
 
         FrameBar bars[8];
         const int barCount = isFramePiece(piece->type) ? frameBars(*piece, bars) : 0;
@@ -454,60 +583,158 @@ void Building::bakeRenderCache() const {
                 const SurfaceKind barSurface =
                     bars[i].isTrim ? SurfaceKind::Metal : surface;
                 const Color barTint = bars[i].isTrim ? trimTint : tint;
+                const uint8_t barMask = (i == 0) ? pieceMask : LightingSystem::kFaceAll;
                 appendCube(barCenter, Vector3Scale(bars[i].half, 2.0f), barTint,
                            piece->yaw, piece->fallPitch, piece->fallRoll, barSurface,
-                           piece->taper, false);
+                           piece->taper, false, barMask, jitter);
             }
         } else {
             const Color pieceTint = piece->emissiveStrip ? piece->baseColor : tint;
             const SurfaceKind pieceSurf =
                 piece->emissiveStrip ? SurfaceKind::Default : surface;
             appendCube(piece->center, size, pieceTint, piece->yaw, piece->fallPitch,
-                       piece->fallRoll, pieceSurf, piece->taper, piece->emissiveStrip);
+                       piece->fallRoll, pieceSurf, piece->taper, piece->emissiveStrip,
+                       pieceMask, jitter);
         }
     }
 
-    for (int si = 0; si < kSurfaceKindCount; ++si) {
-        if (faces[si] == 0) continue;
-        const int vertices = faces[si] * 4;
-        Mesh mesh{};
-        mesh.vertexCount = vertices;
-        mesh.triangleCount = faces[si] * 2;
-        mesh.vertices = static_cast<float*>(
-            RL_MALLOC(static_cast<size_t>(vertices) * 3 * sizeof(float)));
-        mesh.normals = static_cast<float*>(
-            RL_MALLOC(static_cast<size_t>(vertices) * 3 * sizeof(float)));
-        mesh.texcoords = static_cast<float*>(
-            RL_MALLOC(static_cast<size_t>(vertices) * 2 * sizeof(float)));
-        mesh.colors = static_cast<unsigned char*>(
-            RL_MALLOC(static_cast<size_t>(vertices) * 4 * sizeof(unsigned char)));
-        mesh.indices = static_cast<unsigned short*>(
-            RL_MALLOC(static_cast<size_t>(faces[si]) * 6 * sizeof(unsigned short)));
-        std::memcpy(mesh.vertices, pos[si].data(),
-                    static_cast<size_t>(vertices) * 3 * sizeof(float));
-        std::memcpy(mesh.normals, nrm[si].data(),
-                    static_cast<size_t>(vertices) * 3 * sizeof(float));
-        std::memcpy(mesh.texcoords, uv[si].data(),
-                    static_cast<size_t>(vertices) * 2 * sizeof(float));
-        std::memcpy(mesh.colors, col[si].data(),
-                    static_cast<size_t>(vertices) * 4 * sizeof(unsigned char));
-        for (int f = 0; f < faces[si]; ++f) {
-            const unsigned short base = static_cast<unsigned short>(f * 4);
-            mesh.indices[f * 6 + 0] = base;
-            mesh.indices[f * 6 + 1] = static_cast<unsigned short>(base + 1);
-            mesh.indices[f * 6 + 2] = static_cast<unsigned short>(base + 2);
-            mesh.indices[f * 6 + 3] = base;
-            mesh.indices[f * 6 + 4] = static_cast<unsigned short>(base + 2);
-            mesh.indices[f * 6 + 5] = static_cast<unsigned short>(base + 3);
+    // Decoupled visual-only architectural decor (rooftop HVAC, water tanks,
+    // antennas, wall AC condensers, drainpipes, ruin rebar). Automatically
+    // skipped whenever its parent piece is destroyed or collapsing!
+    for (const VisualDecor& d : visualDecors) {
+        if (d.parentPieceIndex >= 0 &&
+            d.parentPieceIndex < static_cast<int>(pieces.size())) {
+            const auto& parent = pieces[static_cast<size_t>(d.parentPieceIndex)];
+            if (!parent || parent->health <= 0.0f ||
+                parent->state != PieceState::Standing) {
+                continue;
+            }
         }
-          UploadMesh(&mesh, false);
-        cache->meshes[si] = mesh;
+        appendCube(d.center, d.size, d.color, d.yaw, d.pitch, d.roll, d.surface,
+                   1.0f, d.emissive, d.faceMask, 1.0f);
     }
+
+    return alive;
+}
+
+void Building::appendMidLodGeometry(BakedSurfaceBuffers& out) const {
+    if (floors <= 0) return;
+
+    const float bodyH = static_cast<float>(floors) * floorHeight;
+    const float foundH = kFoundationHeight;
+    const float w = std::max(4.0f, localHalfX * 2.0f);
+    const float d = std::max(4.0f, localHalfZ * 2.0f);
+
+    const auto appendShellBox = [&](const Vector3& center, const Vector3& size,
+                                    const Color& tint, SurfaceKind surface,
+                                    bool emissive, float taper = 1.0f) {
+        const int si = static_cast<int>(surface);
+        const float tileSize = LightingSystem::tileSizeFor(surface);
+        Vector3 p[LightingSystem::kCubeVertexCount];
+        Vector3 n[LightingSystem::kCubeVertexCount];
+        Vector2 t[LightingSystem::kCubeVertexCount];
+        const int vertCount = LightingSystem::writeCubeVerticesMasked(
+            center, size, yaw, 0.0f, 0.0f, tileSize, taper,
+            LightingSystem::kFaceNoBottom, p, n, t);
+        for (int i = 0; i < vertCount; ++i) {
+            const float aoMul =
+                emissive ? 1.0f
+                         : (0.70f + 0.30f * std::clamp(p[i].y / 3.0f, 0.0f, 1.0f));
+            out.pos[si].push_back(p[i].x);
+            out.pos[si].push_back(p[i].y);
+            out.pos[si].push_back(p[i].z);
+            out.nrm[si].push_back(n[i].x);
+            out.nrm[si].push_back(n[i].y);
+            out.nrm[si].push_back(n[i].z);
+            out.uv[si].push_back(t[i].x);
+            out.uv[si].push_back(t[i].y);
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(emissive ? static_cast<unsigned char>(0) : tint.a);
+        }
+        out.faces[si] += vertCount / 4;
+    };
+
+    // 1. Concrete plinth foundation
+    appendShellBox(Vector3{origin.x, foundH * 0.5f, origin.z},
+                   Vector3{w + 1.2f, foundH, d + 1.2f},
+                   ColorHex(kColFoundation), SurfaceKind::Concrete, false);
+    // 2. Primary textured/normal-mapped architectural hull
+    appendShellBox(Vector3{origin.x, foundH + bodyH * 0.5f, origin.z},
+                   Vector3{w, bodyH, d},
+                   primaryWallColor, primaryWallSurface, false);
+    // 3. Roof parapet + mechanical penthouse cap (FacadeTrim)
+    appendShellBox(Vector3{origin.x, foundH + bodyH + 0.55f, origin.z},
+                   Vector3{w * 0.96f, 1.1f, d * 0.96f},
+                   style == BuildingStyle::Futuristic ? ColorHex(kColFutDark)
+                                                      : ColorHex(kColRoofEdge),
+                   SurfaceKind::FacadeTrim, false, 0.92f);
+    appendShellBox(Vector3{origin.x, foundH + bodyH + 1.65f, origin.z},
+                   Vector3{w * 0.42f, 1.4f, d * 0.38f},
+                   ColorHex(kColRoofFeature), SurfaceKind::FacadeTrim, false);
+    // 4. Futuristic / Hybrid emissive roofline band so distant arcologies keep their signature glow
+    if (style == BuildingStyle::Futuristic || style == BuildingStyle::Hybrid) {
+        appendShellBox(Vector3{origin.x, foundH + bodyH - 0.25f, origin.z},
+                       Vector3{w + 0.28f, 0.26f, d + 0.28f},
+                       primaryAccentColor, SurfaceKind::Default, true);
+    }
+}
+
+void Building::bakeRenderCache() const {
+    auto cache = std::make_unique<StaticCubeMeshCache>();
+    BakedSurfaceBuffers buf;
+    const int alive = appendNearGeometry(buf);
+    uploadSurfaceBuffers(buf, *cache);
     renderCacheAliveCount_ = alive;
     renderCachePieceCount_ = alive;
     renderCache = std::move(cache);
     if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = false;
+}
+
+void Building::bakeMidLodCache() const {
+    auto cache = std::make_unique<StaticCubeMeshCache>();
+    BakedSurfaceBuffers buf;
+    appendMidLodGeometry(buf);
+    uploadSurfaceBuffers(buf, *cache);
+    midLodCache = std::move(cache);
+}
+
+int Building::drawFixtureGlows(const LightingSystem* lighting,
+                               const geom::Frustum* frustum,
+                               const Vector3* cameraPos,
+                               bool mountsBaked) const {
+    if (lighting == nullptr || lightFixtures.empty()) return 0;
+    int count = 0;
+    for (const BuildingPiece* piece : lightFixtures) {
+        if (!piece || piece->health <= 0.0f) continue;
+        if (piece->supportIndex >= 0 &&
+            piece->supportIndex < static_cast<int>(pieces.size())) {
+            const auto& support = pieces[static_cast<size_t>(piece->supportIndex)];
+            if (!support || support->health <= 0.0f) continue;
+        }
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(piece->center,
+                                       Vector3Length(piece->half))) {
+            continue;
+        }
+        const float dist = cameraPos != nullptr
+                               ? Vector3Distance(*cameraPos, piece->center)
+                               : 0.0f;
+        const Vector3 orbNormal = rotatePieceOffset(piece->orbNormal, 0.0f,
+                                                    piece->fallPitch,
+                                                    piece->fallRoll);
+        if (!mountsBaked && dist < kLodMidDistance) {
+            drawFixtureMount(*piece, lighting, orbNormal);
+        }
+        const float orbRadius = std::max(piece->half.x * 2.0f * 0.62f,
+                                         dist * kOrbPixelRadius);
+        lighting->queueLightOrb(piece->center, orbRadius,
+                                piece->fixtureShape == 1, orbNormal);
+        ++count;
     }
+    return count;
+}
 
 // --- BuildingPiece --------------------------------------------------------------
 
@@ -666,7 +893,7 @@ void Building::markPieceLost(const BuildingPiece& piece) {
 }
 
 int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
-                   const Vector3* cameraPos) const {
+                   const Vector3* cameraPos, bool allowStaticCache) const {
     const bool lod = cameraPos != nullptr;
 
     // Whole-building view cull + tier from the (precomputed) bounds center.
@@ -677,48 +904,8 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
         return 0;
     }
 
-    /**
-     * Glow orbs of every surviving fixture (support wall intact),
-     * frustum-culled, with the pixel-size radius floor keeping distant lights
-     * visible. The mount mesh rides along only within mid range (sub-pixel
-     * beyond). Returns the orb count for draw diagnostics.
-     */
-    const auto drawFixtureGlows = [&]() -> int {
-        if (lighting == nullptr || lightFixtures.empty()) return 0;
-        int count = 0;
-
-        // Iterate only pre-filtered LightFixtures instead of scanning all
-        // 300-600 building pieces twice, and queue orbs for ONE frame-wide
-        // additive pass at endWorldPass() instead of flipping blend state per
-        // building.
-        for (const BuildingPiece* piece : lightFixtures) {
-            if (!piece || piece->health <= 0.0f) continue;
-            if (piece->supportIndex >= 0 &&
-                piece->supportIndex < static_cast<int>(pieces.size())) {
-                const auto& support = pieces[static_cast<size_t>(piece->supportIndex)];
-                if (!support || support->health <= 0.0f) continue;
-            }
-            if (frustum != nullptr &&
-                !frustum->intersectsSphere(piece->center,
-                                           Vector3Length(piece->half))) {
-                continue;
-            }
-            const float dist = cameraPos != nullptr
-                                   ? Vector3Distance(*cameraPos, piece->center)
-                                   : 0.0f;
-            const Vector3 orbNormal = rotatePieceOffset(piece->orbNormal, 0.0f,
-                                                        piece->fallPitch,
-                                                        piece->fallRoll);
-            if (dist < kLodMidDistance) {
-                drawFixtureMount(*piece, lighting, orbNormal);
-            }
-            const float orbRadius = std::max(piece->half.x * 2.0f * 0.62f,
-                                             dist * kOrbPixelRadius);
-            lighting->queueLightOrb(piece->center, orbRadius,
-                                    piece->fixtureShape == 1, orbNormal);
-            ++count;
-        }
-        return count;
+    const auto emitFixtureGlows = [&](bool mountsBaked = false) -> int {
+        return drawFixtureGlows(lighting, frustum, cameraPos, mountsBaked);
     };
 
     // Fog cull: past the fog end the building's geometry is fully fogged into
@@ -729,11 +916,29 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
     if (cameraPos != nullptr &&
         Vector3Distance(*cameraPos, boundsCenter) - Vector3Length(boundsHalf) >
             LightingSystem::kFogEnd) {
-        return drawFixtureGlows();
+        return emitFixtureGlows();
     }
+    const float centerDist =
+        lod ? Vector3Distance(*cameraPos, boundsCenter) : 0.0f;
     BuildingLodTier tier =
-        lod ? buildingLodTier(Vector3Distance(*cameraPos, boundsCenter))
-            : BuildingLodTier::Near;
+        lod ? buildingLodTier(centerDist) : BuildingLodTier::Near;
+
+      // Two-tier textured Mid-LOD shell for intact buildings in the 155-305u
+      // mid-far ring (when GPU lighting is active). Replaces 300-500 piece
+      // meshes with a 3-5 box textured/normal-mapped shell (>95% vertex cut)
+      // while preserving intact architecture, roofline silhouettes, and glows.
+      if (lighting != nullptr && cameraPos != nullptr && allowStaticCache &&
+          canUseMidLod() && centerDist >= kBuildingMidLodDistance) {
+          if (midLodCache == nullptr) bakeMidLodCache();
+          if (midLodCache != nullptr) {
+              if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = false;
+              for (int si = 0; si < kSurfaceKindCount; ++si) {
+                  lighting->queueStaticCubeMesh(midLodCache->meshes[si],
+                                                static_cast<SurfaceKind>(si));
+              }
+              return 4 + emitFixtureGlows(/*mountsBaked=*/true);
+          }
+      }
 
       // Far beyond the fog line: one silhouette box replaces the piece list
       // while the building may use it and is still intact. Damaged buildings
@@ -747,7 +952,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
           // box: the forced path must respect that opt-out too.
           const bool boxForced =
               allowSilhouette && cameraPos != nullptr &&
-              Vector3Distance(*cameraPos, boundsCenter) > kForcedBoxDistance;
+              centerDist > kForcedBoxDistance;
           if (boxUsable || boxForced) {
               // The one-box silhouette replaces everything: reclaim the meshes.
               renderCache.reset();
@@ -761,7 +966,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               // The box replaces the piece geometry, not the lights: surviving
               // fixtures keep their glow orbs so distant buildings read as
               // occupied out to the emissive visibility range.
-              return 1 + drawFixtureGlows();
+              return 1 + emitFixtureGlows();
           }
           tier = runtimeDamage ? BuildingLodTier::Near : BuildingLodTier::Far;
       }
@@ -774,27 +979,42 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
       // lighting-free fallback (tests) never engages the cache. Baking is
       // distance-gated with hysteresis so far buildings neither churn re-bakes
       // nor hold GPU buffers forever.
-      if (lighting != nullptr && !pieces.empty()) {
-          const float cacheDistance = cameraPos != nullptr
-                                          ? Vector3Distance(*cameraPos, boundsCenter)
-                                          : 0.0f;
-          if (renderCache != nullptr &&
-              (renderCacheStale() || cacheDistance > kCacheEvictDistance)) {
-              renderCache.reset();
+      if (lighting != nullptr && allowStaticCache && !pieces.empty()) {
+          // Measure distance to the nearest point on the building's AABB so
+          // wide structures (street-prop districts, oval highway) bake cleanly
+          // instead of failing the center-distance check and falling back to
+          // thousands of per-frame immediate cubes!
+          float cacheDistance = 0.0f;
+          if (cameraPos != nullptr) {
+              const Vector3 clamped{
+                  std::clamp(cameraPos->x, boundsMin.x, boundsMax.x),
+                  std::clamp(cameraPos->y, boundsMin.y, boundsMax.y),
+                  std::clamp(cameraPos->z, boundsMin.z, boundsMax.z),
+              };
+              cacheDistance = Vector3Distance(*cameraPos, clamped);
+          }
+          if (renderCache != nullptr) {
+              const bool stale = renderCacheStale();
+              if (stale || cacheDistance > kCacheEvictDistance) {
+                  renderCache.reset();
+                  if (stale) lastCacheDirtyTime_ = GetTime();
+              }
           }
           if (renderCache == nullptr && cacheDistance < kCacheBakeDistance &&
-              g_cacheBakesThisFrame < kMaxCacheBakesPerFrame && renderCacheBakeable()) {
+              g_cacheBakesThisFrame < kMaxCacheBakesPerFrame &&
+              (GetTime() - lastCacheDirtyTime_ >= kCacheRebakeCooldown) &&
+              renderCacheBakeable()) {
               bakeRenderCache();
               ++g_cacheBakesThisFrame;
           }
           if (renderCache != nullptr) {
               for (int si = 0; si < kSurfaceKindCount; ++si) {
-                  lighting->drawStaticCubeMesh(renderCache->meshes[si],
-                                               static_cast<SurfaceKind>(si));
+                  lighting->queueStaticCubeMesh(renderCache->meshes[si],
+                                                static_cast<SurfaceKind>(si));
               }
-              // Flickering light fixtures stay dynamic (excluded from the
-              // bake); their glow orbs draw over the cached meshes.
-              return renderCachePieceCount_ + drawFixtureGlows();
+              // Flickering light fixtures stay dynamic (mounts already baked
+              // into the static metal mesh); only their glow orbs draw live.
+              return renderCachePieceCount_ + emitFixtureGlows(/*mountsBaked=*/true);
           }
       }
 
@@ -865,7 +1085,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
             DrawCube(piece->center, size.x, size.y, size.z, tint);
         }
     }
-    return drawn + drawFixtureGlows();
+    return drawn + emitFixtureGlows();
 }
 
 float Building::structuralRatio(int floor) const {
@@ -2203,6 +2423,216 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                        randIntFromSeed(buildingSeed ^ 0xC2u, 78, 96), 0);
         addBaseDebris(building, damageSystem, buildingSeed ^ 0xF0000u, edges,
                       spec.position, spec.yaw, 2, 0.9f, 4);
+    }
+
+    // Store Mid-LOD architectural summary and generate decoupled visual-only
+    // architectural decor (rooftop HVAC/tanks/antennas, facade AC units, corner
+    // drainpipes, and exposed ruin rebar). Zero DamageSystem / Arena entries!
+    building.primaryWallSurface = wallSurface;
+    building.primaryWallColor = wallBaseColor;
+    building.primaryAccentColor = futNeonColor;
+    building.localHalfX = bboxHalfX;
+    building.localHalfZ = bboxHalfZ;
+
+    if (floors > 0 && !building.pieces.empty()) {
+        int topFloorPieceIdx = -1;
+        std::vector<int> pillarIndices;
+        std::vector<int> windowIndices;
+        std::vector<int> doorIndices;
+        for (int idx = 0; idx < static_cast<int>(building.pieces.size()); ++idx) {
+            const BuildingPiece* p = building.pieces[static_cast<size_t>(idx)].get();
+            if (!p) continue;
+            if (p->type == PieceType::FloorPanel && p->floorIndex == floors - 1 &&
+                topFloorPieceIdx < 0) {
+                topFloorPieceIdx = idx;
+            } else if (p->type == PieceType::Pillar) {
+                pillarIndices.push_back(idx);
+            } else if (p->type == PieceType::WindowFrame) {
+                windowIndices.push_back(idx);
+            } else if (p->type == PieceType::DoorFrame) {
+                doorIndices.push_back(idx);
+            }
+        }
+        const int roofParent =
+            topFloorPieceIdx >= 0 ? topFloorPieceIdx
+                                  : (!pillarIndices.empty() ? pillarIndices.front() : 0);
+
+        // 1. Rooftop mechanical detail on surviving roofs (HVAC chiller, water
+        //    cistern on stilts, comms antenna mast + red beacon tip).
+        if (roofSurvives && !spec.isLandmark) {
+            const uint32_t dSeed = buildingSeed ^ 0x6100u;
+            // Compact HVAC chiller + exhaust cowling
+            const float hx = randFromSeed(dSeed ^ 0x11u, -bboxHalfX * 0.45f, bboxHalfX * 0.45f);
+            const float hz = randFromSeed(dSeed ^ 0x12u, -bboxHalfZ * 0.45f, bboxHalfZ * 0.45f);
+            if (pointInPolygon(poly, hx, hz)) {
+                const Vector3 hCenter = localWorldPoint(spec.position, spec.yaw, hx, hz, roofTop + 0.55f);
+                building.visualDecors.push_back(VisualDecor{
+                    roofParent, hCenter, Vector3{1.9f, 1.1f, 1.35f},
+                    spec.yaw, 0.0f, 0.0f, ColorHex(0x78828a),
+                    SurfaceKind::FacadeTrim, false, LightingSystem::kFaceNoBottom});
+                building.visualDecors.push_back(VisualDecor{
+                    roofParent, Vector3{hCenter.x, roofTop + 1.24f, hCenter.z},
+                    Vector3{1.45f, 0.28f, 0.95f}, spec.yaw, 0.0f, 0.0f,
+                    ColorHex(0x4a525a), SurfaceKind::Metal, false,
+                    LightingSystem::kFaceNoBottom});
+            }
+            // Rooftop cylindrical-approx water tank on 4 steel stilts (~45% of classic/hybrid roofs)
+            if (!isFuturistic && randBoolFromSeed(dSeed ^ 0x20u, 0.45f)) {
+                const float wx = -hx * 0.7f;
+                const float wz = -hz * 0.7f;
+                if (pointInPolygon(poly, wx, wz)) {
+                    for (const float sx : {-0.55f, 0.55f}) {
+                        for (const float sz : {-0.55f, 0.55f}) {
+                            building.visualDecors.push_back(VisualDecor{
+                                roofParent,
+                                localWorldPoint(spec.position, spec.yaw, wx + sx, wz + sz, roofTop + 0.85f),
+                                Vector3{0.14f, 1.7f, 0.14f}, spec.yaw, 0.0f, 0.0f,
+                                ColorHex(0x464e56), SurfaceKind::Metal, false,
+                                LightingSystem::kFaceNoBottom});
+                        }
+                    }
+                    building.visualDecors.push_back(VisualDecor{
+                        roofParent,
+                        localWorldPoint(spec.position, spec.yaw, wx, wz, roofTop + 2.65f),
+                        Vector3{1.75f, 1.95f, 1.75f}, spec.yaw, 0.0f, 0.0f,
+                        ColorHex(0x887664), SurfaceKind::FacadeTrim, false,
+                        LightingSystem::kFaceAll});
+                    building.visualDecors.push_back(VisualDecor{
+                        roofParent,
+                        localWorldPoint(spec.position, spec.yaw, wx, wz, roofTop + 3.78f),
+                        Vector3{1.9f, 0.32f, 1.9f}, spec.yaw, 0.0f, 0.0f,
+                        ColorHex(0x5a5652), SurfaceKind::Metal, false,
+                        LightingSystem::kFaceNoBottom});
+                }
+            }
+            // Communications antenna mast + crossbar + dim red warning beacon (~60% of roofs)
+            if (randBoolFromSeed(dSeed ^ 0x30u, 0.60f)) {
+                const float ax = randFromSeed(dSeed ^ 0x31u, -bboxHalfX * 0.55f, bboxHalfX * 0.55f);
+                const float az = randFromSeed(dSeed ^ 0x32u, -bboxHalfZ * 0.55f, bboxHalfZ * 0.55f);
+                if (pointInPolygon(poly, ax, az)) {
+                    const float mastH = randFromSeed(dSeed ^ 0x33u, 3.2f, 5.8f);
+                    building.visualDecors.push_back(VisualDecor{
+                        roofParent,
+                        localWorldPoint(spec.position, spec.yaw, ax, az, roofTop + mastH * 0.5f),
+                        Vector3{0.12f, mastH, 0.12f}, spec.yaw, 0.0f, 0.0f,
+                        ColorHex(0x5c646e), SurfaceKind::Metal, false,
+                        LightingSystem::kFaceNoBottom});
+                    building.visualDecors.push_back(VisualDecor{
+                        roofParent,
+                        localWorldPoint(spec.position, spec.yaw, ax, az, roofTop + mastH * 0.72f),
+                        Vector3{1.35f, 0.09f, 0.09f}, spec.yaw + 0.4f, 0.0f, 0.0f,
+                        ColorHex(0x6e7680), SurfaceKind::Metal, false,
+                        LightingSystem::kFaceAll});
+                    building.visualDecors.push_back(VisualDecor{
+                        roofParent,
+                        localWorldPoint(spec.position, spec.yaw, ax, az, roofTop + mastH + 0.14f),
+                        Vector3{0.18f, 0.18f, 0.18f}, spec.yaw, 0.0f, 0.0f,
+                        ColorHex(0xff3b2f), SurfaceKind::Default, true,
+                        LightingSystem::kFaceAll});
+                }
+            }
+        }
+
+        // 2. Vertical corner utility conduits / drainpipes + clamping collars
+        for (size_t pi = 0; pi < pillarIndices.size() && pi < 2; ++pi) {
+            const int pIdx = pillarIndices[pi * 2 % pillarIndices.size()];
+            const BuildingPiece* pillar = building.pieces[static_cast<size_t>(pIdx)].get();
+            if (!pillar) continue;
+            const Vector3 outDir = Vector3Normalize(
+                Vector3{pillar->center.x - spec.position.x, 0.0f,
+                        pillar->center.z - spec.position.z});
+            const float pipeH = std::max(1.0f, pillar->half.y * 1.88f);
+            const Vector3 pipePos{
+                pillar->center.x + outDir.x * (pillar->half.x + 0.14f),
+                pillar->center.y,
+                pillar->center.z + outDir.z * (pillar->half.z + 0.14f)};
+            building.visualDecors.push_back(VisualDecor{
+                pIdx, pipePos, Vector3{0.16f, pipeH, 0.16f}, spec.yaw, 0.0f, 0.0f,
+                ColorHex(0x4a525a), SurfaceKind::Metal, false,
+                LightingSystem::kFaceNoBottom});
+            const int collars = std::min(5, std::max(2, floors));
+            for (int ci = 0; ci < collars; ++ci) {
+                const float cy = foundH + (static_cast<float>(ci) + 0.5f) * floorH;
+                if (cy >= pipePos.y + pipeH * 0.48f) break;
+                building.visualDecors.push_back(VisualDecor{
+                    pIdx, Vector3{pipePos.x, cy, pipePos.z},
+                    Vector3{0.26f, 0.14f, 0.26f}, spec.yaw, 0.0f, 0.0f,
+                    ColorHex(0x323840), SurfaceKind::Metal, false,
+                    LightingSystem::kFaceAll});
+            }
+        }
+
+        // 3. Exterior wall-mounted AC condenser boxes under select upper windows
+        if (!isFuturistic && !spec.isLandmark) {
+            for (size_t wi = 0; wi < windowIndices.size(); ++wi) {
+                const int wIdx = windowIndices[wi];
+                const BuildingPiece* win = building.pieces[static_cast<size_t>(wIdx)].get();
+                if (!win || win->floorIndex <= 0) continue;
+                const uint32_t acSeed = buildingSeed ^ (0x6400u + static_cast<uint32_t>(wi) * 43u);
+                if (!randBoolFromSeed(acSeed, 0.24f)) continue;
+                // Push slightly outward away from building center along window normal
+                Vector3 outN{win->center.x - spec.position.x, 0.0f,
+                             win->center.z - spec.position.z};
+                const float len = std::hypot(outN.x, outN.z);
+                if (len < 0.1f) continue;
+                outN.x /= len;
+                outN.z /= len;
+                const Vector3 acPos{
+                    win->center.x + outN.x * (win->half.z + 0.22f),
+                    win->center.y - win->half.y * 0.58f,
+                    win->center.z + outN.z * (win->half.z + 0.22f)};
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, acPos, Vector3{0.78f, 0.46f, 0.38f}, win->yaw, 0.0f, 0.0f,
+                    weatherColor(ColorHex(0x8a9096), acSeed), SurfaceKind::FacadeTrim,
+                    false, LightingSystem::kFaceAll});
+            }
+        }
+
+        // 4. Mechanical utility junction box next to ground doorway
+        if (!doorIndices.empty()) {
+            const int dIdx = doorIndices.front();
+            const BuildingPiece* door = building.pieces[static_cast<size_t>(dIdx)].get();
+            if (door != nullptr) {
+                const Vector3 right{std::cos(door->yaw), 0.0f, -std::sin(door->yaw)};
+                const Vector3 out{door->center.x - spec.position.x, 0.0f,
+                                  door->center.z - spec.position.z};
+                const float olen = std::max(0.1f, std::hypot(out.x, out.z));
+                const Vector3 boxPos{
+                    door->center.x + right.x * (door->half.x + 0.42f) + (out.x / olen) * 0.16f,
+                    foundH + 1.35f,
+                    door->center.z + right.z * (door->half.x + 0.42f) + (out.z / olen) * 0.16f};
+                building.visualDecors.push_back(VisualDecor{
+                    dIdx, boxPos, Vector3{0.48f, 0.64f, 0.24f}, door->yaw, 0.0f, 0.0f,
+                    ColorHex(0x6e767c), SurfaceKind::FacadeTrim, false,
+                    LightingSystem::kFaceAll});
+            }
+        }
+
+        // 5. Protruding bent steel rebar rods on sheared / ruined tops
+        if (!roofSurvives && !pillarIndices.empty()) {
+            for (size_t pi = 0; pi < pillarIndices.size(); ++pi) {
+                const int pIdx = pillarIndices[pi];
+                const BuildingPiece* pillar = building.pieces[static_cast<size_t>(pIdx)].get();
+                if (!pillar) continue;
+                const float topY = pillar->center.y + pillar->half.y;
+                for (int r = 0; r < 3; ++r) {
+                    const uint32_t rSeed =
+                        buildingSeed ^ (0x6800u + static_cast<uint32_t>(pi * 7 + r) * 59u);
+                    const float rLen = randFromSeed(rSeed, 0.85f, 1.55f);
+                    building.visualDecors.push_back(VisualDecor{
+                        pIdx,
+                        Vector3{pillar->center.x + randFromSeed(rSeed ^ 0x1u, -0.18f, 0.18f),
+                                topY + rLen * 0.38f,
+                                pillar->center.z + randFromSeed(rSeed ^ 0x2u, -0.18f, 0.18f)},
+                        Vector3{0.055f, rLen, 0.055f},
+                        randFromSeed(rSeed ^ 0x3u, 0.0f, 2.0f * PI),
+                        randFromSeed(rSeed ^ 0x4u, -0.55f, 0.55f),
+                        randFromSeed(rSeed ^ 0x5u, -0.55f, 0.55f),
+                        ColorHex(0x4a3830), SurfaceKind::Metal, false,
+                        LightingSystem::kFaceNoBottom});
+                }
+            }
+        }
     }
 
     // Wire exactly half of the building's fixtures (alternating in creation

@@ -146,6 +146,12 @@ private:
     mutable RenderTexture minimapTarget_{};
     mutable Shader minimapMask_{};
     mutable bool minimapResourcesLoaded_ = false;
+    // Cached FBO redraw state (throttles offscreen minimap re-renders to ~20 Hz).
+    mutable bool minimapDirty_ = true;
+    mutable double minimapLastRenderTime_ = -10.0;
+    mutable Vector3 minimapLastFocus_{};
+    mutable float minimapLastYaw_ = 0.0f;
+    mutable size_t minimapLastBlipCount_ = 0;
 
     void unloadMinimapResources();
 };

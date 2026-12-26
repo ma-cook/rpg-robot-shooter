@@ -103,6 +103,39 @@ struct RepairBaySpec {
     const char* name = "Repair Bay";
 };
 
+/**
+ * Fortified North AI Robot Military Base specification (New Game / Survival).
+ * A massive walled automated robot manufacturing complex with front & rear
+ * Titan-width fortified blast gates, 8 guard towers with automated dual-rifle
+ * turrets, 3 tiered robot factories (Small / Medium / Large), a Fusion Power
+ * Station, and a 4-story ramped Command Headquarters.
+ */
+struct MilitaryBaseSpec {
+    bool enabled = false;
+    Vector3 center{0.0f, 0.0f, 468.0f};
+    float halfX = 160.0f;           // 320u wide (x in [-160, +160])
+    float halfZ = 110.0f;           // 220u deep (z in [+358, +578])
+    float wallHeight = 14.0f;
+    float wallThickness = 4.5f;
+    float gateOpeningHalfW = 9.0f;  // 18u clear gate opening (> 2x Large Titan width)
+    float gateClearHeight = 18.5f;  // clears 14.8u-tall Large Titans comfortably
+};
+
+/**
+ * Run-down East Weapons Factory Compound specification (New Game / Survival).
+ * Features half-collapsed perimeter walls and 3 distinct multi-story ramped
+ * weapons production buildings (Handgun Plant, Rifle Arsenal, Rocket Foundry)
+ * with tall floors clearing Small and Medium robots.
+ */
+struct WeaponsFactorySpec {
+    bool enabled = false;
+    Vector3 center{-350.0f, 0.0f, 0.0f};  // East side of 1200x1200 map (-X = East)
+    float halfX = 90.0f;                  // 180u wide (x in [-440, -260])
+    float halfZ = 120.0f;                 // 240u deep (z in [-120, +120])
+    float wallHeight = 11.0f;
+    float wallThickness = 3.5f;
+};
+
 /** Complete deterministic city description. */
 struct CityLayout {
     static constexpr float kDefaultArenaSize = 600.0f;
@@ -126,6 +159,10 @@ struct CityLayout {
     BasementSpec basement;
     /** Walk-through robot repair bays (North, South, and Basement side). */
     std::vector<RepairBaySpec> repairBays;
+    /** Fortified North AI Robot Military Base (New Game / Survival). */
+    MilitaryBaseSpec militaryBase;
+    /** Run-down East Weapons Factory Compound (New Game / Survival). */
+    WeaponsFactorySpec weaponsFactory;
 
     Vector3 duelPlayerSpawn{};
     Vector3 duelOpponentSpawn{};

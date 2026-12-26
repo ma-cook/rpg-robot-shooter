@@ -160,9 +160,15 @@ void buildRoads(CityLayout& layout, bool withCentralPlaza) {
     if (withCentralPlaza) {
         // Central cross avenues split cleanly around the 54x36 central 10-story
         // landmark and merge into a grand plaza ring boulevard framing all 4
-        // sides of the tower.
+        // sides of the tower. On the east approach (x in [38, 96]), the avenue
+        // splits in 2 around the basement ramp island so traffic passes cleanly
+        // along the North (z=+12.8) and South (z=-12.8) sides of the ramp.
         addX(0.0f, 8.0f, -kHalf, -38.0f);
-        addX(0.0f, 8.0f, 38.0f, kHalf);
+        addX(12.8f, 4.4f, 38.0f, 98.0f);   // North split bypass alongside ramp
+        addX(-12.8f, 4.4f, 38.0f, 98.0f);  // South split bypass alongside ramp
+        addZ(94.0f, 5.5f, -17.2f, 17.2f);  // East merge connector past ramp mouth
+        addX(0.0f, 5.0f, 84.0f, 94.0f);    // Paved ramp entry apron
+        addX(0.0f, 8.0f, 94.0f, kHalf);    // East avenue continuing past split
         addZ(0.0f, 8.0f, -kHalf, -28.0f);
         addZ(0.0f, 8.0f, 28.0f, kHalf);
 
@@ -700,37 +706,34 @@ BasementSpec makeCentralBasementSpec() {
     BasementSpec b;
     b.enabled = true;
     b.center = Vector3{0.0f, 0.0f, 0.0f};
-    b.halfX = 160.0f;                 // 320u wide (2x expanded) x 120u deep
-    b.halfZ = 60.0f;
+    b.halfX = 100.0f;                 // 200u x 200u square underground hall (40,000 u^2)
+    b.halfZ = 100.0f;
     b.floorY = -kFloorHeight * 4.0f * 1.2f;  // -14.4u (+20% taller than 12u)
     b.ceilingY = -0.8f;
-    b.rampTopX = 84.0f;               // smooth street entrance on East Central Avenue
+    b.rampTopX = 84.0f;               // smooth street entrance inside split East Avenue median
     b.rampBottomX = 46.0f;            // 38u ramp down to -14.4u floor
     b.rampZ = 0.0f;
     b.rampHalfWidth = 5.0f;
     b.pillarSize = 2.4f;
 
-    // Occasionally spaced support pillars across the expanded 320x120 hall
+    // Evenly spaced 6x6 support pillars across the 200x200 square hall
     // (keeping clear lanes for the ramp landing and west-side repair bay).
-    static constexpr float kPillarXs[9] = {
-        -132.0f, -96.0f, -60.0f, -28.0f, 0.0f, 28.0f, 60.0f, 96.0f, 132.0f};
-    static constexpr float kPillarZs[4] = {-38.0f, -14.0f, 14.0f, 38.0f};
-    for (float px : kPillarXs) {
-        for (float pz : kPillarZs) {
+    static constexpr float kPillarCoords[6] = {
+        -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f};
+    for (float px : kPillarCoords) {
+        for (float pz : kPillarCoords) {
             // Keep the ramp trench and landing corridor wide open.
             if (px >= 36.0f && px <= 94.0f && std::fabs(pz - b.rampZ) < 18.0f) continue;
-            // Keep the west-side basement repair bay (-126, -30) and portals clear.
-            if (px <= -108.0f && pz <= -10.0f) continue;
+            // Keep the west-side basement repair bay (-76, -36) and portals clear.
+            if (px <= -58.0f && pz >= -58.0f && pz <= -14.0f) continue;
             b.pillars.push_back(Vector3{px, 0.0f, pz});
         }
     }
 
-    // Overhead industrial lights illuminating the expanded basement chamber.
-    static constexpr float kLightXs[9] = {
-        -136.0f, -100.0f, -64.0f, -30.0f, 0.0f, 30.0f, 64.0f, 100.0f, 136.0f};
-    static constexpr float kLightZs[3] = {-36.0f, 0.0f, 36.0f};
-    for (float lx : kLightXs) {
-        for (float lz : kLightZs) {
+    // Overhead industrial lights illuminating the 200x200 square basement chamber.
+    static constexpr float kLightCoords[5] = {-76.0f, -38.0f, 0.0f, 38.0f, 76.0f};
+    for (float lx : kLightCoords) {
+        for (float lz : kLightCoords) {
             // Avoid floating inside the ramp cutout opening.
             if (lx >= b.rampBottomX - 2.0f && lx <= b.rampTopX + 2.0f &&
                 std::fabs(lz - b.rampZ) <= b.rampHalfWidth + 3.0f) {
@@ -756,7 +759,7 @@ std::vector<RepairBaySpec> makeCityRepairBays(const BasementSpec& basement,
                       "North Repair Bay"},
         RepairBaySpec{Vector3{26.0f, 0.0f, -118.0f}, PI * 0.5f, initiallyDamaged,
                       "South Repair Bay"},
-        RepairBaySpec{Vector3{-126.0f, basement.floorY, -30.0f}, 0.0f, initiallyDamaged,
+        RepairBaySpec{Vector3{-76.0f, basement.floorY, -36.0f}, 0.0f, initiallyDamaged,
                       "Basement Repair Bay"},
     };
 }
@@ -938,13 +941,42 @@ CityLayout makeSurvivalCityLayout() {
     addRoad(0.0f, -315.0f, 8.0f, 285.0f);
     addRoad(0.0f, 315.0f, 8.0f, 285.0f);
     addRoad(-319.0f, 0.0f, 281.0f, 8.0f);
-    addRoad(319.0f, 0.0f, 281.0f, 8.0f);
+    // Split East Central Avenue cleanly into North & South bypass lanes around
+    // the basement ramp island (x in [46, 84], z in [-5, +5]), merging back at x = 94.
+    addRoad(68.0f, 12.8f, 30.0f, 4.4f);   // North bypass lane alongside ramp
+    addRoad(68.0f, -12.8f, 30.0f, 4.4f);  // South bypass lane alongside ramp
+    addRoad(94.0f, 0.0f, 5.5f, 17.2f);    // East merge connector past ramp mouth
+    addRoad(89.0f, 0.0f, 5.0f, 5.0f);     // Paved entry apron to ramp mouth
+    addRoad(347.0f, 0.0f, 253.0f, 8.0f);  // East avenue continuing from x=94 to +600
 
     for (const float offsetZ : {-300.0f, 300.0f}) {
         for (const float offsetX : {-300.0f, 300.0f}) {
             const Vector3 offset{offsetX, 0.0f, offsetZ};
             for (CityRoad road : district.roads) {
+                // Skip the quadrant's inner-seam perimeter strips (which would
+                // land at world x = +/-8 or z = +/-8 right on top of the
+                // central avenues and the split basement ramp median).
+                const float wx = road.center.x + offsetX;
+                const float wz = road.center.z + offsetZ;
+                if (road.half.x > 100.0f && std::fabs(wz) < 12.0f) continue;
+                if (road.half.z > 100.0f && std::fabs(wx) < 12.0f) continue;
                 road.center = Vector3Add(road.center, offset);
+                // Trim north-south cross streets (e.g. x = +48) cleanly at the
+                // North/South split bypass lanes (z = +/-8.4) so they never
+                // poke into the basement ramp island [42..86] x [-8.4..+8.4].
+                if (road.center.x + road.half.x > 42.0f &&
+                    road.center.x - road.half.x < 86.0f) {
+                    float zMin = road.center.z - road.half.z;
+                    float zMax = road.center.z + road.half.z;
+                    if (offsetZ < 0.0f && zMax > -8.4f) {
+                        zMax = -8.4f;
+                    } else if (offsetZ > 0.0f && zMin < 8.4f) {
+                        zMin = 8.4f;
+                    }
+                    if (zMax - zMin < 2.0f) continue;
+                    road.center.z = (zMin + zMax) * 0.5f;
+                    road.half.z = (zMax - zMin) * 0.5f;
+                }
                 layout.roads.push_back(road);
             }
         }
@@ -1006,16 +1038,153 @@ CityLayout makeSurvivalCityLayout() {
     layout.repairBays = makeCityRepairBays(layout.basement, /*initiallyDamaged=*/true);
     removeBuildingsNearRepairBays(layout.buildings, layout.repairBays);
 
-    // 10. Survival spawns: player on the South Plaza Boulevard facing the
-    //    central 10-story landmark; hostile ring distributed around the city.
+    // 9b. Fortified North AI Robot Military Base (320u x 220u walled compound
+    //     spanning x in [-160, +160], z in [+358, +578], centered on North
+    //     Central Avenue so the approach runs straight into the front gate).
+    layout.militaryBase = MilitaryBaseSpec{};
+    layout.militaryBase.enabled = true;
+    {
+        const MilitaryBaseSpec& mb = layout.militaryBase;
+        const float bxMin = mb.center.x - mb.halfX - 16.0f;
+        const float bxMax = mb.center.x + mb.halfX + 16.0f;
+        const float bzMin = mb.center.z - mb.halfZ - 16.0f;
+        const float bzMax = mb.center.z + mb.halfZ + 22.0f;  // keep rear gate road open
+
+        // Clear ordinary city buildings, hills, and street props inside the base zone.
+        layout.buildings.erase(
+            std::remove_if(layout.buildings.begin(), layout.buildings.end(),
+                           [&](const BuildingSpec& b) {
+                               if (b.isLandmark) return false;
+                               const float sx = b.footprintScaleX > 0.1f ? b.footprintScaleX : 1.0f;
+                               const float sz = b.footprintScaleZ > 0.1f ? b.footprintScaleZ : 1.0f;
+                               return b.position.x + 7.5f * sx >= bxMin &&
+                                      b.position.x - 7.5f * sx <= bxMax &&
+                                      b.position.z + 7.5f * sz >= bzMin &&
+                                      b.position.z - 7.5f * sz <= bzMax;
+                           }),
+            layout.buildings.end());
+
+        layout.hills.erase(
+            std::remove_if(layout.hills.begin(), layout.hills.end(),
+                           [&](const HillSpec& h) {
+                               return h.position.x + h.radius >= bxMin &&
+                                      h.position.x - h.radius <= bxMax &&
+                                      h.position.z + h.radius >= bzMin &&
+                                      h.position.z - h.radius <= bzMax;
+                           }),
+            layout.hills.end());
+
+        for (std::vector<PropSpec>& group : layout.props) {
+            group.erase(
+                std::remove_if(group.begin(), group.end(),
+                               [&](const PropSpec& p) {
+                                   return p.position.x >= bxMin && p.position.x <= bxMax &&
+                                          p.position.z >= bzMin && p.position.z <= bzMax;
+                               }),
+                group.end());
+        }
+
+        // Add dedicated military approach apron connecting North Avenue cleanly
+        // into the Front Gate and a rear perimeter tactical road behind the Rear Gate.
+        addRoad(0.0f, mb.center.z - mb.halfZ - 10.0f, 14.0f, 16.0f);
+        addRoad(0.0f, mb.center.z + mb.halfZ + 11.0f, mb.halfX + 18.0f, 8.5f);
+    }
+
+    // 9c. Run-down East Weapons Factory Compound (180u x 240u half-collapsed
+    //     walled compound spanning x in [-440, -260], z in [-120, +120] on the
+    //     East (-X) side of the map, cleanly inside the oval highway).
+    layout.weaponsFactory = WeaponsFactorySpec{};
+    layout.weaponsFactory.enabled = true;
+    {
+        const WeaponsFactorySpec& wf = layout.weaponsFactory;
+        const float fxMin = wf.center.x - wf.halfX - 12.0f;
+        const float fxMax = wf.center.x + wf.halfX + 12.0f;
+        const float fzMin = wf.center.z - wf.halfZ - 12.0f;
+        const float fzMax = wf.center.z + wf.halfZ + 12.0f;
+
+        layout.buildings.erase(
+            std::remove_if(layout.buildings.begin(), layout.buildings.end(),
+                           [&](const BuildingSpec& b) {
+                               if (b.isLandmark) return false;
+                               const float sx = b.footprintScaleX > 0.1f ? b.footprintScaleX : 1.0f;
+                               const float sz = b.footprintScaleZ > 0.1f ? b.footprintScaleZ : 1.0f;
+                               return b.position.x + 7.5f * sx >= fxMin &&
+                                      b.position.x - 7.5f * sx <= fxMax &&
+                                      b.position.z + 7.5f * sz >= fzMin &&
+                                      b.position.z - 7.5f * sz <= fzMax;
+                           }),
+            layout.buildings.end());
+
+        layout.hills.erase(
+            std::remove_if(layout.hills.begin(), layout.hills.end(),
+                           [&](const HillSpec& h) {
+                               return h.position.x + h.radius >= fxMin &&
+                                      h.position.x - h.radius <= fxMax &&
+                                      h.position.z + h.radius >= fzMin &&
+                                      h.position.z - h.radius <= fzMax;
+                           }),
+            layout.hills.end());
+
+        for (std::vector<PropSpec>& group : layout.props) {
+            group.erase(
+                std::remove_if(group.begin(), group.end(),
+                               [&](const PropSpec& p) {
+                                   return p.position.x >= fxMin && p.position.x <= fxMax &&
+                                          p.position.z >= fzMin && p.position.z <= fzMax;
+                               }),
+                group.end());
+        }
+    }
+
+    // 10. Survival spawns: 40 hostile AI robots total — 31 distributed around
+    //     the city ring (nudged clear of the North Military Base & East Weapons
+    //     Factory compound) + 9 dedicated Small & Medium patrol robots inside
+    //     the 3 East Weapons Factory buildings!
     layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -44.0f};
     layout.survivalAiSpawns.reserve(kMaxSurvivalAiRobots);
-    for (int i = 0; i < kMaxSurvivalAiRobots; ++i) {
+    const MilitaryBaseSpec& mb = layout.militaryBase;
+    const WeaponsFactorySpec& wf = layout.weaponsFactory;
+    constexpr int kFactoryPatrolCount = 9;
+    const int ringCount = kMaxSurvivalAiRobots - kFactoryPatrolCount;  // 31
+    for (int i = 0; i < ringCount; ++i) {
         const float angle = (2.0f * PI * static_cast<float>(i)) /
-                            static_cast<float>(kMaxSurvivalAiRobots);
+                            static_cast<float>(ringCount);
         const float radius = 470.0f + static_cast<float>((i * 37) % 71);
-        layout.survivalAiSpawns.push_back(
-            Vector3{std::sin(angle) * radius, 0.0f, std::cos(angle) * radius});
+        Vector3 sp{std::sin(angle) * radius, 0.0f, std::cos(angle) * radius};
+        // Keep city-ring spawns outside the North Military Base.
+        if (sp.x >= mb.center.x - mb.halfX - 14.0f &&
+            sp.x <= mb.center.x + mb.halfX + 14.0f &&
+            sp.z >= mb.center.z - mb.halfZ - 14.0f &&
+            sp.z <= mb.center.z + mb.halfZ + 14.0f) {
+            if (std::fabs(sp.x) < 40.0f) {
+                sp.z = mb.center.z - mb.halfZ - 26.0f;
+            } else {
+                sp.x = (sp.x >= 0.0f ? 1.0f : -1.0f) * (mb.halfX + 28.0f);
+            }
+        }
+        // Keep city-ring spawns outside the East Weapons Factory compound.
+        if (sp.x >= wf.center.x - wf.halfX - 14.0f &&
+            sp.x <= wf.center.x + wf.halfX + 14.0f &&
+            sp.z >= wf.center.z - wf.halfZ - 14.0f &&
+            sp.z <= wf.center.z + wf.halfZ + 14.0f) {
+            sp.x = wf.center.x - wf.halfX - 28.0f;
+        }
+        layout.survivalAiSpawns.push_back(sp);
+    }
+    // 9 East Weapons Factory patrol spawns (3 per building, > 25u apart):
+    const Vector3 factorySpawns[kFactoryPatrolCount] = {
+        Vector3{-286.0f, 0.0f, -44.0f},   // Handgun Plant (Small)
+        Vector3{-286.0f, 0.0f, -87.0f},   // Handgun Plant (Small)
+        Vector3{-315.8f, 0.0f, -87.0f},   // Handgun Plant (Medium)
+        Vector3{-288.0f, 0.0f,  34.0f},   // Rifle Arsenal (Medium)
+        Vector3{-288.0f, 0.0f,  92.0f},   // Rifle Arsenal (Small)
+        Vector3{-323.8f, 0.0f,  34.0f},   // Rifle Arsenal (Medium)
+        Vector3{-370.0f, 0.0f,   8.0f},   // Rocket Foundry (Small)
+        Vector3{-370.0f, 0.0f, -76.0f},   // Rocket Foundry (Medium)
+        Vector3{-421.6f, 0.0f, -76.0f},   // Rocket Foundry (Small)
+    };
+    for (int i = 0; i < kFactoryPatrolCount; ++i) {
+        layout.survivalAiSpawns.push_back(factorySpawns[i]);
     }
     return layout;
 }

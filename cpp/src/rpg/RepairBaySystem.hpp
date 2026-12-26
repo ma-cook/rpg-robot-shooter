@@ -38,7 +38,7 @@ public:
     static constexpr float kInteractRange = 5.8f;   // E-key reach for damaged bay
 
     // Scrap metal economy & timing rules.
-    static constexpr float kFacilityRepairCostTons = 10.0f;
+    static constexpr float kFacilityRepairCostTons = 5.0f;
     static constexpr float kDestroyedLimbCostTons = 5.0f;
     static constexpr float kPartialSectionFullCostTons = 2.0f;  // 50% dmg = 1.0t, 25% = 0.5t
     static constexpr float kRepairCycleDuration = 5.0f;
@@ -115,7 +115,7 @@ public:
     /** Close any open 2D popup without taking action. */
     void closeModal();
 
-    /** Programmatic / UI-triggered repair of a damaged bay (costs 10.0t scrap). */
+    /** Programmatic / UI-triggered repair of a damaged bay (costs 5.0t scrap). */
     bool repairDamagedBay(int bayIndex, Inventory& inventory, LightingSystem* lighting);
 
     /**

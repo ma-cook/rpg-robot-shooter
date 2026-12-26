@@ -71,12 +71,27 @@ public:
      */
     bool fire(const Vector3& origin, const Vector3& direction, Damageable* source);
 
+    /**
+     * Launch an AI-owned rocket (e.g. from a Large Titan's shoulder pod)
+     * without consuming or gating on the player's HUD rocket cooldown.
+     */
+    bool fireIndependent(const Vector3& origin, const Vector3& direction, Damageable* source);
+
     /** Integrate flight, resolve impacts, decay bursts. Call once per frame. */
     void update(float dt);
 
+    /** Apply RPG skill multipliers (Energy Burst damage, Kinetic Weapon Finesse reload). */
+    void setSkillMultipliers(float damageMult, float reloadTimeMult) {
+        playerDamageMult_ = std::max(0.1f, damageMult);
+        cooldownScale_ = std::clamp(reloadTimeMult, 0.1f, 2.0f);
+    }
+
+    [[nodiscard]] float activeCooldown() const { return kCooldown * cooldownScale_; }
+
     /** 1 = ready to fire, 0 = just fired (HUD RKT bar). */
     [[nodiscard]] float cooldownReady() const {
-        return 1.0f - std::clamp(cooldownTimer_ / kCooldown, 0.0f, 1.0f);
+        const float cd = std::max(0.05f, activeCooldown());
+        return 1.0f - std::clamp(cooldownTimer_ / cd, 0.0f, 1.0f);
     }
 
     /** Live rocket count (diagnostics/tests). */
@@ -104,6 +119,8 @@ private:
         float traveled = 0.0f;
         float age = 0.0f;
         Damageable* source = nullptr;
+        float directDamage = kDirectDamage;
+        float splashDamage = kSplashDamage;
     };
 
     /** Expanding blast sphere at an impact point. */
@@ -121,7 +138,8 @@ private:
      * shooter is immune to its own splash.
      */
     void explode(const Vector3& point, Damageable* direct, RobotPart directPart,
-                 Damageable* source);
+                 Damageable* source, float directDamage = kDirectDamage,
+                 float splashDamage = kSplashDamage);
 
     void drawRocketBody(const Rocket& rocket) const;
     void drawSphereBurst(const Vector3& position, float radius, const Color& color) const;
@@ -131,6 +149,8 @@ private:
     DebrisSystem* debris_;
     LightingSystem* lighting_ = nullptr;  // explosion flash lights (may be null)
     float cooldownTimer_ = 0.0f;
+    float cooldownScale_ = 1.0f;
+    float playerDamageMult_ = 1.0f;
     std::vector<Rocket> rockets_;
     std::vector<Explosion> explosions_;
 

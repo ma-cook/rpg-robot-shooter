@@ -22,6 +22,8 @@
 #include "rpg/RepairBaySystem.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/CityLayout.hpp"
+#include "world/MilitaryBaseSystem.hpp"
+#include "world/WeaponsFactorySystem.hpp"
 
 class WorldMap {
 public:
@@ -38,6 +40,11 @@ public:
 
     /** Populate static map geometry (roads, highway, buildings, basement). */
     void configure(const CityLayout& layout, const std::vector<Building>& buildings);
+
+    /** Supply North Military Base facility footprints for the map overlay. */
+    void setMilitaryBase(const MilitaryBaseSystem* base);
+    /** Supply East Weapons Factory compound footprints for the map overlay. */
+    void setWeaponsFactory(const WeaponsFactorySystem* factory);
 
     /** Reveal the 200-unit circular neighborhood around `worldPos`. */
     void revealAround(const Vector3& worldPos);
@@ -83,6 +90,10 @@ private:
     std::vector<CityRoad> roads_;
     HighwaySpec highway_{};
     BasementSpec basement_{};
+    MilitaryBaseSpec militaryBase_{};
+    std::vector<MilitaryBaseSystem::FacilityFootprint> baseFacilities_;
+    WeaponsFactorySpec weaponsFactory_{};
+    std::vector<WeaponsFactorySystem::FacilityFootprint> factoryFacilities_;
     std::vector<MapBuilding> buildings_;
 
     // Exploration state: deduplicated visited points + 256x256 smooth alpha mask.

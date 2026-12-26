@@ -188,6 +188,7 @@ void HUD::setPointerLocked(bool locked) { pointerLocked_ = locked; }
 
 void HUD::setMinimapWorld(const std::vector<MinimapRect>& rects) {
     minimapWorld_ = rects;
+    minimapDirty_ = true;
 }
 
 HUD::~HUD() { unloadMinimapResources(); }
@@ -240,37 +241,73 @@ void HUD::drawMinimap() {
     ensureMinimapResources();
     const Vector2 disc{kMinimapSize * 0.5f, kMinimapSize * 0.5f};
 
-    BeginTextureMode(minimapTarget_);
-    ClearBackground(BLANK);
-    DrawCircleV(disc, kMinimapSize * 0.5f - 1.0f, kMinimapBg);
+    // Throttle offscreen minimap FBO re-renders to <= 20 Hz (or immediate on
+    // first draw / layout change) to eliminate 60 Hz mid-HUD FBO pipeline stalls.
+    const double now = GetTime();
+    const double elapsed = now - minimapLastRenderTime_;
+    const float movedSq =
+        (minimapFocus_.x - minimapLastFocus_.x) * (minimapFocus_.x - minimapLastFocus_.x) +
+        (minimapFocus_.z - minimapLastFocus_.z) * (minimapFocus_.z - minimapLastFocus_.z);
+    const float turned = std::fabs(minimapYaw_ - minimapLastYaw_);
+    const bool blipDelta = minimapBlips_.size() != minimapLastBlipCount_;
+    const bool needsRedraw =
+        minimapDirty_ ||
+        (elapsed >= 0.05 && (movedSq > 0.0625f || turned > 0.015f || blipDelta)) ||
+        (!minimapBlips_.empty() && elapsed >= 0.10);
 
-    // World features, rotated with the player (rects are center-rotated).
-    const float rotDeg = minimapYaw_ * RAD2DEG;
-    for (const MinimapRect& rect : minimapWorld_) {
-        const Vector2 p = mapWorldToMinimap(rect.center, Vector2{minimapFocus_.x, minimapFocus_.z},
-                                            minimapYaw_);
-        const float bound =
-            std::sqrt(rect.half.x * rect.half.x + rect.half.y * rect.half.y) * kMinimapScale;
-        if (Vector2Distance(p, disc) > kMinimapSize * 0.5f + bound) continue;
-        const float w = rect.half.x * 2.0f * kMinimapScale;
-        const float h = rect.half.y * 2.0f * kMinimapScale;
-        DrawRectanglePro(Rectangle{p.x, p.y, w, h}, Vector2{w * 0.5f, h * 0.5f}, rotDeg,
-                         kMinimapBuilding);
+    if (needsRedraw) {
+        minimapDirty_ = false;
+        minimapLastRenderTime_ = now;
+        minimapLastFocus_ = minimapFocus_;
+        minimapLastYaw_ = minimapYaw_;
+        minimapLastBlipCount_ = minimapBlips_.size();
+
+        const float focusX = minimapFocus_.x;
+        const float focusZ = minimapFocus_.z;
+        const float s = std::sin(minimapYaw_);
+        const float c = std::cos(minimapYaw_);
+        const float rotDeg = minimapYaw_ * RAD2DEG;
+        const float halfDisc = kMinimapSize * 0.5f;
+
+        BeginTextureMode(minimapTarget_);
+        ClearBackground(BLANK);
+        DrawCircleV(disc, halfDisc - 1.0f, kMinimapBg);
+
+        // World features: squared-distance pre-cull in world space skips ~90%
+        // of city buildings before sin/cos rotation and DrawRectanglePro.
+        for (const MinimapRect& rect : minimapWorld_) {
+            const float relX = rect.center.x - focusX;
+            const float relZ = rect.center.y - focusZ;
+            const float worldPad = kSensorRange + std::max(rect.half.x, rect.half.y) * 1.45f;
+            if (relX * relX + relZ * relZ > worldPad * worldPad) continue;
+
+            const float mapX = -relX * c + relZ * s;
+            const float mapY = -(relX * s + relZ * c);
+            const Vector2 p{halfDisc + mapX * kMinimapScale,
+                            halfDisc + mapY * kMinimapScale};
+            const float w = rect.half.x * 2.0f * kMinimapScale;
+            const float h = rect.half.y * 2.0f * kMinimapScale;
+            DrawRectanglePro(Rectangle{p.x, p.y, w, h}, Vector2{w * 0.5f, h * 0.5f},
+                             rotDeg, kMinimapBuilding);
+        }
+
+        // Moving-robot blips.
+        const float blipMaxDistSq = (halfDisc - 6.0f) * (halfDisc - 6.0f);
+        for (const MinimapBlip& blip : minimapBlips_) {
+            const float relX = blip.pos.x - focusX;
+            const float relZ = blip.pos.y - focusZ;
+            const float mapX = (-relX * c + relZ * s) * kMinimapScale;
+            const float mapY = (-(relX * s + relZ * c)) * kMinimapScale;
+            if (mapX * mapX + mapY * mapY > blipMaxDistSq) continue;
+            DrawCircleV(Vector2{halfDisc + mapX, halfDisc + mapY}, 4.5f,
+                        blip.ally ? kMinimapAlly : kMinimapEnemy);
+        }
+
+        // Player wedge at the center, always pointing up.
+        DrawTriangle(Vector2{disc.x, disc.y - 8.0f}, Vector2{disc.x - 5.5f, disc.y + 5.0f},
+                     Vector2{disc.x + 5.5f, disc.y + 5.0f}, kMinimapSelf);
+        EndTextureMode();
     }
-
-    // Moving-robot blips.
-    for (const MinimapBlip& blip : minimapBlips_) {
-        const Vector2 p =
-            mapWorldToMinimap(blip.pos, Vector2{minimapFocus_.x, minimapFocus_.z},
-                              minimapYaw_);
-        if (Vector2Distance(p, disc) > kMinimapSize * 0.5f - 6.0f) continue;
-        DrawCircleV(p, 4.5f, blip.ally ? kMinimapAlly : kMinimapEnemy);
-    }
-
-    // Player wedge at the center, always pointing up.
-    DrawTriangle(Vector2{disc.x, disc.y - 8.0f}, Vector2{disc.x - 5.5f, disc.y + 5.0f},
-                 Vector2{disc.x + 5.5f, disc.y + 5.0f}, kMinimapSelf);
-    EndTextureMode();
 
     // Circular mask blit + ring border.
     const Vector2 origin{kMinimapMargin, kMinimapMargin};

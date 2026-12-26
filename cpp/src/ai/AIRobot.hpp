@@ -71,8 +71,27 @@ public:
     /** Narrow the wander radius around the search center (sentry-style AI). */
     void setSearchRadius(float radius) { tactics_.setSearchRadius(radius); }
 
+    /**
+     * Assign a factory rollout + march-to-sector route for newly manufactured
+     * replacement robots. Once the robot walks out the base gates and reaches
+     * the final destination, it automatically takes up `finalSearchCenter`.
+     */
+    void setMarchWaypoints(std::vector<Vector3> waypoints,
+                           const Vector3& finalSearchCenter);
+    [[nodiscard]] bool isMarching() const { return marchIndex_ < marchWaypoints_.size(); }
+
+    /** Assign a looping multi-floor interior patrol route (active when not in combat). */
+    void setPatrolWaypoints(std::vector<Vector3> waypoints);
+    [[nodiscard]] bool hasPatrolRoute() const { return !patrolWaypoints_.empty(); }
+
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
+
+    /** Cooldown (seconds) between Large AI shoulder-mounted rocket salvos. */
+    static constexpr float kShoulderRocketCooldown = 5.0f;
+
+    /** Register a callback invoked whenever a Large AI fires a shoulder rocket. */
+    void onFireRocket(std::function<void(const Vector3& origin, const Vector3& dir)> callback);
 
     /** Report an audible hostile volley; nearby shots update the last-known threat. */
     void notifyHostileShot(const Vector3& shotPosition, int sourceTeam);
@@ -167,6 +186,8 @@ private:
 
     /** Invoke the registered onFire callbacks with a LaserShot. */
     void fire();
+    /** Launch a shoulder-mounted rocket from the alternating right/left pod (Large class). */
+    void fireShoulderRocket();
 
     // Mobility helpers (player-parity physics, see PlayerRobot).
     bool tryJump();
@@ -176,10 +197,19 @@ private:
     void updateDashFuel(float dt);
 
     const Arena* arena_ = nullptr;
+    TacticalMap* tacticalMap_ = nullptr;
     const Highway* highway_ = nullptr;
     DebrisSystem* debris_ = nullptr;
     DamageSystem& damageSystem_;
     AiTactics tactics_;
+    std::vector<Vector3> marchWaypoints_;
+    size_t marchIndex_ = 0;
+    Vector3 marchSearchCenter_{};
+    std::vector<Vector3> marchNavPath_;
+    size_t marchNavIdx_ = 0;
+    float marchRepathTimer_ = 0.0f;
+    std::vector<Vector3> patrolWaypoints_;
+    size_t patrolIndex_ = 0;
     AiIntent cachedIntent_{};
     float thinkAccumulator_ = 0.0f;
     bool hasThinkIntent_ = false;
@@ -193,6 +223,8 @@ private:
     float walkPhase_ = 0.0f;
     float raiseBlend_ = 0.0f;  // shoulder-aim pose blend
     std::vector<std::function<void(const LaserShot&)>> fireCallbacks_;
+    std::vector<std::function<void(const Vector3&, const Vector3&)>> rocketCallbacks_;
+    float rocketCooldownTimer_ = 0.0f;
 
     // Jump/jet state.
     bool grounded_ = true;

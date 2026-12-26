@@ -84,6 +84,8 @@ struct AiSelfSnapshot {
     float jetFuel = 0.0f;   // 0..kJumpjetFuelMax
     float radius = kRobotRadius;  // body circle radius (robot class)
     float weaponRange = 200.0f;   // max weapon range (200u pistol, 350u rifle)
+    RobotClass robotClass = RobotClass::Standard;
+    bool hasShoulderRockets = false;
 };
 
 /** Read-only robot state supplied by the game shell each update. */
@@ -107,6 +109,7 @@ struct AiIntent {
     Vector3 moveDir{};  // normalized x/z direction, or zero to stand still
     Vector3 aimPoint{}; // world-space point the arms track
     bool fire = false;
+    bool fireRocket = false;
     bool evading = false;
     // Mobility commands (executed with player-parity physics by AIRobot).
     bool dash = false;      // ignite a dash along moveDir this frame

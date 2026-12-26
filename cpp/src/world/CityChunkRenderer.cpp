@@ -1,0 +1,369 @@
+#include "world/CityChunkRenderer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+CityChunkRenderer::~CityChunkRenderer() {
+    shutdown();
+}
+
+void CityChunkRenderer::SurfaceSubMeshes::clear() {
+    for (int s = 0; s < kSurfaceKindCount; ++s) {
+        for (Mesh& m : meshes[s]) {
+            if (m.vertexCount > 0) UnloadMesh(m);
+        }
+        meshes[s].clear();
+    }
+}
+
+bool CityChunkRenderer::SurfaceSubMeshes::empty() const {
+    for (int s = 0; s < kSurfaceKindCount; ++s) {
+        if (!meshes[s].empty()) return false;
+    }
+    return true;
+}
+
+void CityChunkRenderer::shutdown() {
+    chunks_.clear();
+    buildingToChunk_.clear();
+    detached_.clear();
+    detachTime_.clear();
+    visibleScratch_.clear();
+    totalChunkBakes_ = 0;
+}
+
+void CityChunkRenderer::uploadSplitBuffers(const BakedSurfaceBuffers& buf,
+                                           SurfaceSubMeshes& out) {
+    out.clear();
+    for (int si = 0; si < kSurfaceKindCount; ++si) {
+        const int totalFaces = buf.faces[si];
+        if (totalFaces <= 0) continue;
+
+        int faceOffset = 0;
+        while (faceOffset < totalFaces) {
+            const int batchFaces = std::min(kMaxFacesPerSubMesh, totalFaces - faceOffset);
+            const int verts = batchFaces * 4;
+            const size_t vOff = static_cast<size_t>(faceOffset) * 4u;
+
+            Mesh mesh{};
+            mesh.vertexCount = verts;
+            mesh.triangleCount = batchFaces * 2;
+            mesh.vertices = static_cast<float*>(
+                RL_MALLOC(static_cast<size_t>(verts) * 3 * sizeof(float)));
+            mesh.normals = static_cast<float*>(
+                RL_MALLOC(static_cast<size_t>(verts) * 3 * sizeof(float)));
+            mesh.texcoords = static_cast<float*>(
+                RL_MALLOC(static_cast<size_t>(verts) * 2 * sizeof(float)));
+            mesh.colors = static_cast<unsigned char*>(
+                RL_MALLOC(static_cast<size_t>(verts) * 4 * sizeof(unsigned char)));
+            mesh.indices = static_cast<unsigned short*>(
+                RL_MALLOC(static_cast<size_t>(batchFaces) * 6 * sizeof(unsigned short)));
+
+            std::memcpy(mesh.vertices, buf.pos[si].data() + vOff * 3u,
+                        static_cast<size_t>(verts) * 3 * sizeof(float));
+            std::memcpy(mesh.normals, buf.nrm[si].data() + vOff * 3u,
+                        static_cast<size_t>(verts) * 3 * sizeof(float));
+            std::memcpy(mesh.texcoords, buf.uv[si].data() + vOff * 2u,
+                        static_cast<size_t>(verts) * 2 * sizeof(float));
+            std::memcpy(mesh.colors, buf.col[si].data() + vOff * 4u,
+                        static_cast<size_t>(verts) * 4 * sizeof(unsigned char));
+
+            for (int f = 0; f < batchFaces; ++f) {
+                const unsigned short base = static_cast<unsigned short>(f * 4);
+                mesh.indices[f * 6 + 0] = base;
+                mesh.indices[f * 6 + 1] = static_cast<unsigned short>(base + 1);
+                mesh.indices[f * 6 + 2] = static_cast<unsigned short>(base + 2);
+                mesh.indices[f * 6 + 3] = base;
+                mesh.indices[f * 6 + 4] = static_cast<unsigned short>(base + 2);
+                mesh.indices[f * 6 + 5] = static_cast<unsigned short>(base + 3);
+            }
+            UploadMesh(&mesh, false);
+            out.meshes[si].push_back(mesh);
+            faceOffset += batchFaces;
+        }
+    }
+}
+
+void CityChunkRenderer::configure(const std::vector<Building>& buildings) {
+    shutdown();
+    buildingToChunk_.assign(buildings.size(), -1);
+    detached_.assign(buildings.size(), 0);
+    detachTime_.assign(buildings.size(), -10.0);
+
+    std::unordered_map<int64_t, int> keyToChunk;
+    const auto makeKey = [](int cx, int cz) -> int64_t {
+        return (static_cast<int64_t>(cx) << 32) ^
+               static_cast<int64_t>(static_cast<uint32_t>(cz));
+    };
+
+    for (size_t i = 0; i < buildings.size(); ++i) {
+        const Building& b = buildings[i];
+        const int cx = static_cast<int>(std::floor(b.origin.x / kChunkSize));
+        const int cz = static_cast<int>(std::floor(b.origin.z / kChunkSize));
+        const int64_t key = makeKey(cx, cz);
+
+        int chunkIdx = -1;
+        const auto it = keyToChunk.find(key);
+        if (it == keyToChunk.end()) {
+            chunkIdx = static_cast<int>(chunks_.size());
+            keyToChunk[key] = chunkIdx;
+            Chunk c;
+            c.cx = cx;
+            c.cz = cz;
+            c.boundsMin = b.boundsMin;
+            c.boundsMax = b.boundsMax;
+            chunks_.push_back(std::move(c));
+        } else {
+            chunkIdx = it->second;
+            Chunk& c = chunks_[static_cast<size_t>(chunkIdx)];
+            c.boundsMin.x = std::min(c.boundsMin.x, b.boundsMin.x);
+            c.boundsMin.y = std::min(c.boundsMin.y, b.boundsMin.y);
+            c.boundsMin.z = std::min(c.boundsMin.z, b.boundsMin.z);
+            c.boundsMax.x = std::max(c.boundsMax.x, b.boundsMax.x);
+            c.boundsMax.y = std::max(c.boundsMax.y, b.boundsMax.y);
+            c.boundsMax.z = std::max(c.boundsMax.z, b.boundsMax.z);
+        }
+
+        Chunk& c = chunks_[static_cast<size_t>(chunkIdx)];
+        c.buildingIndices.push_back(i);
+        if (!b.lightFixtures.empty()) c.hasAnyLightFixtures = true;
+        buildingToChunk_[i] = chunkIdx;
+    }
+
+    for (Chunk& c : chunks_) {
+        c.boundsCenter = Vector3Scale(Vector3Add(c.boundsMin, c.boundsMax), 0.5f);
+        const Vector3 half = Vector3Scale(Vector3Subtract(c.boundsMax, c.boundsMin), 0.5f);
+        c.boundsRadius = Vector3Length(half);
+    }
+
+    TraceLog(LOG_INFO, "CHUNKS: CityChunkRenderer partitioned %zu buildings into %zu 150u blocks",
+             buildings.size(), chunks_.size());
+}
+
+void CityChunkRenderer::reattachSettledInChunk(const Chunk& chunk,
+                                               const std::vector<Building>& buildings,
+                                               double now) const {
+    for (const size_t bIdx : chunk.buildingIndices) {
+        if (bIdx >= detached_.size() || detached_[bIdx] == 0) continue;
+        const Building& b = buildings[bIdx];
+        if (b.renderCacheBakeable() && (now - detachTime_[bIdx] >= kChunkReattachCooldown)) {
+            detached_[bIdx] = 0;
+            if (b.cacheDirtyFlag_ != nullptr) *b.cacheDirtyFlag_ = false;
+            b.renderCache.reset();
+            b.midLodCache.reset();
+        }
+    }
+}
+
+void CityChunkRenderer::bakeChunkNear(const Chunk& chunk,
+                                      const std::vector<Building>& buildings,
+                                      double now) const {
+    reattachSettledInChunk(chunk, buildings, now);
+    BakedSurfaceBuffers buf;
+    for (const size_t bIdx : chunk.buildingIndices) {
+        const Building& b = buildings[bIdx];
+        if (bIdx < detached_.size() && detached_[bIdx] != 0) continue;
+        b.appendNearGeometry(buf);
+        if (b.cacheDirtyFlag_ != nullptr) *b.cacheDirtyFlag_ = false;
+        b.renderCache.reset();
+    }
+    uploadSplitBuffers(buf, chunk.nearMeshes);
+    chunk.nearBuilt = true;
+    chunk.nearDirty = false;
+    ++totalChunkBakes_;
+}
+
+void CityChunkRenderer::bakeChunkMid(const Chunk& chunk,
+                                     const std::vector<Building>& buildings,
+                                     double now) const {
+    reattachSettledInChunk(chunk, buildings, now);
+    BakedSurfaceBuffers buf;
+    for (const size_t bIdx : chunk.buildingIndices) {
+        const Building& b = buildings[bIdx];
+        if (bIdx < detached_.size() && detached_[bIdx] != 0) continue;
+        if (b.canUseMidLod()) {
+            b.appendMidLodGeometry(buf);
+        } else {
+            b.appendNearGeometry(buf);
+        }
+        if (b.cacheDirtyFlag_ != nullptr) *b.cacheDirtyFlag_ = false;
+        b.midLodCache.reset();
+    }
+    uploadSplitBuffers(buf, chunk.midLodMeshes);
+    chunk.midBuilt = true;
+    chunk.midDirty = false;
+    ++totalChunkBakes_;
+}
+
+int CityChunkRenderer::draw(const std::vector<Building>& buildings,
+                            const LightingSystem& lighting,
+                            const geom::Frustum* frustum,
+                            const Vector3& cameraPos) const {
+    lastDrawnChunks_ = 0;
+    lastMidLodChunks_ = 0;
+    lastDetachedDrawn_ = 0;
+    if (chunks_.empty()) return 0;
+
+    const double now = GetTime();
+    const float fogEnd = LightingSystem::kFogEnd;
+    const float orbRange = LightingSystem::kFogEnd * 4.0f;
+
+    visibleScratch_.clear();
+
+    for (int ci = 0; ci < static_cast<int>(chunks_.size()); ++ci) {
+        const Chunk& chunk = chunks_[static_cast<size_t>(ci)];
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(chunk.boundsCenter, chunk.boundsRadius)) {
+            continue;
+        }
+        // Distance from camera to nearest point on the chunk AABB
+        const Vector3 clamped{
+            std::clamp(cameraPos.x, chunk.boundsMin.x, chunk.boundsMax.x),
+            std::clamp(cameraPos.y, chunk.boundsMin.y, chunk.boundsMax.y),
+            std::clamp(cameraPos.z, chunk.boundsMin.z, chunk.boundsMax.z),
+        };
+        const float minDist = Vector3Distance(cameraPos, clamped);
+
+        if (minDist > fogEnd + 5.0f) {
+            // Beyond opaque fog: emit distant glowing building fixture orbs only.
+            if (chunk.hasAnyLightFixtures && minDist <= orbRange) {
+                for (const size_t bIdx : chunk.buildingIndices) {
+                    buildings[bIdx].drawFixtureGlows(&lighting, frustum, &cameraPos, true);
+                }
+            }
+            continue;
+        }
+
+        visibleScratch_.push_back(ci);
+    }
+
+    // Sort visible city blocks front-to-back so foreground blocks populate Z first.
+    std::sort(visibleScratch_.begin(), visibleScratch_.end(),
+              [&](int a, int b) {
+                  const float da = Vector3DistanceSqr(cameraPos, chunks_[static_cast<size_t>(a)].boundsCenter);
+                  const float db = Vector3DistanceSqr(cameraPos, chunks_[static_cast<size_t>(b)].boundsCenter);
+                  return da < db;
+              });
+
+    int bakesThisFrame = 0;
+    int chunkRenderedBuildings = 0;
+
+    for (const int ci : visibleScratch_) {
+        const Chunk& chunk = chunks_[static_cast<size_t>(ci)];
+
+        // Detect newly damaged / collapsing buildings inside this visible chunk.
+        // Once detached, a building stays detached during active combat so the
+        // surrounding 150u chunk VBO is NOT unloaded/re-uploaded on every shot.
+        bool anySettledToReattach = false;
+        for (const size_t bIdx : chunk.buildingIndices) {
+            const Building& b = buildings[bIdx];
+            const bool dirty = (b.cacheDirtyFlag_ != nullptr && *b.cacheDirtyFlag_);
+            const bool falling = !b.renderCacheBakeable();
+            if (dirty || falling) {
+                detachTime_[bIdx] = now;
+                if (detached_[bIdx] == 0) {
+                    detached_[bIdx] = 1;
+                    // Consume the dirty flag on detach so subsequent frames
+                    // only trigger on actual NEW damage hits.
+                    if (b.cacheDirtyFlag_ != nullptr) *b.cacheDirtyFlag_ = false;
+                    chunk.nearDirty = true;
+                    chunk.midDirty = true;
+                    chunk.lastDirtyTime = now;
+                    // Drop stale chunk meshes once so the newly damaged
+                    // building never double-renders over its missing walls.
+                    chunk.nearMeshes.clear();
+                    chunk.midLodMeshes.clear();
+                    chunk.nearBuilt = false;
+                    chunk.midBuilt = false;
+                }
+            } else if (detached_[bIdx] != 0 &&
+                       (now - detachTime_[bIdx] >= kChunkReattachCooldown)) {
+                anySettledToReattach = true;
+            }
+        }
+
+        // Measure nearest distance to chunk AABB with 15u hysteresis so walking
+        // across the 155u boundary never thrashes Near <-> Mid-LOD.
+        const Vector3 clamped{
+            std::clamp(cameraPos.x, chunk.boundsMin.x, chunk.boundsMax.x),
+            std::clamp(cameraPos.y, chunk.boundsMin.y, chunk.boundsMax.y),
+            std::clamp(cameraPos.z, chunk.boundsMin.z, chunk.boundsMax.z),
+        };
+        const float minDist = Vector3Distance(cameraPos, clamped);
+        if (!chunk.usingMidLod && minDist >= kMidLodEnterDist) {
+            chunk.usingMidLod = true;
+        } else if (chunk.usingMidLod && minDist <= kMidLodExitDist) {
+            chunk.usingMidLod = false;
+        }
+        const bool useMidLod = chunk.usingMidLod;
+
+        const bool coldStart = (chunk.lastDirtyTime < 0.0);
+        const int bakeBudget = coldStart ? kMaxColdChunkBakesPerFrame : kMaxChunkBakesPerFrame;
+        const bool cooldownReady = coldStart || (now - chunk.lastDirtyTime >= kChunkRebakeCooldown);
+
+        // If a detached building has been calm for 3s, mark both LODs dirty
+        // right when we have bake budget so the active LOD re-merges in-place
+        // cleanly (clearing detached_[bIdx] = 0 so it NEVER loops!).
+        if (anySettledToReattach && bakesThisFrame < bakeBudget) {
+            chunk.nearDirty = true;
+            chunk.midDirty = true;
+        }
+
+        if (useMidLod) {
+            if ((!chunk.midBuilt || chunk.midDirty) && cooldownReady &&
+                bakesThisFrame < bakeBudget) {
+                bakeChunkMid(chunk, buildings, now);
+                ++bakesThisFrame;
+            }
+        } else {
+            if ((!chunk.nearBuilt || chunk.nearDirty) && cooldownReady &&
+                bakesThisFrame < bakeBudget) {
+                bakeChunkNear(chunk, buildings, now);
+                ++bakesThisFrame;
+            }
+        }
+
+        const bool canDrawChunk =
+            useMidLod ? (chunk.midBuilt && !chunk.midDirty)
+                      : (chunk.nearBuilt && !chunk.nearDirty);
+
+        if (canDrawChunk) {
+            const SurfaceSubMeshes& sub = useMidLod ? chunk.midLodMeshes : chunk.nearMeshes;
+            for (int si = 0; si < kSurfaceKindCount; ++si) {
+                for (const Mesh& m : sub.meshes[si]) {
+                    lighting.queueStaticCubeMesh(m, static_cast<SurfaceKind>(si));
+                }
+            }
+            ++lastDrawnChunks_;
+            if (useMidLod) ++lastMidLodChunks_;
+
+            // Draw fixture glows for attached buildings + individual draw for detached ones.
+            for (const size_t bIdx : chunk.buildingIndices) {
+                const Building& b = buildings[bIdx];
+                if (detached_[bIdx] != 0) {
+                    b.draw(&lighting, frustum, &cameraPos, /*allowStaticCache=*/true);
+                    ++lastDetachedDrawn_;
+                } else {
+                    if (chunk.hasAnyLightFixtures) {
+                        b.drawFixtureGlows(&lighting, frustum, &cameraPos, true);
+                    }
+                    ++chunkRenderedBuildings;
+                }
+            }
+        } else {
+            // Chunk is waiting 1-2 frames to bake: draw pieces directly WITHOUT
+            // allocating throwaway per-building VAO caches that would be
+            // immediately unloaded when the chunk bakes on the next frame!
+            for (const size_t bIdx : chunk.buildingIndices) {
+                const Building& b = buildings[bIdx];
+                const bool isDetached = detached_[bIdx] != 0;
+                b.draw(&lighting, frustum, &cameraPos, /*allowStaticCache=*/isDetached);
+                if (isDetached) ++lastDetachedDrawn_;
+            }
+        }
+    }
+
+    return chunkRenderedBuildings;
+}

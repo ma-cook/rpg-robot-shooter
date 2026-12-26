@@ -498,7 +498,8 @@ bool RepairBaySystem::repairDamagedBay(int bayIndex, Inventory& inventory,
 
     const float carried = inventory.totalWeightOf(ItemId::ScrapMetal);
     if (carried + 1e-3f < kFacilityRepairCostTons) {
-        pendingToast_ = "INSUFFICIENT SCRAP METAL (NEED 10.0t)";
+        pendingToast_ = TextFormat("INSUFFICIENT SCRAP METAL (NEED %.1ft)",
+                                   kFacilityRepairCostTons);
         return false;
     }
 
@@ -600,7 +601,7 @@ void RepairBaySystem::updateUi(PlayerRobot& player, Inventory& inventory,
         const float py = cy - kPanelH * 0.5f;
 
         // Two buttons stacked vertically (one on top of the other):
-        //   Top:    [ Repair ]   [Icon] 10.0t
+        //   Top:    [ Repair ]   [Icon] 5.0t
         //   Bottom: [ Exit   ]
         constexpr float kBtnW = 196.0f;
         constexpr float kBtnH = 44.0f;
@@ -710,7 +711,7 @@ void RepairBaySystem::drawDamagedModal(const Inventory& inventory) const {
                          canAfford ? kBtnRepairBorder : kBtnDisabledBorder);
     drawCenteredText("REPAIR", repairBtn, 18, canAfford ? kBodyText : kMutedText);
 
-    // Cost badge right next to the Repair button: [Scrap Metal Icon] 10.0t
+    // Cost badge right next to the Repair button: [Scrap Metal Icon] 5.0t
     const Rectangle costBox{repairBtn.x + repairBtn.width + 14.0f, repairBtn.y,
                             138.0f, repairBtn.height};
     DrawRectangleRec(costBox, kCardBg);

@@ -10,11 +10,17 @@
 
 #include "common.hpp"
 #include "rpg/Inventory.hpp"
+#include "rpg/SkillSystem.hpp"
 
 class PlayerRobot;
 
 class MechLoadout {
 public:
+    enum class Tab {
+        Loadout = 0,
+        Skills,
+    };
+
     enum class Slot {
         Head = 0,
         Torso,
@@ -39,6 +45,10 @@ public:
     /** Toggle / query the [U] Mech Loadout overlay. */
     void setOpen(bool open);
     [[nodiscard]] bool isOpen() const { return open_; }
+
+    /** Switch between the top-bar Loadout and Skills tabs. */
+    void setActiveTab(Tab tab);
+    [[nodiscard]] Tab activeTab() const { return activeTab_; }
 
     /** Equipped weapon queries. */
     [[nodiscard]] ItemId leftHand() const { return leftHand_; }
@@ -75,12 +85,14 @@ public:
     bool swapWeaponSlots(Slot fromSlot, Slot toSlot,
                          std::string* messageOut = nullptr);
 
-    /** Handle mouse hover + drag-and-drop while the [U] overlay is open. */
+    /** Handle mouse hover, tab switches, skill upgrades, and weapon drag-and-drop. */
     bool updateUi(PlayerRobot& player, Inventory& inventory,
-                  std::string* messageOut = nullptr);
+                  std::string* messageOut = nullptr,
+                  SkillSystem* skills = nullptr);
 
-    /** Draw the [U] Mech Loadout panel, robot schematic, slots, drag icon, and tooltip. */
-    void draw(const PlayerRobot& player, const Inventory& inventory) const;
+    /** Draw the [U] overlay (Loadout / Skills tabs, schematic/slots or skills list). */
+    void draw(const PlayerRobot& player, const Inventory& inventory,
+              const SkillSystem* skills = nullptr) const;
 
     /** Smoke-test helper: force a specific slot to display its hover tooltip. */
     void setForcedHoverSlot(int slotIndex) { forcedHoverSlot_ = slotIndex; }
@@ -95,8 +107,13 @@ private:
 
     struct Layout {
         Rectangle panel{};
+        Rectangle loadoutTab{};
+        Rectangle skillsTab{};
         Rectangle mechViewport{};
         Rectangle slots[static_cast<int>(Slot::Count)]{};
+        Rectangle skillsBanner{};
+        Rectangle skillRows[SkillSystem::kSkillCount]{};
+        Rectangle skillPlusBtns[SkillSystem::kSkillCount]{};
     };
 
     [[nodiscard]] Layout computeLayout() const;
@@ -106,12 +123,16 @@ private:
 
     void drawMechSchematic(const Rectangle& area, const PlayerRobot& player) const;
     void drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot& player,
-                      bool hovered, bool dragSource, bool dragValidTarget,
-                      bool dragInvalidTarget) const;
+                      const SkillSystem* skills, bool hovered, bool dragSource,
+                      bool dragValidTarget, bool dragInvalidTarget) const;
+    void drawSkillsView(const Layout& layout, const SkillSystem* skills,
+                        Vector2 mouse) const;
     void drawTooltip(const PlayerRobot& player, const Inventory& inventory,
-                     const Layout& layout, Vector2 mouse) const;
+                     const SkillSystem* skills, const Layout& layout,
+                     Vector2 mouse) const;
 
     bool open_ = false;
+    Tab activeTab_ = Tab::Loadout;
     ItemId leftHand_ = ItemId::LaserPistol;
     ItemId rightHand_ = ItemId::LaserPistol;
     ItemId leftShoulder_ = ItemId::None;

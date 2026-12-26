@@ -18,6 +18,7 @@
 #include "core/MatchConfig.hpp"
 #include "rpg/Inventory.hpp"
 #include "rpg/SalvageSystem.hpp"
+#include "rpg/SkillSystem.hpp"
 
 struct SavedAiRobot {
     RobotClass robotClass = RobotClass::Standard;
@@ -55,6 +56,13 @@ struct SavedPiece {
     float fallSign = 1.0f;
     float restRadius = 0.5f;
     bool settled = false;
+};
+
+struct SavedFactoryOrder {
+    RobotClass robotClass = RobotClass::Standard;
+    Vector3 targetPosition{};
+    Vector3 searchCenter{};
+    float timeRemaining = 180.0f;
 };
 
 struct GameSaveData {
@@ -100,6 +108,12 @@ struct GameSaveData {
     ItemId playerRightHand = ItemId::LaserPistol;
     ItemId playerLeftShoulder = ItemId::None;
     ItemId playerRightShoulder = ItemId::ShoulderRocketPod;
+    /** North AI Military Base turret destroyed flags & 3-min factory orders. */
+    std::vector<bool> baseTurretDestroyed;
+    std::vector<SavedFactoryOrder> factoryOrders;
+    /** RPG Skill points (unspent + per-skill invested ranks). */
+    int unspentSkillPoints = 0;
+    std::array<int, SkillSystem::kSkillCount> skillPoints{};
 };
 
 struct SaveSlotSummary {

@@ -20,6 +20,8 @@
 class BuildingPiece;
 class CityLayout;
 class LightingSystem;
+class MilitaryBaseSystem;
+class WeaponsFactorySystem;
 
 class Arena {
 public:
@@ -43,6 +45,11 @@ public:
 
     /** Copy roads, terrain hills, and basement layout from CityLayout. */
     void configureLayout(const CityLayout& layout);
+
+    /** Attach the North AI Military Base for collision, HQ floors/ramps, and raycasts. */
+    void setMilitaryBase(const MilitaryBaseSystem* base) { militaryBase_ = base; }
+    /** Attach the East Run-Down Weapons Factory for collision, multi-floor ramps, and raycasts. */
+    void setWeaponsFactory(const WeaponsFactorySystem* factory) { weaponsFactory_ = factory; }
 
     /** Central underground basement specification (disabled on isolated arenas). */
     [[nodiscard]] const BasementSpec& basement() const { return basement_; }
@@ -232,6 +239,10 @@ private:
     std::vector<HillSpec> hills_;
     /** Central 4-block underground basement with single ramp access. */
     BasementSpec basement_;
+    /** Non-owning pointer to North AI Military Base (optional). */
+    const MilitaryBaseSystem* militaryBase_ = nullptr;
+    /** Non-owning pointer to East Run-Down Weapons Factory Compound (optional). */
+    const WeaponsFactorySystem* weaponsFactory_ = nullptr;
     /** Terrain cell size: physical ground and rendered cubes share it. */
     static constexpr float kHillCellSize = 2.0f;
 };

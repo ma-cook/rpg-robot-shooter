@@ -73,6 +73,7 @@ class Arena;
 class DebrisSystem;
 class Highway;
 class InputManager;
+class SkillSystem;
 
 class PlayerRobot : public Damageable {
 public:
@@ -171,13 +172,18 @@ public:
     [[nodiscard]] bool crouched() const { return crouched_; }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
+    [[nodiscard]] float maxJumpjetFuel() const { return maxJumpjetFuel_; }
+    [[nodiscard]] float moveSpeedMultiplier() const { return speedBonusScale_; }
+    [[nodiscard]] float dashRegenSpeedMultiplier() const { return dashRegenSpeedScale_; }
+    /** Apply RPG skill multipliers (Leg/Arm/Fuel/Dash/Energy/Brace). */
+    void applySkills(const SkillSystem& skills, bool preserveCurrentHp = false);
     /** Restore jumpjet and dash fuel charges when loading a saved game. */
     void restoreMobilityFuel(float jumpjet, float dash) {
-        jumpjetFuel_ = std::clamp(jumpjet, 0.0f, kJumpjetFuelMax);
+        jumpjetFuel_ = std::clamp(jumpjet, 0.0f, maxJumpjetFuel_);
         dashFuel_ = std::clamp(dash, 0.0f, kDashFuelMax);
     }
     [[nodiscard]] bool jumpjetRegenerating() const {
-        return !jumpjetActive_ && jumpjetFuel_ < kJumpjetFuelMax &&
+        return !jumpjetActive_ && jumpjetFuel_ < maxJumpjetFuel_ &&
                jumpjetRegenTimer_ > 0.0f;
     }
     [[nodiscard]] bool dashing() const { return dashing_; }
@@ -218,6 +224,12 @@ private:
     float verticalVelocity_ = 0.0f;
     float jumpjetFuel_ = kJumpjetFuelMax;
     float jumpjetRegenTimer_ = 0.0f;
+
+    // Skill-driven performance multipliers (default 1.0 = unupgraded).
+    float speedBonusScale_ = 1.0f;
+    float swayScale_ = 1.0f;
+    float maxJumpjetFuel_ = kJumpjetFuelMax;
+    float dashRegenSpeedScale_ = 1.0f;
 
     // Dash state: direction locks at ignition. dashFuel_ is a 0..1 readiness
     // gauge drained at ignition; dashRegenTimer_ holds the cooldown remaining

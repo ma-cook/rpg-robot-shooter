@@ -25,8 +25,11 @@
 
 class InputManager {
 public:
-    /** Poll the OS input state. Call exactly once per frame, first. */
-    void update();
+    /** Poll the OS input state. Call exactly once per frame, first.
+     *  Pass `allowPointerLock = false` while an interactive 2D UI overlay
+     *  (Mech Loadout / Skills / Repair Bay) owns the mouse cursor so clicking
+     *  buttons or dragging items never hides/re-locks the cursor. */
+    void update(bool allowPointerLock = true);
 
     /** Drain the accumulated mouse movement since the previous call. */
     [[nodiscard]] Vector2 consumeMouseDelta() const;

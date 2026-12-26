@@ -80,20 +80,25 @@ PauseMenuResult PauseMenu::update(const std::string& saveDir) {
             return PauseMenuResult{PauseMenuResultKind::Resume, -1};
         }
 
-        constexpr float kBtnW = 250.0f;
+        constexpr float kPanelH = 404.0f;
+        constexpr float kBtnW = 264.0f;
         constexpr float kBtnH = 46.0f;
         constexpr float kGap = 14.0f;
-        const float startY = cy - 92.0f;
+        const float startY = cy - kPanelH * 0.5f + 78.0f;
 
         const Rectangle resumeRect{cx - kBtnW * 0.5f, startY, kBtnW, kBtnH};
-        const Rectangle saveRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 1.0f, kBtnW, kBtnH};
-        const Rectangle loadRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 2.0f, kBtnW, kBtnH};
-        const Rectangle quitRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 3.0f, kBtnW, kBtnH};
+        const Rectangle scaleRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 1.0f, kBtnW, kBtnH};
+        const Rectangle saveRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 2.0f, kBtnW, kBtnH};
+        const Rectangle loadRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 3.0f, kBtnW, kBtnH};
+        const Rectangle quitRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 4.0f, kBtnW, kBtnH};
 
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
             if (rectHovered(resumeRect)) {
                 close();
                 return PauseMenuResult{PauseMenuResultKind::Resume, -1};
+            }
+            if (rectHovered(scaleRect)) {
+                return PauseMenuResult{PauseMenuResultKind::CycleRenderScale, -1};
             }
             if (rectHovered(saveRect)) {
                 refreshSlots(saveDir);
@@ -181,8 +186,8 @@ void PauseMenu::draw() const {
     DrawRectangle(0, 0, static_cast<int>(screenW), static_cast<int>(screenH), kBackdrop);
 
     if (page_ == PauseMenuPage::Root) {
-        constexpr float kPanelW = 340.0f;
-        constexpr float kPanelH = 346.0f;
+        constexpr float kPanelW = 354.0f;
+        constexpr float kPanelH = 404.0f;
         const Rectangle panel{cx - kPanelW * 0.5f, cy - kPanelH * 0.5f, kPanelW, kPanelH};
         DrawRectangleRec(panel, kPanelBg);
         DrawRectangleLinesEx(panel, 1.5f, kPanelBorder);
@@ -192,22 +197,33 @@ void PauseMenu::draw() const {
         DrawText(title, static_cast<int>(cx - static_cast<float>(tw) * 0.5f),
                  static_cast<int>(panel.y + 24.0f), 28, kTitle);
 
-        constexpr float kBtnW = 250.0f;
+        constexpr float kBtnW = 264.0f;
         constexpr float kBtnH = 46.0f;
         constexpr float kGap = 14.0f;
-        const float startY = cy - 92.0f;
-        const char* labels[4] = {"Resume", "Save Game", "Load Game", "Quit"};
+        const float startY = panel.y + 78.0f;
+        const int pct = static_cast<int>(renderScale_ * 100.0f + 0.5f);
+        const char* scaleLabel =
+            renderScale_ >= 0.999f
+                ? "3D Scale: 100% Native [F8]"
+                : TextFormat("3D Scale: %d%% (%dx%d) [F8]", pct,
+                             static_cast<int>(screenW * renderScale_ + 0.5f),
+                             static_cast<int>(screenH * renderScale_ + 0.5f));
+        const char* labels[5] = {"Resume", scaleLabel, "Save Game", "Load Game", "Quit"};
 
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             const Rectangle rect{cx - kBtnW * 0.5f,
                                  startY + (kBtnH + kGap) * static_cast<float>(i),
                                  kBtnW, kBtnH};
             const bool hot = rectHovered(rect);
-            const bool isQuit = i == 3;
+            const bool isQuit = i == 4;
+            const bool isScale = i == 1;
             DrawRectangleRec(rect, hot ? (isQuit ? kQuitHoverBg : kHoverBg) : kButtonBg);
             DrawRectangleLinesEx(
-                rect, 1.2f, hot ? (isQuit ? kQuitHoverBorder : kHoverBorder) : kButtonBorder);
-            drawCenteredLabel(labels[i], rect, 17, kButtonText);
+                rect, 1.2f,
+                hot ? (isQuit ? kQuitHoverBorder : kHoverBorder)
+                    : (isScale && renderScale_ < 0.999f ? kSlotFilledBorder : kButtonBorder));
+            drawCenteredLabel(labels[i], rect, isScale ? 15 : 17,
+                              isScale && renderScale_ < 0.999f ? kAccentGold : kButtonText);
         }
         return;
     }
