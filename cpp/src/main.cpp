@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
     bool survivalSmokeArg = false;
     bool profileArg = false;
     float renderScaleSetting = 1.0f;
+    bool autoRenderScaleSetting = true;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smokeConfig = MatchConfig::duel();
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
             if (parsed > 1.0f) parsed *= 0.01f;  // allow e.g. 75 or 0.75
             if (parsed >= 0.50f && parsed <= 1.0f) {
                 renderScaleSetting = parsed;
+                autoRenderScaleSetting = false;
             }
         }
     }
@@ -78,7 +80,7 @@ int main(int argc, char** argv) {
     MainMenu menu;
     SkirmishMenu skirmishMenu;
     PauseMenu pauseMenu;
-    pauseMenu.setRenderScale(renderScaleSetting);
+    pauseMenu.setRenderScale(renderScaleSetting, autoRenderScaleSetting);
     MatchConfig activeConfig = MatchConfig::survival();
     std::optional<Game> game;
     bool shouldQuit = false;
@@ -115,7 +117,7 @@ int main(int argc, char** argv) {
         game->smokeMode = true;
         game->aiDebug = aiDebugArg;
         game->profileEnabled_ = profileArg;
-        game->setRenderScale3D(renderScaleSetting);
+        game->setRenderScale3D(renderScaleSetting, false);
         screen = Screen::Game;
     }
 
@@ -126,7 +128,7 @@ int main(int argc, char** argv) {
         game.emplace(activeConfig);
         game->aiDebug = aiDebugArg;
         game->profileEnabled_ = profileArg;
-        game->setRenderScale3D(renderScaleSetting);
+        game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
         game->applySaveData(data);
         pauseMenu.close();
         screen = Screen::Game;
@@ -158,7 +160,7 @@ int main(int argc, char** argv) {
                     game.emplace(activeConfig);
                     game->aiDebug = aiDebugArg;
                     game->profileEnabled_ = profileArg;
-                    game->setRenderScale3D(renderScaleSetting);
+                    game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
                     pauseMenu.close();
                     screen = Screen::Game;
                     continue;
@@ -192,7 +194,7 @@ int main(int argc, char** argv) {
                 game.emplace(activeConfig);
                 game->aiDebug = aiDebugArg;
                 game->profileEnabled_ = profileArg;
-                game->setRenderScale3D(renderScaleSetting);
+                game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
                 screen = Screen::Game;
                 continue;
             }
@@ -220,7 +222,8 @@ int main(int argc, char** argv) {
                 const PauseMenuResult res = pauseMenu.update();
                 if (res.kind == PauseMenuResultKind::CycleRenderScale) {
                     renderScaleSetting = game->cycleRenderScale3D(/*showToast=*/false);
-                    pauseMenu.setRenderScale(renderScaleSetting);
+                    autoRenderScaleSetting = game->autoRenderScale();
+                    pauseMenu.setRenderScale(renderScaleSetting, autoRenderScaleSetting);
                 } else if (res.kind == PauseMenuResultKind::SaveSlot) {
                     const GameSaveData snap = game->captureSaveData();
                     if (SaveSystem::saveToSlot(res.slotIndex, snap)) {
@@ -250,7 +253,7 @@ int main(int argc, char** argv) {
                     game->worldMap.setOpen(false);
                 } else {
                     game->input.releasePointerLock();
-                    pauseMenu.setRenderScale(renderScaleSetting);
+                    pauseMenu.setRenderScale(game->renderScale3D_, game->autoRenderScale());
                     pauseMenu.openPauseMenu();
                     game->draw(&pauseMenu);
                     continue;
@@ -260,7 +263,8 @@ int main(int argc, char** argv) {
 
         if (!smoke && IsKeyPressed(KEY_F8)) {
             renderScaleSetting = game->cycleRenderScale3D(/*showToast=*/true);
-            pauseMenu.setRenderScale(renderScaleSetting);
+            autoRenderScaleSetting = game->autoRenderScale();
+            pauseMenu.setRenderScale(renderScaleSetting, autoRenderScaleSetting);
         }
         if (IsKeyPressed(KEY_F3)) game->aiDebug = !game->aiDebug;
 

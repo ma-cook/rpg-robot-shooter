@@ -65,7 +65,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     // hardware Early-Z skips shading every ground pixel hidden behind buildings!
     game.lighting.flushStaticCubeMeshes();
     game.instancedProps.draw(game.lighting, &frustum, camPos);
-    game.arena.draw(&game.lighting);
+    game.arena.draw(&game.lighting, &camPos);
 
     game.drawPlayerJumpjet();
     game.drawDashTrails();

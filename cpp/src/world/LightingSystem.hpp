@@ -342,6 +342,8 @@ public:
     [[nodiscard]] int cubesDrawn() const { return cubesDrawn_; }
     /** Lights uploaded last beginLighting (active minus frustum-culled). */
     [[nodiscard]] int uploadedLights() const { return uploadedLights_; }
+    /** Highest light count assigned to any 16x12 screen tile this frame. */
+    [[nodiscard]] int lastMaxLightsPerTile() const { return lastMaxLightsPerTile_; }
     /** Non-empty surface groups and cube counts from the last world flush. */
     [[nodiscard]] int lastFlushedSurfaceGroups() const { return lastFlushedSurfaceGroups_; }
     [[nodiscard]] int lastFlushedConcreteCubes() const { return lastFlushedConcreteCubes_; }
@@ -464,6 +466,15 @@ private:
     mutable std::vector<float> uploadScratch_;
     /** Per-frame scratch buffer for LightTileBlock (192 counts + 192*20 indices). */
     mutable std::vector<int> tileUploadScratch_;
+    struct RankedLightRef {
+        const PointLight* light = nullptr;
+        Vector3 cullCenter{};
+        float cullRadius = 0.0f;
+        float sortKey = 0.0f;
+        bool isSpot = false;
+    };
+    mutable std::vector<RankedLightRef> rankedLightsScratch_;
+    mutable int lastMaxLightsPerTile_ = 0;
     mutable int cubesDrawn_ = 0;
     mutable int uploadedLights_ = 0;
     mutable int lastFlushedSurfaceGroups_ = 0;

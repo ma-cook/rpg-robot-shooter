@@ -168,8 +168,9 @@ public:
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
 
-    /** Draw ground, roads, grass, boundary walls. */
-    void draw(const LightingSystem* lighting = nullptr) const;
+    /** Draw ground, roads, grass, boundary walls, and basement ceiling lights. */
+    void draw(const LightingSystem* lighting = nullptr,
+              const Vector3* cameraPos = nullptr) const;
 
     /** Road network bounds for rendering. */
     struct RoadSegment {

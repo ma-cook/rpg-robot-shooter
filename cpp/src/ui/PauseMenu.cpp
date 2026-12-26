@@ -203,11 +203,13 @@ void PauseMenu::draw() const {
         const float startY = panel.y + 78.0f;
         const int pct = static_cast<int>(renderScale_ * 100.0f + 0.5f);
         const char* scaleLabel =
-            renderScale_ >= 0.999f
-                ? "3D Scale: 100% Native [F8]"
-                : TextFormat("3D Scale: %d%% (%dx%d) [F8]", pct,
-                             static_cast<int>(screenW * renderScale_ + 0.5f),
-                             static_cast<int>(screenH * renderScale_ + 0.5f));
+            autoRenderScale_
+                ? TextFormat("3D Scale: AUTO (%d%%) [F8]", pct)
+                : (renderScale_ >= 0.999f
+                       ? "3D Scale: 100% Native [F8]"
+                       : TextFormat("3D Scale: %d%% (%dx%d) [F8]", pct,
+                                    static_cast<int>(screenW * renderScale_ + 0.5f),
+                                    static_cast<int>(screenH * renderScale_ + 0.5f)));
         const char* labels[5] = {"Resume", scaleLabel, "Save Game", "Load Game", "Quit"};
 
         for (int i = 0; i < 5; ++i) {

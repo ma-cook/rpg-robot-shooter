@@ -516,26 +516,43 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     }
 
     int uniformIndex = 0;
+    lastMaxLightsPerTile_ = 0;
     float* scratch = uploadScratch_.data();
-    const auto binLightToTiles = [&](int lightSlot, const Vector3& sphereCenter,
-                                     float sphereRadius) {
-        if (!doTileCull) return;
-        // View-space position (raylib/OpenGL camera looks down -Z).
-        const float vx = viewMat.m0 * sphereCenter.x + viewMat.m4 * sphereCenter.y +
-                         viewMat.m8 * sphereCenter.z + viewMat.m12;
-        const float vy = viewMat.m1 * sphereCenter.x + viewMat.m5 * sphereCenter.y +
-                         viewMat.m9 * sphereCenter.z + viewMat.m13;
-        const float vz = viewMat.m2 * sphereCenter.x + viewMat.m6 * sphereCenter.y +
-                         viewMat.m10 * sphereCenter.z + viewMat.m14;
-        const float depth = -vz;
 
-        // 2.5D radial depth-slice bitmask (16 slices over [0, kFogEnd], packed
-        // into the upper 16 bits of the 32-bit tile entry — zero extra UBO bytes):
-        // foreground fragments skip distant lights in the same tile in 1 op.
-        const float camDist = std::sqrt(vx * vx + vy * vy + vz * vz);
+    const auto toView = [&](const Vector3& wp) -> Vector3 {
+        return Vector3{
+            viewMat.m0 * wp.x + viewMat.m4 * wp.y + viewMat.m8 * wp.z + viewMat.m12,
+            viewMat.m1 * wp.x + viewMat.m5 * wp.y + viewMat.m9 * wp.z + viewMat.m13,
+            viewMat.m2 * wp.x + viewMat.m6 * wp.y + viewMat.m10 * wp.z + viewMat.m14,
+        };
+    };
+
+    const auto addEntryToTiles = [&](int packedEntry, int tx0, int tx1, int ty0, int ty1) {
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            const int rowBase = ty * kTileCols;
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                const int tile = rowBase + tx;
+                const int c = tileCounts[tile];
+                // Hard cap at kMaxLightsPerTile (never write -1 overflow fallback,
+                // because lights are already sorted highest-priority/nearest first!).
+                if (c >= kMaxLightsPerTile) continue;
+                tileIndices[tile * kMaxLightsPerTile + c] = packedEntry;
+                const int nextC = c + 1;
+                tileCounts[tile] = nextC;
+                if (nextC > lastMaxLightsPerTile_) lastMaxLightsPerTile_ = nextC;
+            }
+        }
+    };
+
+    const auto binOmniToTiles = [&](int lightSlot, const Vector3& sphereCenter,
+                                    float sphereRadius) {
+        if (!doTileCull) return;
+        const Vector3 vp = toView(sphereCenter);
+        const float depth = -vp.z;
+        const float camDist = std::sqrt(vp.x * vp.x + vp.y * vp.y + vp.z * vp.z);
         const float rMin = std::max(0.0f, camDist - sphereRadius);
         const float rMax = camDist + sphereRadius;
-        if (rMin >= kFogEnd) return;  // entire light shell sits beyond opaque fog
+        if (rMin >= kFogEnd) return;
         const int s0 = std::clamp(
             static_cast<int>(std::floor(rMin * (16.0f / kFogEnd))), 0, 15);
         const int s1 = std::clamp(
@@ -550,10 +567,10 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         if (depth - sphereRadius > nearPlane) {
             const float zMin = depth - sphereRadius;
             const float zMax = depth + sphereRadius;
-            const float xMin = vx - sphereRadius;
-            const float xMax = vx + sphereRadius;
-            const float yMin = vy - sphereRadius;
-            const float yMax = vy + sphereRadius;
+            const float xMin = vp.x - sphereRadius;
+            const float xMax = vp.x + sphereRadius;
+            const float yMin = vp.y - sphereRadius;
+            const float yMax = vp.y + sphereRadius;
             const float ndcMinX = xMin / ((xMin < 0.0f ? zMin : zMax) * tanHalfX);
             const float ndcMaxX = xMax / ((xMax > 0.0f ? zMin : zMax) * tanHalfX);
             const float ndcMinY = yMin / ((yMin < 0.0f ? zMin : zMax) * tanHalfY);
@@ -570,24 +587,146 @@ void LightingSystem::beginLighting(const Camera3D& camera,
             ty1 = std::clamp(static_cast<int>(std::floor((ndcMaxY * 0.5f + 0.5f) * kTileRows)),
                              0, kTileRows - 1);
         }
-        for (int ty = ty0; ty <= ty1; ++ty) {
-            const int rowBase = ty * kTileCols;
-            for (int tx = tx0; tx <= tx1; ++tx) {
-                const int tile = rowBase + tx;
-                const int c = tileCounts[tile];
-                if (c < 0) continue;  // already marked overflow
-                if (c >= kMaxLightsPerTile) {
-                    tileCounts[tile] = -1;  // fallback to full list for this tile
-                } else {
-                    tileIndices[tile * kMaxLightsPerTile + c] = packedEntry;
-                    tileCounts[tile] = c + 1;
-                }
-            }
-        }
+        addEntryToTiles(packedEntry, tx0, tx1, ty0, ty1);
     };
 
-    const auto packLight = [&](const PointLight& light, const Vector3& cullCenter,
-                               float cullRadius) {
+    const auto binSpotToTiles = [&](int lightSlot, const PointLight& light) {
+        if (!doTileCull) return;
+        // Very wide cones (e.g. 87-degree FP arm fill cone) use tight sphere binning.
+        if (light.spotCosOuter <= 0.15f) {
+            binOmniToTiles(lightSlot, light.position, light.radius);
+            return;
+        }
+        // Build the 5-vertex pyramid that strictly encloses the circular cone
+        // (apex + 4 far-cap corners at distance R, half-width R * tan(outer)).
+        const Vector3 D = light.spotDirection;
+        const Vector3 ref = std::fabs(D.y) < 0.9f ? Vector3{0.0f, 1.0f, 0.0f}
+                                                  : Vector3{1.0f, 0.0f, 0.0f};
+        const Vector3 U = Vector3Normalize(Vector3CrossProduct(D, ref));
+        const Vector3 V = Vector3CrossProduct(D, U);
+        const float cosO = std::clamp(light.spotCosOuter, 0.15f, 0.999f);
+        const float tanO = std::sqrt(std::max(0.0f, 1.0f - cosO * cosO)) / cosO;
+        const float h = light.radius * tanO;
+        const Vector3 cap = Vector3Add(light.position, Vector3Scale(D, light.radius));
+        const Vector3 uh = Vector3Scale(U, h);
+        const Vector3 vh = Vector3Scale(V, h);
+
+        const Vector3 worldPts[5] = {
+            light.position,
+            Vector3Add(cap, Vector3Add(uh, vh)),
+            Vector3Add(cap, Vector3Subtract(uh, vh)),
+            Vector3Subtract(cap, Vector3Add(uh, vh)),
+            Vector3Subtract(cap, Vector3Subtract(uh, vh)),
+        };
+
+        // Exact conservative radial depth range [rMin, rMax] from camera.
+        const Vector3 camToApex = Vector3Subtract(camera.position, light.position);
+        const float along = std::clamp(Vector3DotProduct(camToApex, D), 0.0f, light.radius);
+        const Vector3 closestAxis = Vector3Add(light.position, Vector3Scale(D, along));
+        const float rMin = std::max(0.0f, Vector3Distance(camera.position, closestAxis) - along * tanO);
+        if (rMin >= kFogEnd) return;
+
+        Vector3 viewPts[5];
+        float rMax = 0.0f;
+        for (int k = 0; k < 5; ++k) {
+            viewPts[k] = toView(worldPts[k]);
+            const float d = std::sqrt(viewPts[k].x * viewPts[k].x +
+                                      viewPts[k].y * viewPts[k].y +
+                                      viewPts[k].z * viewPts[k].z);
+            if (d > rMax) rMax = d;
+        }
+        const int s0 = std::clamp(
+            static_cast<int>(std::floor(rMin * (16.0f / kFogEnd))), 0, 15);
+        const int s1 = std::clamp(
+            static_cast<int>(std::floor(rMax * (16.0f / kFogEnd))), 0, 15);
+        uint32_t depthMask = 0u;
+        for (int s = s0; s <= s1; ++s) depthMask |= (1u << static_cast<unsigned>(s));
+        const int packedEntry =
+            (lightSlot & 0xFFFF) | static_cast<int>(depthMask << 16);
+
+        // Project all 8 edges of the 5-vertex pyramid clipped against z = -nearPlane.
+        static constexpr int kEdges[8][2] = {
+            {0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 2}, {2, 3}, {3, 4}, {4, 1}};
+        float minNdcX = 1e9f, maxNdcX = -1e9f;
+        float minNdcY = 1e9f, maxNdcY = -1e9f;
+        bool anyInFront = false;
+        const auto includeViewPt = [&](const Vector3& p) {
+            const float invZ = 1.0f / std::max(nearPlane, -p.z);
+            const float nx = p.x * invZ / tanHalfX;
+            const float ny = p.y * invZ / tanHalfY;
+            if (nx < minNdcX) minNdcX = nx;
+            if (nx > maxNdcX) maxNdcX = nx;
+            if (ny < minNdcY) minNdcY = ny;
+            if (ny > maxNdcY) maxNdcY = ny;
+            anyInFront = true;
+        };
+        for (int e = 0; e < 8; ++e) {
+            const Vector3& a = viewPts[kEdges[e][0]];
+            const Vector3& b = viewPts[kEdges[e][1]];
+            const float da = -a.z - nearPlane;
+            const float db = -b.z - nearPlane;
+            if (da < 0.0f && db < 0.0f) continue;
+            if (da >= 0.0f && db >= 0.0f) {
+                includeViewPt(a);
+                includeViewPt(b);
+            } else {
+                const float t = da / (da - db);
+                const Vector3 clipped{a.x + (b.x - a.x) * t,
+                                      a.y + (b.y - a.y) * t,
+                                      -nearPlane};
+                includeViewPt(da >= 0.0f ? a : b);
+                includeViewPt(clipped);
+            }
+        }
+        if (!anyInFront || maxNdcX < -1.0f || minNdcX > 1.0f ||
+            maxNdcY < -1.0f || minNdcY > 1.0f) {
+            return;
+        }
+        const int tx0 = std::clamp(
+            static_cast<int>(std::floor((minNdcX * 0.5f + 0.5f) * kTileCols)),
+            0, kTileCols - 1);
+        const int tx1 = std::clamp(
+            static_cast<int>(std::floor((maxNdcX * 0.5f + 0.5f) * kTileCols)),
+            0, kTileCols - 1);
+        const int ty0 = std::clamp(
+            static_cast<int>(std::floor((minNdcY * 0.5f + 0.5f) * kTileRows)),
+            0, kTileRows - 1);
+        const int ty1 = std::clamp(
+            static_cast<int>(std::floor((maxNdcY * 0.5f + 0.5f) * kTileRows)),
+            0, kTileRows - 1);
+        addEntryToTiles(packedEntry, tx0, tx1, ty0, ty1);
+    };
+
+    // Collect frustum-visible active lights and sort highest-priority / nearest
+    // first so any densely lit tile keeps the most visually important lights.
+    rankedLightsScratch_.clear();
+    rankedLightsScratch_.reserve(pointLights_.size());
+    for (const auto& light : pointLights_) {
+        if (!light.active) continue;
+        const bool isSpot = light.spotCosOuter > -1.5f;
+        Vector3 cullCenter = light.position;
+        float cullRadius = light.radius + 2.0f;
+        if (isSpot) {
+            cullCenter = Vector3Add(
+                light.position, Vector3Scale(light.spotDirection, light.radius * 0.5f));
+            cullRadius = light.radius * 0.58f + 2.0f;
+        }
+        if (!frustum.intersectsSphere(cullCenter, cullRadius)) continue;
+        const float dist = Vector3Distance(camera.position, light.position);
+        const float effDist = std::max(0.0f, dist - light.radius);
+        // Reserved lights (player torch, FP arm fill, nearby AI cones) sort first.
+        const float key = (light.reserved ? -1000.0f : 0.0f) + effDist;
+        rankedLightsScratch_.push_back(
+            RankedLightRef{&light, cullCenter, cullRadius, key, isSpot});
+    }
+    std::sort(rankedLightsScratch_.begin(), rankedLightsScratch_.end(),
+              [](const RankedLightRef& a, const RankedLightRef& b) {
+                  return a.sortKey < b.sortKey;
+              });
+
+    for (const RankedLightRef& ref : rankedLightsScratch_) {
+        if (uniformIndex >= lightCapacity_) break;
+        const PointLight& light = *ref.light;
         float* rec = scratch + static_cast<size_t>(uniformIndex) * kLightStrideFloats;
         rec[0] = light.position.x;
         rec[1] = light.position.y;
@@ -610,24 +749,12 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         rec[13] = light.spotCosOuter;
         rec[14] = light.radius > 1e-4f ? 1.0f / light.radius : 0.0f;
         rec[15] = light.radius * light.radius;
-        binLightToTiles(uniformIndex, cullCenter, cullRadius);
-        ++uniformIndex;
-    };
-    for (const auto& light : pointLights_) {
-        if (!light.active) continue;
-        // Spotlights test a tight bounding sphere shifted forward along the
-        // cone instead of a huge 2*radius sphere centered on the emitter.
-        if (light.spotCosOuter > -1.5f) {
-            const Vector3 coneCenter = Vector3Add(
-                light.position, Vector3Scale(light.spotDirection, light.radius * 0.5f));
-            const float coneBound = light.radius * 0.58f + 2.0f;
-            if (!frustum.intersectsSphere(coneCenter, coneBound)) continue;
-            packLight(light, coneCenter, coneBound);
+        if (ref.isSpot) {
+            binSpotToTiles(uniformIndex, light);
         } else {
-            const float omniBound = light.radius + 2.0f;
-            if (!frustum.intersectsSphere(light.position, omniBound)) continue;
-            packLight(light, light.position, light.radius);
+            binOmniToTiles(uniformIndex, light.position, light.radius);
         }
+        ++uniformIndex;
     }
     uploadedLights_ = uniformIndex;
 

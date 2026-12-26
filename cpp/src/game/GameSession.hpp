@@ -302,16 +302,20 @@ struct Game {
     mutable double profilePresentStart_ = 0.0;
     int lastFrameCachedBuildings_ = 0;
 
-    // Optional internal 3D render scale (0.50 .. 1.00). When < 1.0, the 3D
-    // world renders to a bilinear-upscaled offscreen RenderTexture2D while
-    // all 2D HUD, reticle, and menus render at crisp native resolution.
+    // Optional internal 3D render scale (0.50 .. 1.00) with AUTO dynamic
+    // scaling: keeps 2D HUD, reticle, and menus at crisp native resolution
+    // while stepping 3D fillrate down smoothly if frame times exceed 20.5ms.
     static constexpr float kRenderScalePresets[5] = {1.0f, 0.85f, 0.75f, 0.67f, 0.50f};
     float renderScale3D_ = 1.0f;
+    bool autoRenderScale_ = true;
+    float avgFrameMs_ = 16.67f;
+    float autoScaleCooldown_ = 1.5f;
     RenderTexture2D sceneTarget_{};
     int sceneTargetWidth_ = 0;
     int sceneTargetHeight_ = 0;
 
-    void setRenderScale3D(float scale) {
+    void setRenderScale3D(float scale, bool autoMode = false) {
+        autoRenderScale_ = autoMode;
         renderScale3D_ = std::clamp(scale, 0.50f, 1.0f);
         if (renderScale3D_ >= 0.999f) {
             renderScale3D_ = 1.0f;
@@ -319,18 +323,60 @@ struct Game {
         }
     }
 
-    float cycleRenderScale3D(bool showToast = true) {
-        int nextIdx = 0;
+    [[nodiscard]] bool autoRenderScale() const { return autoRenderScale_; }
+
+    void updateAutoRenderScale(float rawDt) {
+        if (!autoRenderScale_ || smokeMode || gameOver || rawDt <= 0.0f) return;
+        const float frameMs = std::min(rawDt * 1000.0f, 100.0f);
+        avgFrameMs_ += (frameMs - avgFrameMs_) * 0.12f;
+        autoScaleCooldown_ = std::max(0.0f, autoScaleCooldown_ - rawDt);
+        if (autoScaleCooldown_ > 0.0f) return;
+
+        int curIdx = 0;
         for (int i = 0; i < 5; ++i) {
-            if (std::fabs(renderScale3D_ - kRenderScalePresets[i]) < 0.02f) {
-                nextIdx = (i + 1) % 5;
+            if (std::fabs(renderScale3D_ - kRenderScalePresets[i]) < 0.03f) {
+                curIdx = i;
                 break;
             }
         }
-        setRenderScale3D(kRenderScalePresets[nextIdx]);
+        if (avgFrameMs_ > 20.5f && curIdx < 4) {
+            renderScale3D_ = kRenderScalePresets[curIdx + 1];
+            autoScaleCooldown_ = 1.6f;
+        } else if (avgFrameMs_ < 14.2f && curIdx > 0) {
+            renderScale3D_ = kRenderScalePresets[curIdx - 1];
+            if (renderScale3D_ >= 0.999f) {
+                renderScale3D_ = 1.0f;
+                unloadSceneTarget();
+            }
+            autoScaleCooldown_ = 2.5f;
+        }
+    }
+
+    float cycleRenderScale3D(bool showToast = true) {
+        if (autoRenderScale_) {
+            setRenderScale3D(1.0f, false);
+        } else {
+            int curIdx = -1;
+            for (int i = 0; i < 5; ++i) {
+                if (std::fabs(renderScale3D_ - kRenderScalePresets[i]) < 0.02f) {
+                    curIdx = i;
+                    break;
+                }
+            }
+            if (curIdx == 4) {
+                setRenderScale3D(1.0f, true);
+                avgFrameMs_ = 16.67f;
+                autoScaleCooldown_ = 1.0f;
+            } else {
+                const int nextIdx = (curIdx < 0) ? 0 : (curIdx + 1);
+                setRenderScale3D(kRenderScalePresets[nextIdx], false);
+            }
+        }
         if (showToast) {
             const int pct = static_cast<int>(renderScale3D_ * 100.0f + 0.5f);
-            if (renderScale3D_ >= 0.999f) {
+            if (autoRenderScale_) {
+                salvageToast_ = TextFormat("3D RENDER SCALE: AUTO (%d%%)", pct);
+            } else if (renderScale3D_ >= 0.999f) {
                 salvageToast_ = TextFormat("3D RENDER SCALE: 100%% NATIVE (%dx%d)",
                                            GetScreenWidth(), GetScreenHeight());
             } else {
@@ -987,10 +1033,11 @@ struct Game {
         }
 
         // --- Player detail-glow lights (legs / back / chest / arms) --------
-        // Small reserved point lights co-located with the emissive glow
-        // strips; they read as the strips casting light on the robot's own
-        // parts. The player's are reserved so their own mech is always lit.
-        if (playerAlive()) {
+        // Only register in Third-Person mode: in First-Person mode these 5
+        // body lights sit behind/around the camera and were flooding every
+        // screen tile while the dedicated FP arm lights already illuminate
+        // the viewmodel arms.
+        if (playerAlive() && !cameraController.firstPerson) {
             const Color glowColor = kAllyVisorColor;
             const Vector3 tint{glowColor.r / 255.0f * 0.55f,
                                glowColor.g / 255.0f * 0.55f,
@@ -1217,24 +1264,23 @@ struct Game {
 
         BeginBlendMode(BLEND_ADDITIVE);
         rlDisableDepthMask();
-        rlDisableBackfaceCulling();
 
         const auto emitCone = [&](const Vector3& headPos, const Vector3& lookDir,
                                   Color color) {
             const Vector3 dir = torchBeamDirection(lookDir);
             const Vector3 origin = Vector3Add(headPos, Vector3Scale(lookDir, kHeadlightOffset));
             const float dist = Vector3Distance(camera.position, origin);
-            if (dist > LightingSystem::kRobotLightRadius * LightingSystem::kLightHysteresis) {
+            if (dist > 205.0f) {
                 return;
             }
             const Vector3 mid = Vector3Add(origin, Vector3Scale(dir, kVolumetricConeLength * 0.5f));
             if (!frustum.intersectsSphere(mid, boundRadius)) return;
             const float fogFade =
                 1.0f - std::clamp((dist - LightingSystem::kFogStart) /
-                                      (LightingSystem::kFogEnd - LightingSystem::kFogStart),
-                                  0.0f, 1.0f) * 0.65f;
+                                      (205.0f - LightingSystem::kFogStart),
+                                  0.0f, 1.0f) * 0.72f;
             lighting.drawVolumetricCone(origin, dir, kVolumetricConeLength, endRadius,
-                                        color, kVolumetricConeOpacity * fogFade);
+                                        color, kVolumetricConeOpacity * 1.15f * fogFade);
         };
 
         if (playerAlive() && !cameraController.firstPerson) {
@@ -1252,7 +1298,6 @@ struct Game {
             emitCone(robot->rig.headCenterWorld(), aiLookDirection(*robot), color);
         }
 
-        rlEnableBackfaceCulling();
         rlEnableDepthMask();
         EndBlendMode();
     }
@@ -2079,6 +2124,7 @@ struct Game {
                        cameraController.aimSwayPixels);
         hud.setPointerLocked(smokeMode || input.isPointerLocked());
         updateHud();
+        updateAutoRenderScale(GetFrameTime());
         jetFlamePhase_ += player.jumpjetActive() ? dt : 0.0f;
         lighting.update(dt);
         // Activation order = fill priority: the reserved player lights and
@@ -2110,7 +2156,7 @@ struct Game {
                          "draw %.2f (world %.2f scene %.2f present %.2f) | "
                          "scale %.0f%% (%dx%d) | "
                          "chunks %d (mid %d, det %d) instProps %d (%d dc) | "
-                         "rigBoxes %d cachedBld %d cubes %d lights %d (up %d, dyn %d) | frames %d",
+                         "rigBoxes %d cachedBld %d cubes %d lights %d (up %d, maxTile %d, dyn %d) | frames %d",
                          profileWindow_ * 1000.0 / std::max(1, profileWindowFrames_),
                          profileAiTime_ * toMs, profileSystemsTime_ * toMs,
                          profileDrawTime_ * toMs, profileDrawWorld_ * toMs,
@@ -2121,7 +2167,8 @@ struct Game {
                          instancedProps.lastDrawnInstances(), instancedProps.lastDrawCalls(),
                          lastFrameRigBoxes_, lastFrameCachedBuildings_,
                          lighting.cubesDrawn(), lighting.activeLightCount(),
-                         lighting.uploadedLights(), lighting.dynamicLightCount(),
+                         lighting.uploadedLights(), lighting.lastMaxLightsPerTile(),
+                         lighting.dynamicLightCount(),
                          profileWindowFrames_);
                 profileWindow_ = 0.0;
                 profileWindowFrames_ = 0;

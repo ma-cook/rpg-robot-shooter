@@ -75,30 +75,26 @@ uniform float ao;
 
 const float PI = 3.14159265359;
 
-// Screen-space cotangent-frame normal perturbation (OpenGL 3.3, requires no
-// extra vertex tangent attribute; works on both batched cubes and baked
-// heightfield/building meshes).
-vec3 perturbNormal(vec3 N, vec3 worldPos, vec2 uv) {
+// Fast branchless analytic TBN normal perturbation (0 screen-space derivatives,
+// 0 cross-products). Works on all world-aligned wall, floor, road, and roof
+// surfaces at ~4 ALU ops instead of ~18 ALU ops + 4 dFdx/dFdy calls.
+vec3 perturbNormal(vec3 N, vec2 uv) {
     if (useNormalMap == 0 || normalStrength <= 0.001) return N;
-    vec3 mapSample = texture(normalMap, uv).xyz;
-    vec3 mapN = mapSample * 2.0 - 1.0;
-    // Guard against an unbound or corrupt normal map (0,0,0 -> z = -1) which
-    // would otherwise invert the surface normal into the ground.
+    vec3 mapN = texture(normalMap, uv).xyz * 2.0 - 1.0;
+    // Guard against an unbound or corrupt normal map (0,0,0 -> z = -1).
     if (mapN.z <= 0.05) return N;
     mapN.xy *= normalStrength;
-    vec3 dp1 = dFdx(worldPos);
-    vec3 dp2 = dFdy(worldPos);
-    vec2 duv1 = dFdx(uv);
-    vec2 duv2 = dFdy(uv);
-    vec3 dp2perp = cross(dp2, N);
-    vec3 dp1perp = cross(N, dp1);
-    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-    float maxLenSq = max(dot(T, T), dot(B, B));
-    if (maxLenSq < 1e-10) return N;
-    float invMax = inversesqrt(maxLenSq);
-    mat3 TBN = mat3(T * invMax, B * invMax, N);
-    vec3 perturbed = normalize(TBN * normalize(mapN));
+    vec3 T;
+    vec3 B;
+    if (abs(N.y) > 0.5) {
+        T = vec3(1.0, 0.0, 0.0);
+        B = vec3(0.0, 0.0, N.y > 0.0 ? 1.0 : -1.0);
+    } else {
+        float invH = inversesqrt(max(N.x * N.x + N.z * N.z, 1e-6));
+        T = vec3(-N.z * invH, 0.0, N.x * invH);
+        B = vec3(0.0, 1.0, 0.0);
+    }
+    vec3 perturbed = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
     return dot(perturbed, N) > 0.05 ? perturbed : N;
 }
 
@@ -192,12 +188,12 @@ void main() {
         albedo *= macro;
     }
 
-    // Distance-gated normal perturbation: skip expensive cotangent-frame TBN +
-    // normal-map texture fetch beyond 70u where micro-relief is sub-pixel in fog.
+    // Distance-gated analytic normal perturbation: skip normal-map fetch
+    // beyond 42u where micro-relief is sub-pixel in dark night fog.
     vec3 N = geomN;
-    if (fragDist < 70.0) {
-        vec3 pN = perturbNormal(geomN, FragPos, TexCoord);
-        float nFade = 1.0 - smoothstep(46.0, 70.0, fragDist);
+    if (fragDist < 42.0 && useNormalMap != 0) {
+        vec3 pN = perturbNormal(geomN, TexCoord);
+        float nFade = 1.0 - smoothstep(26.0, 42.0, fragDist);
         N = normalize(mix(geomN, pN, nFade));
     }
 
@@ -206,14 +202,15 @@ void main() {
     vec3 baseDiffuse = kD_base * albedo * (1.0 / PI);
 
     // Per-fragment GGX constants (roughness-only): hoisted out of the light
-    // loop so each light skips the pow/r² chain.
+    // loop so each light skips the pow/r² chain. Matte surfaces (concrete,
+    // brick, asphalt, sidewalk, sand: roughness > 0.78, metallic < 0.05) skip
+    // the ~25-op Cook-Torrance specular block entirely, saving massive ALU on
+    // ~85% of screen pixels while keeping crisp PBR highlights on metal & mechs.
+    bool allowSpecular = (metallic >= 0.05 || roughness <= 0.78) && fragDist < 65.0;
     float a = roughness * roughness;
     float a2 = a * a;
     float rk = roughness + 1.0;
     float k = (rk * rk) / 8.0;
-    // Specular cutoff: beyond this fraction of a light's radius the
-    // attenuation is dim enough that the GGX block is skipped and the light
-    // contributes diffuse only (the dominant night-time look anyway).
     const float kSpecularRadiusFraction = 0.55;
 
     // Near-black night sky fill. Point lights do nearly all of the work.
@@ -258,16 +255,17 @@ void main() {
         // Sqrt-free radius gate using precomputed radiusSq (spotCosActive.w).
         float distSq = dot(offset, offset);
         if (distSq >= spotCosActive.w) continue;
+        bool isSpot = spotCosActive.y > -1.5;
+        // Early back-face reject for omni lights BEFORE inversesqrt().
+        if (!isSpot && dot(geomN, offset) <= 0.0 && dot(N, offset) <= 0.0) continue;
         float invDist = inversesqrt(max(distSq, 1e-8));
         float dist = distSq * invDist;
 
         vec3 L = offset * invDist;
-        float geomNdotL = max(dot(geomN, L), 0.0);
         float NdotL = max(dot(N, L), 0.0);
-        if (geomNdotL <= 0.0 && NdotL <= 0.0) continue;
+        if (!isSpot && NdotL <= 0.0) continue;
 
         vec4 spotDirFlicker = lights[i].spotDirFlicker;
-        bool isSpot = spotCosActive.y > -1.5;
         float cone = isSpot ? spotConeFactor(L, spotDirFlicker.xyz,
                                              spotCosActive.x, spotCosActive.y)
                             : 1.0;
@@ -290,10 +288,7 @@ void main() {
             ? mix(NdotL, max(NdotL, 0.28), 0.55 * cone)
             : NdotL;
 
-        // Specular cutoff: skip the ~25-instruction GGX chain beyond 90u from
-        // the camera or past 0.55x the light's radius where fog & falloff
-        // make specular highlights imperceptible.
-        if (fragDist < 90.0 && dist < posRadius.w * kSpecularRadiusFraction) {
+        if (allowSpecular && dist < posRadius.w * kSpecularRadiusFraction) {
             vec3 H = normalize(V + L);
             float NdotH = max(dot(N, H), 0.0);
             float VdotH = max(dot(V, H), 0.0);

@@ -50,8 +50,11 @@ public:
     /** Display a temporary feedback banner inside the Save/Load menu. */
     void setStatusMessage(const std::string& message);
 
-    /** Set the displayed internal 3D render scale (0.50 .. 1.00). */
-    void setRenderScale(float scale) { renderScale_ = scale; }
+    /** Set the displayed internal 3D render scale (0.50 .. 1.00) and AUTO flag. */
+    void setRenderScale(float scale, bool autoMode = false) {
+        renderScale_ = scale;
+        autoRenderScale_ = autoMode;
+    }
 
     [[nodiscard]] bool isOpen() const { return page_ != PauseMenuPage::Closed; }
     [[nodiscard]] PauseMenuPage page() const { return page_; }
@@ -68,4 +71,5 @@ private:
     std::array<SaveSlotSummary, SaveSystem::kSlotCount> slots_{};
     std::string statusMessage_;
     float renderScale_ = 1.0f;
+    bool autoRenderScale_ = true;
 };

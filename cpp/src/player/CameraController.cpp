@@ -143,13 +143,16 @@ void CameraController::updateAim() {
 
     const Ray ray{camera_.position, rayDir};
 
+    // Cap aim raycasts at 400u (> max rifle range 350u and > fog end 300u),
+    // cutting city grid DDA traversal by 60% every frame.
+    constexpr float kMaxAimDist = 400.0f;
     float bestT = -1.0f;
     hitEnemy = false;
     hitAlly = false;
     hitRobot_ = nullptr;
 
     for (const BoundingBox& box : arena_.obstacles()) {
-        const float t = geom::rayAabb(ray.position, ray.direction, box, 1000.0f);
+        const float t = geom::rayAabb(ray.position, ray.direction, box, kMaxAimDist);
         if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
             bestT = t;
             hitRobot_ = nullptr;
@@ -157,26 +160,39 @@ void CameraController::updateAim() {
     }
     {
         float basementT = 0.0f;
-        if (arena_.rayHitBasement(ray, bestT < 0.0f ? 1000.0f : bestT, basementT) &&
+        if (arena_.rayHitBasement(ray, bestT < 0.0f ? kMaxAimDist : bestT, basementT) &&
             (bestT < 0.0f || basementT < bestT)) {
             bestT = basementT;
             hitRobot_ = nullptr;
         }
     }
-    for (BuildingPiece* piece : arena_.rayCandidates(ray.position, ray.direction, 1000.0f)) {
+    for (BuildingPiece* piece :
+         arena_.rayCandidates(ray.position, ray.direction, bestT < 0.0f ? kMaxAimDist : bestT)) {
         if (piece == nullptr || piece->health <= 0.0f) continue;
         // Use the piece's own hit test so hollow frames preserve their openings.
-        const float t = piece->rayHit(ray, bestT < 0.0f ? 1000.0f : bestT, nullptr);
+        const float t = piece->rayHit(ray, bestT < 0.0f ? kMaxAimDist : bestT, nullptr);
         if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
             bestT = t;
             hitRobot_ = nullptr;
         }
     }
     if (targets_) {
+        const float maxRobotDist = bestT < 0.0f ? kMaxAimDist : bestT;
         for (const AIRobot* target : *targets_) {
             if (target == nullptr || target->health <= 0.0f) continue;
+            // Cheap bounding-sphere reject before testing ~10 robot OBBs.
+            const float halfH = target->build().topHeight * 0.5f;
+            const Vector3 center{target->position.x, target->position.y + halfH,
+                                 target->position.z};
+            const Vector3 toCenter = Vector3Subtract(center, ray.position);
+            const float proj = Vector3DotProduct(toCenter, ray.direction);
+            const float boundR = halfH + target->build().radius + 1.0f;
+            if (proj < -boundR || proj > maxRobotDist + boundR) continue;
+            const float perpSq = Vector3LengthSqr(toCenter) - proj * proj;
+            if (perpSq > boundR * boundR) continue;
+
             const float t =
-                target->rig.rayHit(ray, bestT < 0.0f ? 1000.0f : bestT);
+                target->rig.rayHit(ray, bestT < 0.0f ? kMaxAimDist : bestT);
             if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
                 bestT = t;
                 hitRobot_ = target;

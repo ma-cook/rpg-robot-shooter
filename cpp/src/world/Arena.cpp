@@ -817,7 +817,7 @@ bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY,
     return false;
 }
 
-void Arena::draw(const LightingSystem* lighting) const {
+void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos) const {
     const float half = arenaSize_ * 0.5f;
 
     // Multi-surface baked ground cache: brownish wasteland sand base + smooth
@@ -1463,13 +1463,22 @@ void Arena::draw(const LightingSystem* lighting) const {
                                              static_cast<SurfaceKind>(si));
             }
             // Emissive basement ceiling strip lights, wall sconces & entrance beacons.
+            // Skip sealed underground fixtures when the player is far above ground.
             if (basement_.enabled) {
+                const bool underground = (cameraPos == nullptr || cameraPos->y < 1.5f);
+                const bool nearRamp =
+                    cameraPos == nullptr ||
+                    (cameraPos->x >= 24.0f && cameraPos->x <= 116.0f &&
+                     std::fabs(cameraPos->z - basement_.rampZ) <= 36.0f);
                 const Color lampCol = ColorHex(0xffe0a8);
                 const Color beaconCol = ColorHex(0xffa030);
                 for (const Vector3& lp : basement_.lights) {
                     const bool isEntrance = lp.y > 0.0f;
                     const bool isRampWall =
                         !isEntrance && lp.y < basement_.ceilingY - 0.8f;
+                    if (!isEntrance && !underground && !(nearRamp && isRampWall)) {
+                        continue;
+                    }
                     const Color c = (isEntrance || isRampWall) ? beaconCol : lampCol;
                     const Vector3 sz = isEntrance
                                            ? Vector3{0.48f, 0.36f, 0.48f}
