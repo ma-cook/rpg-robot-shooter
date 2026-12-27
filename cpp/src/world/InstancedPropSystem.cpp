@@ -255,6 +255,72 @@ Mesh buildPipeConduitMesh() {
     return b.upload();
 }
 
+Mesh buildRubbleMoundMesh() {
+    MeshBuilder b;
+    const float tile = LightingSystem::tileSizeFor(SurfaceKind::Concrete);
+    // Layered urban concrete/masonry debris heap with protruding bent steel rebar
+    b.addPrism(0.0f, 0.0f, 0.0f, 0.75f, 1.85f, 0.95f, 7, ColorHex(0x8a857e), tile, true);
+    b.addBox({-0.55f, 0.42f, 0.35f}, {1.25f, 0.58f, 0.85f}, 0.45f, 0.24f, -0.18f,
+             ColorHex(0x9a948c), tile, 0.86f, LightingSystem::kFaceAll);
+    b.addBox({0.68f, 0.34f, -0.32f}, {1.05f, 0.52f, 0.78f}, -0.62f, -0.22f, 0.19f,
+             ColorHex(0x7c766e), tile, 0.88f, LightingSystem::kFaceAll);
+    b.addBox({0.08f, 0.88f, 0.12f}, {0.92f, 0.34f, 0.64f}, 0.95f, 0.32f, 0.25f,
+             ColorHex(0xa29c92), tile, 0.90f, LightingSystem::kFaceAll);
+    b.addBox({-0.35f, 0.95f, -0.22f}, {0.06f, 1.05f, 0.06f}, 0.2f, 0.48f, -0.42f,
+             ColorHex(0x4c3a32), tile, 1.0f, LightingSystem::kFaceAll);
+    b.addBox({0.42f, 0.85f, 0.34f}, {0.06f, 0.95f, 0.06f}, -0.4f, -0.52f, 0.38f,
+             ColorHex(0x4c3a32), tile, 1.0f, LightingSystem::kFaceAll);
+    return b.upload();
+}
+
+Mesh buildWreckedChassisMesh() {
+    MeshBuilder b;
+    const float tile = LightingSystem::tileSizeFor(SurfaceKind::Metal);
+    // Low-poly burnt-out vehicle/utility chassis resting crookedly in the sand
+    b.addBox({0.0f, 0.46f, 0.0f}, {3.65f, 0.72f, 1.62f}, 0.0f, 0.06f, -0.09f,
+             ColorHex(0x785648), tile, 0.92f, LightingSystem::kFaceNoBottom);
+    b.addBox({-0.32f, 1.06f, 0.0f}, {1.75f, 0.62f, 1.44f}, 0.0f, 0.06f, -0.09f,
+             ColorHex(0x524844), tile, 0.72f, LightingSystem::kFaceNoBottom);
+    // Hood bulge + blown rear fender + crooked wheel drums
+    b.addBox({1.15f, 0.82f, 0.0f}, {1.15f, 0.22f, 1.38f}, 0.0f, 0.12f, -0.09f,
+             ColorHex(0x644a40), tile, 0.88f, LightingSystem::kFaceNoBottom);
+    for (const float wx : {-1.18f, 1.18f}) {
+        for (const float wz : {-0.78f, 0.78f}) {
+            b.addPrism(wx, wz, 0.0f, 0.52f, 0.34f, 0.34f, 6, ColorHex(0x282a2e), tile, true);
+        }
+    }
+    return b.upload();
+}
+
+Mesh buildScrapPileMesh() {
+    MeshBuilder b;
+    const float tile = LightingSystem::tileSizeFor(SurfaceKind::FacadeTrim);
+    // Tangled industrial sheet-metal hull plates, crushed drum & shattered mech armor
+    b.addBox({0.0f, 0.24f, 0.0f}, {2.1f, 0.26f, 1.65f}, 0.3f, 0.14f, -0.10f,
+             ColorHex(0x6e7880), tile, 0.92f, LightingSystem::kFaceAll);
+    b.addBox({-0.45f, 0.58f, 0.22f}, {1.35f, 0.22f, 0.95f}, -0.55f, 0.42f, 0.28f,
+             ColorHex(0x8a6450), tile, 0.90f, LightingSystem::kFaceAll);
+    b.addBox({0.62f, 0.46f, -0.28f}, {1.12f, 0.48f, 0.72f}, 0.72f, -0.26f, -0.22f,
+             ColorHex(0x54626e), tile, 0.84f, LightingSystem::kFaceAll);
+    b.addPrism(0.15f, 0.65f, 0.0f, 0.72f, 0.34f, 0.32f, 7, ColorHex(0x7c503c), tile, true);
+    return b.upload();
+}
+
+Mesh buildCollapsedGirderMesh() {
+    MeshBuilder b;
+    const float tile = LightingSystem::tileSizeFor(SurfaceKind::Metal);
+    // Snapped steel I-beam truss section resting diagonally on cracked concrete blocks
+    b.addBox({-1.15f, 0.28f, 0.0f}, {0.95f, 0.56f, 0.85f}, 0.18f, 0.0f, 0.0f,
+             ColorHex(0x908c86), tile, 0.88f, LightingSystem::kFaceNoBottom);
+    b.addBox({0.0f, 0.72f, 0.0f}, {3.8f, 0.14f, 0.46f}, 0.0f, 0.0f, -0.24f,
+             ColorHex(0x5c443a), tile, 1.0f, LightingSystem::kFaceAll);
+    b.addBox({0.0f, 0.48f, 0.0f}, {3.8f, 0.36f, 0.12f}, 0.0f, 0.0f, -0.24f,
+             ColorHex(0x4a3830), tile, 1.0f, LightingSystem::kFaceAll);
+    b.addBox({0.0f, 0.28f, 0.0f}, {3.8f, 0.14f, 0.46f}, 0.0f, 0.0f, -0.24f,
+             ColorHex(0x5c443a), tile, 1.0f, LightingSystem::kFaceAll);
+    return b.upload();
+}
+
 }  // namespace
 
 InstancedPropSystem::~InstancedPropSystem() {
@@ -277,12 +343,16 @@ void InstancedPropSystem::shutdown() {
 
 void InstancedPropSystem::ensureMeshes() {
     if (meshesReady_) return;
-    meshes_[static_cast<int>(PropKind::RustedBarrel)]  = buildRustedBarrelMesh();
-    meshes_[static_cast<int>(PropKind::CrateCluster)]  = buildCrateClusterMesh();
-    meshes_[static_cast<int>(PropKind::BrokenSlab)]    = buildBrokenSlabMesh();
-    meshes_[static_cast<int>(PropKind::JerseyBarrier)] = buildJerseyBarrierMesh();
-    meshes_[static_cast<int>(PropKind::Boulder)]       = buildBoulderMesh();
-    meshes_[static_cast<int>(PropKind::PipeConduit)]   = buildPipeConduitMesh();
+    meshes_[static_cast<int>(PropKind::RustedBarrel)]    = buildRustedBarrelMesh();
+    meshes_[static_cast<int>(PropKind::CrateCluster)]    = buildCrateClusterMesh();
+    meshes_[static_cast<int>(PropKind::BrokenSlab)]      = buildBrokenSlabMesh();
+    meshes_[static_cast<int>(PropKind::JerseyBarrier)]   = buildJerseyBarrierMesh();
+    meshes_[static_cast<int>(PropKind::Boulder)]         = buildBoulderMesh();
+    meshes_[static_cast<int>(PropKind::PipeConduit)]     = buildPipeConduitMesh();
+    meshes_[static_cast<int>(PropKind::RubbleMound)]     = buildRubbleMoundMesh();
+    meshes_[static_cast<int>(PropKind::WreckedChassis)]  = buildWreckedChassisMesh();
+    meshes_[static_cast<int>(PropKind::ScrapPile)]       = buildScrapPileMesh();
+    meshes_[static_cast<int>(PropKind::CollapsedGirder)] = buildCollapsedGirderMesh();
     meshesReady_ = true;
 }
 
@@ -388,20 +458,21 @@ void InstancedPropSystem::configure(const CityLayout& layout, const Arena& arena
         }
     }
 
-    // 2. Road-shoulder jersey barriers & wasteland sandstone boulder clusters
-    //    scattered across the outer sandy rings and highway flanks.
-    const float halfMap = std::max(200.0f, arena.size() * 0.5f - 25.0f);
-    constexpr int kWastelandAttempts = 360;
-    for (int i = 0; i < kWastelandAttempts; ++i) {
+    // 2. Dense empty-area & wasteland debris clusters scattered across open
+    //    sandy lots, highway corridors, and outer flats (2-4 complementary
+    //    pieces per debris pocket so empty ground looks richly war-torn!).
+    const float halfMap = std::max(200.0f, arena.size() * 0.5f - 22.0f);
+    const int clusterAttempts = (arena.size() > 700.0f) ? 620 : 280;
+    for (int i = 0; i < clusterAttempts; ++i) {
         const uint32_t s = hash32(0x771199u ^ (static_cast<uint32_t>(i) * 0x9e3779b1u));
         const float px = randRange(s ^ 0x1u, -halfMap, halfMap);
         const float pz = randRange(s ^ 0x2u, -halfMap, halfMap);
-        if (onRoad(px, pz, 2.0f) || blockedZone(px, pz)) continue;
+        if (onRoad(px, pz, 2.2f) || blockedZone(px, pz)) continue;
 
         // Avoid embedding inside any building footprint
         bool insideBuilding = false;
         for (const BuildingSpec& b : layout.buildings) {
-            const float r = 10.5f * std::max(b.footprintScaleX, b.footprintScaleZ);
+            const float r = 10.8f * std::max(b.footprintScaleX, b.footprintScaleZ);
             if (std::fabs(px - b.position.x) < r && std::fabs(pz - b.position.z) < r) {
                 insideBuilding = true;
                 break;
@@ -409,16 +480,41 @@ void InstancedPropSystem::configure(const CityLayout& layout, const Arena& arena
         }
         if (insideBuilding) continue;
 
-        const uint32_t pick = hash32(s ^ 0x3u) % 10u;
-        PropKind kind = PropKind::Boulder;
-        if (pick < 4)      kind = PropKind::Boulder;
-        else if (pick < 6) kind = PropKind::JerseyBarrier;
-        else if (pick < 8) kind = PropKind::BrokenSlab;
-        else               kind = PropKind::CrateCluster;
+        const uint32_t pick = hash32(s ^ 0x3u) % 12u;
+        PropKind primary = PropKind::RubbleMound;
+        if (pick < 2)       primary = PropKind::RubbleMound;
+        else if (pick < 4)  primary = PropKind::ScrapPile;
+        else if (pick < 6)  primary = PropKind::Boulder;
+        else if (pick < 8)  primary = PropKind::WreckedChassis;
+        else if (pick < 9)  primary = PropKind::CollapsedGirder;
+        else if (pick < 10) primary = PropKind::BrokenSlab;
+        else if (pick < 11) primary = PropKind::JerseyBarrier;
+        else                primary = PropKind::CrateCluster;
 
         const float scale = randRange(s ^ 0x4u, 0.85f, 1.45f);
-        addInstance(kind, Vector3{px, 0.0f, pz},
+        addInstance(primary, Vector3{px, 0.0f, pz},
                     randRange(s ^ 0x5u, 0.0f, 2.0f * PI), 0.0f, 0.0f, scale);
+
+        // Scatter 1-2 smaller companion debris pieces right beside the main piece
+        const int companions = 1 + static_cast<int>(hash32(s ^ 0x6u) % 2u);
+        for (int c = 0; c < companions; ++c) {
+            const uint32_t cs = hash32(s ^ (0x500u + static_cast<uint32_t>(c) * 73u));
+            const float ang = randRange(cs ^ 0x1u, 0.0f, 2.0f * PI);
+            const float dist = randRange(cs ^ 0x2u, 2.4f, 5.4f);
+            const float cx = px + std::cos(ang) * dist;
+            const float cz = pz + std::sin(ang) * dist;
+            if (onRoad(cx, cz, 1.8f) || blockedZone(cx, cz)) continue;
+            const uint32_t cPick = hash32(cs ^ 0x3u) % 6u;
+            PropKind compKind = PropKind::BrokenSlab;
+            if (cPick == 0)      compKind = PropKind::RustedBarrel;
+            else if (cPick == 1) compKind = PropKind::ScrapPile;
+            else if (cPick == 2) compKind = PropKind::RubbleMound;
+            else if (cPick == 3) compKind = PropKind::CollapsedGirder;
+            else if (cPick == 4) compKind = PropKind::Boulder;
+            addInstance(compKind, Vector3{cx, 0.0f, cz},
+                        randRange(cs ^ 0x4u, 0.0f, 2.0f * PI), 0.0f, 0.0f,
+                        randRange(cs ^ 0x5u, 0.68f, 1.15f));
+        }
     }
 
     TraceLog(LOG_INFO, "PROPS: InstancedPropSystem populated %d sculpted props across %zu cells",

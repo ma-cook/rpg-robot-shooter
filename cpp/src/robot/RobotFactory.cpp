@@ -345,13 +345,18 @@ struct RobotRig::SharedMeshes {
     Mesh upperArmBody{}, upperArmDetail{};
     Mesh lowerArmBody{}, handAccent{}, handDetail{};
     Mesh gunBody{}, gunAccent{}, gunDetail{};
+    Mesh gatlingBarrelsDetail{}, gatlingBarrelsAccent{};
     Mesh twoHandRifleBody{}, twoHandRifleAccent{}, twoHandRifleDetail{};
     Mesh shoulderCannonBody{}, shoulderCannonAccent{}, shoulderCannonDetail{};
     Mesh shoulderRocketBody{}, shoulderRocketAccent{}, shoulderRocketDetail{};
     Mesh shoulderRocketWarhead{};
+    Mesh artilleryBody{}, artilleryAccent{}, artilleryDetail{};
+    Mesh turretBaseDetail{};
+    Mesh turretHeadBody{}, turretHeadAccent{}, turretHeadDetail{}, turretOptic{};
 
     explicit SharedMeshes(const RobotBuild& b) {
-        const bool isLarge = b.robotClass == RobotClass::Large;
+        const bool isLarge = b.robotClass == RobotClass::Large ||
+                             b.robotClass == RobotClass::Titan;
         // --- Hard-Surface Mech Thigh (faceted angular armor + hydraulic frame) ---
         {
             MeshBuilder body, detail;
@@ -894,6 +899,62 @@ struct RobotRig::SharedMeshes {
             gunBody = body.upload();
             gunAccent = accent.upload();
             gunDetail = detail.upload();
+        } else if (b.weaponLoadout == WeaponLoadout::DualGatlings) {
+            // Titan Class: massive 6-barrel rotary laser gatling gun held in EACH hand.
+            MeshBuilder body, accent, detail;
+            MeshBuilder barrelsD, barrelsA;
+            const float r = b.lowerArmWidth * 0.56f;
+            const float muzzleZ = b.barrelLength * 4.55f;
+
+            // Heavy mechanical pistol grip + wrist stabilizer cradle.
+            detail.addArmorWedge(Vector3{0.0f, -r * 0.44f, r * 0.35f},
+                                 r * 0.56f, r * 0.62f, r * 0.62f, r * 0.72f,
+                                 r * 1.15f, 0.0f, r * 0.14f, -0.20f, 0.0f, 0.0f);
+            // Underslung armored power-cell drum magazine feeding the gatling.
+            accent.addHexDrum(Vector3{0.0f, -r * 0.25f, muzzleZ * 0.24f},
+                              r * 0.68f, r * 0.64f, muzzleZ * 0.34f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+            // Heavy faceted drum housing / rotary motor breech.
+            body.addChamferedHull({
+                {-r * 0.55f, r * 0.86f, r * 0.86f, 0.0f, 0.0f, 0.16f},
+                {muzzleZ * 0.34f, r * 0.90f, r * 0.90f, 0.0f, 0.0f, 0.16f},
+                {muzzleZ * 0.44f, r * 0.72f, r * 0.72f, 0.0f, 0.0f, 0.16f},
+            }, Vector3{0.0f, r * 0.44f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Top carry handle / recoil rail spanning over the housing.
+            detail.addBevelBox(Vector3{0.0f, r * 1.24f, muzzleZ * 0.16f},
+                               Vector3{r * 0.54f, r * 0.22f, muzzleZ * 0.44f}, 0.08f);
+            // Side cooling heat-sink plates on housing.
+            for (const float s : {-1.0f, 1.0f}) {
+                accent.addBevelBox(Vector3{s * r * 0.92f, r * 0.44f, muzzleZ * 0.18f},
+                                   Vector3{r * 0.22f, r * 0.68f, muzzleZ * 0.36f}, 0.08f);
+            }
+
+            // Rotating 6-barrel cluster (built centered on local (0, 0, z) so
+            // drawParts rotates it cleanly around the barrel axis by gatlingSpinAngle!).
+            const float ringR = r * 0.44f;
+            const float bLen = muzzleZ * 0.62f;
+            const float bMidZ = muzzleZ * 0.66f;
+            for (int k = 0; k < 6; ++k) {
+                const float a = (2.0f * PI * static_cast<float>(k)) / 6.0f;
+                barrelsD.addHexDrum(
+                    Vector3{std::cos(a) * ringR, std::sin(a) * ringR, bMidZ},
+                    r * 0.14f, r * 0.13f, bLen, 6, PI * 0.5f, 0.0f, 0.0f);
+            }
+            // Central drive spindle + two circular rotary clamp rings + muzzle collar.
+            barrelsD.addHexDrum(Vector3{0.0f, 0.0f, bMidZ},
+                                r * 0.20f, r * 0.18f, bLen * 0.96f, 6,
+                                PI * 0.5f, 0.0f, 0.0f);
+            for (const float cz : {muzzleZ * 0.56f, muzzleZ * 0.80f, muzzleZ * 0.95f}) {
+                barrelsA.addHexDrum(Vector3{0.0f, 0.0f, cz},
+                                    r * 0.64f, r * 0.64f, r * 0.22f, 8,
+                                    PI * 0.5f, 0.0f, 0.0f);
+            }
+
+            gunBody = body.upload();
+            gunAccent = accent.upload();
+            gunDetail = detail.upload();
+            gatlingBarrelsDetail = barrelsD.upload();
+            gatlingBarrelsAccent = barrelsA.upload();
         } else if (b.weaponLoadout == WeaponLoadout::DualRifles) {
             // Large Siege Titan: heavy angular sci-fi rifle held in EACH hand.
             MeshBuilder body, accent, detail;
@@ -939,6 +1000,62 @@ struct RobotRig::SharedMeshes {
             gunBody = body.upload();
             gunAccent = accent.upload();
             gunDetail = detail.upload();
+        } else if (b.weaponLoadout == WeaponLoadout::DualGatlings) {
+            // Titan Class: massive 6-barrel rotary laser gatling gun held in EACH hand.
+            MeshBuilder body, accent, detail;
+            MeshBuilder barrelsD, barrelsA;
+            const float r = b.lowerArmWidth * 0.56f;
+            const float muzzleZ = b.barrelLength * 4.55f;
+
+            // Heavy mechanical pistol grip + wrist stabilizer cradle.
+            detail.addArmorWedge(Vector3{0.0f, -r * 0.44f, r * 0.35f},
+                                 r * 0.56f, r * 0.62f, r * 0.62f, r * 0.72f,
+                                 r * 1.15f, 0.0f, r * 0.14f, -0.20f, 0.0f, 0.0f);
+            // Underslung armored power-cell drum magazine feeding the gatling.
+            accent.addHexDrum(Vector3{0.0f, -r * 0.25f, muzzleZ * 0.24f},
+                              r * 0.68f, r * 0.64f, muzzleZ * 0.34f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+            // Heavy faceted drum housing / rotary motor breech.
+            body.addChamferedHull({
+                {-r * 0.55f, r * 0.86f, r * 0.86f, 0.0f, 0.0f, 0.16f},
+                {muzzleZ * 0.34f, r * 0.90f, r * 0.90f, 0.0f, 0.0f, 0.16f},
+                {muzzleZ * 0.44f, r * 0.72f, r * 0.72f, 0.0f, 0.0f, 0.16f},
+            }, Vector3{0.0f, r * 0.44f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Top carry handle / recoil rail spanning over the housing.
+            detail.addBevelBox(Vector3{0.0f, r * 1.24f, muzzleZ * 0.16f},
+                               Vector3{r * 0.54f, r * 0.22f, muzzleZ * 0.44f}, 0.08f);
+            // Side cooling heat-sink plates on housing.
+            for (const float s : {-1.0f, 1.0f}) {
+                accent.addBevelBox(Vector3{s * r * 0.92f, r * 0.44f, muzzleZ * 0.18f},
+                                   Vector3{r * 0.22f, r * 0.68f, muzzleZ * 0.36f}, 0.08f);
+            }
+
+            // Rotating 6-barrel cluster (built centered on local (0, 0, z) so
+            // drawParts rotates it cleanly around the barrel axis by gatlingSpinAngle!).
+            const float ringR = r * 0.44f;
+            const float bLen = muzzleZ * 0.62f;
+            const float bMidZ = muzzleZ * 0.66f;
+            for (int k = 0; k < 6; ++k) {
+                const float a = (2.0f * PI * static_cast<float>(k)) / 6.0f;
+                barrelsD.addHexDrum(
+                    Vector3{std::cos(a) * ringR, std::sin(a) * ringR, bMidZ},
+                    r * 0.14f, r * 0.13f, bLen, 6, PI * 0.5f, 0.0f, 0.0f);
+            }
+            // Central drive spindle + two circular rotary clamp rings + muzzle collar.
+            barrelsD.addHexDrum(Vector3{0.0f, 0.0f, bMidZ},
+                                r * 0.20f, r * 0.18f, bLen * 0.96f, 6,
+                                PI * 0.5f, 0.0f, 0.0f);
+            for (const float cz : {muzzleZ * 0.56f, muzzleZ * 0.80f, muzzleZ * 0.95f}) {
+                barrelsA.addHexDrum(Vector3{0.0f, 0.0f, cz},
+                                    r * 0.64f, r * 0.64f, r * 0.22f, 8,
+                                    PI * 0.5f, 0.0f, 0.0f);
+            }
+
+            gunBody = body.upload();
+            gunAccent = accent.upload();
+            gunDetail = detail.upload();
+            gatlingBarrelsDetail = barrelsD.upload();
+            gatlingBarrelsAccent = barrelsA.upload();
         }
         if (b.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
             b.robotClass == RobotClass::Standard) {
@@ -1094,6 +1211,93 @@ struct RobotRig::SharedMeshes {
             shoulderRocketDetail = detail.upload();
             shoulderRocketWarhead = warhead.upload();
         }
+
+        // --- Titan Right-Shoulder Large Artillery Cannon (500u arcing shells) ---
+        if (b.shoulderArtillery) {
+            MeshBuilder body, accent, detail;
+            const float r = b.lowerArmWidth * 0.62f;
+            const float len = b.barrelLength * 5.20f;
+
+            // Massive armored shoulder stanchion bolted into right pauldron.
+            detail.addArmorWedge(Vector3{0.0f, -r * 1.15f, -len * 0.05f},
+                                 r * 1.25f, len * 0.26f, r * 0.88f, len * 0.20f,
+                                 r * 1.35f, 0.0f, 0.0f);
+            // Colossal armored artillery breech & ammunition drum casing.
+            body.addChamferedHull({
+                {-len * 0.36f, r * 1.32f, r * 1.22f, 0.0f, 0.0f, 0.16f},
+                {len * 0.18f,  r * 1.28f, r * 1.18f, 0.0f, 0.0f, 0.16f},
+                {len * 0.36f,  r * 0.96f, r * 0.90f, 0.0f, 0.0f, 0.16f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Sloped armored gun shield & twin hydraulic recoil recuperators.
+            body.addArmorWedge(Vector3{0.0f, r * 1.18f, len * 0.04f},
+                               r * 2.15f, r * 0.38f, r * 1.48f, r * 0.26f,
+                               len * 0.44f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            for (const float s : {-1.0f, 1.0f}) {
+                accent.addHexDrum(Vector3{s * r * 0.82f, -r * 0.45f, len * 0.32f},
+                                  r * 0.30f, r * 0.28f, len * 0.48f, 8,
+                                  PI * 0.5f, 0.0f, 0.0f);
+                accent.addBevelBox(Vector3{s * r * 1.22f, r * 0.15f, -len * 0.04f},
+                                   Vector3{r * 0.28f, r * 0.92f, len * 0.42f}, 0.08f);
+            }
+            // Long tapered siege artillery barrel + thermal sleeve + heavy slotted muzzle brake.
+            detail.addHexDrum(Vector3{0.0f, r * 0.10f, len * 0.54f},
+                              r * 0.62f, r * 0.48f, len * 0.86f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+            accent.addHexDrum(Vector3{0.0f, r * 0.10f, len * 0.52f},
+                              r * 0.72f, r * 0.68f, len * 0.16f, 8,
+                              PI * 0.5f, 0.0f, 0.0f);
+            detail.addBevelBox(Vector3{0.0f, r * 0.10f, len * 0.94f},
+                               Vector3{r * 1.38f, r * 1.12f, len * 0.15f}, 0.10f);
+
+            artilleryBody = body.upload();
+            artilleryAccent = accent.upload();
+            artilleryDetail = detail.upload();
+        }
+
+        // --- Titan Left-Shoulder Independent Dual-Rifle Tracking Turret ---
+        if (b.shoulderTurret) {
+            MeshBuilder baseD, body, accent, detail, optic;
+            const float r = b.lowerArmWidth * 0.52f;
+            const float len = b.barrelLength * 3.85f;
+
+            // Armored cylindrical turntable ring & elevated riser pedestal (clears shoulder!).
+            baseD.addHexDrum(Vector3{0.0f, -r * 1.10f, 0.0f},
+                             r * 1.42f, r * 1.18f, r * 1.65f, 8);
+            baseD.addHexDrum(Vector3{0.0f, -r * 0.28f, 0.0f},
+                             r * 1.05f, r * 1.05f, r * 0.55f, 8);
+
+            // Rotating gimbal turret head housing.
+            body.addChamferedHull({
+                {-len * 0.24f, r * 1.28f, r * 0.86f, 0.0f, 0.0f, 0.14f},
+                {len * 0.18f,  r * 1.24f, r * 0.84f, 0.0f, 0.0f, 0.14f},
+                {len * 0.30f,  r * 0.92f, r * 0.64f, 0.0f, 0.0f, 0.14f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Armored side ammo pods + dorsal sensor hood.
+            for (const float s : {-1.0f, 1.0f}) {
+                accent.addBevelBox(Vector3{s * r * 1.26f, -r * 0.04f, -len * 0.04f},
+                                   Vector3{r * 0.36f, r * 0.78f, len * 0.38f}, 0.08f);
+            }
+            // Central targeting optic visor (renders with glowing red visorMat!).
+            optic.addBevelBox(Vector3{0.0f, r * 0.46f, len * 0.26f},
+                              Vector3{r * 0.82f, r * 0.32f, r * 0.28f}, 0.06f);
+            // Twin parallel long rifle barrels flanking the turret head!
+            for (const float s : {-1.0f, 1.0f}) {
+                const float bx = s * r * 0.72f;
+                detail.addHexDrum(Vector3{bx, 0.0f, len * 0.58f},
+                                  r * 0.24f, r * 0.20f, len * 0.84f, 6,
+                                  PI * 0.5f, 0.0f, 0.0f);
+                accent.addBevelBox(Vector3{bx, r * 0.22f, len * 0.56f},
+                                   Vector3{r * 0.28f, r * 0.14f, len * 0.66f}, 0.06f);
+                detail.addBevelBox(Vector3{bx, 0.0f, len * 0.96f},
+                                   Vector3{r * 0.44f, r * 0.50f, len * 0.09f}, 0.06f);
+            }
+
+            turretBaseDetail = baseD.upload();
+            turretHeadBody = body.upload();
+            turretHeadAccent = accent.upload();
+            turretHeadDetail = detail.upload();
+            turretOptic = optic.upload();
+        }
     }
 
     ~SharedMeshes() {
@@ -1124,6 +1328,8 @@ struct RobotRig::SharedMeshes {
         freeMesh(gunBody);
         freeMesh(gunAccent);
         freeMesh(gunDetail);
+        freeMesh(gatlingBarrelsDetail);
+        freeMesh(gatlingBarrelsAccent);
         freeMesh(twoHandRifleBody);
         freeMesh(twoHandRifleAccent);
         freeMesh(twoHandRifleDetail);
@@ -1134,14 +1340,22 @@ struct RobotRig::SharedMeshes {
         freeMesh(shoulderRocketAccent);
         freeMesh(shoulderRocketDetail);
         freeMesh(shoulderRocketWarhead);
+        freeMesh(artilleryBody);
+        freeMesh(artilleryAccent);
+        freeMesh(artilleryDetail);
+        freeMesh(turretBaseDetail);
+        freeMesh(turretHeadBody);
+        freeMesh(turretHeadAccent);
+        freeMesh(turretHeadDetail);
+        freeMesh(turretOptic);
     }
 
     SharedMeshes(const SharedMeshes&) = delete;
     SharedMeshes& operator=(const SharedMeshes&) = delete;
 
     static std::shared_ptr<SharedMeshes> acquire(const RobotBuild& build) {
-        static std::weak_ptr<SharedMeshes> cache[3];
-        const int slot = std::clamp(static_cast<int>(build.robotClass), 0, 2);
+        static std::weak_ptr<SharedMeshes> cache[4];
+        const int slot = std::clamp(static_cast<int>(build.robotClass), 0, 3);
         auto shared = cache[slot].lock();
         if (!shared) {
             shared = std::make_shared<SharedMeshes>(build);
@@ -1286,6 +1500,45 @@ RobotBuild largeBuild() {
     const float unscaledTop = build.headY + build.headHeight * 0.5f + 0.30f;
     const float targetTop = standardBuild().topHeight * 2.0f;
     scaleSkeleton(build, targetTop / unscaledTop);
+    return build;
+}
+
+RobotBuild titanBuild() {
+    const RobotBuild large = largeBuild();
+    RobotBuild build = large;
+    build.robotClass = RobotClass::Titan;
+    build.weaponLoadout = WeaponLoadout::DualGatlings;
+    build.weaponRange = 300.0f;      // 300u dual rotary laser gatling guns
+    build.weaponDamage = 1.25f;      // 100 shots/sec combined rapid laser stream
+    build.colors.body = 0x2a2f3a;    // dark obsidian warlord steel
+    build.colors.accent = 0xd93829;  // crimson-vermilion siege trim
+
+    // Exact Titan Class specs:
+    // - 1.5x bigger than the Large robot (~22.2u tall)
+    // - 2x health, shield, and energy of the Large robot
+    // - 30% less speed than the Large robot (0.70x Large speed)
+    // - Dual hand-held rotary laser gatling guns
+    // - Right-shoulder 500u arching artillery cannon
+    // - Left-shoulder independent tracking dual-rifle turret
+    build.speed = large.speed * 0.70f;
+    build.torsoHealth = large.torsoHealth * 2.0f;
+    build.headHealth = large.headHealth * 2.0f;
+    build.armHealth = large.armHealth * 2.0f;
+    build.legHealth = large.legHealth * 2.0f;
+    build.shield = large.shield * 2.0f;
+    build.maxEnergy = large.maxEnergy * 2.0f;
+    build.energyRegen = large.energyRegen * 2.0f;
+    build.shoulderLasers = false;
+    build.shoulderRocketRight = false;
+    build.shoulderRocketLeft = false;
+    build.shoulderArtillery = true;
+    build.shoulderTurret = true;
+
+    scaleSkeleton(build, 1.5f);
+    // Preserve exact 1.5x scaling of Large's already-scaled neck gap and total height.
+    build.headY = large.headY * 1.5f;
+    build.eyeHeight = large.eyeHeight * 1.5f;
+    build.topHeight = large.topHeight * 1.5f;
     return build;
 }
 
@@ -1656,8 +1909,11 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
     pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
     const float r = build_.lowerArmWidth * 0.54f;
     const float barrelReach =
-        build_.weaponLoadout == WeaponLoadout::DualRifles ? build_.barrelLength * 4.30f
-                                                          : build_.barrelLength * 2.25f;
+        build_.weaponLoadout == WeaponLoadout::DualGatlings
+            ? build_.barrelLength * 4.55f
+            : (build_.weaponLoadout == WeaponLoadout::DualRifles
+                   ? build_.barrelLength * 4.30f
+                   : build_.barrelLength * 2.25f);
     pose.muzzle = Vector3Add(
         pose.wrist,
         Vector3Add(Vector3Scale(lowerDir, barrelReach), Vector3Scale(lowerUp, r * 0.46f)));
@@ -1915,6 +2171,30 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         }
     }
 
+    // --- Titan Right-Shoulder Large Artillery Cannon -------------------------
+    if (build_.shoulderArtillery && m.artilleryBody.vertexCount > 0) {
+        const Vector3 pivot = shoulderArtilleryPivot();
+        const Matrix artXf = part(pivot, -artilleryPitch, 0.0f, 0.0f);
+        drawPart(*this, m.artilleryBody, bodyMat, artXf, body);
+        drawPart(*this, m.artilleryAccent, accentMat, artXf, body);
+        if (detail) drawPart(*this, m.artilleryDetail, detailMat, artXf, body);
+    }
+
+    // --- Titan Left-Shoulder Independent Dual-Rifle Tracking Turret ----------
+    if (build_.shoulderTurret && m.turretHeadBody.vertexCount > 0) {
+        const Vector3 pivot = shoulderTurretPivotLocal();
+        if (detail && m.turretBaseDetail.vertexCount > 0) {
+            drawPart(*this, m.turretBaseDetail, detailMat, placed(pivot), body);
+        }
+        const Matrix turretXf = part(pivot, -shoulderTurretPitch, 0.0f, shoulderTurretYaw);
+        drawPart(*this, m.turretHeadBody, bodyMat, turretXf, body);
+        drawPart(*this, m.turretHeadAccent, accentMat, turretXf, body);
+        if (detail) drawPart(*this, m.turretHeadDetail, detailMat, turretXf, body);
+        if (m.turretOptic.vertexCount > 0) {
+            drawPart(*this, m.turretOptic, visorMat, turretXf, body);
+        }
+    }
+
     // --- Head / neck / visor (body space; skipped in first person or head kill) -
     if (!hideFace && !omitHead) {
         const Matrix headXf = placed(Vector3{0.0f, build_.headY, 0.0f});
@@ -1950,13 +2230,23 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         drawPart(*this, m.handAccent, accentMat, wristXf, body);
         if (detail) drawPart(*this, m.handDetail, detailMat, wristXf, body);
 
-        // DualPistols (Small) and DualRifles (Large): draw weapon held in each equipped hand.
+        // DualPistols (Small), DualRifles (Large), and DualGatlings (Titan):
+        // draw weapon held in each equipped hand.
         if (build_.weaponLoadout != WeaponLoadout::TwoHandedRifle &&
             handWeaponVisible[left ? 0 : 1] &&
             m.gunBody.vertexCount > 0) {
             drawPart(*this, m.gunBody, bodyMat, wristXf, body);
             drawPart(*this, m.gunAccent, accentMat, wristXf, body);
             if (detail) drawPart(*this, m.gunDetail, detailMat, wristXf, body);
+            if (build_.weaponLoadout == WeaponLoadout::DualGatlings &&
+                m.gatlingBarrelsDetail.vertexCount > 0) {
+                const float r = build_.lowerArmWidth * 0.56f;
+                Matrix spinXf = MatrixRotateZ(left ? gatlingSpinAngle : -gatlingSpinAngle);
+                spinXf = MatrixMultiply(spinXf, MatrixTranslate(0.0f, r * 0.44f, 0.0f));
+                spinXf = MatrixMultiply(spinXf, wristXf);
+                drawPart(*this, m.gatlingBarrelsDetail, detailMat, spinXf, body);
+                if (detail) drawPart(*this, m.gatlingBarrelsAccent, accentMat, spinXf, body);
+            }
         }
     }
 
@@ -2135,6 +2425,93 @@ Vector3 RobotRig::rocketMuzzleWorld(bool rightSide) const {
     const Vector3 pivot = shoulderRocketPivot(rightSide);
     const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
     return localToWorld(Vector3Add(pivot, Vector3Scale(aimDir, shoulderRocketNozzleZ())));
+}
+
+Vector3 RobotRig::shoulderArtilleryPivot() const {
+    // Right shoulder (-X in right-handed +Z forward rig space).
+    return Vector3{-build_.shoulderX * 1.06f,
+                   build_.torsoTopY + build_.torsoTopHeight * 0.72f,
+                   build_.shoulderZ + build_.torsoTopDepth * 0.04f};
+}
+
+Vector3 RobotRig::shoulderTurretPivotLocal() const {
+    // Left shoulder (+X in right-handed +Z forward rig space), mounted high
+    // on its armored riser pedestal for clean clearance over the pauldron.
+    return Vector3{build_.shoulderX * 1.06f,
+                   build_.torsoTopY + build_.torsoTopHeight * 0.86f,
+                   build_.shoulderZ + build_.torsoTopDepth * 0.06f};
+}
+
+Vector3 RobotRig::artilleryMuzzleWorld() const {
+    const Vector3 pivot = shoulderArtilleryPivot();
+    const float r = build_.lowerArmWidth * 0.62f;
+    const float len = build_.barrelLength * 5.20f;
+    const Vector3 aimDir{0.0f, std::sin(artilleryPitch), std::cos(artilleryPitch)};
+    const Vector3 upDir{0.0f, std::cos(artilleryPitch), -std::sin(artilleryPitch)};
+    const Vector3 localTip = Vector3Add(
+        pivot, Vector3Add(Vector3Scale(aimDir, len * 1.02f), Vector3Scale(upDir, r * 0.10f)));
+    return localToWorld(localTip);
+}
+
+Vector3 RobotRig::shoulderTurretPivotWorld() const {
+    return localToWorld(shoulderTurretPivotLocal());
+}
+
+Vector3 RobotRig::shoulderTurretMuzzleWorld(bool rightBarrel) const {
+    const Vector3 pivot = shoulderTurretPivotLocal();
+    const float r = build_.lowerArmWidth * 0.52f;
+    const float len = build_.barrelLength * 3.85f;
+    const float bx = (rightBarrel ? -1.0f : 1.0f) * r * 0.72f;
+    Vector3 tip{bx, 0.0f, len * 1.02f};
+    tip = Vector3RotateByAxisAngle(tip, Vector3{1.0f, 0.0f, 0.0f}, -shoulderTurretPitch);
+    tip = Vector3RotateByAxisAngle(tip, Vector3{0.0f, 1.0f, 0.0f}, shoulderTurretYaw);
+    return localToWorld(Vector3Add(pivot, tip));
+}
+
+bool RobotRig::canShoulderTurretFireAt(const Vector3& targetWorld) const {
+    if (!build_.shoulderTurret) return false;
+    const Vector3 pivotW = shoulderTurretPivotWorld();
+    const Vector3 toTarget = Vector3Subtract(targetWorld, pivotW);
+    const float dist = Vector3Length(toTarget);
+    if (dist < 1.0f) return false;
+    const Vector3 worldDir = Vector3Scale(toTarget, 1.0f / dist);
+
+    // 1. Body-local angular safe-arc guard: Left shoulder sits at +X; the
+    //    Titan's head, upper torso, and right-shoulder Artillery Cannon occupy
+    //    the -X side below high elevation. Block firing across -X into the body!
+    const float cosY = std::cos(-yaw);
+    const float sinY = std::sin(-yaw);
+    const Vector3 localDir{
+        worldDir.x * cosY + worldDir.z * sinY,
+        worldDir.y,
+        -worldDir.x * sinY + worldDir.z * cosY};
+    if (localDir.x < -0.22f && localDir.y < 0.34f) {
+        return false;
+    }
+
+    // 2. Authoritative self-occlusion check: cast from BOTH turret barrel
+    //    muzzles toward the target against the Titan's own hitboxes AND the
+    //    right-shoulder artillery cannon volume so shots NEVER pass through the Titan!
+    const Vector3 artPivotW = localToWorld(shoulderArtilleryPivot());
+    const float artRadius = build_.lowerArmWidth * 1.45f;
+    for (const bool rb : {true, false}) {
+        const Vector3 muzzle = shoulderTurretMuzzleWorld(rb);
+        const Vector3 seg = Vector3Subtract(targetWorld, muzzle);
+        const float segDist = Vector3Length(seg);
+        if (segDist < 1.0f) return false;
+        const Vector3 dir = Vector3Scale(seg, 1.0f / segDist);
+        if (rayHit(Ray{muzzle, dir}, segDist) >= 0.0f) {
+            return false;
+        }
+        // Check right-shoulder artillery breech/cannon sphere
+        const Vector3 toArt = Vector3Subtract(artPivotW, muzzle);
+        const float proj = Vector3DotProduct(toArt, dir);
+        if (proj > 0.0f && proj < segDist) {
+            const float perpSq = Vector3LengthSqr(toArt) - proj * proj;
+            if (perpSq < artRadius * artRadius) return false;
+        }
+    }
+    return true;
 }
 
 Vector3 RobotRig::rifleGripWorld() const {

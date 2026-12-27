@@ -2,6 +2,8 @@
 
 #include "ai/TacticalMap.hpp"
 #include "core/MatchConfig.hpp"
+#include "weapons/LaserSystem.hpp"
+#include "weapons/RocketSystem.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
@@ -103,6 +105,15 @@ void AIRobot::onFireRocket(
     if (callback) rocketCallbacks_.push_back(std::move(callback));
 }
 
+void AIRobot::onFireArtillery(
+    std::function<void(const Vector3& origin, const Vector3& launchVelocity)> callback) {
+    if (callback) artilleryCallbacks_.push_back(std::move(callback));
+}
+
+void AIRobot::onFireShoulderTurret(std::function<void(const LaserShot&)> callback) {
+    if (callback) shoulderTurretCallbacks_.push_back(std::move(callback));
+}
+
 void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
     // Gunfire is audible across the player detection distance (kPlayerDetectionRange).
     if (sourceTeam == teamId) return;
@@ -150,8 +161,10 @@ void AIRobot::updateLod(const std::vector<AiTargetSnapshot>& targets, float dt) 
     const float dx = position.x - playerTarget->position.x;
     const float dz = position.z - playerTarget->position.z;
     const float distance = std::sqrt(dx * dx + dz * dz);
+    const float activeDist =
+        build().robotClass == RobotClass::Titan ? 520.0f : kLodActiveDistance;
     AiLod next = AiLod::Dormant;
-    if (activeTimer_ > 0.0f || distance < kLodActiveDistance) {
+    if (activeTimer_ > 0.0f || distance < activeDist) {
         next = AiLod::Active;
     } else if (distance < kLodCoarseDistance) {
         next = AiLod::Coarse;
@@ -183,6 +196,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
             build().radius, build().weaponRange, build().robotClass,
             (build().shoulderRocketRight || build().shoulderRocketLeft) &&
                 rocketCooldownTimer_ <= 0.0f,
+            build().shoulderArtillery && artilleryCooldownTimer_ <= 0.0f,
         };
         cachedIntent_ = tactics_.update(thinkDt, self, targets, lod_);
         hasThinkIntent_ = true;
@@ -274,10 +288,14 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     }
 
     applyIntent(cachedIntent_, dt);
+    if (build().shoulderTurret) {
+        updateShoulderTurret(dt, targets);
+    }
     // These commands are edge/pulse intents. Movement, aim, jet sustain and
     // stance remain cached until the next tactical think.
     cachedIntent_.fire = false;
     cachedIntent_.fireRocket = false;
+    cachedIntent_.fireArtillery = false;
     cachedIntent_.dash = false;
     cachedIntent_.jump = false;
 }
@@ -406,7 +424,8 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     if (!stationaryDormant) {
         updateVerticalMotion(dt);
         if (arena_) {
-            const bool isLarge = build().robotClass == RobotClass::Large;
+            const bool isLarge = build().robotClass == RobotClass::Large ||
+                                 build().robotClass == RobotClass::Titan;
             if (isLarge && intendedSpeed > 0.0f) {
                 // Large Siege Titans instantly smash through every standing
                 // building piece their body contacts as they march forward!
@@ -497,13 +516,220 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         rocketCooldownTimer_ = std::max(0.0f, rocketCooldownTimer_ - dt);
         rig.shoulderRocketLoaded = (rocketCooldownTimer_ <= 0.0f);
     }
+    if (artilleryCooldownTimer_ > 0.0f) {
+        artilleryCooldownTimer_ = std::max(0.0f, artilleryCooldownTimer_ - dt);
+    }
+    if (build().shoulderArtillery) {
+        rig.artilleryPitch += (artilleryTargetPitch_ - rig.artilleryPitch) *
+                              (1.0f - std::exp(-5.0f * dt));
+    }
 
-    if (intent.fire && health > 0.0f) {
+    // Titan dual rotary gatling guns: fire continuously at 100 shots/second
+    // across a 300-unit radius while spinning both 6-barrel assemblies.
+    if (build().weaponLoadout == WeaponLoadout::DualGatlings) {
+        if (intent.fire && health > 0.0f) {
+            gatlingBurstHold_ = 0.22f;
+        }
+        if (gatlingBurstHold_ > 0.0f && health > 0.0f) {
+            gatlingBurstHold_ = std::max(0.0f, gatlingBurstHold_ - dt);
+            rig.gatlingSpinAngle += dt * 32.0f;
+            if (rig.gatlingSpinAngle > PI * 200.0f) {
+                rig.gatlingSpinAngle = std::fmod(rig.gatlingSpinAngle, PI * 2.0f);
+            }
+            const bool leftAlive = !parts[static_cast<int>(RobotPart::ArmL)].destroyed;
+            const bool rightAlive = !parts[static_cast<int>(RobotPart::ArmR)].destroyed;
+            const float rateScale = (leftAlive && rightAlive) ? 1.0f
+                                    : ((leftAlive || rightAlive) ? 0.5f : 0.0f);
+            if (rateScale > 0.0f) {
+                gatlingFireAccum_ += dt * kGatlingShotsPerSec * rateScale;
+                int firedThisFrame = 0;
+                while (gatlingFireAccum_ >= 1.0f && firedThisFrame < 8) {
+                    gatlingFireAccum_ -= 1.0f;
+                    fireSingleGatlingBolt();
+                    ++firedThisFrame;
+                }
+            }
+        } else {
+            gatlingFireAccum_ = 0.0f;
+        }
+    } else if (intent.fire && health > 0.0f) {
         fire();
     }
+
     if (intent.fireRocket && health > 0.0f && rocketCooldownTimer_ <= 0.0f &&
         (build().shoulderRocketRight || build().shoulderRocketLeft)) {
         fireShoulderRocket();
+    }
+    if (intent.fireArtillery && health > 0.0f && artilleryCooldownTimer_ <= 0.0f &&
+        build().shoulderArtillery) {
+        fireArtillery(intent.artilleryTarget);
+    }
+}
+
+void AIRobot::fireSingleGatlingBolt() {
+    if (fireCallbacks_.empty()) return;
+    const bool leftAlive = !parts[static_cast<int>(RobotPart::ArmL)].destroyed;
+    const bool rightAlive = !parts[static_cast<int>(RobotPart::ArmR)].destroyed;
+    if (!leftAlive && !rightAlive) return;
+
+    bool useLeft = gatlingNextLeft_;
+    if (useLeft && !leftAlive) useLeft = false;
+    if (!useLeft && !rightAlive) useLeft = true;
+    gatlingNextLeft_ = !useLeft;
+
+    const RobotBuild& b = build();
+    const Vector3 muzzle = rig.muzzleWorld(useLeft);
+    // Subtle natural rotary-barrel dispersion so the 100/s laser torrent fans realistically.
+    const float dist = std::max(4.0f, Vector3Distance(muzzle, aimTarget_));
+    const float jitterScale = dist * 0.014f;
+    const Vector3 jitter{
+        (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale,
+        (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale * 0.7f,
+        (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale,
+    };
+    const LaserShot shot{
+        useLeft ? muzzle : Vector3{},
+        useLeft ? Vector3{} : muzzle,
+        Vector3Add(aimTarget_, jitter),
+        this,
+        useLeft,
+        !useLeft,
+        Vector3{},
+        Vector3{},
+        false,
+        false,
+        b.weaponRange,
+        b.weaponDamage,
+        kGatlingEnergyCost,
+    };
+    for (const auto& callback : fireCallbacks_) {
+        callback(shot);
+    }
+}
+
+void AIRobot::fireArtillery(const Vector3& targetWorld) {
+    if (artilleryCallbacks_.empty() || artilleryCooldownTimer_ > 0.0f) return;
+    if (parts[static_cast<int>(RobotPart::Torso)].destroyed) return;
+
+    // First pass computes ballistic launch elevation; second pass samples the
+    // exact elevated barrel muzzle position so the shell leaves the cannon tip.
+    float pitch = 0.55f;
+    (void)RocketSystem::computeArtilleryVelocity(rig.artilleryMuzzleWorld(), targetWorld, &pitch);
+    artilleryTargetPitch_ = pitch;
+    rig.artilleryPitch = pitch;
+
+    const Vector3 origin = rig.artilleryMuzzleWorld();
+    const Vector3 launchVel =
+        RocketSystem::computeArtilleryVelocity(origin, targetWorld, &pitch);
+    artilleryTargetPitch_ = pitch;
+    rig.artilleryPitch = pitch;
+
+    artilleryCooldownTimer_ = kArtilleryCooldown;
+    for (auto& cb : artilleryCallbacks_) {
+        cb(origin, launchVel);
+    }
+}
+
+void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>& targets) {
+    if (shoulderTurretCooldownTimer_ > 0.0f) {
+        shoulderTurretCooldownTimer_ = std::max(0.0f, shoulderTurretCooldownTimer_ - dt);
+    }
+    if (health <= 0.0f || parts[static_cast<int>(RobotPart::Torso)].destroyed ||
+        lod_ == AiLod::Dormant) {
+        return;
+    }
+
+    // Independently acquire the closest living hostile within 350u rifle range
+    // (prioritizing the player so the shoulder turret tracks and engages
+    // independently of the Titan's facing yaw and other weaponry).
+    const Vector3 pivotW = rig.shoulderTurretPivotWorld();
+    const AiTargetSnapshot* bestTarget = nullptr;
+    float bestScore = 1e30f;
+    for (const AiTargetSnapshot& candidate : targets) {
+        if (candidate.entity == nullptr || candidate.dead || candidate.teamId == teamId) {
+            continue;
+        }
+        const float dist = Vector3Distance(pivotW, candidate.position);
+        if (dist > LaserSystem::kRifleRange || dist < 4.0f) continue;
+        const float score = dist - (candidate.isPlayer ? 80.0f : 0.0f);
+        if (score < bestScore) {
+            bestScore = score;
+            bestTarget = &candidate;
+        }
+    }
+
+    if (bestTarget == nullptr) {
+        // Gently return turret to forward standby orientation when no hostile in range.
+        rig.shoulderTurretYaw +=
+            wrapAngle(0.0f - rig.shoulderTurretYaw) * (1.0f - std::exp(-3.5f * dt));
+        rig.shoulderTurretPitch +=
+            (0.0f - rig.shoulderTurretPitch) * (1.0f - std::exp(-3.5f * dt));
+        return;
+    }
+
+    const float dist = Vector3Distance(pivotW, bestTarget->position);
+    const float leadT = std::min(dist / LaserSystem::kBoltSpeed, 1.5f) * 0.55f;
+    const Vector3 targetAim{
+        bestTarget->position.x + bestTarget->velocity.x * leadT,
+        bestTarget->position.y + 1.85f,
+        bestTarget->position.z + bestTarget->velocity.z * leadT,
+    };
+
+    // Transform target direction into Titan body-local space (+Z forward, +X left shoulder).
+    const Vector3 worldDelta = Vector3Subtract(targetAim, pivotW);
+    const float deltaLen = Vector3Length(worldDelta);
+    if (deltaLen < 1.0f) return;
+    const Vector3 worldDir = Vector3Scale(worldDelta, 1.0f / deltaLen);
+
+    const float cosY = std::cos(-yaw);
+    const float sinY = std::sin(-yaw);
+    const Vector3 localDir{
+        worldDir.x * cosY + worldDir.z * sinY,
+        worldDir.y,
+        -worldDir.x * sinY + worldDir.z * cosY,
+    };
+    const float horiz = std::sqrt(localDir.x * localDir.x + localDir.z * localDir.z);
+    float desiredYaw = std::atan2(localDir.x, localDir.z);
+    float desiredPitch =
+        std::clamp(std::atan2(localDir.y, std::max(horiz, 1e-4f)), -0.68f, 0.85f);
+
+    // Clamp visual turret slew away from the Titan's own head/torso/artillery
+    // (-X wedge) so the barrels never swing through the Titan's own body.
+    if (desiredYaw < -0.22f && desiredPitch < 0.34f) {
+        desiredYaw = (desiredYaw > -PI * 0.5f) ? -0.22f : -PI + 0.22f;
+    }
+
+    const float slewBlend = 1.0f - std::exp(-7.5f * dt);
+    rig.shoulderTurretYaw =
+        wrapAngle(rig.shoulderTurretYaw + wrapAngle(desiredYaw - rig.shoulderTurretYaw) * slewBlend);
+    rig.shoulderTurretPitch += (desiredPitch - rig.shoulderTurretPitch) * slewBlend;
+
+    // Fire twin rifles only when tracked onto the target AND the authoritative
+    // self-occlusion guard confirms neither barrel shoots through the Titan.
+    const float yawErr = std::fabs(wrapAngle(desiredYaw - rig.shoulderTurretYaw));
+    const float pitchErr = std::fabs(desiredPitch - rig.shoulderTurretPitch);
+    if (shoulderTurretCooldownTimer_ <= 0.0f && !shoulderTurretCallbacks_.empty() &&
+        yawErr < 0.24f && pitchErr < 0.24f &&
+        rig.canShoulderTurretFireAt(targetAim)) {
+        const LaserShot shot{
+            rig.shoulderTurretMuzzleWorld(false),  // left rifle barrel
+            rig.shoulderTurretMuzzleWorld(true),   // right rifle barrel
+            targetAim,
+            this,
+            true,
+            true,
+            Vector3{},
+            Vector3{},
+            false,
+            false,
+            LaserSystem::kRifleRange,
+            LaserSystem::kRifleDamage,
+            0.0f,  // independent turret runs on its own auxiliary capacitor
+        };
+        shoulderTurretCooldownTimer_ = kShoulderTurretCooldown;
+        for (const auto& cb : shoulderTurretCallbacks_) {
+            cb(shot);
+        }
     }
 }
 

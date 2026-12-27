@@ -7,6 +7,7 @@ int ExperienceSystem::expForRobotClass(RobotClass robotClass) {
         case RobotClass::Standard: return kSmallRobotExp;
         case RobotClass::Heavy:    return kMediumRobotExp;
         case RobotClass::Large:    return kLargeRobotExp;
+        case RobotClass::Titan:    return kTitanRobotExp;
     }
     return kSmallRobotExp;
 }

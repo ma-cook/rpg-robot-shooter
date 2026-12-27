@@ -89,9 +89,24 @@ public:
 
     /** Cooldown (seconds) between Large AI shoulder-mounted rocket salvos. */
     static constexpr float kShoulderRocketCooldown = 5.0f;
+    /** Titan dual rotary gatling fire rate (100 laser shots/second total). */
+    static constexpr float kGatlingShotsPerSec = 100.0f;
+    /** Energy cost per individual Titan gatling laser bolt. */
+    static constexpr float kGatlingEnergyCost = 0.35f;
+    /** Cooldown (seconds) between Titan right-shoulder 500u artillery shells. */
+    static constexpr float kArtilleryCooldown = 6.5f;
+    /** Cooldown (seconds) between Titan left-shoulder dual-rifle turret salvos. */
+    static constexpr float kShoulderTurretCooldown = 1.15f;
 
     /** Register a callback invoked whenever a Large AI fires a shoulder rocket. */
     void onFireRocket(std::function<void(const Vector3& origin, const Vector3& dir)> callback);
+
+    /** Register a callback invoked whenever a Titan fires an arcing artillery shell. */
+    void onFireArtillery(
+        std::function<void(const Vector3& origin, const Vector3& launchVelocity)> callback);
+
+    /** Register a callback invoked whenever a Titan's independent shoulder turret fires. */
+    void onFireShoulderTurret(std::function<void(const LaserShot&)> callback);
 
     /** Report an audible hostile volley; nearby shots update the last-known threat. */
     void notifyHostileShot(const Vector3& shotPosition, int sourceTeam);
@@ -186,8 +201,14 @@ private:
 
     /** Invoke the registered onFire callbacks with a LaserShot. */
     void fire();
+    /** Fire one rotary gatling bolt from an alternating surviving hand (Titan). */
+    void fireSingleGatlingBolt();
     /** Launch a shoulder-mounted rocket from the alternating right/left pod (Large class). */
     void fireShoulderRocket();
+    /** Launch a high-arcing parabolic cannon shell from the right shoulder (Titan class). */
+    void fireArtillery(const Vector3& targetWorld);
+    /** Track and independently fire the left-shoulder dual-rifle turret (Titan class). */
+    void updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>& targets);
 
     // Mobility helpers (player-parity physics, see PlayerRobot).
     bool tryJump();
@@ -224,7 +245,15 @@ private:
     float raiseBlend_ = 0.0f;  // shoulder-aim pose blend
     std::vector<std::function<void(const LaserShot&)>> fireCallbacks_;
     std::vector<std::function<void(const Vector3&, const Vector3&)>> rocketCallbacks_;
+    std::vector<std::function<void(const Vector3&, const Vector3&)>> artilleryCallbacks_;
+    std::vector<std::function<void(const LaserShot&)>> shoulderTurretCallbacks_;
     float rocketCooldownTimer_ = 0.0f;
+    float gatlingFireAccum_ = 0.0f;
+    float gatlingBurstHold_ = 0.0f;
+    bool gatlingNextLeft_ = true;
+    float artilleryCooldownTimer_ = 1.5f;
+    float artilleryTargetPitch_ = 0.42f;
+    float shoulderTurretCooldownTimer_ = 0.8f;
 
     // Jump/jet state.
     bool grounded_ = true;

@@ -33,6 +33,10 @@ public:
         JerseyBarrier,
         Boulder,
         PipeConduit,
+        RubbleMound,
+        WreckedChassis,
+        ScrapPile,
+        CollapsedGirder,
         Count
     };
     static constexpr int kPropKindCount = static_cast<int>(PropKind::Count);
@@ -86,6 +90,10 @@ private:
         SurfaceKind::Concrete,   // JerseyBarrier
         SurfaceKind::Sand,       // Boulder
         SurfaceKind::FacadeTrim, // PipeConduit
+        SurfaceKind::Concrete,   // RubbleMound
+        SurfaceKind::Metal,      // WreckedChassis
+        SurfaceKind::FacadeTrim, // ScrapPile
+        SurfaceKind::Metal,      // CollapsedGirder
     };
     bool meshesReady_ = false;
     int totalInstances_ = 0;

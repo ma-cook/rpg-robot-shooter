@@ -275,21 +275,30 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
         bolt.impact = trace.distance < maxRange - 0.5f;
         bolts_.push_back(bolt);
 
-          // Muzzle flash exactly at the barrel tip.
-          flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
-          // Matching flash light: the shot illuminates its surroundings.
-          if (lighting_ != nullptr) {
-              const Vector3 flashColor = friendly ? Vector3{0.35f, 0.62f, 1.0f}
-                                                  : Vector3{1.0f, 0.3f, 0.25f};
-              lighting_->registerPointLight(muzzle, flashColor, 3.5f, 6.0f, false, 0,
-                                            false, kMuzzleFlashLifetime);
-          }
+        if (flashes_.size() < 64) {
+            flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
+        }
+        // Matching flash light: throttled so 100/s rotary gatling bolts don't
+        // spam dynamic point lights every millisecond.
+        if (lighting_ != nullptr && muzzleFlashLightCooldown_ <= 0.0f) {
+            const Vector3 flashColor = friendly ? Vector3{0.35f, 0.62f, 1.0f}
+                                                : Vector3{1.0f, 0.3f, 0.25f};
+            lighting_->registerPointLight(muzzle, flashColor, 3.5f, 6.0f, false, 0,
+                                          false, kMuzzleFlashLifetime);
+            muzzleFlashLightCooldown_ = 0.045f;
+        }
       }
 
       return damageDealt;
   }
 
 void LaserSystem::update(float dt) {
+    if (muzzleFlashLightCooldown_ > 0.0f) {
+        muzzleFlashLightCooldown_ = std::max(0.0f, muzzleFlashLightCooldown_ - dt);
+    }
+    if (impactFlashLightCooldown_ > 0.0f) {
+        impactFlashLightCooldown_ = std::max(0.0f, impactFlashLightCooldown_ - dt);
+    }
       for (size_t i = bolts_.size(); i-- > 0;) {
           Bolt& bolt = bolts_[i];
           const float prevTraveled = bolt.traveled;
@@ -345,14 +354,17 @@ void LaserSystem::update(float dt) {
           bolt.traveled = nextTraveled;
           if (bolt.traveled >= bolt.distance) {
               if (bolt.impact) {
-                  flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f});
-                  // Impact flash light where the bolt detonates.
-                  if (lighting_ != nullptr) {
+                  if (flashes_.size() < 64) {
+                      flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f});
+                  }
+                  // Impact flash light where the bolt detonates (throttled for gatlings).
+                  if (lighting_ != nullptr && impactFlashLightCooldown_ <= 0.0f) {
                       const Vector3 flashColor = bolt.friendly
                                                      ? Vector3{0.35f, 0.62f, 1.0f}
                                                      : Vector3{1.0f, 0.3f, 0.25f};
                       lighting_->registerPointLight(bolt.end, flashColor, 5.0f, 8.0f,
                                                     false, 0, false, kImpactLifetime);
+                      impactFlashLightCooldown_ = 0.045f;
                   }
               }
               bolts_.erase(bolts_.begin() + static_cast<long>(i));

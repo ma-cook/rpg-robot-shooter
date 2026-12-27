@@ -78,6 +78,49 @@ bool RocketSystem::fireIndependent(const Vector3& origin, const Vector3& directi
     return true;
 }
 
+Vector3 RocketSystem::computeArtilleryVelocity(const Vector3& origin,
+                                               const Vector3& target,
+                                               float* pitchOut) {
+    Vector3 horiz{target.x - origin.x, 0.0f, target.z - origin.z};
+    float dist = Vector3Length(horiz);
+    if (dist < 1.0f) {
+        horiz = Vector3{0.0f, 0.0f, 1.0f};
+        dist = 1.0f;
+    } else {
+        horiz = Vector3Scale(horiz, 1.0f / dist);
+    }
+    const float clampedDist = std::min(dist, kArtilleryMaxRange);
+    // Smooth parabolic flight time yielding a dramatic high arc from 25u..500u
+    // (~1.7s at 40u, ~4.6s at 300u, ~6.0s at 500u with ~45 deg launch angle).
+    const float flightTime = std::clamp(std::sqrt(clampedDist * 0.072f), 0.85f, 6.2f);
+    const float vx = horiz.x * (clampedDist / flightTime);
+    const float vz = horiz.z * (clampedDist / flightTime);
+    const float dy = target.y - origin.y;
+    const float vy = (dy + 0.5f * kArtilleryGravity * flightTime * flightTime) / flightTime;
+    if (pitchOut != nullptr) {
+        const float vh = std::hypot(vx, vz);
+        *pitchOut = std::clamp(std::atan2(vy, std::max(1e-4f, vh)), 0.12f, 1.25f);
+    }
+    return Vector3{vx, vy, vz};
+}
+
+bool RocketSystem::fireArtilleryShell(const Vector3& origin,
+                                      const Vector3& launchVelocity,
+                                      Damageable* source) {
+    if (Vector3LengthSqr(launchVelocity) < 1.0f) return false;
+    Rocket shell;
+    shell.position = origin;
+    shell.velocity = launchVelocity;
+    shell.source = source;
+    shell.directDamage = kArtilleryDirectDamage;
+    shell.splashDamage = kArtillerySplashDamage;
+    shell.splashRadius = kArtillerySplashRadius;
+    shell.gravity = kArtilleryGravity;
+    shell.isArtillery = true;
+    rockets_.push_back(shell);
+    return true;
+}
+
 RocketSystem::RocketState RocketSystem::rocketState(int index) const {
     RocketState state;
     if (index < 0 || index >= static_cast<int>(rockets_.size())) return state;
@@ -179,7 +222,8 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
     if (hit && bestT <= segLen) {
         const Vector3 point = Vector3Add(prev, Vector3Scale(hitDirection, bestT));
         explode(point, hitEntity, hitPart, rocket.source,
-                rocket.directDamage, rocket.splashDamage);
+                rocket.directDamage, rocket.splashDamage,
+                rocket.splashRadius, rocket.isArtillery);
         rocket.age = kMaxAge;  // flagged for removal by update()
         return;
     }
@@ -190,7 +234,8 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
 
 void RocketSystem::explode(const Vector3& point, Damageable* direct,
                            RobotPart directPart, Damageable* source,
-                           float directDamage, float splashDamage) {
+                           float directDamage, float splashDamage,
+                           float splashRadius, bool isArtillery) {
     if (direct != nullptr && damageSystem_.isAlive(*direct)) {
         damageSystem_.applyDamage(*direct, directDamage, point, directPart);
     }
@@ -198,7 +243,7 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
     // Splash: query spatial grid for nearby building pieces plus dynamic
     // entities (robots + debris) instead of copying and scanning the entire
     // ~100k-entity DamageSystem registry on every rocket detonation.
-    const float splashSq = kSplashRadius * kSplashRadius;
+    const float splashSq = splashRadius * splashRadius;
     std::vector<Damageable*> splashTargets;
     const auto& dynamicEntities = damageSystem_.raycastEntities();
     splashTargets.reserve(dynamicEntities.size() + 64);
@@ -210,7 +255,7 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
         }
     }
     if (arena_ != nullptr) {
-        for (BuildingPiece* piece : arena_->piecesInRadius(point, kSplashRadius)) {
+        for (BuildingPiece* piece : arena_->piecesInRadius(point, splashRadius)) {
             if (piece == nullptr || piece == direct || piece == source) continue;
             if (!damageSystem_.isAlive(*piece)) continue;
             if (Vector3DistanceSqr(piece->worldCenter(), point) <= splashSq) {
@@ -235,15 +280,18 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
         }
     }
 
-      // Explosion flash light: a split-second orange glow over the blast.
-      if (lighting_ != nullptr) {
-          lighting_->registerPointLight(point, Vector3{1.0f, 0.45f, 0.15f}, 14.0f,
-                                        15.0f, false, 0, false,
-                                        kExplosionDuration * 0.9f);
-      }
-      explosions_.push_back(Explosion{point, 0.0f});
+    // Explosion flash light: a split-second orange glow over the blast.
+    if (lighting_ != nullptr) {
+        lighting_->registerPointLight(
+            point, Vector3{1.0f, 0.45f, 0.15f},
+            isArtillery ? 22.0f : 14.0f,
+            isArtillery ? 26.0f : 15.0f,
+            false, 0, false, kExplosionDuration * 0.9f);
+    }
+    explosions_.push_back(Explosion{point, 0.0f, splashRadius});
     if (debris_ != nullptr) {
-        debris_->spawnBurst(point, 1.0f, 4, PieceType::Rubble);
+        debris_->spawnBurst(point, isArtillery ? 1.55f : 1.0f,
+                            isArtillery ? 8 : 4, PieceType::Rubble);
     }
 }
 
@@ -258,11 +306,14 @@ void RocketSystem::update(float dt) {
         Rocket& rocket = rockets_[i];
         rocket.age += dt;
 
-        // Phase 1 (motor burn): straight flight at cruise speed. Phase 2
-        // (burnout, past kCruiseDistance): drag bleeds momentum while gravity
-        // pulls the rocket down.
-        if (rocket.traveled >= kCruiseDistance) {
-            rocket.velocity.y -= kGravity * dt;
+        if (rocket.isArtillery) {
+            // Pure ballistic gravity arc from launch until impact (up to 500u).
+            rocket.velocity.y -= rocket.gravity * dt;
+        } else if (rocket.traveled >= kCruiseDistance) {
+            // Phase 1 (motor burn): straight flight at cruise speed. Phase 2
+            // (burnout, past kCruiseDistance): drag bleeds momentum while gravity
+            // pulls the rocket down.
+            rocket.velocity.y -= rocket.gravity * dt;
             const float drag = std::exp(-kBurnoutDrag * dt);
             rocket.velocity = Vector3Scale(rocket.velocity, drag);
         }
@@ -289,15 +340,17 @@ void RocketSystem::drawRocketBody(const Rocket& rocket) const {
     axis = Vector3Normalize(axis);
     const Quaternion q = QuaternionFromVector3ToVector3(Vector3{0.0f, 1.0f, 0.0f}, axis);
     const Matrix rotation = QuaternionToMatrix(q);
+    const float rScale = rocket.isArtillery ? kRocketRadius * 2.35f : kRocketRadius;
+    const float lScale = rocket.isArtillery ? kRocketLength * 2.15f : kRocketLength;
     const Matrix transform = MatrixMultiply(
-        MatrixMultiply(MatrixScale(kRocketRadius, kRocketLength, kRocketRadius),
+        MatrixMultiply(MatrixScale(rScale, lScale, rScale),
                        rotation),
         MatrixTranslate(rocket.position.x, rocket.position.y, rocket.position.z));
     DrawMesh(bodyMesh_, bodyMaterial_, transform);
 
-    // Exhaust glow at the tail.
-    const Vector3 tail = Vector3Add(rocket.position, Vector3Scale(axis, -kRocketLength * 0.5f));
-    drawSphereBurst(tail, 0.22f, kExhaustColor);
+    // Exhaust glow / incandescent artillery shell tracer at the tail.
+    const Vector3 tail = Vector3Add(rocket.position, Vector3Scale(axis, -lScale * 0.5f));
+    drawSphereBurst(tail, rocket.isArtillery ? 0.52f : 0.22f, kExhaustColor);
 }
 
 void RocketSystem::drawSphereBurst(const Vector3& position, float radius,
@@ -319,7 +372,7 @@ void RocketSystem::draw() const {
         for (const Explosion& explosion : explosions_) {
             const float t = std::min(explosion.age / kExplosionDuration, 1.0f);
             // The burst grows to the blast radius while fading out.
-            const float radius = 1.0f + (kSplashRadius - 1.0f) * t;
+            const float radius = 1.0f + (explosion.maxRadius - 1.0f) * t;
             Color color = kBurstColor;
             color.a = static_cast<unsigned char>(static_cast<float>(kBurstAlpha) *
                                                  (1.0f - t));

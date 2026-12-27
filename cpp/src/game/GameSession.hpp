@@ -38,6 +38,7 @@
 #include "weapons/LaserSystem.hpp"
 #include "weapons/RocketSystem.hpp"
 #include "world/Arena.hpp"
+#include "world/BillboardSystem.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/CityChunkRenderer.hpp"
 #include "world/CityLayout.hpp"
@@ -261,6 +262,7 @@ struct Game {
     MilitaryBaseSystem militaryBase;
     WeaponsFactorySystem weaponsFactory;
     InstancedPropSystem instancedProps;
+    BillboardSystem billboards;
     CityChunkRenderer cityChunks;
     SalvageSystem salvageSystem;
     std::optional<SalvageSystem::ExamineTarget> examineTarget_;
@@ -419,6 +421,7 @@ struct Game {
 
     ~Game() {
         cityChunks.shutdown();
+        billboards.shutdown();
         instancedProps.shutdown();
         unloadSceneTarget();
     }
@@ -520,6 +523,7 @@ struct Game {
         weaponsFactory.configure(cityLayout.weaponsFactory, &lighting);
         arena.setWeaponsFactory(&weaponsFactory);
         instancedProps.configure(cityLayout, arena);
+        billboards.configure(cityLayout, arena, buildings);
         cityChunks.configure(buildings);
         tacticalMap.configure(&arena, &buildings, &highway);
 
@@ -585,6 +589,8 @@ struct Game {
             } else if (config.isSurvival()) {
                 if (i == 0 || i == static_cast<int>(factoryPatrolStart) / 2) {
                     robotClass = RobotClass::Large;
+                } else if (i == 8) {
+                    robotClass = RobotClass::Titan;
                 } else if (i % 4 == 1) {
                     robotClass = RobotClass::Heavy;
                 }
@@ -598,7 +604,9 @@ struct Game {
             robot->rig.pelvisYaw = robot->yaw;
               robot->rig.setShader(lighting.getShader());
               robot->rig.setMetalTexture(lighting.robotMetalTexture());
-              if (robotClass == RobotClass::Large) {
+              if (robotClass == RobotClass::Titan) {
+                  robot->rig.setColors(0x2a2f3au, 0xd93829u);
+              } else if (robotClass == RobotClass::Large) {
                   const unsigned int titanBody = (largeIndex++ % 2 == 0) ? 0x363d47u : 0x3d463au;
                   const unsigned int titanAccent = (largeIndex % 2 == 1) ? 0xe85a2au : 0xe08a24u;
                   robot->rig.setColors(titanBody, titanAccent);
@@ -648,6 +656,12 @@ struct Game {
             robot->onFireRocket([this, robot](const Vector3& origin, const Vector3& dir) {
                 handleAiRocket(*robot, origin, dir);
             });
+            robot->onFireArtillery([this, robot](const Vector3& origin, const Vector3& vel) {
+                handleAiArtillery(*robot, origin, vel);
+            });
+            robot->onFireShoulderTurret([this, robot](const LaserShot& shot) {
+                handleAiTurretShot(*robot, shot);
+            });
         }
 
         // Stable robot refs for collapse interaction (falling-damage + stepping).
@@ -655,9 +669,12 @@ struct Game {
             &player, &player.position, player.rig.build().topHeight,
             player.rig.build().radius, false});
         for (const auto& robot : aiRobots) {
+            const bool juggernaut =
+                robot->build().robotClass == RobotClass::Large ||
+                robot->build().robotClass == RobotClass::Titan;
             collapseRobots.push_back(CollapseSystem::RobotTarget{
                 robot.get(), &robot->position, robot->build().topHeight,
-                robot->build().radius, robot->build().robotClass == RobotClass::Large});
+                robot->build().radius, juggernaut});
         }
 
         // Search areas: each AI wanders around its own spawn; team matches
@@ -687,9 +704,10 @@ struct Game {
             }
         } else if (config.isSurvival()) {
             // Survival hostiles patrol around their spawns, while the 2 Large
-            // Titans roam widely across the entire city map.
+            // robots and the roaming Titan Class colossus patrol the entire map.
             for (auto& robot : aiRobots) {
-                if (robot->build().robotClass == RobotClass::Large) {
+                if (robot->build().robotClass == RobotClass::Large ||
+                    robot->build().robotClass == RobotClass::Titan) {
                     robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
                     robot->setSearchRadius(420.0f);
                 } else {
@@ -1631,7 +1649,9 @@ struct Game {
         robot->rig.pelvisYaw = order.spawnYaw;
         robot->rig.setShader(lighting.getShader());
         robot->rig.setMetalTexture(lighting.robotMetalTexture());
-        if (order.robotClass == RobotClass::Large) {
+        if (order.robotClass == RobotClass::Titan) {
+            robot->rig.setColors(0x2a2f3au, 0xd93829u);
+        } else if (order.robotClass == RobotClass::Large) {
             robot->rig.setColors(0x363d47u, 0xe85a2au);
         } else {
             robot->rig.setColors(kAiBodyPalette[idx % 8u], 0xd88a3a);
@@ -1639,9 +1659,9 @@ struct Game {
         robot->rig.setVisorColor(kEnemyVisorColor);
         robot->setWorld(&arena, &tacticalMap);
         robot->setHighway(&highway);
-        robot->setSearchRadius(order.robotClass == RobotClass::Large
-                                   ? 420.0f
-                                   : kSurvivalSearchRadius);
+        const bool juggernaut = order.robotClass == RobotClass::Large ||
+                                order.robotClass == RobotClass::Titan;
+        robot->setSearchRadius(juggernaut ? 420.0f : kSurvivalSearchRadius);
         robot->setMarchWaypoints(order.rolloutWaypoints, order.targetPosition);
         AIRobot* rawPtr = robot.get();
         rawPtr->onFire([this, rawPtr](const LaserShot& shot) {
@@ -1650,11 +1670,17 @@ struct Game {
         rawPtr->onFireRocket([this, rawPtr](const Vector3& origin, const Vector3& dir) {
             handleAiRocket(*rawPtr, origin, dir);
         });
+        rawPtr->onFireArtillery([this, rawPtr](const Vector3& origin, const Vector3& vel) {
+            handleAiArtillery(*rawPtr, origin, vel);
+        });
+        rawPtr->onFireShoulderTurret([this, rawPtr](const LaserShot& shot) {
+            handleAiTurretShot(*rawPtr, shot);
+        });
         aiRobots.push_back(std::move(robot));
         aiTargets.push_back(rawPtr);
         collapseRobots.push_back(CollapseSystem::RobotTarget{
             rawPtr, &rawPtr->position, rawPtr->build().topHeight,
-            rawPtr->build().radius, rawPtr->build().robotClass == RobotClass::Large});
+            rawPtr->build().radius, juggernaut});
         return rawPtr;
     }
 
@@ -1664,6 +1690,23 @@ struct Game {
             lighting.registerPointLight(origin, Vector3{1.0f, 0.56f, 0.18f},
                                         5.5f, 18.0f, false, 0, false, 0.14f);
         }
+    }
+
+    void handleAiArtillery(AIRobot& robot, const Vector3& origin,
+                           const Vector3& launchVelocity) {
+        broadcastGunshot(robot.position, robot.teamId);
+        if (rocketSystem.fireArtilleryShell(origin, launchVelocity, &robot)) {
+            lighting.registerPointLight(origin, Vector3{1.0f, 0.48f, 0.14f},
+                                        9.0f, 30.0f, false, 0, false, 0.22f);
+        }
+    }
+
+    void handleAiTurretShot(AIRobot& robot, const LaserShot& shot) {
+        if (teammateInBeamCorridor(robot, shot) && laserSystem.wouldHitFriendly(shot)) {
+            return;
+        }
+        broadcastGunshot(robot.position, robot.teamId);
+        laserSystem.fireProjectile(shot);
     }
 
     void handleAiShot(AIRobot& robot, const LaserShot& shot) {

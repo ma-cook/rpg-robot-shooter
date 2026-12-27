@@ -598,9 +598,192 @@ int Building::appendNearGeometry(BakedSurfaceBuffers& out) const {
         }
     }
 
-    // Decoupled visual-only architectural decor (rooftop HVAC, water tanks,
-    // antennas, wall AC condensers, drainpipes, ruin rebar). Automatically
-    // skipped whenever its parent piece is destroyed or collapsing!
+    const auto appendRoundPrism = [&](const Vector3& center, const Vector3& size,
+                                      const Color& tint, float yaw, SurfaceKind surface,
+                                      float taper, bool emissive, int sides) {
+        const int si = static_cast<int>(surface);
+        const float tileSize = LightingSystem::tileSizeFor(surface);
+        const float rx0 = size.x * 0.5f;
+        const float rz0 = size.z * 0.5f;
+        const float rx1 = rx0 * std::clamp(taper, 0.05f, 1.4f);
+        const float rz1 = rz0 * std::clamp(taper, 0.05f, 1.4f);
+        const float y0 = center.y - size.y * 0.5f;
+        const float y1 = center.y + size.y * 0.5f;
+        const float slopeY = (rx0 - rx1) / std::max(0.1f, size.y);
+        const float cosY = std::cos(yaw);
+        const float sinY = std::sin(yaw);
+
+        const auto pushVert = [&](const Vector3& p, const Vector3& n, float u, float v) {
+            float aoMul = 1.0f;
+            if (!emissive) {
+                const float groundAo =
+                    0.68f + 0.32f * std::clamp(p.y / 2.6f, 0.0f, 1.0f);
+                aoMul = groundAo * (n.y < -0.5f ? 0.78f : 1.0f);
+            }
+            out.pos[si].push_back(p.x);
+            out.pos[si].push_back(p.y);
+            out.pos[si].push_back(p.z);
+            out.nrm[si].push_back(n.x);
+            out.nrm[si].push_back(n.y);
+            out.nrm[si].push_back(n.z);
+            out.uv[si].push_back(u);
+            out.uv[si].push_back(v);
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(emissive ? static_cast<unsigned char>(0) : tint.a);
+        };
+
+        const int nSides = (sides >= 12) ? 12 : 8;
+        Vector3 bPts[12];
+        Vector3 tPts[12];
+        Vector3 sNrm[12];
+        for (int k = 0; k < nSides; ++k) {
+            const float a = (2.0f * PI * static_cast<float>(k)) / static_cast<float>(nSides);
+            const float ca = std::cos(a);
+            const float sa = std::sin(a);
+            const float lx0 = ca * rx0, lz0 = sa * rz0;
+            const float lx1 = ca * rx1, lz1 = sa * rz1;
+            bPts[k] = Vector3{center.x + lx0 * cosY + lz0 * sinY, y0,
+                              center.z - lx0 * sinY + lz0 * cosY};
+            tPts[k] = Vector3{center.x + lx1 * cosY + lz1 * sinY, y1,
+                              center.z - lx1 * sinY + lz1 * cosY};
+            const Vector3 ln = Vector3Normalize(Vector3{ca, slopeY, sa});
+            sNrm[k] = Vector3{ln.x * cosY + ln.z * sinY, ln.y,
+                              -ln.x * sinY + ln.z * cosY};
+        }
+        const float circum = 2.0f * PI * std::max(rx0, rz0);
+        for (int k = 0; k < nSides; ++k) {
+            const int kn = (k + 1) % nSides;
+            const float u0 = (static_cast<float>(k) / static_cast<float>(nSides)) * (circum / tileSize);
+            const float u1 = (static_cast<float>(k + 1) / static_cast<float>(nSides)) * (circum / tileSize);
+            const float v0 = y0 / tileSize;
+            const float v1 = y1 / tileSize;
+            // Smooth cylindrical normals per vertex for genuinely rounded shading!
+            pushVert(bPts[kn], sNrm[kn], u1, v0);
+            pushVert(bPts[k],  sNrm[k],  u0, v0);
+            pushVert(tPts[k],  sNrm[k],  u0, v1);
+            pushVert(tPts[kn], sNrm[kn], u1, v1);
+        }
+        out.faces[si] += nSides;
+
+        // Top cap: (nSides / 2) CCW quads covering the 8-gon or 12-gon cleanly.
+        const Vector3 topCenter{center.x, y1, center.z};
+        const Vector3 upN{0.0f, 1.0f, 0.0f};
+        const int capQuads = nSides / 2;
+        for (int q = 0; q < capQuads; ++q) {
+            const int k0 = q * 2;
+            const int k1 = (k0 + 1) % nSides;
+            const int k2 = (k0 + 2) % nSides;
+            pushVert(topCenter, upN, topCenter.x / tileSize, topCenter.z / tileSize);
+            pushVert(tPts[k2],  upN, tPts[k2].x / tileSize,  tPts[k2].z / tileSize);
+            pushVert(tPts[k1],  upN, tPts[k1].x / tileSize,  tPts[k1].z / tileSize);
+            pushVert(tPts[k0],  upN, tPts[k0].x / tileSize,  tPts[k0].z / tileSize);
+        }
+        out.faces[si] += capQuads;
+    };
+
+    const auto appendHorizCylinder = [&](const Vector3& center, const Vector3& size,
+                                         const Color& tint, float yaw, SurfaceKind surface,
+                                         bool emissive) {
+        const int si = static_cast<int>(surface);
+        const float tileSize = LightingSystem::tileSizeFor(surface);
+        const float hx = size.x * 0.5f;
+        const float ry = std::max(0.02f, size.y * 0.5f);
+        const float rz = std::max(0.02f, size.z * 0.5f);
+        const float cosY = std::cos(yaw);
+        const float sinY = std::sin(yaw);
+
+        const auto toWorld = [&](float lx, float ly, float lz) {
+            return Vector3{
+                center.x + lx * cosY + lz * sinY,
+                center.y + ly,
+                center.z - lx * sinY + lz * cosY};
+        };
+        const auto rotNormal = [&](float nx, float ny, float nz) {
+            return Vector3{
+                nx * cosY + nz * sinY,
+                ny,
+                -nx * sinY + nz * cosY};
+        };
+        const auto pushVert = [&](const Vector3& p, const Vector3& n, float u, float v) {
+            float aoMul = 1.0f;
+            if (!emissive) {
+                const float groundAo =
+                    0.68f + 0.32f * std::clamp(p.y / 2.6f, 0.0f, 1.0f);
+                aoMul = groundAo * (n.y < -0.5f ? 0.78f : 1.0f);
+            }
+            out.pos[si].push_back(p.x);
+            out.pos[si].push_back(p.y);
+            out.pos[si].push_back(p.z);
+            out.nrm[si].push_back(n.x);
+            out.nrm[si].push_back(n.y);
+            out.nrm[si].push_back(n.z);
+            out.uv[si].push_back(u);
+            out.uv[si].push_back(v);
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(emissive ? static_cast<unsigned char>(0) : tint.a);
+        };
+
+        constexpr int kSides = 8;
+        Vector3 lPts[kSides];
+        Vector3 rPts[kSides];
+        Vector3 rNrm[kSides];
+        for (int k = 0; k < kSides; ++k) {
+            const float a = (2.0f * PI * static_cast<float>(k)) / static_cast<float>(kSides);
+            const float sa = std::sin(a);
+            const float ca = std::cos(a);
+            const float ly = sa * ry;
+            const float lz = ca * rz;
+            lPts[k] = toWorld(-hx, ly, lz);
+            rPts[k] = toWorld(+hx, ly, lz);
+            const Vector3 ln = Vector3Normalize(Vector3{0.0f, sa / ry, ca / rz});
+            rNrm[k] = rotNormal(0.0f, ln.y, ln.z);
+        }
+        const float uLen = size.x / tileSize;
+        const float circum = 2.0f * PI * std::max(ry, rz);
+        for (int k = 0; k < kSides; ++k) {
+            const int kn = (k + 1) % kSides;
+            const float v0 = (static_cast<float>(k) / static_cast<float>(kSides)) * (circum / tileSize);
+            const float v1 = (static_cast<float>(k + 1) / static_cast<float>(kSides)) * (circum / tileSize);
+            // CCW outward winding around the local X axis.
+            pushVert(lPts[k],  rNrm[k],  0.0f, v0);
+            pushVert(rPts[k],  rNrm[k],  uLen, v0);
+            pushVert(rPts[kn], rNrm[kn], uLen, v1);
+            pushVert(lPts[kn], rNrm[kn], 0.0f, v1);
+        }
+        out.faces[si] += kSides;
+
+        // End caps at +X and -X (2 quads each covering the 8-gon) so rounded
+        // parapet moldings, window sills, and pipes never appear hollow.
+        const Vector3 capPosC = toWorld(+hx, 0.0f, 0.0f);
+        const Vector3 capNegC = toWorld(-hx, 0.0f, 0.0f);
+        const Vector3 posXN = rotNormal(1.0f, 0.0f, 0.0f);
+        const Vector3 negXN = rotNormal(-1.0f, 0.0f, 0.0f);
+        for (int q = 0; q < 4; ++q) {
+            const int k0 = q * 2;
+            const int k1 = (k0 + 1) % kSides;
+            const int k2 = (k0 + 2) % kSides;
+            pushVert(capPosC,  posXN, 0.5f, 0.5f);
+            pushVert(rPts[k2], posXN, 0.5f, 0.5f);
+            pushVert(rPts[k1], posXN, 0.5f, 0.5f);
+            pushVert(rPts[k0], posXN, 0.5f, 0.5f);
+
+            pushVert(capNegC,  negXN, 0.5f, 0.5f);
+            pushVert(lPts[k0], negXN, 0.5f, 0.5f);
+            pushVert(lPts[k1], negXN, 0.5f, 0.5f);
+            pushVert(lPts[k2], negXN, 0.5f, 0.5f);
+        }
+        out.faces[si] += 8;
+    };
+
+    // Decoupled visual-only architectural decor (rounded 12-sided corner drums,
+    // horizontal bullnose parapets/cornices, framed wall-panel relief plates,
+    // louvers, service pipes, domed cupolas, cylindrical water tanks, HVAC,
+    // antennas, canopies, wall AC condensers, drainpipes, ruin rebar).
+    // Automatically skipped whenever its parent piece is destroyed or collapsing!
     for (const VisualDecor& d : visualDecors) {
         if (d.parentPieceIndex >= 0 &&
             d.parentPieceIndex < static_cast<int>(pieces.size())) {
@@ -610,8 +793,18 @@ int Building::appendNearGeometry(BakedSurfaceBuffers& out) const {
                 continue;
             }
         }
-        appendCube(d.center, d.size, d.color, d.yaw, d.pitch, d.roll, d.surface,
-                   1.0f, d.emissive, d.faceMask, 1.0f);
+        if (d.shape == DecorShape::RoundColumn) {
+            appendRoundPrism(d.center, d.size, d.color, d.yaw, d.surface, d.taper,
+                             d.emissive, 12);
+        } else if (d.shape == DecorShape::OctaPrism) {
+            appendRoundPrism(d.center, d.size, d.color, d.yaw, d.surface, d.taper,
+                             d.emissive, 8);
+        } else if (d.shape == DecorShape::HorizCylinder) {
+            appendHorizCylinder(d.center, d.size, d.color, d.yaw, d.surface, d.emissive);
+        } else {
+            appendCube(d.center, d.size, d.color, d.yaw, d.pitch, d.roll, d.surface,
+                       d.taper, d.emissive, d.faceMask, 1.0f);
+        }
     }
 
     return alive;
@@ -656,24 +849,93 @@ void Building::appendMidLodGeometry(BakedSurfaceBuffers& out) const {
         out.faces[si] += vertCount / 4;
     };
 
-    // 1. Concrete plinth foundation
+    // Smooth 8-sided chamfered/rounded Mid-LOD drum (12 faces) so distant
+    // buildings keep rounded corners and architectural trim relief too!
+    const auto appendShellOcta = [&](const Vector3& center, const Vector3& size,
+                                     const Color& tint, SurfaceKind surface,
+                                     float taper = 1.0f) {
+        const int si = static_cast<int>(surface);
+        const float tileSize = LightingSystem::tileSizeFor(surface);
+        const float rx0 = size.x * 0.54f;
+        const float rz0 = size.z * 0.54f;
+        const float rx1 = rx0 * std::clamp(taper, 0.1f, 1.2f);
+        const float rz1 = rz0 * std::clamp(taper, 0.1f, 1.2f);
+        const float y0 = center.y - size.y * 0.5f;
+        const float y1 = center.y + size.y * 0.5f;
+        const float slopeY = (rx0 - rx1) / std::max(0.1f, size.y);
+        const float rotYaw = yaw + PI * 0.125f;  // flat faces align with cardinal facades, corners rounded!
+        const float cosY = std::cos(rotYaw);
+        const float sinY = std::sin(rotYaw);
+
+        const auto pushVert = [&](const Vector3& p, const Vector3& n, float u, float v) {
+            const float aoMul = 0.70f + 0.30f * std::clamp(p.y / 3.0f, 0.0f, 1.0f);
+            out.pos[si].push_back(p.x);
+            out.pos[si].push_back(p.y);
+            out.pos[si].push_back(p.z);
+            out.nrm[si].push_back(n.x);
+            out.nrm[si].push_back(n.y);
+            out.nrm[si].push_back(n.z);
+            out.uv[si].push_back(u);
+            out.uv[si].push_back(v);
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.r * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.g * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(static_cast<unsigned char>(std::clamp(tint.b * aoMul, 0.0f, 255.0f)));
+            out.col[si].push_back(tint.a);
+        };
+
+        Vector3 bPts[8], tPts[8], sNrm[8];
+        for (int k = 0; k < 8; ++k) {
+            const float a = (2.0f * PI * static_cast<float>(k)) / 8.0f;
+            const float ca = std::cos(a), sa = std::sin(a);
+            const float lx0 = ca * rx0, lz0 = sa * rz0;
+            const float lx1 = ca * rx1, lz1 = sa * rz1;
+            bPts[k] = Vector3{center.x + lx0 * cosY + lz0 * sinY, y0,
+                              center.z - lx0 * sinY + lz0 * cosY};
+            tPts[k] = Vector3{center.x + lx1 * cosY + lz1 * sinY, y1,
+                              center.z - lx1 * sinY + lz1 * cosY};
+            const Vector3 ln = Vector3Normalize(Vector3{ca, slopeY, sa});
+            sNrm[k] = Vector3{ln.x * cosY + ln.z * sinY, ln.y,
+                              -ln.x * sinY + ln.z * cosY};
+        }
+        const float circum = 2.0f * PI * std::max(rx0, rz0);
+        for (int k = 0; k < 8; ++k) {
+            const int kn = (k + 1) % 8;
+            const float u0 = (static_cast<float>(k) / 8.0f) * (circum / tileSize);
+            const float u1 = (static_cast<float>(k + 1) / 8.0f) * (circum / tileSize);
+            pushVert(bPts[kn], sNrm[kn], u1, y0 / tileSize);
+            pushVert(bPts[k],  sNrm[k],  u0, y0 / tileSize);
+            pushVert(tPts[k],  sNrm[k],  u0, y1 / tileSize);
+            pushVert(tPts[kn], sNrm[kn], u1, y1 / tileSize);
+        }
+        const Vector3 topCenter{center.x, y1, center.z};
+        const Vector3 upN{0.0f, 1.0f, 0.0f};
+        for (int q = 0; q < 4; ++q) {
+            const int k0 = q * 2, k1 = (k0 + 1) % 8, k2 = (k0 + 2) % 8;
+            pushVert(topCenter, upN, topCenter.x / tileSize, topCenter.z / tileSize);
+            pushVert(tPts[k2],  upN, tPts[k2].x / tileSize,  tPts[k2].z / tileSize);
+            pushVert(tPts[k1],  upN, tPts[k1].x / tileSize,  tPts[k1].z / tileSize);
+            pushVert(tPts[k0],  upN, tPts[k0].x / tileSize,  tPts[k0].z / tileSize);
+        }
+        out.faces[si] += 12;
+    };
+
+    // 1. Concrete plinth foundation (5 faces)
     appendShellBox(Vector3{origin.x, foundH * 0.5f, origin.z},
                    Vector3{w + 1.2f, foundH, d + 1.2f},
                    ColorHex(kColFoundation), SurfaceKind::Concrete, false);
-    // 2. Primary textured/normal-mapped architectural hull
-    appendShellBox(Vector3{origin.x, foundH + bodyH * 0.5f, origin.z},
-                   Vector3{w, bodyH, d},
-                   primaryWallColor, primaryWallSurface, false);
-    // 3. Roof parapet + mechanical penthouse cap (FacadeTrim)
-    appendShellBox(Vector3{origin.x, foundH + bodyH + 0.55f, origin.z},
-                   Vector3{w * 0.96f, 1.1f, d * 0.96f},
-                   style == BuildingStyle::Futuristic ? ColorHex(kColFutDark)
-                                                      : ColorHex(kColRoofEdge),
-                   SurfaceKind::FacadeTrim, false, 0.92f);
-    appendShellBox(Vector3{origin.x, foundH + bodyH + 1.65f, origin.z},
-                   Vector3{w * 0.42f, 1.4f, d * 0.38f},
-                   ColorHex(kColRoofFeature), SurfaceKind::FacadeTrim, false);
-    // 4. Futuristic / Hybrid emissive roofline band so distant arcologies keep their signature glow
+    // 2. Rounded 8-sided textured architectural hull with FacadeTrim panel relief (12 faces)
+    appendShellOcta(Vector3{origin.x, foundH + bodyH * 0.5f, origin.z},
+                    Vector3{w, bodyH, d},
+                    primaryWallColor,
+                    primaryWallSurface == SurfaceKind::Concrete ? SurfaceKind::FacadeTrim
+                                                                : primaryWallSurface);
+    // 3. Rounded tapered roof parapet crown (12 faces -> 29 total classic faces)
+    appendShellOcta(Vector3{origin.x, foundH + bodyH + 0.65f, origin.z},
+                    Vector3{w * 0.96f, 1.3f, d * 0.96f},
+                    style == BuildingStyle::Futuristic ? ColorHex(kColFutDark)
+                                                       : ColorHex(kColRoofEdge),
+                    SurfaceKind::FacadeTrim, 0.86f);
+    // 4. Futuristic / Hybrid emissive roofline band (5 faces -> 34 total)
     if (style == BuildingStyle::Futuristic || style == BuildingStyle::Hybrid) {
         appendShellBox(Vector3{origin.x, foundH + bodyH - 0.25f, origin.z},
                        Vector3{w + 0.28f, 0.26f, d + 0.28f},
@@ -1483,18 +1745,42 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                        : (neonPick == 1u ? ColorHex(kColFutBlue)
                                          : ColorHex(kColFutAmber));
 
-    // Per-building material & architectural style variety (weathered brick
-    // masonry, brutalist concrete, or futuristic brushed titanium-alloy).
+    // Per-building material & architectural style variety: rich weathered urban
+    // stone/terracotta/slate palettes (replacing uniform blank grey walls) plus
+    // brick masonry and futuristic brushed titanium-alloy arcologies.
     const bool brickFacade =
         !spec.isLandmark && !isFuturistic && randBoolFromSeed(buildingSeed ^ 0x77u, 0.44f);
     const SurfaceKind wallSurface =
         isFuturistic ? SurfaceKind::Metal
                      : (brickFacade ? SurfaceKind::Brick : SurfaceKind::Concrete);
+    static constexpr unsigned int kConcretePalette[5] = {
+        0xc8bca8u,  // warm weathered limestone concrete
+        0xbcb4a8u,  // dusty sandstone precast
+        0x9caab6u,  // cool industrial slate-blue precast
+        0xb0b6a6u,  // weathered sage-olive brutalist concrete
+        0xc6b0a0u,  // warm terracotta-washed concrete
+    };
+    static constexpr unsigned int kBrickPalette[3] = {
+        0xc99f8au,  // terracotta masonry brick
+        0xb88a78u,  // burnt umber industrial brick
+        0xcab39au,  // ochre sandstone masonry
+    };
+    static constexpr unsigned int kFutPalette[3] = {
+        0x728498u,  // brushed titanium-slate alloy
+        0x4c5b6eu,  // deep gunmetal composite
+        0x92a2b2u,  // satin ceramic-titanium plating
+    };
     const Color wallBaseColor =
-        isFuturistic ? (randBoolFromSeed(buildingSeed ^ 0x78u, 0.5f)
-                            ? ColorHex(kColFutAlloy)
-                            : ColorHex(kColFutDark))
-                     : (brickFacade ? ColorHex(kColWallBrick) : ColorHex(kColWall));
+        isFuturistic
+            ? ColorHex(kFutPalette[hash32(buildingSeed ^ 0x78u) % 3u])
+            : (brickFacade
+                   ? ColorHex(kBrickPalette[hash32(buildingSeed ^ 0x79u) % 3u])
+                   : ColorHex(kConcretePalette[hash32(buildingSeed ^ 0x7Au) % 5u]));
+    const Color wallTrimColor =
+        isFuturistic
+            ? ColorHex(0x5e7084u)
+            : (brickFacade ? ColorHex(0x8a7c72u)
+                           : weatherColor(ColorHex(0x889098u), buildingSeed ^ 0x7Cu, 0.55f));
 
     // Per-building random choices.
     const bool hasCladding =
@@ -2437,8 +2723,10 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     if (floors > 0 && !building.pieces.empty()) {
         int topFloorPieceIdx = -1;
         std::vector<int> pillarIndices;
+        std::vector<int> wallIndices;
         std::vector<int> windowIndices;
         std::vector<int> doorIndices;
+        std::vector<int> roofEdgeIndices;
         for (int idx = 0; idx < static_cast<int>(building.pieces.size()); ++idx) {
             const BuildingPiece* p = building.pieces[static_cast<size_t>(idx)].get();
             if (!p) continue;
@@ -2447,10 +2735,14 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 topFloorPieceIdx = idx;
             } else if (p->type == PieceType::Pillar) {
                 pillarIndices.push_back(idx);
+            } else if (p->type == PieceType::WallPanel) {
+                wallIndices.push_back(idx);
             } else if (p->type == PieceType::WindowFrame) {
                 windowIndices.push_back(idx);
             } else if (p->type == PieceType::DoorFrame) {
                 doorIndices.push_back(idx);
+            } else if (p->type == PieceType::RoofEdge) {
+                roofEdgeIndices.push_back(idx);
             }
         }
         const int roofParent =
@@ -2476,8 +2768,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     ColorHex(0x4a525a), SurfaceKind::Metal, false,
                     LightingSystem::kFaceNoBottom});
             }
-            // Rooftop cylindrical-approx water tank on 4 steel stilts (~45% of classic/hybrid roofs)
-            if (!isFuturistic && randBoolFromSeed(dSeed ^ 0x20u, 0.45f)) {
+            // Rooftop true 8-sided cylindrical water tank + conical roof cap on 4 stilts
+            if (!isFuturistic && randBoolFromSeed(dSeed ^ 0x20u, 0.50f)) {
                 const float wx = -hx * 0.7f;
                 const float wz = -hz * 0.7f;
                 if (pointInPolygon(poly, wx, wz)) {
@@ -2494,16 +2786,41 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                     building.visualDecors.push_back(VisualDecor{
                         roofParent,
                         localWorldPoint(spec.position, spec.yaw, wx, wz, roofTop + 2.65f),
-                        Vector3{1.75f, 1.95f, 1.75f}, spec.yaw, 0.0f, 0.0f,
-                        ColorHex(0x887664), SurfaceKind::FacadeTrim, false,
-                        LightingSystem::kFaceAll});
+                        Vector3{1.95f, 1.95f, 1.95f}, spec.yaw, 0.0f, 0.0f,
+                        ColorHex(0x8a7866), SurfaceKind::FacadeTrim, false,
+                        LightingSystem::kFaceNoBottom, DecorShape::OctaPrism, 1.0f});
                     building.visualDecors.push_back(VisualDecor{
                         roofParent,
-                        localWorldPoint(spec.position, spec.yaw, wx, wz, roofTop + 3.78f),
-                        Vector3{1.9f, 0.32f, 1.9f}, spec.yaw, 0.0f, 0.0f,
+                        localWorldPoint(spec.position, spec.yaw, wx, wz, roofTop + 3.98f),
+                        Vector3{2.15f, 0.72f, 2.15f}, spec.yaw, 0.0f, 0.0f,
                         ColorHex(0x5a5652), SurfaceKind::Metal, false,
-                        LightingSystem::kFaceNoBottom});
+                        LightingSystem::kFaceNoBottom, DecorShape::OctaPrism, 0.16f});
                 }
+            }
+            // Futuristic/Hybrid rounded octagonal rooftop skylight cupola / radome!
+            if (hasFuturisticPieces && randBoolFromSeed(dSeed ^ 0x28u, 0.75f)) {
+                const float domeW = std::min(bboxHalfX, bboxHalfZ) * 0.65f;
+                building.visualDecors.push_back(VisualDecor{
+                    roofParent,
+                    localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f, roofTop + 1.05f),
+                    Vector3{domeW, 2.1f, domeW}, spec.yaw, 0.0f, 0.0f,
+                    ColorHex(kColFutAlloy), SurfaceKind::FacadeTrim, false,
+                    LightingSystem::kFaceNoBottom, DecorShape::OctaPrism, 0.62f});
+                building.visualDecors.push_back(VisualDecor{
+                    roofParent,
+                    localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f, roofTop + 2.35f),
+                    Vector3{domeW * 0.58f, 0.65f, domeW * 0.58f}, spec.yaw, 0.0f, 0.0f,
+                    ColorHex(kColFutDark), SurfaceKind::Metal, false,
+                    LightingSystem::kFaceNoBottom, DecorShape::OctaPrism, 0.28f});
+            }
+            // Cylindrical rooftop exhaust stack vent beside HVAC
+            if (pointInPolygon(poly, hx + 1.4f, hz)) {
+                building.visualDecors.push_back(VisualDecor{
+                    roofParent,
+                    localWorldPoint(spec.position, spec.yaw, hx + 1.4f, hz, roofTop + 0.95f),
+                    Vector3{0.68f, 1.9f, 0.68f}, spec.yaw, 0.0f, 0.0f,
+                    ColorHex(0x5e666e), SurfaceKind::Metal, false,
+                    LightingSystem::kFaceNoBottom, DecorShape::OctaPrism, 0.85f});
             }
             // Communications antenna mast + crossbar + dim red warning beacon (~60% of roofs)
             if (randBoolFromSeed(dSeed ^ 0x30u, 0.60f)) {
@@ -2533,7 +2850,264 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             }
         }
 
-        // 2. Vertical corner utility conduits / drainpipes + clamping collars
+        // 2a. Bold 12-sided rounded bullnose corner columns + flared base
+        //     plinths, multi-floor banded rings, and domed finial caps sheathing
+        //     exterior corner pillars on ALL buildings (including the Landmark)
+        //     so building silhouettes read with smooth rounded edges!
+        if (floors >= 2) {
+            const Color colTone =
+                hasFuturisticPieces ? ColorHex(kColFutTrim) : wallTrimColor;
+            const SurfaceKind colSurf =
+                hasFuturisticPieces ? SurfaceKind::FacadeTrim
+                                    : (brickFacade ? SurfaceKind::Concrete : SurfaceKind::FacadeTrim);
+            for (size_t pi = 0; pi < pillarIndices.size(); ++pi) {
+                const int pIdx = pillarIndices[pi];
+                const BuildingPiece* pillar = building.pieces[static_cast<size_t>(pIdx)].get();
+                if (!pillar) continue;
+                // Skip interior landmark columns; wrap only exterior perimeter/corner piers.
+                if (spec.isLandmark) {
+                    const float dx = pillar->center.x - spec.position.x;
+                    const float dz = pillar->center.z - spec.position.z;
+                    const float distFromCenter = std::hypot(dx, dz);
+                    if (distFromCenter < std::min(bboxHalfX, bboxHalfZ) * 0.85f) continue;
+                }
+                const float colH = pillar->half.y * 2.0f;
+                const float colD = spec.isLandmark
+                                       ? std::max(2.65f, pillar->half.x * 2.85f)
+                                       : std::max(1.26f, pillar->half.x * 3.15f);
+                // Smooth 12-sided rounded corner drum
+                building.visualDecors.push_back(VisualDecor{
+                    pIdx, pillar->center, Vector3{colD, colH, colD},
+                    spec.yaw, 0.0f, 0.0f, colTone, colSurf, false,
+                    LightingSystem::kFaceNoBottom, DecorShape::RoundColumn, 1.0f});
+                // Tapered flared rounded base plinth collar at ground level
+                building.visualDecors.push_back(VisualDecor{
+                    pIdx, Vector3{pillar->center.x, foundH + 0.62f, pillar->center.z},
+                    Vector3{colD * 1.32f, 1.24f, colD * 1.32f},
+                    spec.yaw, 0.0f, 0.0f, ColorHex(0x666e76), SurfaceKind::FacadeTrim,
+                    false, LightingSystem::kFaceNoBottom, DecorShape::RoundColumn, 0.78f});
+                // Rounded decorative collar rings wrapping the corner every 2 floors
+                const float colTopY = pillar->center.y + pillar->half.y;
+                for (int rf = 2; rf < floors; rf += 2) {
+                    const float ringY = foundH + static_cast<float>(rf) * floorH;
+                    if (ringY >= colTopY - 0.8f) break;
+                    building.visualDecors.push_back(VisualDecor{
+                        pIdx, Vector3{pillar->center.x, ringY, pillar->center.z},
+                        Vector3{colD * 1.18f, 0.34f, colD * 1.18f},
+                        spec.yaw, 0.0f, 0.0f, ColorHex(0x5c646c), SurfaceKind::Metal,
+                        false, LightingSystem::kFaceNoBottom, DecorShape::RoundColumn, 0.94f});
+                }
+                // Rounded capital collar + domed bullnose cap crowning the corner
+                if (roofSurvives) {
+                    const float capY = colTopY - 0.52f;
+                    building.visualDecors.push_back(VisualDecor{
+                        pIdx, Vector3{pillar->center.x, capY, pillar->center.z},
+                        Vector3{colD * 1.26f, 0.82f, colD * 1.26f},
+                        spec.yaw, 0.0f, 0.0f, ColorHex(0x5e666e), SurfaceKind::Metal,
+                        false, LightingSystem::kFaceNoBottom, DecorShape::RoundColumn, 1.10f});
+                    building.visualDecors.push_back(VisualDecor{
+                        pIdx, Vector3{pillar->center.x, colTopY + 0.24f, pillar->center.z},
+                        Vector3{colD * 1.12f, 0.52f, colD * 1.12f},
+                        spec.yaw, 0.0f, 0.0f, colTone, SurfaceKind::FacadeTrim,
+                        false, LightingSystem::kFaceNoBottom, DecorShape::RoundColumn, 0.26f});
+                }
+            }
+        }
+
+        // 2a-ii. Horizontal rounded bullnose parapet coping tubes crowning
+        //        every surviving roof edge so horizontal rooflines are rounded!
+        for (const int reIdx : roofEdgeIndices) {
+            const BuildingPiece* re = building.pieces[static_cast<size_t>(reIdx)].get();
+            if (!re || re->half.x < 1.0f) continue;
+            const float copeD = spec.isLandmark ? 0.92f : 0.52f;
+            building.visualDecors.push_back(VisualDecor{
+                reIdx,
+                Vector3{re->center.x, re->center.y + re->half.y + copeD * 0.24f, re->center.z},
+                Vector3{re->half.x * 2.0f + 0.14f, copeD, copeD * 1.18f},
+                re->yaw, 0.0f, 0.0f,
+                hasFuturisticPieces ? ColorHex(kColFutTrim) : wallTrimColor,
+                SurfaceKind::FacadeTrim, false, LightingSystem::kFaceAll,
+                DecorShape::HorizCylinder, 1.0f});
+        }
+
+        // 2a-iii. Rich 3D Architectural Wall Panel Detailing (anchored to each
+        //         WallPanel so destroying a wall removes its decor cleanly):
+        //         recessed/framed FacadeTrim coffer plates with 512x512 normal
+        //         relief, rounded horizontal cornice moldings, industrial vents,
+        //         service pipes, bolted access hatches, and futuristic ribs!
+        for (size_t wi = 0; wi < wallIndices.size(); ++wi) {
+            const int wIdx = wallIndices[wi];
+            const BuildingPiece* wall = building.pieces[static_cast<size_t>(wIdx)].get();
+            if (!wall) continue;
+            const float panelW = wall->half.x * 2.0f;
+            const float panelH = wall->half.y * 2.0f;
+            if (panelW < 0.95f || panelH < 1.5f) continue;
+
+            // Exact outward wall normal (-Z in local piece frame) and tangent (+X).
+            const Vector3 outN{-std::sin(wall->yaw), 0.0f, -std::cos(wall->yaw)};
+            const Vector3 rightT{std::cos(wall->yaw), 0.0f, -std::sin(wall->yaw)};
+            const uint32_t wSeed =
+                buildingSeed ^ (0x7200u + static_cast<uint32_t>(wi) * 53u +
+                                static_cast<uint32_t>(wall->floorIndex + 2) * 19u);
+
+            // (1) Sculpted FacadeTrim architectural relief panel plate seated
+            //     flush onto the exterior wall face (512x512 coffers/rivets/vents).
+            const float plateW = panelW * 0.84f;
+            const float plateH = panelH * 0.78f;
+            const float plateDepth = spec.isLandmark ? 0.16f : 0.09f;
+            const Vector3 platePos = Vector3Add(
+                wall->center,
+                Vector3Scale(outN, wall->half.z + plateDepth * 0.45f));
+            const Color plateColor =
+                hasFuturisticPieces
+                    ? weatherColor(ColorHex(0x6c7d90), wSeed, 0.40f)
+                    : weatherColor(ColorLerp(wall->baseColor, wallTrimColor, 0.48f),
+                                   wSeed, 0.45f);
+            building.visualDecors.push_back(VisualDecor{
+                wIdx, platePos, Vector3{plateW, plateH, plateDepth},
+                wall->yaw, 0.0f, 0.0f, plateColor, SurfaceKind::FacadeTrim,
+                false, static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFacePosZ),
+                DecorShape::Box, 1.0f});
+
+            // (2) Rounded horizontal bullnose molding bar along the top edge of
+            //     every alternating floor (and ground floor) so horizontal wall
+            //     bands read as smooth sculpted cornices rather than sharp slabs!
+            if (wall->floorIndex == 0 || wall->floorIndex % 2 == 1) {
+                const float moldD = spec.isLandmark ? 0.36f : 0.22f;
+                const Vector3 moldPos = Vector3Add(
+                    Vector3{wall->center.x, wall->center.y + wall->half.y - moldD * 0.42f,
+                            wall->center.z},
+                    Vector3Scale(outN, wall->half.z + moldD * 0.42f));
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, moldPos, Vector3{panelW * 0.98f, moldD, moldD * 1.15f},
+                    wall->yaw, 0.0f, 0.0f, wallTrimColor, SurfaceKind::FacadeTrim,
+                    false, LightingSystem::kFaceAll, DecorShape::HorizCylinder, 1.0f});
+            }
+
+            // (3) Varied secondary architectural wall relief (cycled cleanly
+            //     across panels so facades feel detailed and organic, not flat).
+            const uint32_t motif = hash32(wSeed ^ 0x33u) % 4u;
+            if (motif == 0u && panelW >= 1.35f) {
+                // Rounded horizontal service / coolant pipe run with end brackets
+                const float pipeD = spec.isLandmark ? 0.24f : 0.14f;
+                const float pipeY = wall->center.y - wall->half.y * 0.56f;
+                const Vector3 pipePos = Vector3Add(
+                    Vector3{wall->center.x, pipeY, wall->center.z},
+                    Vector3Scale(outN, wall->half.z + plateDepth + pipeD * 0.48f));
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, pipePos, Vector3{panelW * 0.80f, pipeD, pipeD},
+                    wall->yaw, 0.0f, 0.0f,
+                    hasFuturisticPieces ? ColorHex(0x52606e) : ColorHex(0x6e5648),
+                    SurfaceKind::Metal, false, LightingSystem::kFaceAll,
+                    DecorShape::HorizCylinder, 1.0f});
+            } else if (motif == 1u && panelW >= 1.45f) {
+                // Industrial wall louver exhaust grille with sloped rain hood
+                const float vW = std::min(panelW * 0.56f, 1.35f);
+                const float vH = std::min(panelH * 0.30f, 0.85f);
+                const Vector3 ventPos = Vector3Add(
+                    Vector3{wall->center.x, wall->center.y + wall->half.y * 0.16f,
+                            wall->center.z},
+                    Vector3Scale(outN, wall->half.z + plateDepth + 0.09f));
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, ventPos, Vector3{vW, vH, 0.18f},
+                    wall->yaw, 0.0f, 0.0f, ColorHex(0x464e56),
+                    SurfaceKind::FacadeTrim, false,
+                    static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFacePosZ),
+                    DecorShape::Box, 0.88f});
+                // Protective upper louver brow
+                const Vector3 browPos = Vector3Add(
+                    Vector3{ventPos.x, ventPos.y + vH * 0.54f, ventPos.z},
+                    Vector3Scale(outN, 0.06f));
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, browPos, Vector3{vW + 0.12f, 0.10f, 0.24f},
+                    wall->yaw, 0.0f, 0.0f, ColorHex(0x363c42),
+                    SurfaceKind::Metal, false, LightingSystem::kFaceAll,
+                    DecorShape::Box, 0.65f});
+            } else if (motif == 2u && panelW >= 1.25f) {
+                // Twin beveled vertical architectural ribs flanking the panel bay
+                const float ribOff = panelW * 0.36f;
+                for (const float s : {-1.0f, 1.0f}) {
+                    const Vector3 ribPos = Vector3Add(
+                        Vector3Add(wall->center, Vector3Scale(rightT, s * ribOff)),
+                        Vector3Scale(outN, wall->half.z + plateDepth + 0.06f));
+                    building.visualDecors.push_back(VisualDecor{
+                        wIdx, ribPos, Vector3{0.16f, plateH * 0.92f, 0.14f},
+                        wall->yaw, 0.0f, 0.0f,
+                        hasFuturisticPieces ? ColorHex(kColFutTrim) : wallTrimColor,
+                        SurfaceKind::Metal, false,
+                        static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFacePosZ),
+                        DecorShape::Box, 0.72f});
+                }
+                if (hasFuturisticPieces) {
+                    const Vector3 slitPos = Vector3Add(
+                        Vector3{wall->center.x, wall->center.y + wall->half.y * 0.32f,
+                                wall->center.z},
+                        Vector3Scale(outN, wall->half.z + plateDepth + 0.05f));
+                    building.visualDecors.push_back(VisualDecor{
+                        wIdx, slitPos, Vector3{plateW * 0.48f, 0.07f, 0.05f},
+                        wall->yaw, 0.0f, 0.0f, futNeonColor,
+                        SurfaceKind::Default, true, LightingSystem::kFaceAll,
+                        DecorShape::Box, 1.0f});
+                }
+            } else if (panelW >= 1.30f) {
+                // Bolted metal utility access cabinet / reinforced armor plate
+                const float cW = std::min(panelW * 0.46f, 1.10f);
+                const float cH = std::min(panelH * 0.38f, 1.05f);
+                const Vector3 cabPos = Vector3Add(
+                    Vector3{wall->center.x, wall->center.y - wall->half.y * 0.12f,
+                            wall->center.z},
+                    Vector3Scale(outN, wall->half.z + plateDepth + 0.07f));
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, cabPos, Vector3{cW, cH, 0.15f},
+                    wall->yaw, 0.0f, 0.0f,
+                    hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(0x5a626a),
+                    SurfaceKind::Metal, false,
+                    static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFacePosZ),
+                    DecorShape::Box, 0.90f});
+            }
+        }
+
+        // 2a-iv. Sculpted rounded window sill ledges & spandrel relief panels
+        //        below every WindowFrame opening so window bays match the rich
+        //        architectural wall panel relief!
+        for (size_t wi = 0; wi < windowIndices.size(); ++wi) {
+            const int wIdx = windowIndices[wi];
+            const BuildingPiece* win = building.pieces[static_cast<size_t>(wIdx)].get();
+            if (!win || win->half.x < 0.70f || win->half.y < 1.15f) continue;
+
+            const Vector3 outN{-std::sin(win->yaw), 0.0f, -std::cos(win->yaw)};
+            const float winW = win->half.x * 2.0f;
+            const float openHalfY = win->half.y * 0.50f;
+            const float sillY = win->center.y - openHalfY;
+            const float spandrelH = win->half.y - openHalfY;
+
+            // Smooth rounded horizontal bullnose sill directly under the window opening
+            const float sillD = spec.isLandmark ? 0.32f : 0.20f;
+            const Vector3 sillPos = Vector3Add(
+                Vector3{win->center.x, sillY - sillD * 0.32f, win->center.z},
+                Vector3Scale(outN, win->half.z + sillD * 0.42f));
+            building.visualDecors.push_back(VisualDecor{
+                wIdx, sillPos, Vector3{winW * 0.90f, sillD, sillD * 1.25f},
+                win->yaw, 0.0f, 0.0f, wallTrimColor, SurfaceKind::FacadeTrim,
+                false, LightingSystem::kFaceAll, DecorShape::HorizCylinder, 1.0f});
+
+            // Detailed spandrel relief plate beneath the sill (breaks up flat spandrel wall)
+            if (spandrelH >= 0.45f) {
+                const Vector3 spPos = Vector3Add(
+                    Vector3{win->center.x, win->center.y - win->half.y + spandrelH * 0.46f,
+                            win->center.z},
+                    Vector3Scale(outN, win->half.z + 0.045f));
+                building.visualDecors.push_back(VisualDecor{
+                    wIdx, spPos, Vector3{winW * 0.82f, spandrelH * 0.68f, 0.08f},
+                    win->yaw, 0.0f, 0.0f,
+                    ColorLerp(win->baseColor, wallTrimColor, 0.55f),
+                    SurfaceKind::FacadeTrim, false,
+                    static_cast<uint8_t>(LightingSystem::kFaceAll & ~LightingSystem::kFacePosZ),
+                    DecorShape::Box, 1.0f});
+            }
+        }
+
+        // 2b. Vertical corner utility conduits / drainpipes + clamping collars
         for (size_t pi = 0; pi < pillarIndices.size() && pi < 2; ++pi) {
             const int pIdx = pillarIndices[pi * 2 % pillarIndices.size()];
             const BuildingPiece* pillar = building.pieces[static_cast<size_t>(pIdx)].get();
@@ -2588,7 +3162,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             }
         }
 
-        // 4. Mechanical utility junction box next to ground doorway
+        // 4. Beveled doorway entrance canopy + mechanical utility junction box
         if (!doorIndices.empty()) {
             const int dIdx = doorIndices.front();
             const BuildingPiece* door = building.pieces[static_cast<size_t>(dIdx)].get();
@@ -2597,14 +3171,38 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 const Vector3 out{door->center.x - spec.position.x, 0.0f,
                                   door->center.z - spec.position.z};
                 const float olen = std::max(0.1f, std::hypot(out.x, out.z));
+                const Vector3 outN{out.x / olen, 0.0f, out.z / olen};
                 const Vector3 boxPos{
-                    door->center.x + right.x * (door->half.x + 0.42f) + (out.x / olen) * 0.16f,
+                    door->center.x + right.x * (door->half.x + 0.42f) + outN.x * 0.16f,
                     foundH + 1.35f,
-                    door->center.z + right.z * (door->half.x + 0.42f) + (out.z / olen) * 0.16f};
+                    door->center.z + right.z * (door->half.x + 0.42f) + outN.z * 0.16f};
                 building.visualDecors.push_back(VisualDecor{
                     dIdx, boxPos, Vector3{0.48f, 0.64f, 0.24f}, door->yaw, 0.0f, 0.0f,
                     ColorHex(0x6e767c), SurfaceKind::FacadeTrim, false,
                     LightingSystem::kFaceAll});
+                // Tapered architectural awning canopy projecting over entrance door
+                const Vector3 canopyPos{
+                    door->center.x + outN.x * (door->half.z + 0.72f),
+                    door->center.y + door->half.y + 0.22f,
+                    door->center.z + outN.z * (door->half.z + 0.72f)};
+                building.visualDecors.push_back(VisualDecor{
+                    dIdx, canopyPos, Vector3{door->half.x * 2.35f, 0.34f, 1.35f},
+                    door->yaw, 0.0f, 0.0f,
+                    hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(0x5c646c),
+                    SurfaceKind::FacadeTrim, false, LightingSystem::kFaceAll,
+                    DecorShape::Box, 0.74f});
+                // Slim twin cylindrical canopy support columns flanking the doorway
+                for (const float sSide : {-1.0f, 1.0f}) {
+                    const float strutH = door->half.y * 2.0f;
+                    building.visualDecors.push_back(VisualDecor{
+                        dIdx,
+                        Vector3{canopyPos.x + right.x * (door->half.x * 1.08f * sSide),
+                                foundH + strutH * 0.5f,
+                                canopyPos.z + right.z * (door->half.x * 1.08f * sSide)},
+                        Vector3{0.18f, strutH, 0.18f}, door->yaw, 0.0f, 0.0f,
+                        ColorHex(0x4a525a), SurfaceKind::Metal, false,
+                        LightingSystem::kFaceNoBottom, DecorShape::OctaPrism, 1.0f});
+                }
             }
         }
 

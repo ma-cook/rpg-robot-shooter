@@ -75,11 +75,19 @@ struct BakedSurfaceBuffers {
 };
 
 /**
- * Decoupled visual-only architectural detail (HVAC units, rooftop water tanks,
- * antennas, drainpipes, wall AC units, exposed ruin rebar). Never registered
- * in DamageSystem or Arena; anchored to `parentPieceIndex` so it automatically
+ * Decoupled visual-only architectural detail (rounded corner columns, domed
+ * rooftop cupolas, cylindrical water tanks, HVAC units, antennas, canopies,
+ * drainpipes, wall AC units, exposed ruin rebar). Never registered in
+ * DamageSystem or Arena; anchored to `parentPieceIndex` so it automatically
  * vanishes when its supporting wall/floor/pillar is destroyed or collapses.
  */
+enum class DecorShape : uint8_t {
+    Box = 0,
+    OctaPrism = 1,      // 8-sided vertical cylinder / tapered dome with smooth normals
+    RoundColumn = 2,    // 12-sided smooth rounded vertical bullnose corner drum
+    HorizCylinder = 3,  // 8-sided smooth horizontal rounded molding / pipe along local X
+};
+
 struct VisualDecor {
     int parentPieceIndex = -1;
     Vector3 center{};
@@ -91,6 +99,8 @@ struct VisualDecor {
     SurfaceKind surface = SurfaceKind::FacadeTrim;
     bool emissive = false;
     uint8_t faceMask = LightingSystem::kFaceNoBottom;
+    DecorShape shape = DecorShape::Box;
+    float taper = 1.0f;
 };
 
 /** Piece kinds — order matters for debris material mapping. */

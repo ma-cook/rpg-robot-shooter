@@ -219,7 +219,7 @@ void MilitaryBaseSystem::addSolidVisual(const Vector3& minPt, const Vector3& max
 void MilitaryBaseSystem::addDecorBox(const Vector3& center, const Vector3& size,
                                      Color color, SurfaceKind surface,
                                      bool emissive, float emissiveScale,
-                                     float yaw, float pitch) {
+                                     float yaw, float pitch, float taper) {
     VisualBox vb;
     vb.center = center;
     vb.size = size;
@@ -229,6 +229,21 @@ void MilitaryBaseSystem::addDecorBox(const Vector3& center, const Vector3& size,
     vb.emissive = emissive;
     vb.emissiveScale = emissiveScale;
     vb.surface = surface;
+    vb.taper = taper;
+    staticVisuals_.push_back(vb);
+}
+
+void MilitaryBaseSystem::addDecorPrism(const Vector3& center, const Vector3& size,
+                                       Color color, SurfaceKind surface,
+                                       float taper, float yaw) {
+    VisualBox vb;
+    vb.center = center;
+    vb.size = size;
+    vb.color = color;
+    vb.yaw = yaw;
+    vb.surface = surface;
+    vb.isPrism = true;
+    vb.taper = taper;
     staticVisuals_.push_back(vb);
 }
 
@@ -430,14 +445,17 @@ void MilitaryBaseSystem::buildPerimeterAndTowers(DamageSystem& damageSystem,
         addSolidVisual(Vector3{tp.x - collarHalf, kTowerH - 2.6f, tp.z - collarHalf},
                        Vector3{tp.x + collarHalf, kTowerH - 0.5f, tp.z + collarHalf},
                        kDarkSteel, SurfaceKind::Metal, /*blocksNav=*/false);
-        // Corner vertical steel ribs + crimson perimeter warning band.
+        // Rounded 8-sided armored corner bastion drums + crimson perimeter warning band.
         for (const float sx : {-1.0f, 1.0f}) {
             for (const float sz : {-1.0f, 1.0f}) {
-                addDecorBox(Vector3{tp.x + sx * (kTowerHalf + 0.35f), kTowerH * 0.5f,
-                                    tp.z + sz * (kTowerHalf + 0.35f)},
-                            Vector3{1.2f, kTowerH, 1.2f}, kDarkSteel, SurfaceKind::Metal);
+                addDecorPrism(Vector3{tp.x + sx * (kTowerHalf + 0.15f), kTowerH * 0.5f,
+                                      tp.z + sz * (kTowerHalf + 0.15f)},
+                              Vector3{2.1f, kTowerH, 2.1f}, kDarkSteel, SurfaceKind::FacadeTrim, 0.96f);
             }
         }
+        addDecorPrism(Vector3{tp.x, kTowerH + 0.4f, tp.z},
+                      Vector3{kTowerHalf * 2.18f, 1.1f, kTowerHalf * 2.18f},
+                      kWallArmor, SurfaceKind::FacadeTrim, 0.88f);
         addDecorBox(Vector3{tp.x, kTowerH - 2.6f, tp.z},
                     Vector3{kTowerHalf * 2.12f, 0.45f, kTowerHalf * 2.12f},
                     kCrimsonGlow, SurfaceKind::Default, true, 1.7f);
@@ -482,17 +500,38 @@ void MilitaryBaseSystem::buildSmallFactory(LightingSystem* lighting) {
     addSolidVisual(Vector3{x0, h - 1.4f, z0}, Vector3{x1, h, z1},
                    kDarkSteel, SurfaceKind::Metal, false, false, true);
 
-    // Sawtooth roof ridges, exterior ribs, dual smokestacks, hazard apron, and bay beacon.
+    // Rounded 8-sided corner armor drums + sawtooth roof ridges + cylindrical smokestacks
+    // + interior automated welder gantry arms hovering over the rollout assembly pad!
+    for (const float cxC : {x0, x1}) {
+        for (const float czC : {z0, z1}) {
+            addDecorPrism(Vector3{cxC, h * 0.5f, czC}, Vector3{4.4f, h + 1.2f, 4.4f},
+                          kDarkSteel, SurfaceKind::FacadeTrim, 0.96f);
+            addDecorPrism(Vector3{cxC, 1.6f, czC}, Vector3{5.4f, 3.2f, 5.4f},
+                          kWallArmor, SurfaceKind::Metal, 0.80f);
+        }
+    }
     for (int s = 0; s < 3; ++s) {
         const float sx = x0 + 10.0f + static_cast<float>(s) * 15.0f;
         addDecorBox(Vector3{sx, h + 1.8f, midZ}, Vector3{9.0f, 3.6f, (z1 - z0) - 4.0f},
-                    kFactoryTrim, SurfaceKind::Metal);
+                    kFactoryTrim, SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.72f);
     }
     for (const float sz : {z0 + 8.0f, z1 - 8.0f}) {
-        addDecorBox(Vector3{x0 + 8.0f, h + 6.5f, sz}, Vector3{3.6f, 13.0f, 3.6f},
-                    kDarkSteel, SurfaceKind::Metal);
-        addDecorBox(Vector3{x0 + 8.0f, h + 13.2f, sz}, Vector3{4.0f, 0.6f, 4.0f},
+        addDecorPrism(Vector3{x0 + 8.0f, h + 6.8f, sz}, Vector3{4.4f, 13.6f, 4.4f},
+                      kDarkSteel, SurfaceKind::Metal, 0.78f);
+        addDecorPrism(Vector3{x0 + 8.0f, h + 10.5f, sz}, Vector3{4.3f, 1.1f, 4.3f},
+                      kHazardYellow, SurfaceKind::FacadeTrim, 1.0f);
+        addDecorBox(Vector3{x0 + 8.0f, h + 13.8f, sz}, Vector3{3.6f, 0.6f, 3.6f},
                     kAmberGlow, SurfaceKind::Default, true, 1.7f);
+    }
+    // Interior overhead assembly gantry & twin articulated robotic welder arms!
+    addDecorBox(Vector3{smallFactoryPad_.x, bayH + 1.6f, midZ},
+                Vector3{3.2f, 1.4f, (z1 - z0) - 8.0f}, kHazardYellow, SurfaceKind::Metal);
+    for (const float wz : {midZ - 4.8f, midZ + 4.8f}) {
+        addDecorPrism(Vector3{smallFactoryPad_.x, bayH - 1.2f, wz},
+                      Vector3{1.1f, 4.2f, 1.1f}, kDarkSteel, SurfaceKind::Metal, 0.75f);
+        addDecorBox(Vector3{smallFactoryPad_.x, bayH - 3.6f, wz + (wz < midZ ? 1.4f : -1.4f)},
+                    Vector3{0.7f, 2.8f, 0.7f}, kFactoryTrim, SurfaceKind::Metal,
+                    false, 1.0f, 0.0f, wz < midZ ? -0.45f : 0.45f);
     }
     // Hazard stripes & assembly pad glow in rollout portal.
     addDecorBox(Vector3{x1 + 0.35f, bayH + 0.7f, midZ}, Vector3{0.5f, 0.9f, bayHalfZ * 2.0f + 2.0f},
@@ -535,16 +574,34 @@ void MilitaryBaseSystem::buildMediumFactory(LightingSystem* lighting) {
     addSolidVisual(Vector3{x0, h - 1.6f, z0}, Vector3{x1, h, z1},
                    kDarkSteel, SurfaceKind::Metal, false, false, true);
 
-    // Exterior heavy armored ribs + dual furnace stacks + overhead bridge crane truss.
+    // Rounded 8-sided corner bastion drums + FacadeTrim ribs + tapered cylindrical chimneys
+    // + interior overhead robotic welder assembly bridge!
+    for (const float cxC : {x0, x1}) {
+        for (const float czC : {z0, z1}) {
+            addDecorPrism(Vector3{cxC, h * 0.5f, czC}, Vector3{5.2f, h + 1.5f, 5.2f},
+                          kDarkSteel, SurfaceKind::FacadeTrim, 0.96f);
+            addDecorPrism(Vector3{cxC, 2.0f, czC}, Vector3{6.2f, 4.0f, 6.2f},
+                          kWallArmor, SurfaceKind::Metal, 0.80f);
+        }
+    }
     for (float rx = x0 + 10.0f; rx <= x1 - 10.0f; rx += 14.0f) {
-        addDecorBox(Vector3{rx, h * 0.5f, z0 - 0.8f}, Vector3{2.4f, h, 1.8f}, kDarkSteel, SurfaceKind::Metal);
-        addDecorBox(Vector3{rx, h * 0.5f, z1 + 0.8f}, Vector3{2.4f, h, 1.8f}, kDarkSteel, SurfaceKind::Metal);
+        addDecorBox(Vector3{rx, h * 0.5f, z0 - 0.8f}, Vector3{2.4f, h, 1.8f}, kDarkSteel, SurfaceKind::FacadeTrim);
+        addDecorBox(Vector3{rx, h * 0.5f, z1 + 0.8f}, Vector3{2.4f, h, 1.8f}, kDarkSteel, SurfaceKind::FacadeTrim);
     }
     for (const float sz : {z0 + 11.0f, z1 - 11.0f}) {
-        addDecorBox(Vector3{x1 - 10.0f, h + 8.5f, sz}, Vector3{4.6f, 17.0f, 4.6f},
-                    kDarkSteel, SurfaceKind::Metal);
-        addDecorBox(Vector3{x1 - 10.0f, h + 17.2f, sz}, Vector3{5.0f, 0.7f, 5.0f},
+        addDecorPrism(Vector3{x1 - 10.0f, h + 9.0f, sz}, Vector3{5.6f, 18.0f, 5.6f},
+                      kDarkSteel, SurfaceKind::Metal, 0.76f);
+        addDecorPrism(Vector3{x1 - 10.0f, h + 13.5f, sz}, Vector3{5.3f, 1.3f, 5.3f},
+                      kHazardYellow, SurfaceKind::FacadeTrim, 1.0f);
+        addDecorBox(Vector3{x1 - 10.0f, h + 18.2f, sz}, Vector3{4.4f, 0.7f, 4.4f},
                     kCrimsonGlow, SurfaceKind::Default, true, 1.8f);
+    }
+    // Interior robotic gantry crane & suspended assembly manipulators
+    addDecorBox(Vector3{mediumFactoryPad_.x, bayH + 2.0f, midZ},
+                Vector3{3.8f, 1.8f, (z1 - z0) - 10.0f}, kHazardYellow, SurfaceKind::Metal);
+    for (const float wz : {midZ - 6.0f, midZ + 6.0f}) {
+        addDecorPrism(Vector3{mediumFactoryPad_.x, bayH - 1.5f, wz},
+                      Vector3{1.4f, 5.2f, 1.4f}, kDarkSteel, SurfaceKind::Metal, 0.75f);
     }
     // Overhead exterior rollout gantry rail projecting toward central spine road.
     addDecorBox(Vector3{x0 - 4.0f, bayH + 2.8f, midZ}, Vector3{9.0f, 2.2f, bayHalfZ * 2.4f},
@@ -588,21 +645,39 @@ void MilitaryBaseSystem::buildLargeFactory(LightingSystem* lighting) {
     addSolidVisual(Vector3{x0, h - 2.0f, z0}, Vector3{x1, h, z1},
                    kDarkSteel, SurfaceKind::Metal, false, false, true);
 
-    // Massive gothic-industrial exo-frame arches spanning over the Titan hall.
+    // Rounded colossal 8-sided corner bastion towers + gothic-industrial exo-frame arches
+    // + tapered cylindrical blast chimneys + interior Titan gantry cradle!
+    for (const float cxC : {x0, x1}) {
+        for (const float czC : {z0, z1}) {
+            addDecorPrism(Vector3{cxC, h * 0.5f, czC}, Vector3{6.4f, h + 2.4f, 6.4f},
+                          kDarkSteel, SurfaceKind::FacadeTrim, 0.94f);
+            addDecorPrism(Vector3{cxC, 2.5f, czC}, Vector3{7.8f, 5.0f, 7.8f},
+                          kWallArmor, SurfaceKind::Metal, 0.80f);
+        }
+    }
     for (float rx = x0 + 12.0f; rx <= x1 - 12.0f; rx += 15.0f) {
         addDecorBox(Vector3{rx, h * 0.5f, z0 - 1.2f}, Vector3{3.0f, h + 3.0f, 2.6f},
-                    kDarkSteel, SurfaceKind::Metal);
+                    kDarkSteel, SurfaceKind::FacadeTrim);
         addDecorBox(Vector3{rx, h * 0.5f, z1 + 1.2f}, Vector3{3.0f, h + 3.0f, 2.6f},
-                    kDarkSteel, SurfaceKind::Metal);
+                    kDarkSteel, SurfaceKind::FacadeTrim);
         addDecorBox(Vector3{rx, h + 2.6f, midZ}, Vector3{3.0f, 2.8f, (z1 - z0) + 4.8f},
-                    kFactoryTrim, SurfaceKind::Metal);
+                    kFactoryTrim, SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.78f);
     }
-    // Colossal dual blast chimneys rising to 46u with glowing crimson vents.
+    // Colossal dual cylindrical tapered blast chimneys rising to 48u with glowing crimson vents.
     for (const float sz : {z0 + 14.0f, z1 - 14.0f}) {
-        addDecorBox(Vector3{x1 - 14.0f, h + 7.5f, sz}, Vector3{6.4f, 15.0f, 6.4f},
-                    kDarkSteel, SurfaceKind::Metal);
-        addDecorBox(Vector3{x1 - 14.0f, h + 15.4f, sz}, Vector3{7.0f, 0.9f, 7.0f},
+        addDecorPrism(Vector3{x1 - 14.0f, h + 8.0f, sz}, Vector3{7.6f, 16.0f, 7.6f},
+                      kDarkSteel, SurfaceKind::Metal, 0.72f);
+        addDecorPrism(Vector3{x1 - 14.0f, h + 12.5f, sz}, Vector3{6.8f, 1.6f, 6.8f},
+                      kHazardYellow, SurfaceKind::FacadeTrim, 1.0f);
+        addDecorBox(Vector3{x1 - 14.0f, h + 16.4f, sz}, Vector3{5.8f, 0.9f, 5.8f},
                     kCrimsonGlow, SurfaceKind::Default, true, 2.0f);
+    }
+    // Interior Titan overhead bridge crane & heavy twin hydraulic assembly arms
+    addDecorBox(Vector3{largeFactoryPad_.x, bayH + 3.0f, midZ},
+                Vector3{4.6f, 2.2f, (z1 - z0) - 12.0f}, kHazardYellow, SurfaceKind::Metal);
+    for (const float wz : {midZ - 8.5f, midZ + 8.5f}) {
+        addDecorPrism(Vector3{largeFactoryPad_.x, bayH - 1.5f, wz},
+                      Vector3{1.9f, 6.8f, 1.9f}, kDarkSteel, SurfaceKind::Metal, 0.72f);
     }
     // Heavy Titan rollout overhead gantry crane & hazard warning fascia.
     addDecorBox(Vector3{x0 - 6.0f, bayH + 3.6f, midZ}, Vector3{13.0f, 3.0f, bayHalfZ * 2.3f},
@@ -634,35 +709,42 @@ void MilitaryBaseSystem::buildPowerStation(LightingSystem* lighting) {
     // Main reinforced turbine & reactor containment hall.
     addSolidVisual(Vector3{x0, 0.0f, z0 + 14.0f}, Vector3{x1 - 12.0f, hallH, z1},
                    kWallArmor, SurfaceKind::Concrete);
-    // Stepped armored containment dome atop the hall.
-    addDecorBox(Vector3{(x0 + x1 - 12.0f) * 0.5f, hallH + 3.0f, (z0 + 14.0f + z1) * 0.5f},
-                Vector3{42.0f, 6.0f, 30.0f}, kDarkSteel, SurfaceKind::Metal);
+    // Stepped octagonal domed reactor containment cupola atop the hall.
+    addDecorPrism(Vector3{(x0 + x1 - 12.0f) * 0.5f, hallH + 3.6f, (z0 + 14.0f + z1) * 0.5f},
+                  Vector3{44.0f, 7.2f, 34.0f}, kDarkSteel, SurfaceKind::FacadeTrim, 0.58f);
+    addDecorPrism(Vector3{(x0 + x1 - 12.0f) * 0.5f, hallH + 8.2f, (z0 + 14.0f + z1) * 0.5f},
+                  Vector3{22.0f, 2.6f, 18.0f}, kFactoryTrim, SurfaceKind::Metal, 0.35f);
 
-    // 3 towering industrial cooling / plasma exhaust stacks along the north edge.
+    // 3 towering 8-sided hyperbolic-style cooling / plasma exhaust towers.
     for (int i = 0; i < 3; ++i) {
         const float sx = x0 + 12.0f + static_cast<float>(i) * 19.0f;
         const float sz = z1 - 10.0f;
-        addDecorBox(Vector3{sx, hallH + 8.0f, sz}, Vector3{7.6f, 16.0f, 7.6f},
-                    kTowerConcrete, SurfaceKind::Concrete);
-        addDecorBox(Vector3{sx, hallH + 16.4f, sz}, Vector3{8.4f, 1.2f, 8.4f},
-                    kDarkSteel, SurfaceKind::Metal);
-        addDecorBox(Vector3{sx, hallH + 17.3f, sz}, Vector3{6.4f, 0.7f, 6.4f},
+        addDecorPrism(Vector3{sx, hallH + 8.5f, sz}, Vector3{9.2f, 17.0f, 9.2f},
+                      kTowerConcrete, SurfaceKind::Concrete, 0.72f);
+        addDecorPrism(Vector3{sx, hallH + 17.3f, sz}, Vector3{7.4f, 1.3f, 7.4f},
+                      kDarkSteel, SurfaceKind::Metal, 1.08f);
+        addDecorBox(Vector3{sx, hallH + 18.1f, sz}, Vector3{5.8f, 0.7f, 5.8f},
                     kFusionCyan, SurfaceKind::Default, true, 2.2f);
     }
 
-    // 4 exposed glowing Fusion Capacitor Coils along the South transformer yard.
+    // 4 exposed cylindrical Fusion Capacitor Coils along the South transformer yard.
     for (int c = 0; c < 4; ++c) {
         const float cx = x0 + 10.0f + static_cast<float>(c) * 15.0f;
         const float cz = z0 + 6.5f;
-        addSolidVisual(Vector3{cx - 4.2f, 0.0f, cz - 4.2f},
-                       Vector3{cx + 4.2f, 15.0f, cz + 4.2f},
-                       kDarkSteel, SurfaceKind::Metal);
+        SolidBox sb;
+        sb.min = Vector3{cx - 4.0f, 0.0f, cz - 4.0f};
+        sb.max = Vector3{cx + 4.0f, 15.0f, cz + 4.0f};
+        solids_.push_back(sb);
+        addDecorPrism(Vector3{cx, 7.5f, cz}, Vector3{8.6f, 15.0f, 8.6f},
+                      kDarkSteel, SurfaceKind::FacadeTrim, 0.92f);
+        addDecorPrism(Vector3{cx, 15.6f, cz}, Vector3{7.2f, 1.8f, 7.2f},
+                      kFactoryTrim, SurfaceKind::Metal, 0.45f);
         // Glowing cyan ring bands wrapping each fusion capacitor.
         for (const float ry : {4.5f, 8.5f, 12.5f}) {
-            addDecorBox(Vector3{cx, ry, cz}, Vector3{9.0f, 0.9f, 9.0f},
+            addDecorBox(Vector3{cx, ry, cz}, Vector3{8.8f, 0.85f, 8.8f},
                         kFusionCyan, SurfaceKind::Default, true, 2.0f);
         }
-        powerCoilAnchors_.push_back(Vector3{cx, 16.2f, cz});
+        powerCoilAnchors_.push_back(Vector3{cx, 16.6f, cz});
     }
 
     // High-voltage conduit busbar running East from the power yard toward HQ & Central Spine.
@@ -848,21 +930,27 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
     // --- 4. Solid Armored Roof Deck + Towering Command Bridge & Communications Spire ---
     addSolidVisual(Vector3{x0, totalH - 1.2f, z0}, Vector3{x1, totalH, z1},
                    kDarkSteel, SurfaceKind::Metal, false, true, true);
-    // Exterior armored corner fins running the full 52u height of the HQ tower.
-    for (const float sx : {x0 - 0.6f, x1 + 0.6f}) {
-        for (const float sz : {z0 - 0.6f, z1 + 0.6f}) {
-            addDecorBox(Vector3{sx, totalH * 0.5f, sz}, Vector3{2.4f, totalH + 2.0f, 2.4f},
-                        kDarkSteel, SurfaceKind::Metal);
+    // Full-height 52u rounded cylindrical armored corner bastion towers + bases & crowns!
+    for (const float sx : {x0 - 0.3f, x1 + 0.3f}) {
+        for (const float sz : {z0 - 0.3f, z1 + 0.3f}) {
+            addDecorPrism(Vector3{sx, totalH * 0.5f, sz}, Vector3{4.6f, totalH + 2.4f, 4.6f},
+                          kDarkSteel, SurfaceKind::FacadeTrim, 0.94f);
+            addDecorPrism(Vector3{sx, 2.2f, sz}, Vector3{5.8f, 4.4f, 5.8f},
+                          kWallArmor, SurfaceKind::Metal, 0.78f);
+            addDecorPrism(Vector3{sx, totalH + 2.4f, sz}, Vector3{4.6f, 2.4f, 4.6f},
+                          kFactoryTrim, SurfaceKind::Metal, 0.45f);
         }
     }
-    // Roof command bridge superstructure + holographic crimson command crown + radar spire.
+    // Roof command bridge superstructure + cylindrical radar radome + spire.
     addDecorBox(Vector3{midX, totalH + 4.0f, midZ}, Vector3{26.0f, 8.0f, 30.0f},
-                kWallArmor, SurfaceKind::Metal);
+                kWallArmor, SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.86f);
     addDecorBox(Vector3{midX, totalH + 5.4f, midZ}, Vector3{26.8f, 1.1f, 30.8f},
                 kCrimsonGlow, SurfaceKind::Default, true, 2.0f);
-    addDecorBox(Vector3{midX, totalH + 14.0f, midZ}, Vector3{2.6f, 14.0f, 2.6f},
-                kDarkSteel, SurfaceKind::Metal);
-    addDecorBox(Vector3{midX, totalH + 21.5f, midZ}, Vector3{1.4f, 1.4f, 1.4f},
+    addDecorPrism(Vector3{midX, totalH + 10.5f, midZ + 6.0f}, Vector3{8.6f, 5.2f, 8.6f},
+                  kFactoryTrim, SurfaceKind::FacadeTrim, 0.52f);
+    addDecorPrism(Vector3{midX, totalH + 14.5f, midZ - 4.0f}, Vector3{3.0f, 15.0f, 3.0f},
+                  kDarkSteel, SurfaceKind::Metal, 0.35f);
+    addDecorBox(Vector3{midX, totalH + 22.4f, midZ - 4.0f}, Vector3{1.4f, 1.4f, 1.4f},
                 kCrimsonGlow, SurfaceKind::Default, true, 2.6f);
 
     if (lighting != nullptr) {
@@ -1361,7 +1449,80 @@ void MilitaryBaseSystem::ensureStaticCache(const LightingSystem& /*lighting*/) c
         if (vb.emissive) continue;  // emissive strips draw via lighting.drawCube for glow
         const int sIdx = static_cast<int>(vb.surface);
         Acc& a = acc[sIdx];
-        if (a.pos.size() / 3 + LightingSystem::kCubeVertexCount >= 65500) continue;
+        const int neededVerts = vb.isPrism ? 48 : LightingSystem::kCubeVertexCount;
+        if (a.pos.size() / 3 + static_cast<size_t>(neededVerts) >= 65500) continue;
+
+        if (vb.isPrism) {
+            const float tileSize = LightingSystem::tileSizeFor(vb.surface);
+            const float rx0 = vb.size.x * 0.5f;
+            const float rz0 = vb.size.z * 0.5f;
+            const float rx1 = rx0 * std::clamp(vb.taper, 0.05f, 1.4f);
+            const float rz1 = rz0 * std::clamp(vb.taper, 0.05f, 1.4f);
+            const float y0 = vb.center.y - vb.size.y * 0.5f;
+            const float y1 = vb.center.y + vb.size.y * 0.5f;
+            const float slopeY = (rx0 - rx1) / std::max(0.1f, vb.size.y);
+            const float cosY = std::cos(vb.yaw);
+            const float sinY = std::sin(vb.yaw);
+
+            const auto pushVert = [&](const Vector3& p, const Vector3& n, float u, float v) {
+                const float aoMul =
+                    (0.78f + 0.22f * std::clamp(p.y / 3.5f, 0.0f, 1.0f)) *
+                    (n.y < -0.5f ? 0.80f : 1.0f);
+                a.pos.push_back(p.x); a.pos.push_back(p.y); a.pos.push_back(p.z);
+                a.nrm.push_back(n.x); a.nrm.push_back(n.y); a.nrm.push_back(n.z);
+                a.uv.push_back(u);    a.uv.push_back(v);
+                a.col.push_back(static_cast<unsigned char>(std::clamp(vb.color.r * aoMul, 0.0f, 255.0f)));
+                a.col.push_back(static_cast<unsigned char>(std::clamp(vb.color.g * aoMul, 0.0f, 255.0f)));
+                a.col.push_back(static_cast<unsigned char>(std::clamp(vb.color.b * aoMul, 0.0f, 255.0f)));
+                a.col.push_back(vb.color.a);
+            };
+            const auto pushQuad = [&](unsigned short base) {
+                a.idx.push_back(base); a.idx.push_back(static_cast<unsigned short>(base + 1));
+                a.idx.push_back(static_cast<unsigned short>(base + 2));
+                a.idx.push_back(base); a.idx.push_back(static_cast<unsigned short>(base + 2));
+                a.idx.push_back(static_cast<unsigned short>(base + 3));
+            };
+
+            constexpr int kSides = 8;
+            Vector3 bPts[kSides], tPts[kSides], sNrm[kSides];
+            for (int k = 0; k < kSides; ++k) {
+                const float ang = (2.0f * PI * static_cast<float>(k)) / static_cast<float>(kSides);
+                const float ca = std::cos(ang), sa = std::sin(ang);
+                const float lx0 = ca * rx0, lz0 = sa * rz0;
+                const float lx1 = ca * rx1, lz1 = sa * rz1;
+                bPts[k] = Vector3{vb.center.x + lx0 * cosY + lz0 * sinY, y0,
+                                  vb.center.z - lx0 * sinY + lz0 * cosY};
+                tPts[k] = Vector3{vb.center.x + lx1 * cosY + lz1 * sinY, y1,
+                                  vb.center.z - lx1 * sinY + lz1 * cosY};
+                const Vector3 ln = Vector3Normalize(Vector3{ca, slopeY, sa});
+                sNrm[k] = Vector3{ln.x * cosY + ln.z * sinY, ln.y,
+                                  -ln.x * sinY + ln.z * cosY};
+            }
+            const float circum = 2.0f * PI * std::max(rx0, rz0);
+            for (int k = 0; k < kSides; ++k) {
+                const int kn = (k + 1) % kSides;
+                const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
+                const float u0 = (static_cast<float>(k) / static_cast<float>(kSides)) * (circum / tileSize);
+                const float u1 = (static_cast<float>(k + 1) / static_cast<float>(kSides)) * (circum / tileSize);
+                pushVert(bPts[kn], sNrm[kn], u1, y0 / tileSize);
+                pushVert(bPts[k],  sNrm[k],  u0, y0 / tileSize);
+                pushVert(tPts[k],  sNrm[k],  u0, y1 / tileSize);
+                pushVert(tPts[kn], sNrm[kn], u1, y1 / tileSize);
+                pushQuad(base);
+            }
+            const Vector3 topC{vb.center.x, y1, vb.center.z};
+            const Vector3 upN{0.0f, 1.0f, 0.0f};
+            for (int q = 0; q < 4; ++q) {
+                const int k0 = q * 2, k1 = (k0 + 1) % kSides, k2 = (k0 + 2) % kSides;
+                const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
+                pushVert(topC,     upN, topC.x / tileSize,     topC.z / tileSize);
+                pushVert(tPts[k2], upN, tPts[k2].x / tileSize, tPts[k2].z / tileSize);
+                pushVert(tPts[k1], upN, tPts[k1].x / tileSize, tPts[k1].z / tileSize);
+                pushVert(tPts[k0], upN, tPts[k0].x / tileSize, tPts[k0].z / tileSize);
+                pushQuad(base);
+            }
+            continue;
+        }
 
         Vector3 vPos[LightingSystem::kCubeVertexCount];
         Vector3 vNrm[LightingSystem::kCubeVertexCount];
@@ -1372,7 +1533,7 @@ void MilitaryBaseSystem::ensureStaticCache(const LightingSystem& /*lighting*/) c
                                           : LightingSystem::kFaceAll;
         const int vCount = LightingSystem::writeCubeVerticesMasked(
             vb.center, vb.size, vb.yaw, vb.pitch, 0.0f,
-            LightingSystem::tileSizeFor(vb.surface), 1.0f, mask, vPos, vNrm, vUv);
+            LightingSystem::tileSizeFor(vb.surface), vb.taper, mask, vPos, vNrm, vUv);
 
         const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
         for (int i = 0; i < vCount; ++i) {
@@ -1588,9 +1749,10 @@ void MilitaryBaseSystem::drawEffects(const Vector3& cameraPos, float timeSec) co
             pad = mediumFactoryPad_;
             r = 3.4f;
             col = Color{255, 118, 42, 120};
-        } else if (order.robotClass == RobotClass::Large) {
+        } else if (order.robotClass == RobotClass::Large ||
+                   order.robotClass == RobotClass::Titan) {
             pad = largeFactoryPad_;
-            r = 4.6f;
+            r = order.robotClass == RobotClass::Titan ? 5.8f : 4.6f;
             col = Color{255, 58, 46, 130};
         }
         const Vector3 beamCenter{pad.x, r * 1.4f, pad.z};

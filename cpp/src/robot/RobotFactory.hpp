@@ -135,18 +135,20 @@ constexpr float kArmHealth = 50.0f;   // +25% (was 40)
 constexpr float kLegHealth = 62.5f;   // +25% (was 50)
 }  // namespace robotVitals
 
-/** Robot classes: small standard mech, medium heavy bird mech, and colossal quad-laser Titan. */
+/** Robot classes: small standard mech, medium heavy bird mech, large siege mech, and colossal Titan boss. */
 enum class RobotClass {
     Standard,
     Heavy,
     Large,
+    Titan,
 };
 
 /** Handheld weapon loadout carried by each robot class. */
 enum class WeaponLoadout {
     DualPistols = 0,  // Small (Standard): mechanical hands holding pistols in both hands (200u, 5 dmg)
     TwoHandedRifle,   // Medium (Heavy): two-handed rifle at hip (walk/idle) or shoulder (aim) (350u, 8 dmg)
-    DualRifles,       // Large (Titan): heavy rifles held in both hands + 2 dorsal cannons (350u, 8 dmg)
+    DualRifles,       // Large: heavy rifles held in both hands + 2 dorsal cannons (350u, 8 dmg)
+    DualGatlings,     // Titan: heavy rotary 6-barrel laser gatling guns held in both hands (300u, 100/s)
 };
 
 /**
@@ -170,9 +172,11 @@ struct RobotBuild {
     float energyRegen = kLaserEnergyRegen;
     float weaponRange = 200.0f;       // 200u pistol, 350u rifle
     float weaponDamage = 5.0f;        // 5 pistol, 8 (+3) rifle
-    bool shoulderLasers = false;      // true on 4-laser Large Titans
+    bool shoulderLasers = false;      // true on 4-laser Large robots
     bool shoulderRocketRight = false; // visible shoulder-mounted rocket on right shoulder
     bool shoulderRocketLeft = false;  // visible shoulder-mounted rocket on left shoulder
+    bool shoulderArtillery = false;   // Titan right-shoulder heavy arching artillery cannon (500u)
+    bool shoulderTurret = false;      // Titan left-shoulder independent dual-rifle tracking turret
 
     // -- Skeleton dimensions (defaults = sleek standard humanoid build) --
     float legHeight = 1.4f;     // hip pivot height
@@ -219,14 +223,19 @@ struct RobotBuild {
 /** Heavy squat bird skeleton + stats (1.3x bulk, squashed, -30% speed). */
 [[nodiscard]] RobotBuild heavyBuild();
 
-/** Colossal quad-laser Siege Titan (2x standard height, 0.5x speed, 2x HP/shield/energy, 4 lasers). */
+/** Colossal quad-laser Siege Large robot (2x standard height, 0.5x speed, 2x HP/shield/energy, 4 lasers). */
 [[nodiscard]] RobotBuild largeBuild();
+
+/** Towering Titan Class warlord (1.5x Large height, 2x Large HP/shield/energy, -30% Large speed,
+ *  dual 100/s hand gatlings, right-shoulder 500u arcing artillery cannon, left-shoulder dual-rifle turret). */
+[[nodiscard]] RobotBuild titanBuild();
 
 /** Build profile for a robot class. */
 [[nodiscard]] inline RobotBuild buildForClass(RobotClass robotClass) {
     switch (robotClass) {
         case RobotClass::Heavy: return heavyBuild();
         case RobotClass::Large: return largeBuild();
+        case RobotClass::Titan: return titanBuild();
         case RobotClass::Standard: break;
     }
     return standardBuild();
@@ -482,9 +491,22 @@ public:
     }
     /** True while a rocket warhead is seated visibly in the launcher nozzle. */
     bool shoulderRocketLoaded = true;
+    /** Titan Class animated weapon state (rotary gatling spin, artillery elevation, independent turret). */
+    float gatlingSpinAngle = 0.0f;
+    float artilleryPitch = 0.42f;       // radians upward from horizon
+    float shoulderTurretYaw = 0.0f;     // body-local yaw (radians)
+    float shoulderTurretPitch = 0.0f;   // elevation pitch (radians, + = up)
 
     /** World-space shoulder-rocket pod nozzle tip (`rightSide`=true for player's right pod). */
     [[nodiscard]] Vector3 rocketMuzzleWorld(bool rightSide = true) const;
+    /** World-space muzzle tip of the Titan's right-shoulder large artillery cannon. */
+    [[nodiscard]] Vector3 artilleryMuzzleWorld() const;
+    /** World-space gimbal pivot of the Titan's left-shoulder independent dual-rifle turret. */
+    [[nodiscard]] Vector3 shoulderTurretPivotWorld() const;
+    /** World-space barrel tip of the Titan's left-shoulder dual-rifle turret. */
+    [[nodiscard]] Vector3 shoulderTurretMuzzleWorld(bool rightBarrel) const;
+    /** True when the left-shoulder turret can shoot toward `targetWorld` without clipping the Titan. */
+    [[nodiscard]] bool canShoulderTurretFireAt(const Vector3& targetWorld) const;
 
     /** World-space two-handed rifle grip & buttstock positions (diagnostics/tests). */
     [[nodiscard]] Vector3 rifleGripWorld() const;
@@ -564,6 +586,8 @@ private:
     [[nodiscard]] Vector3 localToWorldPelvis(const Vector3& local) const;
     [[nodiscard]] Vector3 shoulderRocketPivot(bool rightSide) const;
     [[nodiscard]] float shoulderRocketNozzleZ() const;
+    [[nodiscard]] Vector3 shoulderArtilleryPivot() const;
+    [[nodiscard]] Vector3 shoulderTurretPivotLocal() const;
     [[nodiscard]] float shoulderElevation() const;
     /** Active grounded crouch blend after airborne suppression. */
     [[nodiscard]] float crouchPoseAmount() const;

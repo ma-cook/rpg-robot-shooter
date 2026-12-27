@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "robot/RobotFactory.hpp"
+#include "weapons/RocketSystem.hpp"
 #include "world/Arena.hpp"
 
 namespace {
@@ -490,12 +491,17 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             Vector3Add(candidate.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
         // Detection envelope: human players are detected out to
         // kPlayerDetectionRange (125u), AI-vs-AI uses kSensorRange (75u).
-        // When fired upon (provokedTarget_), extend sight to full weapon range
-        // and immediately lock onto the attacker so the AI counter-attacks.
+        // Titan Class towers over the city with long-range radar out to its
+        // 500u artillery range. When fired upon (provokedTarget_), extend
+        // sight to full weapon range so the AI immediately counter-attacks.
         const bool provokedBy =
             provokedTimer_ > 0.0f && candidate.entity == provokedTarget_;
+        const bool isTitanPlayer =
+            self.robotClass == RobotClass::Titan && candidate.isPlayer;
         const float detectRange =
-            candidate.isPlayer ? kPlayerDetectionRange : kSensorRange;
+            isTitanPlayer
+                ? RocketSystem::kArtilleryMaxRange
+                : (candidate.isPlayer ? kPlayerDetectionRange : kSensorRange);
         const float sightRange =
             provokedBy ? std::max(detectRange, self.weaponRange) : detectRange;
         const bool los = distance <= sightRange &&
@@ -503,7 +509,9 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         const float candidateSpeed =
             Vector3Length(Vector3{candidate.velocity.x, 0.0f, candidate.velocity.z});
         const bool sensed =
-            provokedBy || (distance <= detectRange && candidateSpeed >= kMovingThreshold);
+            provokedBy ||
+            (isTitanPlayer && distance <= RocketSystem::kArtilleryMaxRange) ||
+            (distance <= detectRange && candidateSpeed >= kMovingThreshold);
         if (!los && !sensed) continue;
 
         if (isCurrent) {
@@ -709,9 +717,11 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             break;
         }
         case AiState::Advance: {
-            // Large Siege Titans intentionally march straight THROUGH city
+            // Large & Titan Juggernauts intentionally march straight THROUGH city
             // buildings to reach and attack a detected player instead of detouring!
-            if (self.robotClass == RobotClass::Large && playerDetected && player.isPlayer &&
+            const bool isJuggernaut =
+                self.robotClass == RobotClass::Large || self.robotClass == RobotClass::Titan;
+            if (isJuggernaut && playerDetected && player.isPlayer &&
                 self.position.z < 344.0f && player.position.z < 344.0f) {
                 move = normalizeXz(Vector3Subtract(threat.position, self.position));
                 fireAllowed = playerVisible;
@@ -737,9 +747,11 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         }
         case AiState::Engage: {
             if (playerDetected) {
-                // Large Siege Titan chasing a player ducked behind a building:
+                // Large & Titan Juggernauts chasing a player ducked behind a building:
                 // smash straight through the building to maintain attack!
-                if (self.robotClass == RobotClass::Large && player.isPlayer &&
+                const bool isJuggernaut =
+                    self.robotClass == RobotClass::Large || self.robotClass == RobotClass::Titan;
+                if (isJuggernaut && player.isPlayer &&
                     !playerVisible && distancePlayer > kTooCloseDistance &&
                     self.position.z < 344.0f && player.position.z < 344.0f) {
                     move = normalizeXz(Vector3Subtract(player.position, self.position));
@@ -986,11 +998,20 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         intent_.evading = true;
     }
 
-    const float maxFireRange = std::max(kFireRange, self.weaponRange * 0.92f);
+    const bool isTitan = self.robotClass == RobotClass::Titan;
+    const float maxFireRange =
+        isTitan ? self.weaponRange : std::max(kFireRange, self.weaponRange * 0.92f);
     const bool canFire = playerVisible && fireAllowed && !shotBlocked &&
                          distancePlayer <= maxFireRange &&
                          state_ != AiState::Reposition && state_ != AiState::Search;
-    if (canFire && fireCooldown_ <= 0.0f) {
+    if (isTitan) {
+        // Titan dual rotary gatling guns sustain continuous 100 shots/sec fire
+        // across their full 300-unit radius whenever the target is in view.
+        if (canFire) {
+            intent_.fire = true;
+            fireCooldown_ = 0.0f;
+        }
+    } else if (canFire && fireCooldown_ <= 0.0f) {
         intent_.fire = true;
         if (burstRemaining_ > 0) {
             --burstRemaining_;
@@ -1008,6 +1029,21 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         state_ != AiState::Search &&
         distancePlayer >= 8.0f && distancePlayer <= 165.0f) {
         intent_.fireRocket = true;
+    }
+
+    // Titan Class right-shoulder Heavy Artillery Cannon: fires high-arcing
+    // parabolic shells up to 500 units (can bombard over buildings even when
+    // direct line-of-sight is blocked).
+    if (self.hasArtillery && playerDetected && player.isPlayer &&
+        state_ != AiState::Search &&
+        distancePlayer >= 24.0f && distancePlayer <= RocketSystem::kArtilleryMaxRange) {
+        intent_.fireArtillery = true;
+        const float estFlight = std::clamp(std::sqrt(distancePlayer * 0.072f), 0.85f, 6.2f);
+        Vector3 artLead = Vector3Scale(player.velocity, estFlight * 0.45f);
+        artLead.y = 0.0f;
+        const float artLeadLen = Vector3Length(artLead);
+        if (artLeadLen > 14.0f) artLead = Vector3Scale(artLead, 14.0f / artLeadLen);
+        intent_.artilleryTarget = Vector3Add(player.position, artLead);
     }
 
     intent_.moveDir = normalizeXz(move);

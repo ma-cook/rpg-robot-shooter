@@ -72,6 +72,8 @@ public:
         bool emissive = false;
         float emissiveScale = 1.0f;
         SurfaceKind surface = SurfaceKind::Concrete;
+        bool isPrism = false;
+        float taper = 1.0f;
     };
 
     struct FacilityFootprint {
@@ -146,7 +148,11 @@ private:
     void addDecorBox(const Vector3& center, const Vector3& size, Color color,
                      SurfaceKind surface = SurfaceKind::Concrete,
                      bool emissive = false, float emissiveScale = 1.0f,
-                     float yaw = 0.0f, float pitch = 0.0f, float roll = 0.0f);
+                     float yaw = 0.0f, float pitch = 0.0f, float roll = 0.0f,
+                     float taper = 1.0f);
+    void addDecorPrism(const Vector3& center, const Vector3& size, Color color,
+                       SurfaceKind surface = SurfaceKind::Metal,
+                       float taper = 1.0f, float yaw = 0.0f);
     void addRampedBuildingShell(int buildingIndex,
                                 float x0, float x1, float z0, float z1,
                                 int floors,

@@ -55,6 +55,12 @@ public:
     /** Rocket body visuals. */
     static constexpr float kRocketLength = 0.9f;
     static constexpr float kRocketRadius = 0.16f;
+    /** Titan Class arcing artillery cannon shell tuning (reaches up to 500u). */
+    static constexpr float kArtilleryMaxRange = 500.0f;
+    static constexpr float kArtilleryGravity = 28.0f;
+    static constexpr float kArtilleryDirectDamage = 45.0f;
+    static constexpr float kArtillerySplashDamage = 22.0f;
+    static constexpr float kArtillerySplashRadius = 12.0f;
 
     RocketSystem(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris,
                  LightingSystem* lighting = nullptr);
@@ -72,10 +78,27 @@ public:
     bool fire(const Vector3& origin, const Vector3& direction, Damageable* source);
 
     /**
-     * Launch an AI-owned rocket (e.g. from a Large Titan's shoulder pod)
+     * Launch an AI-owned rocket (e.g. from a Large robot's shoulder pod)
      * without consuming or gating on the player's HUD rocket cooldown.
      */
     bool fireIndependent(const Vector3& origin, const Vector3& direction, Damageable* source);
+
+    /**
+     * Solve the ballistic launch velocity for an arcing artillery cannon shell
+     * from `origin` to `target` (clamped to kArtilleryMaxRange = 500u).
+     * Optionally writes the upward launch pitch angle (radians) to `pitchOut`.
+     */
+    [[nodiscard]] static Vector3 computeArtilleryVelocity(const Vector3& origin,
+                                                          const Vector3& target,
+                                                          float* pitchOut = nullptr);
+
+    /**
+     * Launch a heavy ballistic arching artillery cannon shell (Titan Class
+     * shoulder artillery). Follows a pure parabolic gravity arc up to 500u
+     * and detonates with a large 12u explosive shockwave.
+     */
+    bool fireArtilleryShell(const Vector3& origin, const Vector3& launchVelocity,
+                            Damageable* source);
 
     /** Integrate flight, resolve impacts, decay bursts. Call once per frame. */
     void update(float dt);
@@ -121,12 +144,16 @@ private:
         Damageable* source = nullptr;
         float directDamage = kDirectDamage;
         float splashDamage = kSplashDamage;
+        float splashRadius = kSplashRadius;
+        float gravity = kGravity;
+        bool isArtillery = false;
     };
 
     /** Expanding blast sphere at an impact point. */
     struct Explosion {
         Vector3 position{};
         float age = 0.0f;
+        float maxRadius = kSplashRadius;
     };
 
     /** Resolve the first impact along this frame's flight segment. */
@@ -139,7 +166,9 @@ private:
      */
     void explode(const Vector3& point, Damageable* direct, RobotPart directPart,
                  Damageable* source, float directDamage = kDirectDamage,
-                 float splashDamage = kSplashDamage);
+                 float splashDamage = kSplashDamage,
+                 float splashRadius = kSplashRadius,
+                 bool isArtillery = false);
 
     void drawRocketBody(const Rocket& rocket) const;
     void drawSphereBurst(const Vector3& position, float radius, const Color& color) const;

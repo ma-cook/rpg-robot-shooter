@@ -86,6 +86,7 @@ struct AiSelfSnapshot {
     float weaponRange = 200.0f;   // max weapon range (200u pistol, 350u rifle)
     RobotClass robotClass = RobotClass::Standard;
     bool hasShoulderRockets = false;
+    bool hasArtillery = false;
 };
 
 /** Read-only robot state supplied by the game shell each update. */
@@ -110,6 +111,8 @@ struct AiIntent {
     Vector3 aimPoint{}; // world-space point the arms track
     bool fire = false;
     bool fireRocket = false;
+    bool fireArtillery = false;
+    Vector3 artilleryTarget{};
     bool evading = false;
     // Mobility commands (executed with player-parity physics by AIRobot).
     bool dash = false;      // ignite a dash along moveDir this frame

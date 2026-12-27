@@ -194,67 +194,140 @@ Texture2D makeFlatNormalTexture() {
 }
 
 /**
- * Procedural 256x256 architectural facade trim-sheet (diffuse + matching
- * Sobel normal map): horizontal expansion seams, vertical panel joints,
- * recessed louvered vents, corner rivets, and vertical rain/rust streaks.
+ * Procedural 512x512 architectural wall-panel & facade trim-sheet (diffuse +
+ * matching Sobel normal map): beveled precast coffer panels with subtle tonal
+ * contrast, deep horizontal & vertical expansion grooves, mitered recessed
+ * insets, bolted inspection hatch details, corner rivets, louvered air-intake
+ * vents, and rain-drip weathering streaks.
  */
 void makeFacadeTrimPair(Texture2D& diffOut, Texture2D& norOut) {
-    constexpr int N = kTextureSize;
+    constexpr int N = 512;
     std::vector<float> height(static_cast<size_t>(N) * N, 0.5f);
     std::vector<float> diff(static_cast<size_t>(N) * N, 0.85f);
 
     for (int y = 0; y < N; ++y) {
         const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(N);
-        // 4 horizontal architectural panel bands per tile.
-        const float bandV = std::fmod(v * 4.0f, 1.0f);
-        const bool horizSeam = (bandV < 0.045f || bandV > 0.955f);
-        const bool isVentBand = (v > 0.76f && v < 0.94f);
-        const float louver = isVentBand ? std::sin(v * 180.0f) : 0.0f;
+        // 3 horizontal architectural courses per tile:
+        //   0: lower dado / base panel (0.00..0.33)
+        //   1: main coffered precast wall bay (0.33..0.74)
+        //   2: upper service frieze + louvered vent band (0.74..1.00)
+        const int rowIdx = (v < 0.33f) ? 0 : ((v < 0.74f) ? 1 : 2);
+        const float rowStart = (rowIdx == 0) ? 0.00f : ((rowIdx == 1) ? 0.33f : 0.74f);
+        const float rowEnd = (rowIdx == 0) ? 0.33f : ((rowIdx == 1) ? 0.74f : 1.00f);
+        const float bandV = (v - rowStart) / (rowEnd - rowStart);
+        const bool horizSeam = (bandV < 0.038f || bandV > 0.962f);
+        const bool isVentBand = (rowIdx == 2 && bandV > 0.24f && bandV < 0.78f);
+        const float louver = isVentBand ? std::sin(v * 290.0f) : 0.0f;
 
         for (int x = 0; x < N; ++x) {
             const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(N);
+            const int colIdx = (u < 0.5f) ? 0 : 1;
             const float colU = std::fmod(u * 2.0f, 1.0f);
-            const bool vertSeam = (colU < 0.032f || colU > 0.968f);
+            const bool vertSeam = (colU < 0.026f || colU > 0.974f);
 
-            const float grime = fbm(u, v, 4, 4, 0x41B29Eu);
-            const float streak = periodicNoise(u, v * 0.25f, 36, 4, 0x89F31u);
-            const float fine = periodicNoise(u, v, 84, 84, 0x22C41u);
+            const float grime = fbm(u, v, 4, 5, 0x41B29Eu);
+            const float streak = periodicNoise(u, v * 0.22f, 44, 4, 0x89F31u);
+            const float fine = periodicNoise(u, v, 128, 128, 0x22C41u);
 
-            float h = 0.58f + (grime - 0.5f) * 0.14f + (fine - 0.5f) * 0.06f;
-            float d = 0.88f + (grime - 0.5f) * 0.16f + (fine - 0.5f) * 0.06f;
+            // Subtle per-panel tone variation so adjacent panels never read as flat grey.
+            const float panelTone =
+                ((rowIdx * 3 + colIdx) % 2 == 0 ? 0.035f : -0.035f) +
+                (rowIdx == 0 ? -0.055f : (rowIdx == 2 ? -0.03f : 0.02f));
 
-            // Vertical weather drips hanging below horizontal seams.
-            const float drip = (1.0f - smoothStep(0.04f, 0.42f, bandV)) *
-                               smoothStep(0.56f, 0.82f, streak);
-            d -= drip * 0.18f;
+            float h = 0.62f + (grime - 0.5f) * 0.14f + (fine - 0.5f) * 0.05f;
+            float d = 0.88f + panelTone + (grime - 0.5f) * 0.17f + (fine - 0.5f) * 0.055f;
 
-            // Recessed horizontal & vertical expansion panel seams.
-            if (horizSeam || vertSeam) {
-                h -= 0.34f;
-                d -= 0.28f;
-            }
-            // Corner bolt rivets near panel intersections.
+            // Beveled recessed architectural coffer inside each panel (rows 0 & 1).
             const float du = std::min(colU, 1.0f - colU);
             const float dv = std::min(bandV, 1.0f - bandV);
-            const float rdx = du - 0.085f;
-            const float rdy = dv - 0.11f;
-            if (rdx * rdx + rdy * rdy < 0.00045f) {
-                h += 0.24f;
-                d += 0.08f;
+            if (rowIdx == 0 || rowIdx == 1) {
+                const float insetEdge = std::min(du - 0.10f, dv - 0.14f);
+                if (insetEdge > 0.0f) {
+                    // Sloped chamfer transitioning smoothly into the recessed coffer face
+                    const float bevel = smoothStep(0.0f, 0.035f, insetEdge);
+                    h -= 0.18f * bevel;
+                    d -= 0.075f * bevel;
+                    // Secondary interior architectural reveal lines inside main bay
+                    if (rowIdx == 1 && colIdx == 0) {
+                        // Horizontal architectural ribbing inside left main bay
+                        const float rib = std::sin(bandV * 44.0f);
+                        h += rib * 0.045f * bevel;
+                        d += rib * 0.035f * bevel;
+                    } else if (rowIdx == 1 && colIdx == 1) {
+                        // Bolted service hatch outline inside right main bay
+                        const float hx = std::fabs(colU - 0.50f);
+                        const float hy = std::fabs(bandV - 0.50f);
+                        const bool hatchBorder =
+                            (hx < 0.25f && hy < 0.28f) &&
+                            (hx > 0.225f || hy > 0.25f);
+                        if (hatchBorder) {
+                            h -= 0.16f;
+                            d -= 0.18f;
+                        }
+                    }
+                } else if (du > 0.03f && dv > 0.04f) {
+                    // Slightly raised outer border frame catches light around the coffer
+                    h += 0.08f;
+                    d += 0.045f;
+                }
             }
-            // Recessed louvered vent slats along top architectural band.
-            if (isVentBand && colU > 0.10f && colU < 0.90f) {
-                h = 0.30f + louver * 0.18f;
-                d = 0.56f + louver * 0.12f;
+
+            // Vertical weather drips hanging below horizontal seams & louvers.
+            const float drip = (1.0f - smoothStep(0.03f, 0.48f, bandV)) *
+                               smoothStep(0.50f, 0.80f, streak);
+            d -= drip * 0.21f;
+
+            // Deep recessed horizontal & vertical expansion panel seams.
+            if (horizSeam || vertSeam) {
+                h -= 0.42f;
+                d -= 0.34f;
+            }
+            // Corner bolt rivets anchoring each panel near intersections.
+            const float rdx = du - 0.068f;
+            const float rdy = dv - 0.088f;
+            if (rdx * rdx + rdy * rdy < 0.00032f) {
+                h += 0.26f;
+                d += 0.10f;
+            }
+            // Recessed louvered vent slats along top architectural frieze band.
+            if (isVentBand && colU > 0.08f && colU < 0.92f) {
+                const bool midBar = std::fabs(colU - 0.5f) < 0.022f;
+                if (midBar) {
+                    h = 0.64f;
+                    d = 0.72f;
+                } else {
+                    h = 0.26f + louver * 0.22f;
+                    d = 0.48f + louver * 0.15f;
+                }
             }
 
             const size_t idx = static_cast<size_t>(y) * N + x;
             height[idx] = std::clamp(h, 0.0f, 1.0f);
-            diff[idx] = std::clamp(d, 0.15f, 1.0f);
+            diff[idx] = std::clamp(d, 0.12f, 1.0f);
         }
     }
 
-    diffOut = makeDetailTexture(diff, 0.88f);
+    // Build 512x512 diffuse texture with normalized mean brightness.
+    {
+        float sum = 0.0f;
+        for (const float value : diff) sum += value;
+        const float mean = sum / static_cast<float>(diff.size());
+        const float scale = mean > 1e-5f ? 0.89f / mean : 1.0f;
+        Image img = GenImageColor(N, N, BLANK);
+        auto* pxDiff = static_cast<Color*>(img.data);
+        for (size_t i = 0; i < diff.size(); ++i) {
+            const auto ch = static_cast<unsigned char>(
+                std::clamp(diff[i] * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
+            pxDiff[i] = Color{ch, ch, ch, 255};
+        }
+        diffOut = LoadTextureFromImage(img);
+        UnloadImage(img);
+        if (diffOut.id != 0) {
+            GenTextureMipmaps(&diffOut);
+            SetTextureFilter(diffOut, TEXTURE_FILTER_TRILINEAR);
+            SetTextureWrap(diffOut, TEXTURE_WRAP_REPEAT);
+        }
+    }
 
     Image norImg = GenImageColor(N, N, Color{128, 128, 255, 255});
     auto* px = static_cast<Color*>(norImg.data);
@@ -263,7 +336,7 @@ void makeFacadeTrimPair(Texture2D& diffOut, Texture2D& norOut) {
         const int wy = ((y % N) + N) % N;
         return height[static_cast<size_t>(wy) * N + wx];
     };
-    constexpr float kBumpScale = 3.2f;
+    constexpr float kBumpScale = 4.4f;
     for (int y = 0; y < N; ++y) {
         for (int x = 0; x < N; ++x) {
             const float gx = (hAt(x + 1, y) - hAt(x - 1, y)) * kBumpScale;

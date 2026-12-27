@@ -164,6 +164,8 @@ private:
     const Arena* arena_;
     LightingSystem* lighting_ = nullptr;  // muzzle/impact flash lights (may be null)
     float beamRange_ = kBeamRange;
+    float muzzleFlashLightCooldown_ = 0.0f;
+    float impactFlashLightCooldown_ = 0.0f;
     std::vector<Bolt> bolts_;
     std::vector<Flash> flashes_;
 

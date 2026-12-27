@@ -150,7 +150,8 @@ void WeaponsFactorySystem::addSolidVisual(const Vector3& minPt, const Vector3& m
 void WeaponsFactorySystem::addDecorBox(const Vector3& center, const Vector3& size,
                                        Color color, SurfaceKind surface,
                                        bool emissive, float emissiveScale,
-                                       float yaw, float pitch, float roll) {
+                                       float yaw, float pitch, float roll,
+                                       float taper) {
     VisualBox vb;
     vb.center = center;
     vb.size = size;
@@ -161,6 +162,21 @@ void WeaponsFactorySystem::addDecorBox(const Vector3& center, const Vector3& siz
     vb.emissive = emissive;
     vb.emissiveScale = emissiveScale;
     vb.surface = surface;
+    vb.taper = taper;
+    staticVisuals_.push_back(vb);
+}
+
+void WeaponsFactorySystem::addDecorPrism(const Vector3& center, const Vector3& size,
+                                         Color color, SurfaceKind surface,
+                                         float taper, float yaw) {
+    VisualBox vb;
+    vb.center = center;
+    vb.size = size;
+    vb.color = color;
+    vb.yaw = yaw;
+    vb.surface = surface;
+    vb.isPrism = true;
+    vb.taper = taper;
     staticVisuals_.push_back(vb);
 }
 
@@ -409,18 +425,75 @@ void WeaponsFactorySystem::addRampedBuildingShell(
                        Vector3{x1, totalH, z1 - wallT}, wallCol, SurfaceKind::Concrete);
     }
 
-    // Weathered exterior steel pilasters & rusted corrugated cladding ribs.
+    // Rounded 8-sided industrial corner drums + flared plinths & capitals so
+    // the weapons factory halls read as heavy riveted industrial architecture.
+    for (const float cxCorner : {x0, x1}) {
+        for (const float czCorner : {z0, z1}) {
+            addDecorPrism(Vector3{cxCorner, totalH * 0.5f, czCorner},
+                          Vector3{3.6f, totalH + 1.0f, 3.6f}, trimCol,
+                          SurfaceKind::FacadeTrim, 1.0f);
+            addDecorPrism(Vector3{cxCorner, 1.5f, czCorner},
+                          Vector3{4.6f, 3.0f, 4.6f}, kDarkRust,
+                          SurfaceKind::Metal, 0.80f);
+            addDecorPrism(Vector3{cxCorner, totalH + 0.6f, czCorner},
+                          Vector3{4.2f, 1.4f, 4.2f}, kDarkRust,
+                          SurfaceKind::Metal, 0.72f);
+        }
+    }
+    // Beveled loading-bay entrance canopies & hazard bollards at doorways.
+    if (doorWestZ > z0 + 4.0f && doorWestZ < z1 - 4.0f) {
+        addDecorBox(Vector3{x1 + 2.2f, kDoorHeight + 1.2f, doorWestZ},
+                    Vector3{4.4f, 0.9f, kDoorWidth + 3.6f}, kDarkRust,
+                    SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.0f, 0.72f);
+        for (const float bz : {doorWestZ - doorHalf - 1.2f, doorWestZ + doorHalf + 1.2f}) {
+            addDecorPrism(Vector3{x1 + 1.8f, 0.95f, bz}, Vector3{0.65f, 1.9f, 0.65f},
+                          kFadedHazard, SurfaceKind::Metal, 0.85f);
+        }
+    }
+    if (doorSouthX > x0 + 4.0f && doorSouthX < x1 - 4.0f) {
+        addDecorBox(Vector3{doorSouthX, kDoorHeight + 1.2f, z0 - 2.2f},
+                    Vector3{kDoorWidth + 3.6f, 0.9f, 4.4f}, kDarkRust,
+                    SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.0f, 0.72f);
+    }
+    if (doorNorthX > x0 + 4.0f && doorNorthX < x1 - 4.0f) {
+        addDecorBox(Vector3{doorNorthX, kDoorHeight + 1.2f, z1 + 2.2f},
+                    Vector3{kDoorWidth + 3.6f, 0.9f, 4.4f}, kDarkRust,
+                    SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.0f, 0.72f);
+    }
+
+    // Weathered exterior steel pilasters & corrugated FacadeTrim wall bands.
     for (float rx = x0 + 8.0f; rx <= x1 - 8.0f; rx += 14.0f) {
         addDecorBox(Vector3{rx, totalH * 0.5f, z0 - 0.35f},
-                    Vector3{1.1f, totalH, 0.7f}, trimCol, SurfaceKind::Metal);
+                    Vector3{1.2f, totalH, 0.8f}, trimCol, SurfaceKind::FacadeTrim);
         addDecorBox(Vector3{rx, totalH * 0.5f, z1 + 0.35f},
-                    Vector3{1.1f, totalH, 0.7f}, trimCol, SurfaceKind::Metal);
+                    Vector3{1.2f, totalH, 0.8f}, trimCol, SurfaceKind::FacadeTrim);
     }
     for (float rz = z0 + 10.0f; rz <= z1 - 10.0f; rz += 16.0f) {
         addDecorBox(Vector3{x0 - 0.35f, totalH * 0.5f, rz},
-                    Vector3{0.7f, totalH, 1.1f}, trimCol, SurfaceKind::Metal);
+                    Vector3{0.8f, totalH, 1.2f}, trimCol, SurfaceKind::FacadeTrim);
         addDecorBox(Vector3{x1 + 0.35f, totalH * 0.5f, rz},
-                    Vector3{0.7f, totalH, 1.1f}, trimCol, SurfaceKind::Metal);
+                    Vector3{0.8f, totalH, 1.2f}, trimCol, SurfaceKind::FacadeTrim);
+    }
+    // Horizontal mid-floor FacadeTrim steel belt bands & rooftop exhaust vents.
+    for (int level = 1; level < floors; ++level) {
+        const float by = static_cast<float>(level) * kFloorHeight;
+        addDecorBox(Vector3{(x0 + x1) * 0.5f, by, z0 - 0.25f},
+                    Vector3{x1 - x0, 1.1f, 0.55f}, trimCol, SurfaceKind::FacadeTrim);
+        addDecorBox(Vector3{(x0 + x1) * 0.5f, by, z1 + 0.25f},
+                    Vector3{x1 - x0, 1.1f, 0.55f}, trimCol, SurfaceKind::FacadeTrim);
+        addDecorBox(Vector3{x0 - 0.25f, by, (z0 + z1) * 0.5f},
+                    Vector3{0.55f, 1.1f, z1 - z0}, trimCol, SurfaceKind::FacadeTrim);
+        addDecorBox(Vector3{x1 + 0.25f, by, (z0 + z1) * 0.5f},
+                    Vector3{0.55f, 1.1f, z1 - z0}, trimCol, SurfaceKind::FacadeTrim);
+    }
+    // Cylindrical roof turbine vents along north/south roof bays.
+    for (float vx = x0 + 10.0f; vx <= x1 - 10.0f; vx += 16.0f) {
+        addDecorPrism(Vector3{vx, totalH + 1.5f, z0 + 5.0f},
+                      Vector3{2.4f, 2.8f, 2.4f}, kWeatheredSteel,
+                      SurfaceKind::Metal, 0.72f);
+        addDecorPrism(Vector3{vx, totalH + 1.5f, z1 - 5.0f},
+                      Vector3{2.4f, 2.8f, 2.4f}, kWeatheredSteel,
+                      SurfaceKind::Metal, 0.72f);
     }
 
     // --- 2. Register & render wide walkable interior ramps ---
@@ -687,14 +760,14 @@ void WeaponsFactorySystem::buildRocketFoundry(LightingSystem* lighting) {
     addDecorBox(Vector3{-391.0f, 10.6f, -38.0f}, Vector3{36.0f, 1.4f, 3.0f},
                 kFadedHazard, SurfaceKind::Metal);
 
-    // Floor 1 (y = 13.0): Warhead propellant filling vats & furnace core.
+    // Floor 1 (y = 13.0): Cylindrical propellant mixing vats & furnace core.
     const float f1 = kFloorHeight;
     addSolidVisual(Vector3{-398.0f, f1, -58.0f}, Vector3{-384.0f, f1 + 4.2f, -20.0f},
                    kRustMetal, SurfaceKind::Metal, /*blocksNav=*/false);
     for (const float vz : {-50.0f, -38.0f, -26.0f}) {
-        addDecorBox(Vector3{-391.0f, f1 + 5.8f, vz}, Vector3{4.6f, 4.0f, 4.6f},
-                    kWeatheredSteel, SurfaceKind::Metal);
-        addDecorBox(Vector3{-391.0f, f1 + 5.8f, vz}, Vector3{4.9f, 0.8f, 4.9f},
+        addDecorPrism(Vector3{-391.0f, f1 + 6.4f, vz}, Vector3{5.2f, 4.8f, 5.2f},
+                      kWeatheredSteel, SurfaceKind::FacadeTrim, 0.88f);
+        addDecorBox(Vector3{-391.0f, f1 + 5.8f, vz}, Vector3{5.0f, 0.7f, 5.0f},
                     kFurnaceRed, SurfaceKind::Default, true, 1.6f);
     }
 
@@ -705,41 +778,56 @@ void WeaponsFactorySystem::buildRocketFoundry(LightingSystem* lighting) {
     addDecorBox(Vector3{-391.0f, f2 + 4.2f, -38.0f}, Vector3{3.8f, 2.2f, 22.0f},
                 kRocketOrange, SurfaceKind::Default, true, 1.45f);
 
-    // 3 towering rusted foundry smokestacks atop the roof (rising to y = 55u)
-    // + glowing ember vents so the largest weapons building dominates the East skyline!
+    // 3 towering 8-sided tapered foundry smokestacks atop the roof (y = 56u)
+    // with riveted band collars & glowing ember vents!
     const float totalH = 3.0f * kFloorHeight;
     for (int s = 0; s < 3; ++s) {
         const float sz = -64.0f + static_cast<float>(s) * 28.0f;
-        addDecorBox(Vector3{-416.0f, totalH + 8.0f, sz}, Vector3{5.6f, 16.0f, 5.6f},
-                    kDarkRust, SurfaceKind::Metal);
-        addDecorBox(Vector3{-416.0f, totalH + 14.5f, sz}, Vector3{6.1f, 1.4f, 6.1f},
-                    kFadedHazard, SurfaceKind::Metal);
-        addDecorBox(Vector3{-416.0f, totalH + 16.2f, sz}, Vector3{3.6f, 0.7f, 3.6f},
+        addDecorPrism(Vector3{-416.0f, totalH + 8.5f, sz}, Vector3{6.4f, 17.0f, 6.4f},
+                      kDarkRust, SurfaceKind::Metal, 0.76f);
+        addDecorPrism(Vector3{-416.0f, totalH + 13.8f, sz}, Vector3{6.2f, 1.4f, 6.2f},
+                      kFadedHazard, SurfaceKind::FacadeTrim, 1.0f);
+        addDecorPrism(Vector3{-416.0f, totalH + 17.2f, sz}, Vector3{5.4f, 0.9f, 5.4f},
+                      kWeatheredSteel, SurfaceKind::Metal, 1.08f);
+        addDecorBox(Vector3{-416.0f, totalH + 17.7f, sz}, Vector3{3.4f, 0.7f, 3.4f},
                     kFurnaceRed, SurfaceKind::Default, true, 1.85f);
     }
 
     // Exterior giant rocket-pod relief sign on the West facade facing East Avenue!
     addDecorBox(Vector3{x1 + 0.45f, 28.0f, -30.0f}, Vector3{0.55f, 5.2f, 20.0f},
-                kWeatheredSteel, SurfaceKind::Metal);
+                kWeatheredSteel, SurfaceKind::FacadeTrim);
     addDecorBox(Vector3{x1 + 0.65f, 28.0f, -18.5f}, Vector3{0.45f, 3.8f, 4.6f},
                 kRocketOrange, SurfaceKind::Default, true, 1.85f);
 }
 
 void WeaponsFactorySystem::buildExteriorYardDetails(LightingSystem* /*lighting*/) {
     // Northeast exterior propellant silo yard (x in [-426, -358], z in [+42, +104]):
-    // 3 weathered cylindrical-style propellant storage silos + rusted overhead pipes + crates.
+    // 3 true 8-sided cylindrical domed propellant storage silos + elevated
+    // steel catwalk + cylindrical overhead feed pipes into the Rocket Foundry!
     for (int i = 0; i < 3; ++i) {
         const float sx = -414.0f + static_cast<float>(i) * 20.0f;
-        addSolidVisual(Vector3{sx - 5.2f, 0.0f, 66.0f}, Vector3{sx + 5.2f, 18.0f, 76.4f},
-                       kRustMetal, SurfaceKind::Metal);
-        addDecorBox(Vector3{sx, 14.2f, 71.2f}, Vector3{11.0f, 1.1f, 11.0f},
-                    kFadedHazard, SurfaceKind::Metal);
-        addDecorBox(Vector3{sx, 18.6f, 71.2f}, Vector3{7.2f, 1.2f, 7.2f},
-                    kDarkRust, SurfaceKind::Metal);
+        // Invisible collision box (small inner core) + smooth rounded cylindrical silo shell
+        SolidBox sb;
+        sb.min = Vector3{sx - 4.8f, 0.0f, 66.4f};
+        sb.max = Vector3{sx + 4.8f, 18.0f, 76.0f};
+        solids_.push_back(sb);
+        addDecorPrism(Vector3{sx, 9.0f, 71.2f}, Vector3{11.2f, 18.0f, 11.2f},
+                      kRustMetal, SurfaceKind::FacadeTrim, 0.98f);
+        addDecorPrism(Vector3{sx, 14.2f, 71.2f}, Vector3{11.8f, 1.2f, 11.8f},
+                      kFadedHazard, SurfaceKind::Metal, 1.0f);
+        addDecorPrism(Vector3{sx, 19.6f, 71.2f}, Vector3{10.6f, 3.4f, 10.6f},
+                      kDarkRust, SurfaceKind::Metal, 0.34f);
     }
+    // Elevated catwalk bridge linking the 3 propellant silos
+    addDecorBox(Vector3{-394.0f, 18.2f, 71.2f}, Vector3{44.0f, 0.6f, 2.4f},
+                kWeatheredSteel, SurfaceKind::Metal);
     // Overhead rusted propellant feed pipe running from silos into Rocket Foundry!
     addDecorBox(Vector3{-394.0f, 13.5f, 44.0f}, Vector3{2.4f, 2.4f, 48.0f},
                 kDarkRust, SurfaceKind::Metal);
+    for (const float pz : {30.0f, 44.0f, 58.0f}) {
+        addDecorPrism(Vector3{-394.0f, 6.75f, pz}, Vector3{1.1f, 13.5f, 1.1f},
+                      kWeatheredSteel, SurfaceKind::Metal, 0.85f);
+    }
 
     // Scattered weathered weapon-crate stacks & rusted industrial containers in the yard.
     addSolidVisual(Vector3{-346.0f, 0.0f, -96.0f}, Vector3{-336.0f, 3.6f, -82.0f},
@@ -1034,7 +1122,80 @@ void WeaponsFactorySystem::ensureStaticCache(const LightingSystem& /*lighting*/)
         if (vb.emissive) continue;
         const int sIdx = static_cast<int>(vb.surface);
         Acc& a = acc[sIdx];
-        if (a.pos.size() / 3 + LightingSystem::kCubeVertexCount >= 65500) continue;
+        const int neededVerts = vb.isPrism ? 48 : LightingSystem::kCubeVertexCount;
+        if (a.pos.size() / 3 + static_cast<size_t>(neededVerts) >= 65500) continue;
+
+        if (vb.isPrism) {
+            const float tileSize = LightingSystem::tileSizeFor(vb.surface);
+            const float rx0 = vb.size.x * 0.5f;
+            const float rz0 = vb.size.z * 0.5f;
+            const float rx1 = rx0 * std::clamp(vb.taper, 0.05f, 1.4f);
+            const float rz1 = rz0 * std::clamp(vb.taper, 0.05f, 1.4f);
+            const float y0 = vb.center.y - vb.size.y * 0.5f;
+            const float y1 = vb.center.y + vb.size.y * 0.5f;
+            const float slopeY = (rx0 - rx1) / std::max(0.1f, vb.size.y);
+            const float cosY = std::cos(vb.yaw);
+            const float sinY = std::sin(vb.yaw);
+
+            const auto pushVert = [&](const Vector3& p, const Vector3& n, float u, float v) {
+                const float aoMul =
+                    (0.76f + 0.24f * std::clamp(p.y / 3.8f, 0.0f, 1.0f)) *
+                    (n.y < -0.5f ? 0.78f : 1.0f);
+                a.pos.push_back(p.x); a.pos.push_back(p.y); a.pos.push_back(p.z);
+                a.nrm.push_back(n.x); a.nrm.push_back(n.y); a.nrm.push_back(n.z);
+                a.uv.push_back(u);    a.uv.push_back(v);
+                a.col.push_back(static_cast<unsigned char>(std::clamp(vb.color.r * aoMul, 0.0f, 255.0f)));
+                a.col.push_back(static_cast<unsigned char>(std::clamp(vb.color.g * aoMul, 0.0f, 255.0f)));
+                a.col.push_back(static_cast<unsigned char>(std::clamp(vb.color.b * aoMul, 0.0f, 255.0f)));
+                a.col.push_back(vb.color.a);
+            };
+            const auto pushQuad = [&](unsigned short base) {
+                a.idx.push_back(base); a.idx.push_back(static_cast<unsigned short>(base + 1));
+                a.idx.push_back(static_cast<unsigned short>(base + 2));
+                a.idx.push_back(base); a.idx.push_back(static_cast<unsigned short>(base + 2));
+                a.idx.push_back(static_cast<unsigned short>(base + 3));
+            };
+
+            constexpr int kSides = 8;
+            Vector3 bPts[kSides], tPts[kSides], sNrm[kSides];
+            for (int k = 0; k < kSides; ++k) {
+                const float ang = (2.0f * PI * static_cast<float>(k)) / static_cast<float>(kSides);
+                const float ca = std::cos(ang), sa = std::sin(ang);
+                const float lx0 = ca * rx0, lz0 = sa * rz0;
+                const float lx1 = ca * rx1, lz1 = sa * rz1;
+                bPts[k] = Vector3{vb.center.x + lx0 * cosY + lz0 * sinY, y0,
+                                  vb.center.z - lx0 * sinY + lz0 * cosY};
+                tPts[k] = Vector3{vb.center.x + lx1 * cosY + lz1 * sinY, y1,
+                                  vb.center.z - lx1 * sinY + lz1 * cosY};
+                const Vector3 ln = Vector3Normalize(Vector3{ca, slopeY, sa});
+                sNrm[k] = Vector3{ln.x * cosY + ln.z * sinY, ln.y,
+                                  -ln.x * sinY + ln.z * cosY};
+            }
+            const float circum = 2.0f * PI * std::max(rx0, rz0);
+            for (int k = 0; k < kSides; ++k) {
+                const int kn = (k + 1) % kSides;
+                const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
+                const float u0 = (static_cast<float>(k) / static_cast<float>(kSides)) * (circum / tileSize);
+                const float u1 = (static_cast<float>(k + 1) / static_cast<float>(kSides)) * (circum / tileSize);
+                pushVert(bPts[kn], sNrm[kn], u1, y0 / tileSize);
+                pushVert(bPts[k],  sNrm[k],  u0, y0 / tileSize);
+                pushVert(tPts[k],  sNrm[k],  u0, y1 / tileSize);
+                pushVert(tPts[kn], sNrm[kn], u1, y1 / tileSize);
+                pushQuad(base);
+            }
+            const Vector3 topC{vb.center.x, y1, vb.center.z};
+            const Vector3 upN{0.0f, 1.0f, 0.0f};
+            for (int q = 0; q < 4; ++q) {
+                const int k0 = q * 2, k1 = (k0 + 1) % kSides, k2 = (k0 + 2) % kSides;
+                const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
+                pushVert(topC,     upN, topC.x / tileSize,     topC.z / tileSize);
+                pushVert(tPts[k2], upN, tPts[k2].x / tileSize, tPts[k2].z / tileSize);
+                pushVert(tPts[k1], upN, tPts[k1].x / tileSize, tPts[k1].z / tileSize);
+                pushVert(tPts[k0], upN, tPts[k0].x / tileSize, tPts[k0].z / tileSize);
+                pushQuad(base);
+            }
+            continue;
+        }
 
         Vector3 vPos[LightingSystem::kCubeVertexCount];
         Vector3 vNrm[LightingSystem::kCubeVertexCount];
@@ -1045,7 +1206,7 @@ void WeaponsFactorySystem::ensureStaticCache(const LightingSystem& /*lighting*/)
                                           : LightingSystem::kFaceAll;
         const int vCount = LightingSystem::writeCubeVerticesMasked(
             vb.center, vb.size, vb.yaw, vb.pitch, vb.roll,
-            LightingSystem::tileSizeFor(vb.surface), 1.0f, mask, vPos, vNrm, vUv);
+            LightingSystem::tileSizeFor(vb.surface), vb.taper, mask, vPos, vNrm, vUv);
 
         const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
         for (int i = 0; i < vCount; ++i) {

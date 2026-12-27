@@ -58,14 +58,16 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     game.weaponsFactory.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.repairBays.draw(game.lighting, &frustum, game.lighting.time());
     game.streetLights.draw(&frustum);
+    game.billboards.queueFrames(game.lighting);
 
     // Flush all queued foreground static meshes grouped by SurfaceKind (<= 8
     // PBR/normal-map binds total) and GPU-instanced sculpted street props
-    // (<= 6 DrawMeshInstanced calls) BEFORE drawing the Arena ground slab so
+    // (<= 10 DrawMeshInstanced calls) BEFORE drawing the Arena ground slab so
     // hardware Early-Z skips shading every ground pixel hidden behind buildings!
     game.lighting.flushStaticCubeMeshes();
     game.instancedProps.draw(game.lighting, &frustum, camPos);
     game.arena.draw(&game.lighting, &camPos);
+    game.billboards.drawFaces(game.lighting, &frustum, camPos, game.lighting.time());
 
     game.drawPlayerJumpjet();
     game.drawDashTrails();

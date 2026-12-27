@@ -354,9 +354,10 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
         hasUnsettledPieces_ = true;
     }
 
-    // 3. Medium (Heavy) and Large (Titan) mechs fling their Laser Rifle outward
+    // 3. Medium (Heavy), Large, and Titan mechs fling a Laser Rifle outward
     //    when their torso explodes so the player can pick it up with [E].
-    if (b.robotClass == RobotClass::Heavy || b.robotClass == RobotClass::Large) {
+    if (b.robotClass == RobotClass::Heavy || b.robotClass == RobotClass::Large ||
+        b.robotClass == RobotClass::Titan) {
         const size_t rifleWreckIdx = wrecks_.size();
         SalvageWreck rifleWreck;
         rifleWreck.owner = nullptr;

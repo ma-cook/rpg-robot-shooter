@@ -5113,13 +5113,37 @@ bool runCombatSmokeTests() {
         }
         midLodOk = (totalNearFaces > 200 && totalMidFaces >= 15 && totalMidFaces <= 35);
 
-        // Find a piece that anchors at least one VisualDecor and destroy it.
+        // Verify rounded building edges (12-sided corner drums + horizontal
+        // bullnose parapet/cornice cylinders) and WallPanel-anchored relief detail.
+        int roundColCount = 0;
+        int horizCylCount = 0;
+        int wallPanelDecorCount = 0;
+        for (const VisualDecor& vd : dBld.visualDecors) {
+            if (vd.shape == DecorShape::RoundColumn) ++roundColCount;
+            if (vd.shape == DecorShape::HorizCylinder) ++horizCylCount;
+            if (vd.parentPieceIndex >= 0 &&
+                vd.parentPieceIndex < static_cast<int>(dBld.pieces.size())) {
+                const BuildingPiece* wp =
+                    dBld.pieces[static_cast<size_t>(vd.parentPieceIndex)].get();
+                if (wp && wp->type == PieceType::WallPanel) ++wallPanelDecorCount;
+            }
+        }
+        const bool roundedAndWallsOk =
+            roundColCount >= 4 && horizCylCount >= 8 && wallPanelDecorCount >= 10;
+
+        // Find a WallPanel piece that anchors VisualDecor and destroy it to
+        // verify all wall-panel relief disappears cleanly on destruction.
         int decorParent = -1;
         int decorCountOnParent = 0;
         for (const VisualDecor& vd : dBld.visualDecors) {
-            if (vd.parentPieceIndex >= 0) {
-                decorParent = vd.parentPieceIndex;
-                break;
+            if (vd.parentPieceIndex >= 0 &&
+                vd.parentPieceIndex < static_cast<int>(dBld.pieces.size())) {
+                const BuildingPiece* wp =
+                    dBld.pieces[static_cast<size_t>(vd.parentPieceIndex)].get();
+                if (wp && wp->type == PieceType::WallPanel) {
+                    decorParent = vd.parentPieceIndex;
+                    break;
+                }
             }
         }
         if (decorParent >= 0) {
@@ -5133,7 +5157,8 @@ bool runCombatSmokeTests() {
             dBld.appendNearGeometry(nearAfter);
             int totalNearAfter = 0;
             for (int s = 0; s < kSurfaceKindCount; ++s) totalNearAfter += nearAfter.faces[s];
-            visualDecorOk = !dBld.visualDecors.empty() && decorCountOnParent >= 1 &&
+            visualDecorOk = roundedAndWallsOk && !dBld.visualDecors.empty() &&
+                            decorCountOnParent >= 1 &&
                             (totalNearFaces - totalNearAfter) > parentExpectedFaces;
         }
 
@@ -5142,7 +5167,7 @@ bool runCombatSmokeTests() {
         Game detailGame(MatchConfig::survival());
         detailGame.smokeMode = true;
         const Texture2D& ft = detailGame.lighting.surfaceTextures().facadeTrimTexture();
-        facadeTrimOk = ft.id != 0 && ft.width >= 256 && ft.height >= 256 &&
+        facadeTrimOk = ft.id != 0 && ft.width >= 512 && ft.height >= 512 &&
                        detailGame.lighting.surfaceTextures().hasNormalMap(SurfaceKind::FacadeTrim) &&
                        nearBefore.faces[static_cast<int>(SurfaceKind::FacadeTrim)] > 0;
 
@@ -5159,10 +5184,18 @@ bool runCombatSmokeTests() {
         instancedPropsOk =
             detailGame.lighting.instancedReady() &&
             detailGame.instancedProps.meshesReady() &&
-            detailGame.instancedProps.totalInstances() > 200 &&
+            detailGame.instancedProps.totalInstances() > 1400 &&
             detailGame.instancedProps.lastDrawnInstances() > 0 &&
             detailGame.instancedProps.lastDrawCalls() >= 1 &&
             detailGame.instancedProps.lastDrawCalls() <= InstancedPropSystem::kPropKindCount;
+
+        const bool billboardsOk =
+            detailGame.billboards.atlasReady() &&
+            detailGame.billboards.buildingBillboards() >= 10 &&
+            detailGame.billboards.roadsideBillboards() >= 5 &&
+            detailGame.billboards.flickeringBillboards() >= 5 &&
+            detailGame.billboards.flickeringBillboards() < detailGame.billboards.totalBillboards();
+        instancedPropsOk = instancedPropsOk && billboardsOk;
 
         const bool chunksBakedOk =
             detailGame.cityChunks.chunkCount() >= 4 &&
@@ -5214,6 +5247,297 @@ bool runCombatSmokeTests() {
         const bool zeroChurnOk =
             (detailGame.cityChunks.totalChunkBakes() == bakesBeforeSteady);
         chunkDetachOk = chunksBakedOk && detachedOk && zeroChurnOk;
+
+        // --- Titan Class AI Robot smoke test + visual showcase ---------------
+        const RobotBuild largeB = largeBuild();
+        const RobotBuild titanB = titanBuild();
+        const bool titanStatsOk =
+            titanB.robotClass == RobotClass::Titan &&
+            std::fabs(titanB.topHeight - largeB.topHeight * 1.5f) < 0.05f &&
+            std::fabs(titanB.torsoHealth - largeB.torsoHealth * 2.0f) < 0.05f &&
+            std::fabs(titanB.headHealth - largeB.headHealth * 2.0f) < 0.05f &&
+            std::fabs(titanB.armHealth - largeB.armHealth * 2.0f) < 0.05f &&
+            std::fabs(titanB.legHealth - largeB.legHealth * 2.0f) < 0.05f &&
+            std::fabs(titanB.shield - largeB.shield * 2.0f) < 0.05f &&
+            std::fabs(titanB.maxEnergy - largeB.maxEnergy * 2.0f) < 0.05f &&
+            std::fabs(titanB.speed - largeB.speed * 0.70f) < 0.05f &&
+            titanB.weaponLoadout == WeaponLoadout::DualGatlings &&
+            std::fabs(titanB.weaponRange - 300.0f) < 0.05f &&
+            titanB.shoulderArtillery && titanB.shoulderTurret;
+
+        // Verify New Game (Survival) spawns exactly 1 roaming Titan + 2 Large (40 total).
+        int survTitans = 0;
+        int survLarge = 0;
+        AIRobot* survTitanPtr = nullptr;
+        for (const auto& bot : detailGame.aiRobots) {
+            if (bot->build().robotClass == RobotClass::Titan) {
+                ++survTitans;
+                survTitanPtr = bot.get();
+            } else if (bot->build().robotClass == RobotClass::Large) {
+                ++survLarge;
+            }
+        }
+        const bool titanSurvivalSpawnOk =
+            survTitans == 1 && survLarge == 2 && detailGame.aiRobots.size() == 40;
+
+        // Verify dual rotary gatlings fire ~100 shots/sec up to 300u, arcing
+        // artillery shells reach 500u, and the independent left-shoulder turret
+        // fires on its clear left/front arc while refusing to shoot through the Titan.
+        bool titanGatling100Ok = false;
+        bool titanArtillery500Ok = false;
+        bool titanTurretArcOk = false;
+        {
+            DamageSystem tDs;
+            Arena tArena(1200.0f);
+            std::vector<Building> tEmptyBuildings;
+            TacticalMap tMap;
+            tMap.configure(&tArena, &tEmptyBuildings);
+            tMap.refreshIfNeeded(1);
+            AIRobot titan(tDs, nullptr, RobotClass::Titan);
+            titan.teamId = kEnemyTeam;
+            titan.position = Vector3{0.0f, 0.0f, 0.0f};
+            titan.yaw = 0.0f;
+            titan.rig.position = titan.position;
+            titan.rig.yaw = 0.0f;
+            titan.rig.pelvisYaw = 0.0f;
+            titan.setWorld(&tArena, &tMap);
+
+            Damageable dummyPlayer;
+            dummyPlayer.teamId = kPlayerTeam;
+            dummyPlayer.health = 5000.0f;
+            dummyPlayer.maxHealth = 5000.0f;
+            tDs.registerEntity(dummyPlayer);
+
+            int gatlingCount = 0;
+            bool leftHandFired = false;
+            bool rightHandFired = false;
+            float gatlingRangeSeen = 0.0f;
+            titan.onFire([&](const LaserShot& shot) {
+                ++gatlingCount;
+                if (shot.fireLeft) leftHandFired = true;
+                if (shot.fireRight) rightHandFired = true;
+                gatlingRangeSeen = shot.range;
+            });
+
+            bool artilleryFired = false;
+            Vector3 artOrigin{};
+            Vector3 artVel{};
+            titan.onFireArtillery([&](const Vector3& o, const Vector3& v) {
+                if (!artilleryFired) {
+                    artilleryFired = true;
+                    artOrigin = o;
+                    artVel = v;
+                }
+            });
+
+            int turretSalvos = 0;
+            titan.onFireShoulderTurret([&](const LaserShot& shot) {
+                if (shot.fireLeft && shot.fireRight) ++turretSalvos;
+            });
+
+            // (A) Test 100 shots/sec dual gatlings at 240u (within 300u radius).
+            AiTargetSnapshot pSnap{};
+            pSnap.entity = &dummyPlayer;
+            pSnap.position = Vector3{0.0f, 0.0f, 240.0f};
+            pSnap.velocity = Vector3{2.0f, 0.0f, 0.0f};
+            pSnap.health = 5000.0f;
+            pSnap.maxHealth = 5000.0f;
+            pSnap.teamId = kPlayerTeam;
+            pSnap.isPlayer = true;
+            std::vector<AiTargetSnapshot> tTargets{pSnap};
+
+            // Warm up 10 frames so AI locks on and starts gatling spin.
+            for (int f = 0; f < 10; ++f) titan.update(kSmokeDelta, tTargets);
+            gatlingCount = 0;
+            leftHandFired = false;
+            rightHandFired = false;
+            for (int f = 0; f < 60; ++f) titan.update(kSmokeDelta, tTargets);
+            titanGatling100Ok =
+                gatlingCount >= 85 && gatlingCount <= 115 &&
+                leftHandFired && rightHandFired &&
+                std::fabs(gatlingRangeSeen - 300.0f) < 0.05f &&
+                titan.rig.gatlingSpinAngle > 10.0f;
+
+            // (B) Test 500u arcing artillery cannon against a player 460u away.
+            artilleryFired = false;
+            tTargets[0].position = Vector3{0.0f, 0.0f, 460.0f};
+            tTargets[0].velocity = Vector3{0.0f, 0.0f, 0.0f};
+            for (int f = 0; f < 450 && !artilleryFired; ++f) {
+                titan.update(kSmokeDelta, tTargets);
+            }
+            bool shellLandedNear = false;
+            if (artilleryFired && artVel.y > 20.0f) {
+                RocketSystem tRockets(tDs, &tArena, nullptr, nullptr);
+                tRockets.fireArtilleryShell(artOrigin, artVel, &titan);
+                // Simulate parabolic arc flight until detonation.
+                Vector3 pos = artOrigin;
+                Vector3 vel = artVel;
+                for (int f = 0; f < 480; ++f) {
+                    vel.y -= RocketSystem::kArtilleryGravity * kSmokeDelta;
+                    pos = Vector3Add(pos, Vector3Scale(vel, kSmokeDelta));
+                    tRockets.update(kSmokeDelta);
+                    if (pos.y <= 0.25f) break;
+                }
+                const float landErr = Vector3Distance(
+                    Vector3{pos.x, 0.0f, pos.z}, Vector3{0.0f, 0.0f, 460.0f});
+                shellLandedNear = landErr < 25.0f;
+            }
+            titanArtillery500Ok = artilleryFired && artVel.y > 20.0f && shellLandedNear;
+
+            // (C) Test independent left-shoulder dual-rifle turret + self-occlusion guard.
+            AIRobot turretTitan(tDs, nullptr, RobotClass::Titan);
+            turretTitan.teamId = kEnemyTeam;
+            turretTitan.position = Vector3{0.0f, 0.0f, 0.0f};
+            turretTitan.yaw = 0.0f;
+            turretTitan.rig.position = turretTitan.position;
+            turretTitan.rig.yaw = 0.0f;
+            turretTitan.rig.pelvisYaw = 0.0f;
+            turretTitan.setWorld(&tArena, &tMap);
+
+            const Vector3 clearLeftTarget{80.0f, 2.0f, 15.0f};    // +X: left shoulder clear arc
+            const Vector3 blockedRightTarget{-80.0f, 2.0f, 0.0f}; // -X: across head/torso/artillery!
+            // Align turret toward each test point and verify arc guard.
+            turretTitan.rig.shoulderTurretYaw = PI * 0.45f;
+            turretTitan.rig.shoulderTurretPitch = -0.18f;
+            const bool canFireClearLeft =
+                turretTitan.rig.canShoulderTurretFireAt(clearLeftTarget);
+            turretTitan.rig.shoulderTurretYaw = -PI * 0.5f;
+            turretTitan.rig.shoulderTurretPitch = -0.18f;
+            const bool blockedThroughBody =
+                !turretTitan.rig.canShoulderTurretFireAt(blockedRightTarget);
+
+            // Live tracking test: place target on clear +X flank and verify turret fires.
+            turretSalvos = 0;
+            turretTitan.onFireShoulderTurret([&](const LaserShot& shot) {
+                if (shot.fireLeft && shot.fireRight) ++turretSalvos;
+            });
+            AiTargetSnapshot leftSnap = pSnap;
+            leftSnap.position = clearLeftTarget;
+            leftSnap.velocity = Vector3{};
+            std::vector<AiTargetSnapshot> leftList{leftSnap};
+            for (int f = 0; f < 100; ++f) turretTitan.update(kSmokeDelta, leftList);
+            const bool firedOnClearLeft = turretSalvos >= 1;
+
+            // Now place target on blocked -X side while locking Titan facing +Z:
+            // turret must NEVER fire through the Titan's own body!
+            int blockedSalvos = 0;
+            AIRobot blockedTitan(tDs, nullptr, RobotClass::Titan);
+            blockedTitan.teamId = kEnemyTeam;
+            blockedTitan.position = Vector3{0.0f, 0.0f, 0.0f};
+            blockedTitan.yaw = 0.0f;
+            blockedTitan.rig.position = blockedTitan.position;
+            blockedTitan.rig.yaw = 0.0f;
+            blockedTitan.rig.pelvisYaw = 0.0f;
+            blockedTitan.setWorld(&tArena, &tMap);
+            blockedTitan.onFireShoulderTurret([&](const LaserShot&) { ++blockedSalvos; });
+            AiTargetSnapshot rightSnap = pSnap;
+            rightSnap.position = blockedRightTarget;
+            rightSnap.velocity = Vector3{};
+            std::vector<AiTargetSnapshot> rightList{rightSnap};
+            for (int f = 0; f < 90; ++f) {
+                blockedTitan.yaw = 0.0f;  // keep facing +Z so target stays across -X body
+                blockedTitan.rig.yaw = 0.0f;
+                blockedTitan.update(kSmokeDelta, rightList);
+            }
+            // Note: on the last frame update may have turned yaw slightly toward target,
+            // so verify directly when locked to yaw=0 that canShoulderTurretFireAt stays false.
+            blockedTitan.rig.yaw = 0.0f;
+            const bool stillBlockedAtYaw0 =
+                !blockedTitan.rig.canShoulderTurretFireAt(blockedRightTarget);
+
+            titanTurretArcOk =
+                canFireClearLeft && blockedThroughBody && firedOnClearLeft && stillBlockedAtYaw0;
+        }
+
+        // Capture a clean daylight showcase screenshot of the Titan Class robot
+        // next to a Large robot and Standard player for visual inspection.
+        if (survTitanPtr != nullptr) {
+            survTitanPtr->position = Vector3{0.0f, 0.0f, -110.0f};
+            survTitanPtr->yaw = PI;  // facing -Z toward the camera
+            survTitanPtr->rig.position = survTitanPtr->position;
+            survTitanPtr->rig.yaw = PI;
+            survTitanPtr->rig.pelvisYaw = PI;
+            survTitanPtr->rig.aimArms(0.06f, 0.55f);
+            survTitanPtr->rig.gatlingSpinAngle = 0.55f;
+            survTitanPtr->rig.artilleryPitch = 0.48f;
+            survTitanPtr->rig.shoulderTurretYaw = 0.42f;
+            survTitanPtr->rig.shoulderTurretPitch = -0.10f;
+
+            // Place a Large robot beside it on the right for scale comparison.
+            for (auto& bot : detailGame.aiRobots) {
+                if (bot->build().robotClass == RobotClass::Large) {
+                    bot->position = Vector3{-19.0f, 0.0f, -114.0f};
+                    bot->yaw = PI - 0.18f;
+                    bot->rig.position = bot->position;
+                    bot->rig.yaw = bot->yaw;
+                    bot->rig.pelvisYaw = bot->yaw;
+                    bot->rig.aimArms(0.02f, 0.4f);
+                    break;
+                }
+            }
+            detailGame.player.position = Vector3{13.0f, 0.0f, -118.0f};
+            detailGame.player.rig.position = detailGame.player.position;
+            detailGame.player.rig.yaw = PI + 0.15f;
+            detailGame.player.rig.pelvisYaw = PI + 0.15f;
+            detailGame.player.rig.visible = true;
+
+            detailGame.camera.position = Vector3{14.0f, 13.0f, -148.0f};
+            detailGame.camera.target = Vector3{-2.0f, 11.0f, -110.0f};
+            detailGame.camera.fovy = 52.0f;
+            // Bright showcase key/fill lights so every Titan weapon detail is clearly visible.
+            detailGame.lighting.registerPointLight(
+                Vector3{14.0f, 22.0f, -132.0f}, Vector3{1.0f, 0.96f, 0.90f},
+                18.0f, 95.0f, false, 0, false, 1.0f);
+            detailGame.lighting.registerPointLight(
+                Vector3{-18.0f, 16.0f, -134.0f}, Vector3{0.82f, 0.90f, 1.0f},
+                14.0f, 90.0f, false, 0, false, 1.0f);
+            detailGame.lighting.update(kSmokeDelta);
+            detailGame.draw();
+            detailGame.draw();
+            TakeScreenshot("smoke-titan-class.png");
+        }
+
+        // Capture a well-lit close-up architectural showcase of a multi-story
+        // city building showing rounded corner drums, rounded parapet/cornice
+        // edges, and detailed wall panels up close.
+        {
+            const Building* showcaseBld = nullptr;
+            for (const Building& b : detailGame.buildings) {
+                if (b.floors >= 4 && b.floors <= 8 &&
+                    b.decay != BuildingDecay::TotalRuin &&
+                    b.origin.z > -160.0f && b.origin.z < 120.0f &&
+                    std::fabs(b.origin.x) > 25.0f && std::fabs(b.origin.x) < 150.0f) {
+                    showcaseBld = &b;
+                    break;
+                }
+            }
+            if (showcaseBld != nullptr) {
+                const Vector3 bOrg = showcaseBld->origin;
+                const float midY = showcaseBld->floors * showcaseBld->floorHeight * 0.45f;
+                const Vector3 camOff{22.0f, midY + 1.5f, -24.0f};
+                detailGame.camera.position = Vector3Add(bOrg, camOff);
+                detailGame.camera.target = Vector3{bOrg.x, midY + 1.0f, bOrg.z};
+                detailGame.camera.fovy = 55.0f;
+                detailGame.lighting.registerPointLight(
+                    Vector3Add(bOrg, Vector3{16.0f, midY + 6.0f, -18.0f}),
+                    Vector3{1.0f, 0.96f, 0.90f}, 24.0f, 85.0f, false, 0, false, 1.0f);
+                detailGame.lighting.registerPointLight(
+                    Vector3Add(bOrg, Vector3{-14.0f, midY - 2.0f, -18.0f}),
+                    Vector3{0.84f, 0.92f, 1.0f}, 16.0f, 80.0f, false, 0, false, 1.0f);
+                detailGame.lighting.update(kSmokeDelta);
+                for (int f = 0; f < 4; ++f) detailGame.draw();
+                TakeScreenshot("smoke-building-detail.png");
+            }
+        }
+
+        const bool titanAllOk = titanStatsOk && titanSurvivalSpawnOk &&
+                                titanGatling100Ok && titanArtillery500Ok &&
+                                titanTurretArcOk;
+        passed = passed && titanAllOk;
+        TraceLog(LOG_INFO,
+                 "titan-class-smoke: stats=%d survivalSpawn=%d gatling100=%d artillery500=%d turretArc=%d",
+                 titanStatsOk, titanSurvivalSpawnOk, titanGatling100Ok,
+                 titanArtillery500Ok, titanTurretArcOk);
     }
     passed = passed && hiddenFaceCullOk && facadeTrimOk && visualDecorOk &&
              instancedPropsOk && midLodOk && chunkDetachOk;

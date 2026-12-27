@@ -602,17 +602,20 @@ int main(int argc, char** argv) {
             for (const Building& props : game->propsBuildings) {
                 propPieces += props.pieces.size();
             }
+            int titanCount = 0;
             int largeCount = 0;
             int heavyCount = 0;
             int standardCount = 0;
             for (const auto& bot : game->aiRobots) {
                 switch (bot->build().robotClass) {
+                    case RobotClass::Titan: ++titanCount; break;
                     case RobotClass::Large: ++largeCount; break;
                     case RobotClass::Heavy: ++heavyCount; break;
                     case RobotClass::Standard: ++standardCount; break;
                 }
             }
-            const bool classMixOk = largeCount == 2 && heavyCount > 0 && standardCount > 0;
+            const bool classMixOk = titanCount == 1 && largeCount == 2 &&
+                                    heavyCount > 0 && standardCount > 0;
             const bool propsPlaced =
                 game->propsBuildings.size() == 4 && propPieces > 400 &&
                 game->aiRobots.front()->rig.build().colors.accent != 0x4da3ff;

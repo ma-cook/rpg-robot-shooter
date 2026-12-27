@@ -26,6 +26,7 @@ public:
     static constexpr int kSmallRobotExp = 25;
     static constexpr int kMediumRobotExp = 35;
     static constexpr int kLargeRobotExp = 50;
+    static constexpr int kTitanRobotExp = 120;
 
     struct GainResult {
         int expAwarded = 0;
