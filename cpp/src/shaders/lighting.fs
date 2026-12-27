@@ -188,12 +188,13 @@ void main() {
         albedo *= macro;
     }
 
-    // Distance-gated analytic normal perturbation: skip normal-map fetch
-    // beyond 42u where micro-relief is sub-pixel in dark night fog.
+    // Distance-gated analytic normal perturbation: smooth fade from 52u..88u so
+    // looking up a tall 10-12 story building right in front of the player keeps
+    // full crisp normal-map wall detail from ground to roof without popping!
     vec3 N = geomN;
-    if (fragDist < 42.0 && useNormalMap != 0) {
+    if (fragDist < 88.0 && useNormalMap != 0) {
         vec3 pN = perturbNormal(geomN, TexCoord);
-        float nFade = 1.0 - smoothstep(26.0, 42.0, fragDist);
+        float nFade = 1.0 - smoothstep(52.0, 88.0, fragDist);
         N = normalize(mix(geomN, pN, nFade));
     }
 

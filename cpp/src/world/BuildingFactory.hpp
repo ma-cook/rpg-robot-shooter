@@ -331,6 +331,8 @@ struct Building {
     mutable int renderCachePieceCount_ = 0;
     /** Cooldown timestamp after damage/death to avoid re-bake churn during gunfire. */
     mutable double lastCacheDirtyTime_ = -10.0;
+    /** Hysteresis state for Mid-LOD shell switching so boundaries never flicker. */
+    mutable bool midLodActive_ = false;
 
     /**
      * True when the current piece set can be baked: every alive piece is

@@ -1180,26 +1180,44 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
             LightingSystem::kFogEnd) {
         return emitFixtureGlows();
     }
-    const float centerDist =
-        lod ? Vector3Distance(*cameraPos, boundsCenter) : 0.0f;
+    // Measure horizontal distance to the nearest point on the building's XZ
+    // footprint (ignoring vertical Y boom shifts when looking up/down a tall
+    // building!) so standing close to a tall building and pitching the camera
+    // up and down NEVER flips LOD tiers!
+    float surfaceDist = 0.0f;
+    if (lod) {
+        const float cx = std::clamp(cameraPos->x, boundsMin.x, boundsMax.x);
+        const float cz = std::clamp(cameraPos->z, boundsMin.z, boundsMax.z);
+        const float dx = cameraPos->x - cx;
+        const float dz = cameraPos->z - cz;
+        surfaceDist = std::sqrt(dx * dx + dz * dz);
+    }
     BuildingLodTier tier =
-        lod ? buildingLodTier(centerDist) : BuildingLodTier::Near;
+        lod ? buildingLodTier(surfaceDist) : BuildingLodTier::Near;
 
       // Two-tier textured Mid-LOD shell for intact buildings in the 155-305u
-      // mid-far ring (when GPU lighting is active). Replaces 300-500 piece
-      // meshes with a 3-5 box textured/normal-mapped shell (>95% vertex cut)
-      // while preserving intact architecture, roofline silhouettes, and glows.
+      // mid-far ring (when GPU lighting is active), with 15u hysteresis so
+      // camera pitch / slight movement never flips detail back and forth.
       if (lighting != nullptr && cameraPos != nullptr && allowStaticCache &&
-          canUseMidLod() && centerDist >= kBuildingMidLodDistance) {
-          if (midLodCache == nullptr) bakeMidLodCache();
-          if (midLodCache != nullptr) {
-              if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = false;
-              for (int si = 0; si < kSurfaceKindCount; ++si) {
-                  lighting->queueStaticCubeMesh(midLodCache->meshes[si],
-                                                static_cast<SurfaceKind>(si));
-              }
-              return 4 + emitFixtureGlows(/*mountsBaked=*/true);
+          canUseMidLod()) {
+          if (!midLodActive_ && surfaceDist >= kBuildingMidLodDistance + 5.0f) {
+              midLodActive_ = true;
+          } else if (midLodActive_ && surfaceDist <= kBuildingMidLodDistance - 10.0f) {
+              midLodActive_ = false;
           }
+          if (midLodActive_) {
+              if (midLodCache == nullptr) bakeMidLodCache();
+              if (midLodCache != nullptr) {
+                  if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = false;
+                  for (int si = 0; si < kSurfaceKindCount; ++si) {
+                      lighting->queueStaticCubeMesh(midLodCache->meshes[si],
+                                                    static_cast<SurfaceKind>(si));
+                  }
+                  return 4 + emitFixtureGlows(/*mountsBaked=*/true);
+              }
+          }
+      } else {
+          midLodActive_ = false;
       }
 
       // Far beyond the fog line: one silhouette box replaces the piece list
@@ -1214,7 +1232,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
           // box: the forced path must respect that opt-out too.
           const bool boxForced =
               allowSilhouette && cameraPos != nullptr &&
-              centerDist > kForcedBoxDistance;
+              surfaceDist > kForcedBoxDistance;
           if (boxUsable || boxForced) {
               // The one-box silhouette replaces everything: reclaim the meshes.
               renderCache.reset();
@@ -1345,6 +1363,29 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                                piece->fallPitch, piece->fallRoll, drawSurf, piece->taper);
         } else {
             DrawCube(piece->center, size.x, size.y, size.z, tint);
+        }
+    }
+
+    // Preserve wall-panel relief & corner architectural decor during the brief
+    // per-piece fallback (e.g. active gunfire/collapse before static re-bake)
+    // so standing buildings near the player never visibly lose detail.
+    if (lighting != nullptr && tier == BuildingLodTier::Near && !visualDecors.empty()) {
+        for (const VisualDecor& d : visualDecors) {
+            if (d.parentPieceIndex >= 0 &&
+                d.parentPieceIndex < static_cast<int>(pieces.size())) {
+                const auto& parent = pieces[static_cast<size_t>(d.parentPieceIndex)];
+                if (!parent || parent->health <= 0.0f ||
+                    parent->state != PieceState::Standing) {
+                    continue;
+                }
+            }
+            if (frustum != nullptr &&
+                !frustum->intersectsSphere(d.center, Vector3Length(d.size) * 0.55f)) {
+                continue;
+            }
+            lighting->drawCube(d.center, d.size, d.color, d.yaw, d.emissive, 1.0f,
+                               d.pitch, d.roll, d.emissive ? SurfaceKind::Default : d.surface,
+                               d.taper);
         }
     }
     return drawn + emitFixtureGlows();

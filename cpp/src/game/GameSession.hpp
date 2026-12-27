@@ -309,9 +309,12 @@ struct Game {
     // while stepping 3D fillrate down smoothly if frame times exceed 20.5ms.
     static constexpr float kRenderScalePresets[5] = {1.0f, 0.85f, 0.75f, 0.67f, 0.50f};
     float renderScale3D_ = 1.0f;
-    bool autoRenderScale_ = true;
+    // Keep native 100% 3D resolution by default so looking up/down near
+    // buildings never causes sudden sharpness/detail shifts (F7 still cycles
+    // fixed presets or enables AUTO dynamic scaling on demand).
+    bool autoRenderScale_ = false;
     float avgFrameMs_ = 16.67f;
-    float autoScaleCooldown_ = 1.5f;
+    float autoScaleCooldown_ = 2.5f;
     RenderTexture2D sceneTarget_{};
     int sceneTargetWidth_ = 0;
     int sceneTargetHeight_ = 0;
@@ -330,7 +333,7 @@ struct Game {
     void updateAutoRenderScale(float rawDt) {
         if (!autoRenderScale_ || smokeMode || gameOver || rawDt <= 0.0f) return;
         const float frameMs = std::min(rawDt * 1000.0f, 100.0f);
-        avgFrameMs_ += (frameMs - avgFrameMs_) * 0.12f;
+        avgFrameMs_ += (frameMs - avgFrameMs_) * 0.06f;
         autoScaleCooldown_ = std::max(0.0f, autoScaleCooldown_ - rawDt);
         if (autoScaleCooldown_ > 0.0f) return;
 
@@ -341,16 +344,18 @@ struct Game {
                 break;
             }
         }
-        if (avgFrameMs_ > 20.5f && curIdx < 4) {
+        // Wide hysteresis band + 4s cooldown + 75% floor prevents resolution
+        // pumping when tilting the camera up/down between buildings and sky.
+        if (avgFrameMs_ > 26.0f && curIdx < 2) {
             renderScale3D_ = kRenderScalePresets[curIdx + 1];
-            autoScaleCooldown_ = 1.6f;
-        } else if (avgFrameMs_ < 14.2f && curIdx > 0) {
+            autoScaleCooldown_ = 4.0f;
+        } else if (avgFrameMs_ < 13.5f && curIdx > 0) {
             renderScale3D_ = kRenderScalePresets[curIdx - 1];
             if (renderScale3D_ >= 0.999f) {
                 renderScale3D_ = 1.0f;
                 unloadSceneTarget();
             }
-            autoScaleCooldown_ = 2.5f;
+            autoScaleCooldown_ = 4.5f;
         }
     }
 

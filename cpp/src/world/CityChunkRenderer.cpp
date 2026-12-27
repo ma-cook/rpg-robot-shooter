@@ -257,6 +257,7 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
         // Once detached, a building stays detached during active combat so the
         // surrounding 150u chunk VBO is NOT unloaded/re-uploaded on every shot.
         bool anySettledToReattach = false;
+        bool newlyDetached = false;
         for (const size_t bIdx : chunk.buildingIndices) {
             const Building& b = buildings[bIdx];
             const bool dirty = (b.cacheDirtyFlag_ != nullptr && *b.cacheDirtyFlag_);
@@ -265,14 +266,15 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
                 detachTime_[bIdx] = now;
                 if (detached_[bIdx] == 0) {
                     detached_[bIdx] = 1;
+                    newlyDetached = true;
                     // Consume the dirty flag on detach so subsequent frames
                     // only trigger on actual NEW damage hits.
                     if (b.cacheDirtyFlag_ != nullptr) *b.cacheDirtyFlag_ = false;
                     chunk.nearDirty = true;
                     chunk.midDirty = true;
                     chunk.lastDirtyTime = now;
-                    // Drop stale chunk meshes once so the newly damaged
-                    // building never double-renders over its missing walls.
+                    // Drop stale chunk meshes so the newly damaged building
+                    // never double-renders over its missing walls.
                     chunk.nearMeshes.clear();
                     chunk.midLodMeshes.clear();
                     chunk.nearBuilt = false;
@@ -284,14 +286,12 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
             }
         }
 
-        // Measure nearest distance to chunk AABB with 15u hysteresis so walking
-        // across the 155u boundary never thrashes Near <-> Mid-LOD.
-        const Vector3 clamped{
-            std::clamp(cameraPos.x, chunk.boundsMin.x, chunk.boundsMax.x),
-            std::clamp(cameraPos.y, chunk.boundsMin.y, chunk.boundsMax.y),
-            std::clamp(cameraPos.z, chunk.boundsMin.z, chunk.boundsMax.z),
-        };
-        const float minDist = Vector3Distance(cameraPos, clamped);
+        // Measure horizontal XZ distance to chunk footprint with 15u hysteresis
+        // so looking up/down (vertical third-person camera boom movement) or
+        // walking across the 155u boundary NEVER flips Near <-> Mid-LOD!
+        const float clampedX = std::clamp(cameraPos.x, chunk.boundsMin.x, chunk.boundsMax.x);
+        const float clampedZ = std::clamp(cameraPos.z, chunk.boundsMin.z, chunk.boundsMax.z);
+        const float minDist = std::hypot(cameraPos.x - clampedX, cameraPos.z - clampedZ);
         if (!chunk.usingMidLod && minDist >= kMidLodEnterDist) {
             chunk.usingMidLod = true;
         } else if (chunk.usingMidLod && minDist <= kMidLodExitDist) {
@@ -301,7 +301,8 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
 
         const bool coldStart = (chunk.lastDirtyTime < 0.0);
         const int bakeBudget = coldStart ? kMaxColdChunkBakesPerFrame : kMaxChunkBakesPerFrame;
-        const bool cooldownReady = coldStart || (now - chunk.lastDirtyTime >= kChunkRebakeCooldown);
+        const bool cooldownReady =
+            coldStart || newlyDetached || (now - chunk.lastDirtyTime >= kChunkRebakeCooldown);
 
         // If a detached building has been calm for 3s, mark both LODs dirty
         // right when we have bake budget so the active LOD re-merges in-place
@@ -313,13 +314,13 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
 
         if (useMidLod) {
             if ((!chunk.midBuilt || chunk.midDirty) && cooldownReady &&
-                bakesThisFrame < bakeBudget) {
+                (newlyDetached || bakesThisFrame < bakeBudget)) {
                 bakeChunkMid(chunk, buildings, now);
                 ++bakesThisFrame;
             }
         } else {
             if ((!chunk.nearBuilt || chunk.nearDirty) && cooldownReady &&
-                bakesThisFrame < bakeBudget) {
+                (newlyDetached || bakesThisFrame < bakeBudget)) {
                 bakeChunkNear(chunk, buildings, now);
                 ++bakesThisFrame;
             }
