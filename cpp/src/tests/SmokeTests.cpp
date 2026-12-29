@@ -431,7 +431,9 @@ bool runCombatSmokeTests() {
                                                  std::abs(walker.rig.legRightZ));
             }
             const float hipWalkDelta = std::abs(walker.position.z - prevZ);
-            hipSwagger = maxRoll > 0.01f && maxAimYaw > 0.01f;
+            // Small robots (SR1/SR2) keep reduced body/camera sway while leaving
+            // arm & reticle aim sway (swaggerAimYaw/Pitch) at full strength.
+            hipSwagger = maxRoll > 0.01f && maxRoll < 0.018f && maxAimYaw > 0.025f;
             hipNoSideStep = maxLegZ < 1e-4f;
 
             // Aiming + walking forward uses a steady forward stride (no
@@ -2209,7 +2211,43 @@ bool runCombatSmokeTests() {
             std::vector<AiTargetSnapshot> targets{aimedAtSelf(0.0f, 20.0f)};
             for (int i = 0; i < 100; ++i) tactics.update(kSmokeDelta, self, targets);
             const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
-            aiHeadHunt = intent.aimPoint.y > 2.6f;
+            aiHeadHunt = intent.aimPoint.y > 4.8f;
+
+            // 6b. Multi-part targeting & immediate destroyed-part retargeting:
+            //     Confirm AI aims across ALL 6 intact body parts (Head, Torso,
+            //     ArmL, ArmR, LegL, LegR) at real body heights, and immediately
+            //     avoids any part once destroyed!
+            AiTactics partBrain = freshTactics();
+            AiTargetSnapshot movingTarget = aimedAtSelf(0.0f, 35.0f);
+            movingTarget.velocity = Vector3{3.5f, 0.0f, 0.0f};  // avoid stationary head-hunt lock
+            bool seenPart[kRobotPartCount]{};
+            bool upperAimSeen = false;
+            for (int f = 0; f < 1800; ++f) {
+                const AiIntent pi = partBrain.update(0.05f, self, {movingTarget});
+                const int pIdx = static_cast<int>(pi.aimedPart);
+                if (pIdx >= 0 && pIdx < kRobotPartCount) seenPart[pIdx] = true;
+                if (pi.aimPoint.y > 4.0f) upperAimSeen = true;
+            }
+            bool allSixTargeted = upperAimSeen;
+            for (int p = 0; p < kRobotPartCount; ++p) {
+                if (!seenPart[p]) allSixTargeted = false;
+            }
+            // Blow off both legs and left arm: AI must IMMEDIATELY retarget to
+            // intact parts and NEVER aim at any destroyed part!
+            movingTarget.partDestroyed[static_cast<int>(RobotPart::LegL)] = true;
+            movingTarget.partDestroyed[static_cast<int>(RobotPart::LegR)] = true;
+            movingTarget.partDestroyed[static_cast<int>(RobotPart::ArmL)] = true;
+            bool avoidedDestroyed = true;
+            for (int f = 0; f < 240; ++f) {
+                const AiIntent pi = partBrain.update(0.05f, self, {movingTarget});
+                const int pIdx = static_cast<int>(pi.aimedPart);
+                if (pIdx >= 0 && pIdx < kRobotPartCount && movingTarget.partDestroyed[pIdx]) {
+                    avoidedDestroyed = false;
+                }
+            }
+            aiHeadHunt = aiHeadHunt && allSixTargeted && avoidedDestroyed;
+            TraceLog(LOG_INFO, "ai-part-aim-smoke: allSix=%d avoidDestroyed=%d",
+                     allSixTargeted, avoidedDestroyed);
         }
 
         // 7. Execution: an AI whose target holds the highway deck paths up the
@@ -2999,7 +3037,8 @@ bool runCombatSmokeTests() {
         basementRampWalkDown = walker.position.z >= rampFloorZ - 2.0f &&
                                std::fabs(walker.position.y - (-24.0f)) < 0.2f;
 
-        // Verify walking into the North basement side room through the 24u archway (z > sideRoomMinZ).
+        // Verify walking into the North basement side room through the 24u archway (z > sideRoomMinZ),
+        // AND walking straight South OUT of the Small Robot Factory spawn cradle into the main hall!
         walker.position = Vector3{0.0f, -24.0f, b.sideRoomMinZ - 8.0f};
         walker.yaw = 0.0f;  // facing +Z into North side room
         for (int f = 0; f < 220; ++f) {
@@ -3009,12 +3048,26 @@ bool runCombatSmokeTests() {
         const bool enteredSideRoom =
             walker.position.z > b.sideRoomMinZ + 12.0f &&
             basementArena.inBasementSideRoom(walker.position.x, walker.position.z);
+
+        // Start at factorySpawnPos facing South (PI -> -Z) and walk forward out of the doorway!
+        walker.position = b.factorySpawnPos;
+        walker.yaw = PI;
+        for (int f = 0; f < 360; ++f) {
+            walker.update(1.0f / 60.0f, input, PI,
+                          Vector3{0.0f, -24.0f, walker.position.z - 10.0f});
+            if (walker.position.z < b.sideRoomMinZ - 20.0f) break;
+        }
+        const bool exitedFactoryToMainHall =
+            walker.position.z < b.sideRoomMinZ - 18.0f &&
+            !basementArena.inBasementSideRoom(walker.position.x, walker.position.z);
+
         // Verify blast gate closes again once robots leave the gate trigger zone.
         for (int f = 0; f < 160; ++f) {
             basementArena.updateBasement(1.0f / 60.0f, {Vector3{0.0f, -24.0f, b.sideRoomMinZ + 28.0f}});
         }
         const bool gateClosedAgain = basementArena.basementGateOpenFrac() < 0.05f;
-        basementGateAndSideRoomOk = peakGateOpen > 0.90f && gateClosedAgain && enteredSideRoom;
+        basementGateAndSideRoomOk =
+            peakGateOpen > 0.90f && gateClosedAgain && enteredSideRoom && exitedFactoryToMainHall;
 
         // Jump + jumpjet inside basement (away from ramp) must bonk at ceilingY.
         walker.position = Vector3{0.0f, -24.0f, 0.0f};
@@ -3149,6 +3202,10 @@ bool runCombatSmokeTests() {
         //    examining 1 arm or leg collects 0.2t from the entire robot once.
         Game rpgGame(MatchConfig::duel());
         rpgGame.smokeMode = true;
+        // Keep the stationary test player alive while waiting for salvage animations
+        // (AI robots now aim accurately at upper body / head instead of only legs).
+        rpgGame.player.maxShield = 1.0e5f;
+        rpgGame.player.shield = 1.0e5f;
         rpgGame.input.setInventoryToggleState(true);
         rpgGame.frame(kSmokeDelta);
         const bool toggledOpen = rpgGame.inventory.isOpen();
@@ -7029,6 +7086,176 @@ bool runCombatSmokeTests() {
         centralHighwayBranchOk = centralHighwayBranchOk && factoryHwyTunnelClear &&
                                  std::fabs(curvedFlareY - 9.6f) < 0.35f;
 
+        // Verify Central Building pieces are fully destroyable like other buildings:
+        //   - Registered in DamageSystem & Arena spatial ray grid
+        //   - Destroying a ground wall clears rayHit & XZ blocking through the breach
+        //   - Destroying a single floor tile drops groundHeight locally while adjacent tiles hold
+        //   - Destroying a 45-deg corner balcony clears its walkable ledge
+        bool centralWallDestroyOk = false;
+        bool centralFloorTileDestroyOk = false;
+        bool centralBalcDestroyOk = false;
+        const size_t ctPieceCount = cg.centralTower.destructiblePieces().size();
+        {
+            // Find an interior Room Divider wall at z = -24, x in [-20, -10], y = 4u
+            BuildingPiece* wallTarget = nullptr;
+            for (const auto& up : cg.centralTower.destructiblePieces()) {
+                if (up && up->type == PieceType::WallPanel && up->floorIndex == 0 &&
+                    std::fabs(up->center.z - (-24.0f)) < 1.2f &&
+                    up->center.x < -8.5f && up->health > 0.0f) {
+                    wallTarget = up.get();
+                    break;
+                }
+            }
+            if (wallTarget != nullptr) {
+                const Ray rWall{Vector3{wallTarget->center.x, 4.0f, wallTarget->center.z - 6.0f},
+                                Vector3{0.0f, 0.0f, 1.0f}};
+                float hitT = 0.0f;
+                const bool rayBefore = cg.centralTower.rayHit(rWall, 12.0f, hitT);
+                const bool inRayGrid = [&]() {
+                    for (BuildingPiece* cand : cg.arena.rayCandidates(rWall.position, rWall.direction, 12.0f)) {
+                        if (cand == wallTarget) return true;
+                    }
+                    return false;
+                }();
+                cg.damageSystem.applyDamage(*wallTarget, wallTarget->maxHealth + 50.0f,
+                                            wallTarget->center);
+                const bool rayAfter = cg.centralTower.rayHit(rWall, 12.0f, hitT);
+                const bool unblocked = !cg.centralTower.isBlockedXZ(
+                    Vector3{wallTarget->center.x, 0.0f, wallTarget->center.z}, 0.8f, 0.0f, 5.0f);
+                centralWallDestroyOk =
+                    rayBefore && inRayGrid && wallTarget->health <= 0.0f &&
+                    !rayAfter && unblocked;
+            }
+
+            // Find a South Rooftop Terrace FloorPanel tile at y = 13.0u (z in [-72, -24])
+            BuildingPiece* floorTarget = nullptr;
+            BuildingPiece* floorNeighbor = nullptr;
+            for (const auto& up : cg.centralTower.destructiblePieces()) {
+                if (up && up->type == PieceType::FloorPanel &&
+                    std::fabs((up->center.y + up->half.y) - 13.0f) < 0.25f &&
+                    up->center.z < -26.0f && up->center.z > -70.0f &&
+                    std::fabs(up->center.x) < 18.0f && up->health > 0.0f) {
+                    if (floorTarget == nullptr) floorTarget = up.get();
+                    else if (Vector3Distance(up->center, floorTarget->center) > 10.0f) {
+                        floorNeighbor = up.get();
+                        break;
+                    }
+                }
+            }
+            if (floorTarget != nullptr && floorNeighbor != nullptr) {
+                const Vector3 tilePos{floorTarget->center.x, 13.0f, floorTarget->center.z};
+                const Vector3 nbrPos{floorNeighbor->center.x, 13.0f, floorNeighbor->center.z};
+                const float yBefore = cg.centralTower.groundHeight(tilePos, 13.2f, 2.0f);
+                cg.damageSystem.applyDamage(*floorTarget, floorTarget->maxHealth + 50.0f,
+                                            floorTarget->center);
+                const float yAfter = cg.centralTower.groundHeight(tilePos, 13.2f, 2.0f);
+                const float nbrAfter = cg.centralTower.groundHeight(nbrPos, 13.2f, 2.0f);
+                centralFloorTileDestroyOk =
+                    std::fabs(yBefore - 13.0f) < 0.25f &&
+                    yAfter < 1.0f &&
+                    std::fabs(nbrAfter - 13.0f) < 0.25f;
+            }
+
+            // Destroy the Floor 3 45-degree corner balcony near (28, 39, 70)
+            BuildingPiece* balcTarget = nullptr;
+            for (const auto& up : cg.centralTower.destructiblePieces()) {
+                if (up && up->type == PieceType::FloorPanel &&
+                    std::fabs(up->yaw) > 0.2f &&
+                    Vector3Distance(up->center, Vector3{28.0f, 38.7f, 70.0f}) < 6.0f) {
+                    balcTarget = up.get();
+                    break;
+                }
+            }
+            if (balcTarget != nullptr) {
+                const Vector3 outerLedge{29.2f, 40.0f, 71.2f};
+                const float balcBeforeY = cg.centralTower.groundHeight(outerLedge, 40.0f, 2.0f);
+                cg.damageSystem.applyDamage(*balcTarget, balcTarget->maxHealth + 50.0f,
+                                            balcTarget->center);
+                const float balcAfterY = cg.centralTower.groundHeight(outerLedge, 40.0f, 2.0f);
+                centralBalcDestroyOk =
+                    std::fabs(balcBeforeY - 39.0f) < 0.35f && balcAfterY < 1.0f;
+            }
+        }
+        const bool centralDestructOk =
+            ctPieceCount >= 200 && centralWallDestroyOk &&
+            centralFloorTileDestroyOk && centralBalcDestroyOk;
+        centralTowerRampsOk = centralTowerRampsOk && centralDestructOk;
+        TraceLog(LOG_INFO,
+                 "central-tower-destruct-smoke: pieces=%zu wall=%d floorTile=%d balcony=%d",
+                 ctPieceCount, centralWallDestroyOk, centralFloorTileDestroyOk,
+                 centralBalcDestroyOk);
+
+        // Verify raised highway pillars stay completely off ground roads AND
+        // overhead highway signs shatter apart into debris when walked through!
+        int hwyPillarCount = 0;
+        int hwyPillarsOnRoad = 0;
+        int hwySignCount = 0;
+        BuildingPiece* sampleSign = nullptr;
+        for (const auto& up : cg.highway.building.pieces) {
+            if (!up || up->health <= 0.0f) continue;
+            if (up->type == PieceType::Pillar) {
+                ++hwyPillarCount;
+                bool onRoad = false;
+                if (cg.cityLayout.circularRoad.enabled) {
+                    const float r = std::hypot(
+                        up->center.x - cg.cityLayout.circularRoad.center.x,
+                        up->center.z - cg.cityLayout.circularRoad.center.z);
+                    if (r >= cg.cityLayout.circularRoad.radius - cg.cityLayout.circularRoad.halfWidth &&
+                        r <= cg.cityLayout.circularRoad.radius + cg.cityLayout.circularRoad.halfWidth) {
+                        onRoad = true;
+                    }
+                }
+                for (const CityRoad& road : cg.cityLayout.roads) {
+                    if (geom::pointNearObbXz(up->center, 0.5f, road.center, road.half, road.yaw)) {
+                        onRoad = true;
+                        break;
+                    }
+                }
+                if (onRoad) ++hwyPillarsOnRoad;
+            } else if (up->fragileWalkThrough) {
+                ++hwySignCount;
+                if (sampleSign == nullptr && up->half.y >= 0.9f && up->half.y <= 1.2f) {
+                    sampleSign = up.get();
+                }
+            }
+        }
+        bool signBreaksOnWalk = false;
+        if (sampleSign != nullptr) {
+            // Walk a small robot on the highway deck right through the overhead sign!
+            const float deckY = cg.highway.deckTop();
+            const Vector3 signPos = sampleSign->center;
+            const Vector3 fwdDir{std::sin(sampleSign->yaw), 0.0f, std::cos(sampleSign->yaw)};
+            const float walkYaw = sampleSign->yaw;
+            PlayerRobot signWalker{cg.damageSystem, &cg.arena, &cg.debrisSystem,
+                                   RobotClass::Standard};
+            signWalker.setHighway(&cg.highway);
+            signWalker.position = Vector3{signPos.x - fwdDir.x * 5.0f, deckY,
+                                          signPos.z - fwdDir.z * 5.0f};
+            signWalker.yaw = walkYaw;
+            signWalker.rig.position = signWalker.position;
+            InputManager walkIn;
+            walkIn.setMoveState(true, false, false, false);
+            const int debrisBefore = cg.debrisSystem.chunkCount();
+            for (int f = 0; f < 90; ++f) {
+                signWalker.update(kSmokeDelta, walkIn, walkYaw,
+                                  Vector3Add(signWalker.position, Vector3Scale(fwdDir, 20.0f)));
+            }
+            const int debrisAfter = cg.debrisSystem.chunkCount();
+            const float passedDot =
+                (signWalker.position.x - signPos.x) * fwdDir.x +
+                (signWalker.position.z - signPos.z) * fwdDir.z;
+            signBreaksOnWalk =
+                sampleSign->health <= 0.0f &&
+                debrisAfter > debrisBefore &&
+                passedDot > 1.5f;
+        }
+        const bool hwyPillarsOffRoadsOk = (hwyPillarCount >= 30 && hwyPillarsOnRoad == 0);
+        const bool hwySignsBreakOk = (hwySignCount >= 24 && signBreaksOnWalk);
+        centralHighwayBranchOk = centralHighwayBranchOk && hwyPillarsOffRoadsOk && hwySignsBreakOk;
+        TraceLog(LOG_INFO,
+                 "highway-pillars-signs-smoke: pillars=%d onRoad=%d signs=%d walkBreak=%d",
+                 hwyPillarCount, hwyPillarsOnRoad, hwySignCount, signBreaksOnWalk);
+
         // Verify New Game starting spawn inside Basement Small Robot Factory AND
         // Respawn button workflow (20% level-XP loss + inventory cleared + revived at factory).
         const Vector3 fSpawn = cg.cityLayout.basement.factorySpawnPos;
@@ -7378,6 +7605,51 @@ bool runCombatSmokeTests() {
         introTimingOk = startZero && inHours && inDays &&
                         midPct > 0.48f && midPct < 0.52f &&
                         finalYears && finAct == IntroCutsceneAction::Finished;
+
+        // Verify cutscene acts as a loading screen: holds at 99% while matchReady=false,
+        // completes once matchReady=true, and Game::stepDeferredLoad() builds a full
+        // Survival match incrementally across cutscene frames.
+        bool loadHoldOk = false;
+        bool deferredLoadOk = false;
+        bool mechGuardOk = false;
+        {
+            cut.start(StarterMech::SR1);
+            cut.advanceToUpload();
+            for (int i = 0; i < 400; ++i) {
+                (void)cut.update(kSmokeDelta, /*matchReady=*/false);
+            }
+            const bool heldAt99 = cut.isWaitingForLoad() &&
+                                  cut.uploadProgress() <= 0.991f &&
+                                  cut.phase() == IntroCutscene::Phase::Uploading;
+            IntroCutsceneAction afterReady = IntroCutsceneAction::None;
+            for (int i = 0; i < 40 && afterReady != IntroCutsceneAction::Finished; ++i) {
+                afterReady = cut.update(kSmokeDelta, /*matchReady=*/true);
+            }
+            loadHoldOk = heldAt99 && !cut.isWaitingForLoad() &&
+                         afterReady == IntroCutsceneAction::Finished;
+
+            const MatchConfig defCfg = MatchConfig::survival(kMaxSurvivalAiRobots, StarterMech::SR1);
+            CityLayout preLayout = Game::makeLayoutForConfig(defCfg);
+            Game defGame(defCfg, std::move(preLayout), /*deferredLoad=*/true);
+            const bool startsIncomplete = !defGame.isLoadComplete();
+            int steps = 0;
+            while (!defGame.isLoadComplete() && steps < 400) {
+                (void)defGame.stepDeferredLoad(0.005);
+                ++steps;
+            }
+            deferredLoadOk = startsIncomplete && defGame.isLoadComplete() &&
+                             steps >= 2 &&
+                             defGame.buildings.size() >= 400 &&
+                             defGame.aiRobots.size() == static_cast<size_t>(kMaxSurvivalAiRobots);
+
+            MechSelectMenu msm;
+            msm.open(StarterMech::SR2);
+            mechGuardOk = (msm.update() == MechSelectAction::None);
+        }
+        introTimingOk = introTimingOk && loadHoldOk && deferredLoadOk && mechGuardOk;
+        TraceLog(LOG_INFO,
+                 "cutscene-loading-smoke: loadHold=%d deferredLoad=%d mechGuard=%d",
+                 loadHoldOk, deferredLoadOk, mechGuardOk);
         cut.unload();
 
         // Verify IndustrialFloor / IndustrialWall PBR pairs + body-conforming shield render.
@@ -7499,6 +7771,216 @@ bool runCombatSmokeTests() {
     TraceLog(LOG_INFO,
              "pillar-delayed-collapse-smoke: delay05=%d upperFloor=%d groundFloor=%d",
              pillarUpperDelayOk, pillarUpperSettleOk, pillarGroundSettleOk);
+
+    // --- Titan Artillery Self-Blast Avoidance & Instant Building Collapse ---
+    bool titanArtillerySafeReposOk = false;
+    bool titanArtilleryCloseReposOk = false;
+    bool titanWalkCollapseInstantOk = false;
+    {
+        // 1a. Overhead obstruction self-blast avoidance & safe repositioning:
+        //     Place a Titan underneath a high overhead canopy slab (y = 26..29u,
+        //     above the Titan's 22.2u body so walking under it cannot crush it).
+        //     Launching an artillery shell from underneath clips the canopy right
+        //     above the Titan inside the 12u splash radius! Confirm the Titan
+        //     holds fire, walks out from underneath to a clear firing spot, and
+        //     then launches safely with ZERO self-damage!
+        DamageSystem aDs;
+        Arena aArena(400.0f);
+        std::vector<Building> aBlds;
+        {
+            Building canopyBld;
+            auto canopy = std::make_unique<BuildingPiece>();
+            canopy->type = PieceType::WallPanel;
+            canopy->floorIndex = 3;
+            canopy->center = Vector3{0.0f, 27.5f, 4.0f};
+            canopy->half = Vector3{14.0f, 1.5f, 14.0f};
+            canopy->health = canopy->maxHealth = 1.0e6f;
+            canopy->baseColor = ColorHex(0x888888);
+            aDs.registerEntity(*canopy);
+            canopyBld.pieces.push_back(std::move(canopy));
+            aBlds.push_back(std::move(canopyBld));
+            aArena.addBuildingPieces(aBlds.back().pieces, aDs);
+        }
+        TacticalMap aMap;
+        aMap.configure(&aArena, &aBlds, nullptr);
+        RocketSystem aRockets(aDs, &aArena, nullptr, nullptr);
+
+        AIRobot aTitan(aDs, nullptr, RobotClass::Titan);
+        aTitan.teamId = kEnemyTeam;
+        aTitan.setWorld(&aArena, &aMap);
+        aTitan.position = Vector3{0.0f, 0.0f, 0.0f};
+        aTitan.yaw = 0.0f;
+        aTitan.rig.position = aTitan.position;
+        aTitan.rig.yaw = 0.0f;
+
+        PlayerRobot aPlayer(aDs, &aArena, nullptr);
+        aPlayer.teamId = kPlayerTeam;
+        aPlayer.position = Vector3{0.0f, 0.0f, 120.0f};
+        aPlayer.rig.position = aPlayer.position;
+
+        const bool unsafeAtStart =
+            !aTitan.isArtilleryShotSafeFrom(aTitan.position, aPlayer.position, 0.0f);
+
+        bool firedDuringRepos = false;
+        bool firedSafely = false;
+        bool sawRepos = false;
+        aTitan.onFireArtillery([&](const Vector3& o, const Vector3& v) {
+            if (!aTitan.isArtilleryShotSafeFrom(aTitan.position, aPlayer.position, aTitan.yaw)) {
+                firedDuringRepos = true;
+            } else {
+                firedSafely = true;
+            }
+            aRockets.fireArtilleryShell(o, v, &aTitan);
+        });
+
+        const float titanHpStart = aTitan.totalPartsHealth() + aDs.getShield(aTitan);
+        AiTargetSnapshot pSnap{};
+        pSnap.entity = &aPlayer;
+        pSnap.position = aPlayer.position;
+        pSnap.yaw = PI;
+        pSnap.aimDirection = Vector3{0.0f, 0.0f, -1.0f};
+        pSnap.health = aPlayer.health;
+        pSnap.maxHealth = aPlayer.maxHealth;
+        pSnap.teamId = kPlayerTeam;
+        pSnap.isPlayer = true;
+        for (int f = 0; f < 480 && !firedSafely; ++f) {
+            aTitan.update(kSmokeDelta, {pSnap});
+            if (aTitan.isRepositioningForArtillery()) sawRepos = true;
+            aRockets.update(kSmokeDelta);
+        }
+        for (int f = 0; f < 240; ++f) aRockets.update(kSmokeDelta);
+        const float titanHpEnd = aTitan.totalPartsHealth() + aDs.getShield(aTitan);
+        const bool noSelfDmg = std::fabs(titanHpEnd - titanHpStart) < 1e-3f;
+        const bool movedToNewSpot = Vector3Distance(aTitan.position, Vector3{0.0f, 0.0f, 0.0f}) > 6.0f;
+        titanArtillerySafeReposOk =
+            unsafeAtStart && sawRepos && !firedDuringRepos &&
+            movedToNewSpot && firedSafely && noSelfDmg;
+        if (!titanArtillerySafeReposOk) {
+            TraceLog(LOG_INFO,
+                     "titan-artillery-canopy-diag: unsafe=%d sawRepos=%d firedUnsafe=%d moved=%d firedSafe=%d noSelfDmg=%d pos=(%.1f,%.1f)",
+                     unsafeAtStart, sawRepos, firedDuringRepos, movedToNewSpot,
+                     firedSafely, noSelfDmg, aTitan.position.x, aTitan.position.z);
+        }
+
+        // 1b. Close-range target self-blast avoidance: player stands only 9u
+        //     away (well inside the Titan's artillery blast danger zone).
+        //     Confirm Titan holds artillery fire, backs out to a safe firing
+        //     position beyond the splash radius, and fires with ZERO self-damage!
+        DamageSystem bDs;
+        Arena bArena(400.0f);
+        TacticalMap bMap;
+        bMap.configure(&bArena, nullptr, nullptr);
+        RocketSystem bRockets(bDs, &bArena, nullptr, nullptr);
+        AIRobot bTitan(bDs, nullptr, RobotClass::Titan);
+        bTitan.teamId = kEnemyTeam;
+        bTitan.setWorld(&bArena, &bMap);
+        bTitan.position = Vector3{0.0f, 0.0f, 0.0f};
+        bTitan.yaw = 0.0f;
+
+        PlayerRobot bPlayer(bDs, &bArena, nullptr);
+        bPlayer.teamId = kPlayerTeam;
+        bPlayer.position = Vector3{0.0f, 0.0f, 9.0f};
+        const bool closeUnsafe =
+            !bTitan.isArtilleryShotSafeFrom(bTitan.position, bPlayer.position, 0.0f);
+        bool closeSawRepos = false;
+        bool closeFiredSafe = false;
+        bool closeFiredUnsafe = false;
+        bTitan.onFireArtillery([&](const Vector3& o, const Vector3& v) {
+            if (!bTitan.isArtilleryShotSafeFrom(bTitan.position, bPlayer.position, bTitan.yaw)) {
+                closeFiredUnsafe = true;
+            } else {
+                closeFiredSafe = true;
+            }
+            bRockets.fireArtilleryShell(o, v, &bTitan);
+        });
+        const float bHpStart = bTitan.totalPartsHealth() + bDs.getShield(bTitan);
+        AiTargetSnapshot bSnap{};
+        bSnap.entity = &bPlayer;
+        bSnap.position = bPlayer.position;
+        bSnap.yaw = PI;
+        bSnap.aimDirection = Vector3{0.0f, 0.0f, -1.0f};
+        bSnap.health = bPlayer.health;
+        bSnap.maxHealth = bPlayer.maxHealth;
+        bSnap.teamId = kPlayerTeam;
+        bSnap.isPlayer = true;
+        for (int f = 0; f < 480 && !closeFiredSafe; ++f) {
+            bTitan.update(kSmokeDelta, {bSnap});
+            if (bTitan.isRepositioningForArtillery()) closeSawRepos = true;
+            bRockets.update(kSmokeDelta);
+        }
+        for (int f = 0; f < 240; ++f) bRockets.update(kSmokeDelta);
+        const float bHpEnd = bTitan.totalPartsHealth() + bDs.getShield(bTitan);
+        const bool bNoSelfDmg = std::fabs(bHpEnd - bHpStart) < 1e-3f;
+        titanArtilleryCloseReposOk =
+            closeUnsafe && closeSawRepos && !closeFiredUnsafe &&
+            closeFiredSafe && bNoSelfDmg;
+        if (!titanArtilleryCloseReposOk) {
+            TraceLog(LOG_INFO,
+                     "titan-artillery-close-diag: unsafe=%d sawRepos=%d firedUnsafe=%d firedSafe=%d noSelfDmg=%d dist=%.1f",
+                     closeUnsafe, closeSawRepos, closeFiredUnsafe, closeFiredSafe,
+                     bNoSelfDmg, Vector3Distance(bTitan.position, bPlayer.position));
+        }
+
+        // 2. Titan walking into a building collapses the ENTIRE building straight away!
+        DamageSystem cDs;
+        Arena cArena(300.0f);
+        std::vector<Building> cBlds;
+        BuildingSpec cSpec;
+        cSpec.position = Vector3{0.0f, 0.0f, 14.0f};
+        cSpec.floorsOverride = 4;
+        cSpec.seed = 313;
+        cBlds.push_back(createBuilding(cSpec, cDs));
+        cArena.addBuildingPieces(cBlds[0].pieces, cDs);
+        CollapseSystem cSys(&cBlds, cDs);
+
+        TacticalMap cMap;
+        cMap.configure(&cArena, &cBlds, nullptr);
+
+        AIRobot cTitan(cDs, nullptr, RobotClass::Titan);
+        cTitan.teamId = kEnemyTeam;
+        cTitan.setWorld(&cArena, &cMap);
+        cTitan.setCollapseSystem(&cSys);
+        cTitan.position = Vector3{0.0f, 0.0f, 0.0f};
+        cTitan.yaw = 0.0f;
+
+        PlayerRobot cPlayer(cDs, &cArena, nullptr);
+        cPlayer.teamId = kPlayerTeam;
+        cPlayer.position = Vector3{0.0f, 0.0f, 60.0f};
+        AiTargetSnapshot cSnap{};
+        cSnap.entity = &cPlayer;
+        cSnap.position = cPlayer.position;
+        cSnap.yaw = PI;
+        cSnap.aimDirection = Vector3{0.0f, 0.0f, -1.0f};
+        cSnap.health = cPlayer.health;
+        cSnap.maxHealth = cPlayer.maxHealth;
+        cSnap.teamId = kPlayerTeam;
+        cSnap.isPlayer = true;
+        cTitan.notifyAttackedBy(&cPlayer, cPlayer.position);
+
+        bool collapsedImmediately = false;
+        for (int f = 0; f < 240; ++f) {
+            cTitan.update(kSmokeDelta, {cSnap});
+            if (cBlds[0].collapsedFloors[0] != 0) {
+                bool upperFalling = true;
+                for (const auto& p : cBlds[0].pieces) {
+                    if (p && p->health > 0.0f && p->floorIndex > 0 &&
+                        p->state == PieceState::Standing) {
+                        upperFalling = false;
+                        break;
+                    }
+                }
+                collapsedImmediately = upperFalling;
+                break;
+            }
+        }
+        titanWalkCollapseInstantOk = collapsedImmediately;
+    }
+    passed = passed && titanArtillerySafeReposOk && titanArtilleryCloseReposOk &&
+             titanWalkCollapseInstantOk;
+    TraceLog(LOG_INFO,
+             "titan-artillery-collapse-smoke: canopyRepos=%d closeRepos=%d instantCollapse=%d",
+             titanArtillerySafeReposOk, titanArtilleryCloseReposOk,
+             titanWalkCollapseInstantOk);
 
     passed = passed && hiddenFaceCullOk && facadeTrimOk && visualDecorOk &&
              instancedPropsOk && midLodOk && chunkDetachOk;

@@ -99,6 +99,11 @@ private:
     [[nodiscard]] Vector3 followPath(const AiSelfSnapshot& self) const;
     [[nodiscard]] bool updateHighGroundSeek(const AiSelfSnapshot& self, Vector3& move);
     void clearPath();
+    [[nodiscard]] RobotPart chooseTargetPart(const AiSelfSnapshot& self,
+                                             const AiTargetSnapshot& target,
+                                             float distance, float dt);
+    [[nodiscard]] static Vector3 targetPartAimPoint(const AiTargetSnapshot& target,
+                                                    RobotPart part);
 
     [[nodiscard]] static float distanceXz(const Vector3& a, const Vector3& b);
     [[nodiscard]] static Vector3 normalizeXz(const Vector3& v);
@@ -160,6 +165,12 @@ private:
     float fireCooldown_ = 0.7f;
     int burstRemaining_ = 0;
     float aimTime_ = 0.0f;
+
+    // Multi-part target selection (cycles across all intact parts & retargets off destroyed parts).
+    RobotPart aimedPart_ = RobotPart::Torso;
+    float aimedPartTimer_ = 0.9f;
+    uint32_t partAimRng_ = 0x51a7c3u;
+    bool partAimSeeded_ = false;
 
     // Strategic mobility triggers (dash/jump/jet/crouch + aim discipline).
     float targetStationaryTime_ = 0.0f;  // head-hunt window on still targets

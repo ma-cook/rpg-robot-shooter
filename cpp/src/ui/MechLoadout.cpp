@@ -4,9 +4,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 #include "player/PlayerRobot.hpp"
 #include "ui/ScrapIcon.hpp"
+
+namespace {
+Texture2D loadLoadoutPortrait(const char* filename) {
+    const char* prefixes[] = {
+        "assets/ui/",
+        "../assets/ui/",
+        "cpp/assets/ui/",
+    };
+    char path[256];
+    for (const char* prefix : prefixes) {
+        std::snprintf(path, sizeof(path), "%s%s", prefix, filename);
+        if (!FileExists(path)) continue;
+        Texture2D tex = LoadTexture(path);
+        if (tex.id != 0) {
+            SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+            return tex;
+        }
+    }
+    return Texture2D{};
+}
+}  // namespace
 
 namespace {
 constexpr Color kPanelBg{11, 15, 23, 240};
@@ -143,6 +165,33 @@ Color partHealthColor(const PartVitals& pv) {
     return Color{102, 232, 160, 255};
 }
 }  // namespace
+
+MechLoadout::~MechLoadout() {
+    unloadPortraits();
+}
+
+void MechLoadout::unloadPortraits() {
+    if (IsWindowReady()) {
+        if (sr1Portrait_.id != 0) UnloadTexture(sr1Portrait_);
+        if (sr2Portrait_.id != 0) UnloadTexture(sr2Portrait_);
+        if (sr1RiflePortrait_.id != 0) UnloadTexture(sr1RiflePortrait_);
+        if (sr2RiflePortrait_.id != 0) UnloadTexture(sr2RiflePortrait_);
+    }
+    sr1Portrait_ = Texture2D{};
+    sr2Portrait_ = Texture2D{};
+    sr1RiflePortrait_ = Texture2D{};
+    sr2RiflePortrait_ = Texture2D{};
+    portraitsAttempted_ = false;
+}
+
+void MechLoadout::ensurePortraitTextures() const {
+    if (portraitsAttempted_ || !IsWindowReady()) return;
+    portraitsAttempted_ = true;
+    sr1Portrait_ = loadLoadoutPortrait("mech_sr1.png");
+    sr2Portrait_ = loadLoadoutPortrait("mech_sr2.png");
+    sr1RiflePortrait_ = loadLoadoutPortrait("mech_sr1_rifle.png");
+    sr2RiflePortrait_ = loadLoadoutPortrait("mech_sr2_rifle.png");
+}
 
 void MechLoadout::resetToStock(RobotClass chassis) {
     if (chassis == RobotClass::ScoutSR1) {
@@ -610,8 +659,66 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
 
 void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& player) const {
     // Blueprint bay background + fine holographic grid.
-    DrawRectangleRec(area, Color{14, 21, 33, 232});
+    DrawRectangleRec(area, Color{11, 16, 25, 240});
     DrawRectangleLinesEx(area, 1.5f, Color{58, 108, 168, 185});
+
+    const bool isScout = player.rig.build().robotClass == RobotClass::ScoutSR1;
+    const bool rifle = hasTwoHandedRifle();
+    const float cx = area.x + area.width * 0.5f;
+
+    ensurePortraitTextures();
+    const Texture2D& portrait = isScout
+        ? (rifle && sr1RiflePortrait_.id != 0 ? sr1RiflePortrait_ : sr1Portrait_)
+        : (rifle && sr2RiflePortrait_.id != 0 ? sr2RiflePortrait_ : sr2Portrait_);
+
+    if (portrait.id != 0) {
+        const float padX = 8.0f;
+        const float padTop = 10.0f;
+        const float padBot = 34.0f;
+        const float availW = std::max(1.0f, area.width - padX * 2.0f);
+        const float availH = std::max(1.0f, area.height - padTop - padBot);
+        const float texAspect =
+            static_cast<float>(portrait.width) / std::max(1.0f, static_cast<float>(portrait.height));
+        const float boxAspect = availW / availH;
+        float drawW = availW;
+        float drawH = availH;
+        if (boxAspect > texAspect) {
+            drawW = drawH * texAspect;
+        } else {
+            drawH = drawW / texAspect;
+        }
+        const Rectangle src{0.0f, 0.0f, static_cast<float>(portrait.width),
+                            static_cast<float>(portrait.height)};
+        const Rectangle dst{area.x + (area.width - drawW) * 0.5f,
+                            area.y + padTop + (availH - drawH) * 0.5f,
+                            drawW, drawH};
+        DrawTexturePro(portrait, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+
+        // Subtle corner HUD brackets inside the portrait viewport
+        const Color bracketCol = isScout ? Color{244, 178, 64, 170} : Color{84, 188, 255, 170};
+        const int bLen = 14;
+        const int bx0 = static_cast<int>(area.x) + 6;
+        const int by0 = static_cast<int>(area.y) + 6;
+        const int bx1 = static_cast<int>(area.x + area.width) - 6;
+        const int by1 = static_cast<int>(area.y + area.height) - 28;
+        DrawRectangle(bx0, by0, bLen, 2, bracketCol);
+        DrawRectangle(bx0, by0, 2, bLen, bracketCol);
+        DrawRectangle(bx1 - bLen, by0, bLen, 2, bracketCol);
+        DrawRectangle(bx1 - 2, by0, 2, bLen, bracketCol);
+        DrawRectangle(bx0, by1 - 2, bLen, 2, bracketCol);
+        DrawRectangle(bx0, by1 - bLen, 2, bLen, bracketCol);
+        DrawRectangle(bx1 - bLen, by1 - 2, bLen, 2, bracketCol);
+        DrawRectangle(bx1 - 2, by1 - bLen, 2, bLen, bracketCol);
+
+        const char* classCaption = isScout
+            ? (rifle ? "CLASS: SR1 RECON [2H RIFLE]" : "CLASS: SR1 RECON")
+            : (rifle ? "CLASS: SR2 STANDARD [2H RIFLE]" : "CLASS: SR2 STANDARD");
+        const int tw = MeasureText(classCaption, 13);
+        DrawText(classCaption, static_cast<int>(cx - tw * 0.5f),
+                 static_cast<int>(area.y + area.height - 22.0f), 13,
+                 isScout ? Color{244, 198, 108, 235} : Color{140, 188, 235, 225});
+        return;
+    }
 
     const Color gridCol{42, 76, 118, 42};
     for (float gx = area.x + 24.0f; gx < area.x + area.width; gx += 24.0f) {
@@ -623,7 +730,6 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
                  static_cast<int>(area.x + area.width), static_cast<int>(gy), gridCol);
     }
 
-    const float cx = area.x + area.width * 0.5f;
     const float top = area.y + 34.0f;
     const float s = std::min(area.width / 250.0f, (area.height - 64.0f) / 420.0f);
 
@@ -705,7 +811,6 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
     drawLeg(1.0f, RobotPart::LegR);
 
     // --- Pelvis / Lower Torso ---
-    const bool isScout = player.rig.build().robotClass == RobotClass::ScoutSR1;
     const float wScale = isScout ? 0.76f : 1.0f;
     const Color torsoCol = partTint(RobotPart::Torso, armorLight);
     DrawRectangleRounded(Rectangle{cx - 42.0f * wScale * s, top + 178.0f * s,
@@ -810,8 +915,9 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
     }
 
     // Bottom caption inside schematic viewport.
-    const char* classCaption = hasTwoHandedRifle() ? "CLASS: STANDARD MECH [2H RIFLE]"
-                                                   : "CLASS: STANDARD MECH";
+    const char* classCaption = isScout
+        ? (rifle ? "CLASS: SR1 RECON [2H RIFLE]" : "CLASS: SR1 RECON")
+        : (rifle ? "CLASS: SR2 STANDARD [2H RIFLE]" : "CLASS: SR2 STANDARD");
     const int tw = MeasureText(classCaption, 13);
     DrawText(classCaption, static_cast<int>(cx - tw * 0.5f),
              static_cast<int>(area.y + area.height - 22.0f), 13, Color{140, 188, 235, 225});

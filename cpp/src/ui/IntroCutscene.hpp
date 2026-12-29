@@ -46,7 +46,7 @@ public:
     void start(StarterMech mech);
     void unload();
 
-    IntroCutsceneAction update(float dt);
+    IntroCutsceneAction update(float dt, bool matchReady = true);
     void draw() const;
 
     // Helpers exposed for automated smoke verification.
@@ -55,6 +55,7 @@ public:
     [[nodiscard]] double simulatedHours() const;
     [[nodiscard]] std::string formattedTimeTaken() const;
     [[nodiscard]] bool hasArtworkTexture() const { return artwork_.id != 0; }
+    [[nodiscard]] bool isWaitingForLoad() const { return waitingForLoad_; }
     void advanceToUpload();
 
     [[nodiscard]] static double simulatedHoursForProgress(float progress);
@@ -68,5 +69,6 @@ private:
     float sceneElapsed_ = 0.0f;
     float uploadElapsed_ = 0.0f;
     float doneHoldElapsed_ = 0.0f;
+    bool waitingForLoad_ = false;
     Texture2D artwork_{};
 };

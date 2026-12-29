@@ -370,10 +370,16 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
                                 Vector3{p.x + spHalf, cy, p.z + spHalf}});
         }
         if (basement_.hasSmallRobotFactory) {
-            // Rear fabrication core wall & flanking gantry assembly pylons.
-            testBox(BoundingBox{Vector3{-16.0f, fy, 186.0f}, Vector3{16.0f, fy + 16.0f, 196.0f}});
-            testBox(BoundingBox{Vector3{-11.8f, fy, 164.0f}, Vector3{-9.2f, fy + 15.0f, 184.0f}});
-            testBox(BoundingBox{Vector3{  9.2f, fy, 164.0f}, Vector3{11.8f, fy + 15.0f, 184.0f}});
+            // Rear fabrication core wall & flanking gantry assembly pylons,
+            // anchored to factorySpawnPos.z inside the North side room (leaving
+            // the South side-room archway wide open so the player walks right out).
+            const float fz = basement_.factorySpawnPos.z;
+            testBox(BoundingBox{Vector3{-16.0f, fy, fz + 18.0f},
+                                Vector3{ 16.0f, fy + 16.0f, fz + 28.0f}});
+            testBox(BoundingBox{Vector3{-11.8f, fy, fz - 4.0f},
+                                Vector3{ -9.2f, fy + 15.0f, fz + 16.0f}});
+            testBox(BoundingBox{Vector3{  9.2f, fy, fz - 4.0f},
+                                Vector3{ 11.8f, fy + 15.0f, fz + 16.0f}});
         }
     } else {
         testBox(BoundingBox{Vector3{xMin, fy, zMax}, Vector3{xMax, 0.0f, zMax + kWallT}});
@@ -633,11 +639,13 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
         const bool isRamp = piece->type == PieceType::HighwayRamp;
         const bool highwaySurface = piece->type == PieceType::HighwayDeck ||
                                     piece->type == PieceType::HighwayRail;
-        const bool groundFacade = isSideSolid &&
+        const bool groundFacade = isSideSolid && !piece->fragileWalkThrough &&
                                   piece->center.y - piece->half.y < kRobotTopHeight - 0.05f &&
                                   piece->center.y + piece->half.y > 0.1f;
-        piece->affectsNavigation = standsOnGround || isRamp || groundFacade ||
-                                   piece->type == PieceType::HighwayDeck;
+        piece->affectsNavigation = !piece->fragileWalkThrough &&
+                                   (standsOnGround || isRamp || groundFacade ||
+                                    piece->type == PieceType::HighwayDeck);
+        if (piece->fragileWalkThrough) continue;
         if (!standsOnGround && !isRamp && !isFloorSlab && !isSideSolid) continue;
 
         if (!isSideSolid &&
@@ -908,12 +916,14 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                 }
                 if (basement_.hasSmallRobotFactory) {
                     // Keep player clear of rear chassis core & flanking gantry pylons
-                    // while leaving the central spawn cradle (0, -24, 168) wide open.
-                    geom::pushOutCircleObbXz(position, radius, Vector3{0.0f, 0.0f, 191.0f},
+                    // anchored to factorySpawnPos.z while leaving the central spawn
+                    // cradle and the South exit archway completely unobstructed.
+                    const float fz = basement_.factorySpawnPos.z;
+                    geom::pushOutCircleObbXz(position, radius, Vector3{0.0f, 0.0f, fz + 23.0f},
                                              Vector3{16.0f, 0.0f, 5.0f}, 0.0f);
-                    geom::pushOutCircleObbXz(position, radius, Vector3{-10.5f, 0.0f, 174.0f},
+                    geom::pushOutCircleObbXz(position, radius, Vector3{-10.5f, 0.0f, fz + 6.0f},
                                              Vector3{1.3f, 0.0f, 10.0f}, 0.0f);
-                    geom::pushOutCircleObbXz(position, radius, Vector3{ 10.5f, 0.0f, 174.0f},
+                    geom::pushOutCircleObbXz(position, radius, Vector3{ 10.5f, 0.0f, fz + 6.0f},
                                              Vector3{1.3f, 0.0f, 10.0f}, 0.0f);
                 }
             }
@@ -982,7 +992,9 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         southMilitaryBase_->collide(position, radius, bodyTop);
     }
     if (centralTower_ != nullptr && centralTower_->enabled()) {
-        centralTower_->collide(position, radius, bodyTop);
+        if (BuildingPiece* ctHit = centralTower_->collide(position, radius, bodyTop)) {
+            contacted = ctHit;
+        }
     }
     if (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) {
         if (BuildingPiece* wfHit = weaponsFactory_->collide(position, radius, bodyTop)) {
@@ -996,6 +1008,32 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         northFrontier_->collide(position, radius, bodyTop);
     }
     return contacted;
+}
+
+void Arena::shatterFragileAt(const Vector3& position, float radius, float bodyTop,
+                             DamageSystem& damageSystem) const {
+    const float queryR = radius + 4.0f;
+    std::vector<BuildingPiece*> toBreak;
+    for (BuildingPiece* piece : piecesInRadius(position, queryR)) {
+        if (piece == nullptr || !piece->fragileWalkThrough ||
+            piece->health <= 0.0f || piece->state != PieceState::Standing) {
+            continue;
+        }
+        const float pBot = piece->center.y - piece->half.y;
+        const float pTop = piece->center.y + piece->half.y;
+        if (pTop <= position.y + 0.05f || pBot >= position.y + bodyTop + 0.12f) {
+            continue;
+        }
+        if (geom::pointNearObbXz(position, radius + 0.35f, piece->center, piece->half,
+                                 piece->yaw)) {
+            toBreak.push_back(piece);
+        }
+    }
+    for (BuildingPiece* piece : toBreak) {
+        if (piece->health > 0.0f) {
+            damageSystem.applyDamage(*piece, 1.0e6f, position);
+        }
+    }
 }
 
 float Arena::floorGroundHeight(const Vector3& pos, float bodyY, float stepUp) const {
@@ -1853,72 +1891,73 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
 
                     // --- Small Robot Factory Fabrication Bay inside North Side Room ---
                     if (basement_.hasSmallRobotFactory) {
+                        const float fz = basement_.factorySpawnPos.z;
                         const Color facSteel = ColorHex(0x3a4452);
                         const Color facTrim  = ColorHex(0x6c7a8c);
                         const Color facCyan  = ColorHex(0x38dcff);
                         const Color facAmber = ColorHex(0xf2aa38);
                         // Spawn/assembly cradle floor pad (flush at floorY so walking is seamless)
-                        appendBTopQuad(SurfaceKind::Metal, -9.0f, 9.0f, 162.0f, 182.0f,
+                        appendBTopQuad(SurfaceKind::Metal, -9.0f, 9.0f, fz - 6.0f, fz + 14.0f,
                                        fy + 0.04f, facSteel);
-                        appendBTopQuad(SurfaceKind::Default, -8.4f, 8.4f, 162.4f, 163.1f,
+                        appendBTopQuad(SurfaceKind::Default, -8.4f, 8.4f, fz - 5.6f, fz - 4.9f,
                                        fy + 0.06f, facAmber);
-                        appendBTopQuad(SurfaceKind::Default, -8.4f, 8.4f, 181.2f, 181.9f,
+                        appendBTopQuad(SurfaceKind::Default, -8.4f, 8.4f, fz + 13.2f, fz + 13.9f,
                                        fy + 0.06f, facAmber);
-                        appendBTopQuad(SurfaceKind::Default, -7.8f, -7.2f, 163.4f, 180.8f,
+                        appendBTopQuad(SurfaceKind::Default, -7.8f, -7.2f, fz - 4.6f, fz + 12.8f,
                                        fy + 0.06f, facCyan);
-                        appendBTopQuad(SurfaceKind::Default,  7.2f,  7.8f, 163.4f, 180.8f,
+                        appendBTopQuad(SurfaceKind::Default,  7.2f,  7.8f, fz - 4.6f, fz + 12.8f,
                                        fy + 0.06f, facCyan);
 
                         // Twin heavy robotic gantry assembly arches flanking the cradle
                         for (const float gx : {-10.5f, 10.5f}) {
-                            appendBBox(SurfaceKind::Metal, Vector3{gx, fy + 7.5f, 174.0f},
+                            appendBBox(SurfaceKind::Metal, Vector3{gx, fy + 7.5f, fz + 6.0f},
                                        Vector3{2.4f, 15.0f, 19.2f}, facSteel);
-                            appendBBox(SurfaceKind::FacadeTrim, Vector3{gx, fy + 1.1f, 174.0f},
+                            appendBBox(SurfaceKind::FacadeTrim, Vector3{gx, fy + 1.1f, fz + 6.0f},
                                        Vector3{3.0f, 2.2f, 20.0f}, ribCol, 0.0f, 0.85f);
                             // Vertical glowing fabrication status conduits on inner gantry face
                             const float innerX = gx + (gx < 0.0f ? 1.28f : -1.28f);
-                            for (const float gz : {167.0f, 174.0f, 181.0f}) {
+                            for (const float gz : {fz - 1.0f, fz + 6.0f, fz + 13.0f}) {
                                 appendBBox(SurfaceKind::Default, Vector3{innerX, fy + 7.5f, gz},
                                            Vector3{0.22f, 9.5f, 0.55f}, facCyan);
                             }
                             // Articulated overhead robotic assembly arms angled inward over cradle
                             const float armInX = gx + (gx < 0.0f ? 4.2f : -4.2f);
-                            appendBBox(SurfaceKind::Metal, Vector3{armInX, fy + 12.2f, 169.0f},
+                            appendBBox(SurfaceKind::Metal, Vector3{armInX, fy + 12.2f, fz + 1.0f},
                                        Vector3{6.4f, 1.1f, 1.3f}, facTrim);
                             appendBBox(SurfaceKind::Default, Vector3{armInX + (gx < 0.0f ? 2.8f : -2.8f),
-                                                                     fy + 11.4f, 169.0f},
+                                                                     fy + 11.4f, fz + 1.0f},
                                        Vector3{0.65f, 0.85f, 0.65f}, facCyan);
-                            appendBBox(SurfaceKind::Metal, Vector3{armInX, fy + 12.2f, 177.0f},
+                            appendBBox(SurfaceKind::Metal, Vector3{armInX, fy + 12.2f, fz + 9.0f},
                                        Vector3{6.4f, 1.1f, 1.3f}, facTrim);
                             appendBBox(SurfaceKind::Default, Vector3{armInX + (gx < 0.0f ? 2.8f : -2.8f),
-                                                                     fy + 11.4f, 177.0f},
+                                                                     fy + 11.4f, fz + 9.0f},
                                        Vector3{0.65f, 0.85f, 0.65f}, facAmber);
                         }
                         // Overhead gantry cross-bridge spanning the bay
-                        for (const float bz : {165.5f, 174.0f, 182.5f}) {
+                        for (const float bz : {fz - 2.5f, fz + 6.0f, fz + 14.5f}) {
                             appendBBox(SurfaceKind::Metal, Vector3{0.0f, fy + 15.2f, bz},
                                        Vector3{23.6f, 1.8f, 2.2f}, facSteel);
                             appendBBox(SurfaceKind::Default, Vector3{0.0f, fy + 14.1f, bz},
                                        Vector3{14.0f, 0.35f, 0.55f}, facCyan);
                         }
 
-                        // Rear Chassis Fabrication Core Wall & power conduits (z in [186, 196])
-                        appendBBox(SurfaceKind::Metal, Vector3{0.0f, fy + 8.0f, 191.0f},
+                        // Rear Chassis Fabrication Core Wall & power conduits against back North wall
+                        appendBBox(SurfaceKind::Metal, Vector3{0.0f, fy + 8.0f, fz + 23.0f},
                                    Vector3{31.5f, 16.0f, 9.6f}, facSteel);
-                        appendBBox(SurfaceKind::FacadeTrim, Vector3{0.0f, fy + 16.5f, 190.5f},
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{0.0f, fy + 16.5f, fz + 22.5f},
                                    Vector3{32.4f, 1.4f, 10.4f}, facTrim, 0.0f, 0.90f);
                         // 3 glowing blue-cyan fabrication reactor tubes recessed into core face
                         for (const float rxCore : {-9.0f, 0.0f, 9.0f}) {
-                            appendBBox(SurfaceKind::Metal, Vector3{rxCore, fy + 8.2f, 185.9f},
+                            appendBBox(SurfaceKind::Metal, Vector3{rxCore, fy + 8.2f, fz + 17.9f},
                                        Vector3{3.6f, 12.2f, 0.9f}, ribCol);
-                            appendBBox(SurfaceKind::Default, Vector3{rxCore, fy + 8.2f, 185.3f},
+                            appendBBox(SurfaceKind::Default, Vector3{rxCore, fy + 8.2f, fz + 17.3f},
                                        Vector3{1.8f, 9.6f, 0.45f}, facCyan);
                         }
                         // Flanking spare SR1/SR2 chassis parts crates along the side alcoves
                         for (const float cxCrate : {-34.0f, 34.0f}) {
-                            appendBBox(SurfaceKind::Metal, Vector3{cxCrate, fy + 1.8f, 176.0f},
+                            appendBBox(SurfaceKind::Metal, Vector3{cxCrate, fy + 1.8f, fz + 8.0f},
                                        Vector3{5.8f, 3.6f, 10.5f}, facSteel);
-                            appendBBox(SurfaceKind::Default, Vector3{cxCrate, fy + 3.7f, 176.0f},
+                            appendBBox(SurfaceKind::Default, Vector3{cxCrate, fy + 3.7f, fz + 8.0f},
                                        Vector3{4.6f, 0.25f, 8.2f}, facAmber);
                         }
                     }
@@ -1956,8 +1995,10 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                         appendBBox(SurfaceKind::Concrete, Vector3{bx, fy + clearH * 0.5f, zMin + 0.35f},
                                    Vector3{1.0f, clearH, 0.7f}, ribCol);
                     }
-                    appendBBox(SurfaceKind::Concrete, Vector3{bx, fy + clearH * 0.5f, zMax - 0.35f},
-                               Vector3{1.0f, clearH, 0.7f}, ribCol);
+                    if (!basement_.hasSideRoom || std::fabs(bx) > basement_.sideDoorHalfW + 1.5f) {
+                        appendBBox(SurfaceKind::Concrete, Vector3{bx, fy + clearH * 0.5f, zMax - 0.35f},
+                                   Vector3{1.0f, clearH, 0.7f}, ribCol);
+                    }
                 }
                 for (float bz = zMin + 15.0f; bz <= zMax - 15.0f; bz += 20.0f) {
                     appendBBox(SurfaceKind::Concrete, Vector3{xMin + 0.35f, fy + clearH * 0.5f, bz},

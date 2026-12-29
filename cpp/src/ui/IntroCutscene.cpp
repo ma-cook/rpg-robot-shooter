@@ -23,21 +23,25 @@ void IntroCutscene::unload() {
 }
 
 Texture2D IntroCutscene::loadArtworkTexture(StarterMech mech) {
-    const char* filename =
-        (mech == StarterMech::SR1) ? "intro_sr1.jpg" : "intro_sr2.jpg";
+    const char* filenames[2] = {
+        (mech == StarterMech::SR1) ? "intro_sr1.png" : "intro_sr2.png",
+        (mech == StarterMech::SR1) ? "intro_sr1.jpg" : "intro_sr2.jpg",
+    };
     const char* prefixes[] = {
         "assets/cutscenes/",
         "../assets/cutscenes/",
         "cpp/assets/cutscenes/",
     };
     char path[256];
-    for (const char* prefix : prefixes) {
-        std::snprintf(path, sizeof(path), "%s%s", prefix, filename);
-        if (!FileExists(path)) continue;
-        Texture2D tex = LoadTexture(path);
-        if (tex.id != 0) {
-            SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
-            return tex;
+    for (const char* filename : filenames) {
+        for (const char* prefix : prefixes) {
+            std::snprintf(path, sizeof(path), "%s%s", prefix, filename);
+            if (!FileExists(path)) continue;
+            Texture2D tex = LoadTexture(path);
+            if (tex.id != 0) {
+                SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+                return tex;
+            }
         }
     }
     return Texture2D{};
@@ -50,6 +54,7 @@ void IntroCutscene::start(StarterMech mech) {
     sceneElapsed_ = 0.0f;
     uploadElapsed_ = 0.0f;
     doneHoldElapsed_ = 0.0f;
+    waitingForLoad_ = false;
     artwork_ = loadArtworkTexture(mech);
     ShowCursor();
 }
@@ -59,13 +64,16 @@ void IntroCutscene::advanceToUpload() {
         phase_ = Phase::Uploading;
         uploadElapsed_ = 0.0f;
         doneHoldElapsed_ = 0.0f;
+        waitingForLoad_ = false;
     }
 }
 
 float IntroCutscene::uploadProgress() const {
     if (phase_ == Phase::Scene) return 0.0f;
     if (phase_ == Phase::Done) return 1.0f;
-    return std::clamp(uploadElapsed_ / kUploadDurationSec, 0.0f, 1.0f);
+    const float raw = std::clamp(uploadElapsed_ / kUploadDurationSec, 0.0f, 1.0f);
+    if (waitingForLoad_) return std::min(raw, 0.99f);
+    return raw;
 }
 
 double IntroCutscene::simulatedHoursForProgress(float progress) {
@@ -101,7 +109,7 @@ std::string IntroCutscene::formattedTimeTaken() const {
     return formatElapsedHours(simulatedHours(), uploadProgress());
 }
 
-IntroCutsceneAction IntroCutscene::update(float dt) {
+IntroCutsceneAction IntroCutscene::update(float dt, bool matchReady) {
     const float clampedDt = std::clamp(dt, 0.0f, 0.1f);
     if (phase_ == Phase::Scene) {
         sceneElapsed_ += clampedDt;
@@ -119,7 +127,12 @@ IntroCutsceneAction IntroCutscene::update(float dt) {
     if (phase_ == Phase::Uploading) {
         if (uploadElapsed_ < kUploadDurationSec) {
             uploadElapsed_ = std::min(kUploadDurationSec, uploadElapsed_ + clampedDt);
+            waitingForLoad_ = (uploadElapsed_ >= kUploadDurationSec && !matchReady);
+        } else if (!matchReady) {
+            // Keep the terminal upload animating at 99% until background match loading finishes.
+            waitingForLoad_ = true;
         } else {
+            waitingForLoad_ = false;
             doneHoldElapsed_ += clampedDt;
             if (doneHoldElapsed_ >= kUploadDoneHoldSec) {
                 phase_ = Phase::Done;

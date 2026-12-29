@@ -120,7 +120,9 @@ private:
 
     friend Highway createHighway(const Vector3& center, float halfLength,
                                  DamageSystem& damageSystem);
-    friend Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem);
+    friend Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
+                                 const std::vector<CityRoad>* roads,
+                                 const CircularRoadSpec* circularRoad);
 };
 
 /**
@@ -134,6 +136,9 @@ Highway createHighway(const Vector3& center, float halfLength, DamageSystem& dam
 /**
  * City oval highway: 96-chord elliptical ring with four damaged deck gaps
  * (rubble piles on the ground), adjacent pillar stubs, and four diagonal
- * on/off ramps whose surfaces blend into the deck.
+ * on/off ramps whose surfaces blend into the deck. When `roads` / `circularRoad`
+ * are provided, support piers straddle or step clear of every road underneath.
  */
-Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem);
+Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
+                      const std::vector<CityRoad>* roads = nullptr,
+                      const CircularRoadSpec* circularRoad = nullptr);

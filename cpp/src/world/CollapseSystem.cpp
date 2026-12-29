@@ -136,6 +136,44 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
     }
 }
 
+bool CollapseSystem::collapseBuildingForPiece(const BuildingPiece* piece) {
+    if (piece == nullptr) return false;
+    Building* owner = findOwner(piece);
+    if (owner == nullptr) return false;
+    if (highway_ != nullptr && owner == &highway_->building) return false;
+    if (owner->floors <= 0 || owner->collapsedFloors.empty()) return false;
+
+    const bool newlyCollapsed = (owner->collapsedFloors[0] == 0);
+    if (newlyCollapsed) {
+        for (auto& flag : owner->collapsedFloors) flag = 1;
+        damageSystem_.notifyNavigationChanged();
+        owner->triggerCollapse(0);
+        // Single-story structures have no floorIndex > 0 above ground: drop
+        // their standing walls/windows directly so they collapse immediately too.
+        if (owner->floors == 1) {
+            for (auto& p : owner->pieces) {
+                if (!p || p->health <= 0.0f || p->state != PieceState::Standing) continue;
+                if (p->floorIndex == 0 &&
+                    (p->type == PieceType::WallPanel || p->type == PieceType::WindowFrame ||
+                     p->type == PieceType::WindowGlass || p->type == PieceType::DoorFrame)) {
+                    p->state = PieceState::Falling;
+                    p->fallDelay = 0.0f;
+                    p->velocity = Vector3{0.0f, -1.5f, 0.0f};
+                    p->spin = Vector3{0.8f, 0.0f, 0.6f};
+                }
+            }
+        }
+        owner->schedulePillarCollapse(0, kPillarCollapseDelay);
+        activeDirty_ = true;
+
+        if (!owner->scrapSpawned) {
+            owner->scrapSpawned = true;
+            if (onBuildingDestroyed_) onBuildingDestroyed_(*owner);
+        }
+    }
+    return true;
+}
+
 float CollapseSystem::fallDamage(const BuildingPiece& piece) const {
     const float raw = kFallDamageMin +
                       kFallDamageScale * (piece.half.x + piece.half.y + piece.half.z);

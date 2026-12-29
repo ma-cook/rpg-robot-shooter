@@ -222,6 +222,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     updateDashFuel(dt);
     updateVerticalMotion(dt);
     if (arena_) {
+        arena_->shatterFragileAt(position, rig.build().radius, rig.build().topHeight,
+                                 damageSystem_);
         if (BuildingPiece* contacted =
                 arena_->collide(position, rig.build().radius, rig.build().topHeight);
             contacted != nullptr && intendedSpeed > 0.0f) {

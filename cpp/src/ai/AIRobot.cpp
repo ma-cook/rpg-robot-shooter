@@ -6,6 +6,7 @@
 #include "weapons/RocketSystem.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
+#include "world/CollapseSystem.hpp"
 #include "world/DebrisSystem.hpp"
 #include "world/Highway.hpp"
 
@@ -315,6 +316,60 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     if (moveLength > 1e-5f) move = Vector3Scale(move, 1.0f / moveLength);
     else move = Vector3{};
 
+    // 0. Titan Artillery self-blast safety & firing-position repositioning:
+    //    if firing artillery from the current spot would detonate inside the
+    //    Titan's own splash danger zone (close target or nearby/overhead wall),
+    //    hold fire and relocate to a clear firing position first!
+    if (artilleryReposTimer_ > 0.0f) {
+        artilleryReposTimer_ = std::max(0.0f, artilleryReposTimer_ - dt);
+    }
+    if (artilleryReposSearchTimer_ > 0.0f) {
+        artilleryReposSearchTimer_ = std::max(0.0f, artilleryReposSearchTimer_ - dt);
+    }
+    if (build().shoulderArtillery && health > 0.0f) {
+        if (intent.fireArtillery && artilleryCooldownTimer_ <= 0.0f) {
+            if (!isArtilleryShotSafeFrom(position, intent.artilleryTarget, yaw)) {
+                artilleryPendingTarget_ = intent.artilleryTarget;
+                if (!artilleryReposActive_ || artilleryReposSearchTimer_ <= 0.0f) {
+                    const auto safeSpot = findSafeArtilleryPosition(intent.artilleryTarget);
+                    if (safeSpot.has_value()) {
+                        artilleryReposTarget_ = *safeSpot;
+                    } else {
+                        // Fallback: back away laterally from the dangerous target/obstruction.
+                        Vector3 away{position.x - intent.artilleryTarget.x, 0.0f,
+                                     position.z - intent.artilleryTarget.z};
+                        const float len = Vector3Length(away);
+                        away = (len > 1e-4f) ? Vector3Scale(away, 1.0f / len)
+                                             : Vector3{std::cos(yaw), 0.0f, -std::sin(yaw)};
+                        artilleryReposTarget_ = Vector3Add(position, Vector3Scale(away, 26.0f));
+                    }
+                    artilleryReposActive_ = true;
+                    artilleryReposTimer_ = 4.0f;
+                    artilleryReposSearchTimer_ = 0.50f;
+                }
+            } else if (artilleryReposActive_) {
+                artilleryReposActive_ = false;
+            }
+        }
+        if (artilleryReposActive_) {
+            if (artilleryCooldownTimer_ > 0.0f || artilleryReposTimer_ <= 0.0f) {
+                artilleryReposActive_ = false;
+            } else if (isArtilleryShotSafeFrom(position, artilleryPendingTarget_, yaw)) {
+                artilleryReposActive_ = false;
+                fireArtillery(artilleryPendingTarget_);
+            } else {
+                const Vector3 toSpot{artilleryReposTarget_.x - position.x, 0.0f,
+                                     artilleryReposTarget_.z - position.z};
+                const float distSpot = Vector3Length(toSpot);
+                if (distSpot > 2.5f) {
+                    move = Vector3Scale(toSpot, 1.0f / distSpot);
+                } else {
+                    artilleryReposSearchTimer_ = 0.0f;
+                }
+            }
+        }
+    }
+
     // 1. Dash ignition: a movement direction is required; the charge is spent
     //    at ignition and the direction locks for the dash duration.
     if (intent.dash && !dashing_ && speedScale() > 0.0f &&
@@ -435,11 +490,15 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     if (!stationaryDormant) {
         updateVerticalMotion(dt);
         if (arena_) {
-            const bool isLarge = build().robotClass == RobotClass::Large ||
-                                 build().robotClass == RobotClass::Titan;
+            arena_->shatterFragileAt(position, build().radius, build().topHeight,
+                                     damageSystem_);
+            const bool isTitan = build().robotClass == RobotClass::Titan;
+            const bool isLarge = build().robotClass == RobotClass::Large || isTitan;
             if (isLarge && intendedSpeed > 0.0f) {
                 // Large Siege Titans instantly smash through every standing
-                // building piece their body contacts as they march forward!
+                // building piece their body contacts as they march forward;
+                // colossal Titan-class robots immediately collapse the entire
+                // building straight away as they walk into it!
                 const float crushR = build().radius + 1.15f;
                 const float yBot = position.y + 0.1f;
                 const float yTop = position.y + build().topHeight;
@@ -460,6 +519,9 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
                     }
                 }
                 for (BuildingPiece* piece : crushScratch_) {
+                    if (isTitan && collapseSystem_ != nullptr) {
+                        collapseSystem_->collapseBuildingForPiece(piece);
+                    }
                     if (piece->health > 0.0f) {
                         damageSystem_.applyDamage(*piece, 1.0e6f, position);
                     }
@@ -468,6 +530,9 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
             if (BuildingPiece* contacted = arena_->collide(position, build().radius,
                                                            build().topHeight);
                 contacted != nullptr && intendedSpeed > 0.0f) {
+                if (isTitan && collapseSystem_ != nullptr) {
+                    collapseSystem_->collapseBuildingForPiece(contacted);
+                }
                 if (dashing_ || isLarge) {
                     damageSystem_.applyDamage(*contacted, 1.0e6f, position);
                 } else if (tactics_.debug().state != AiState::Search &&
@@ -586,9 +651,164 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         fireShoulderRocket();
     }
     if (intent.fireArtillery && health > 0.0f && artilleryCooldownTimer_ <= 0.0f &&
-        build().shoulderArtillery) {
+        build().shoulderArtillery && !artilleryReposActive_ &&
+        isArtilleryShotSafeFrom(position, intent.artilleryTarget, yaw)) {
         fireArtillery(intent.artilleryTarget);
     }
+}
+
+bool AIRobot::isArtilleryShotSafeFrom(const Vector3& bodyPos,
+                                      const Vector3& targetWorld,
+                                      float yawOverride) const {
+    const RobotBuild& b = build();
+    // Safe standoff margin exceeding the artillery explosion splash radius +
+    // Titan hull radius so a shell detonation can never damage the Titan itself.
+    const float safeR = RocketSystem::kArtillerySplashRadius + b.radius + 3.5f;
+    const float safeRSq = safeR * safeR;
+
+    const auto distSqToTitanBody = [&](const Vector3& pt) -> float {
+        const float clampedY = std::clamp(pt.y, bodyPos.y, bodyPos.y + b.topHeight);
+        const float dx = pt.x - bodyPos.x;
+        const float dy = pt.y - clampedY;
+        const float dz = pt.z - bodyPos.z;
+        return dx * dx + dy * dy + dz * dz;
+    };
+
+    // 1. Target itself lies inside the self-blast danger zone -> unsafe!
+    if (distSqToTitanBody(targetWorld) <= safeRSq) return false;
+
+    // 2. Compute exact artillery muzzle at hypothetical (bodyPos, yawOverride).
+    const Vector3 pivotLocal{-b.shoulderX * 1.06f,
+                             b.torsoTopY + b.torsoTopHeight * 0.72f,
+                             b.shoulderZ + b.torsoTopDepth * 0.04f};
+    const float r = b.lowerArmWidth * 0.62f;
+    const float len = b.barrelLength * 5.20f;
+    const float cy = std::cos(yawOverride);
+    const float sy = std::sin(yawOverride);
+    const auto localToW = [&](const Vector3& loc) -> Vector3 {
+        return Vector3{
+            bodyPos.x + loc.x * cy + loc.z * sy,
+            bodyPos.y + loc.y,
+            bodyPos.z - loc.x * sy + loc.z * cy,
+        };
+    };
+
+    float pitch = 0.55f;
+    const Vector3 approxOrigin = localToW(Vector3Add(
+        pivotLocal, Vector3{0.0f, std::sin(pitch) * len * 1.02f, std::cos(pitch) * len * 1.02f}));
+    (void)RocketSystem::computeArtilleryVelocity(approxOrigin, targetWorld, &pitch);
+    const Vector3 localTip = Vector3Add(
+        pivotLocal,
+        Vector3{0.0f,
+                std::sin(pitch) * len * 1.02f + std::cos(pitch) * r * 0.10f,
+                std::cos(pitch) * len * 1.02f - std::sin(pitch) * r * 0.10f});
+    const Vector3 origin = localToW(localTip);
+    Vector3 vel = RocketSystem::computeArtilleryVelocity(origin, targetWorld, &pitch);
+
+    // 3. Trace the parabolic arc through the arena: if the shell clips ANY nearby
+    //    wall, ceiling, overhang, or ground within `safeR` of the Titan's body,
+    //    detonating there would damage the Titan -> unsafe!
+    constexpr float kStepDt = 0.08f;
+    constexpr int kMaxSteps = 45;
+    Vector3 cur = origin;
+    for (int step = 0; step < kMaxSteps; ++step) {
+        vel.y -= RocketSystem::kArtilleryGravity * kStepDt;
+        const Vector3 delta = Vector3Scale(vel, kStepDt);
+        const float segLen = Vector3Length(delta);
+        if (segLen < 1e-4f) break;
+        const Vector3 dir = Vector3Scale(delta, 1.0f / segLen);
+        Vector3 next = Vector3Add(cur, delta);
+
+        bool hit = false;
+        Vector3 impact = next;
+        float bestT = segLen;
+        if (arena_ != nullptr) {
+            const Ray segRay{cur, dir};
+            for (const BuildingPiece* piece : arena_->rayCandidates(cur, dir, bestT)) {
+                if (piece == nullptr || piece->health <= 0.0f) continue;
+                const float pt = piece->rayHit(segRay, bestT, nullptr);
+                if (pt >= 0.0f && pt < bestT) {
+                    bestT = pt;
+                    impact = Vector3Add(cur, Vector3Scale(dir, bestT));
+                    hit = true;
+                }
+            }
+            for (const BoundingBox& box : arena_->obstacles()) {
+                const float ot = geom::rayAabb(cur, dir, box, bestT);
+                if (ot >= 0.0f && ot < bestT) {
+                    bestT = ot;
+                    impact = Vector3Add(cur, Vector3Scale(dir, bestT));
+                    hit = true;
+                }
+            }
+            float bDist = bestT;
+            if (arena_->rayHitBasement(segRay, bestT, bDist) && bDist < bestT) {
+                bestT = bDist;
+                impact = Vector3Add(cur, Vector3Scale(dir, bestT));
+                hit = true;
+            }
+        }
+        if (next.y <= 0.0f && cur.y > 0.0f) {
+            const float gt = cur.y / std::max(1e-4f, cur.y - next.y);
+            const float gDist = gt * segLen;
+            if (gDist <= bestT) {
+                impact = Vector3Add(cur, Vector3Scale(dir, gDist));
+                impact.y = 0.0f;
+                hit = true;
+            }
+        }
+        if (hit) {
+            return distSqToTitanBody(impact) > safeRSq;
+        }
+        cur = next;
+        // Once the shell has safely escaped well past the Titan's blast radius
+        // while still climbing or traveling away, the launch cannot self-damage.
+        if (vel.y >= 0.0f && distSqToTitanBody(cur) > (safeR + 12.0f) * (safeR + 12.0f)) {
+            return true;
+        }
+    }
+    return true;
+}
+
+std::optional<Vector3> AIRobot::findSafeArtilleryPosition(
+    const Vector3& targetWorld) const {
+    const float r = build().radius;
+    const float bodyH = build().topHeight;
+    static constexpr float kRadii[3] = {18.0f, 32.0f, 48.0f};
+    constexpr int kAngles = 12;
+
+    std::optional<Vector3> best;
+    float bestScore = 1e30f;
+
+    for (const float rad : kRadii) {
+        for (int i = 0; i < kAngles; ++i) {
+            const float ang = (2.0f * PI * static_cast<float>(i)) / static_cast<float>(kAngles);
+            const Vector3 cand{position.x + std::cos(ang) * rad,
+                               position.y,
+                               position.z + std::sin(ang) * rad};
+            if (arena_ != nullptr) {
+                const float half = arena_->size() * 0.5f - r - 2.0f;
+                if (std::fabs(cand.x) > half || std::fabs(cand.z) > half) continue;
+                if (arena_->isBlockedXZAt(cand, r * 0.9f, cand.y, bodyH)) continue;
+            }
+            const float distToTarget = Vector3Distance(
+                Vector3{cand.x, 0.0f, cand.z}, Vector3{targetWorld.x, 0.0f, targetWorld.z});
+            if (distToTarget > RocketSystem::kArtilleryMaxRange - 6.0f) continue;
+
+            const float candYaw =
+                std::atan2(targetWorld.x - cand.x, targetWorld.z - cand.z);
+            if (!isArtilleryShotSafeFrom(cand, targetWorld, candYaw)) continue;
+
+            // Prefer the closest safe firing position so repositioning is brisk.
+            const float score = rad + std::fabs(distToTarget - 65.0f) * 0.05f;
+            if (score < bestScore) {
+                bestScore = score;
+                best = cand;
+            }
+        }
+        if (best.has_value()) return best;
+    }
+    return best;
 }
 
 void AIRobot::fireSingleGatlingBolt() {
@@ -694,10 +914,30 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
 
     const float dist = Vector3Distance(pivotW, bestTarget->position);
     const float leadT = std::min(dist / LaserSystem::kBoltSpeed, 1.5f) * 0.55f;
+    // Aim the Titan's independent dual-rifle shoulder turret across intact parts
+    // of the target (Torso / Head / Arms / Legs) instead of shooting at knees!
+    static constexpr RobotPart kTurretCycle[6] = {
+        RobotPart::Torso, RobotPart::Head, RobotPart::ArmL,
+        RobotPart::ArmR,  RobotPart::LegL, RobotPart::LegR,
+    };
+    const int cycleSlot = static_cast<int>(std::floor(GetTime() * 0.45)) % 6;
+    RobotPart turretPart = RobotPart::Torso;
+    for (int offset = 0; offset < 6; ++offset) {
+        const RobotPart cand = kTurretCycle[(cycleSlot + offset) % 6];
+        if (!bestTarget->partDestroyed[static_cast<int>(cand)]) {
+            turretPart = cand;
+            break;
+        }
+    }
+    const Vector3 baseAim = bestTarget->hasPartCenters
+        ? bestTarget->partCenters[static_cast<int>(turretPart)]
+        : Vector3{bestTarget->position.x,
+                  bestTarget->position.y + bestTarget->torsoHeight,
+                  bestTarget->position.z};
     const Vector3 targetAim{
-        bestTarget->position.x + bestTarget->velocity.x * leadT,
-        bestTarget->position.y + 1.85f,
-        bestTarget->position.z + bestTarget->velocity.z * leadT,
+        baseAim.x + bestTarget->velocity.x * leadT,
+        baseAim.y,
+        baseAim.z + bestTarget->velocity.z * leadT,
     };
 
     // Transform target direction into Titan body-local space (+Z forward, +X left shoulder).

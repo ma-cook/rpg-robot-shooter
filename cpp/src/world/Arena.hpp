@@ -157,6 +157,14 @@ public:
                                          float bodyTop = kRobotTopHeight) const;
 
     /**
+     * Instantly shatter any fragile walk-through pieces (such as overhead
+     * raised-highway sign panels and gantry trusses) overlapped by a robot's
+     * body cylinder, spawning flying debris without pushing the robot back.
+     */
+    void shatterFragileAt(const Vector3& position, float radius, float bodyTop,
+                          DamageSystem& damageSystem) const;
+
+    /**
      * Highest Standing FloorPanel top at (x,z) at or below bodyY + stepUp
      * (0 when no slab supports the body). The body stays supported within a
      * small margin past the slab edge. Pure query; never damages pieces.

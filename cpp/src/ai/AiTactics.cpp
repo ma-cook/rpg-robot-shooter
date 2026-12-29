@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "robot/RobotFactory.hpp"
 #include "weapons/RocketSystem.hpp"
@@ -1062,10 +1063,11 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
 
     // Titan Class right-shoulder Heavy Artillery Cannon: fires high-arcing
     // parabolic shells up to 500 units (can bombard over buildings even when
-    // direct line-of-sight is blocked).
+    // direct line-of-sight is blocked). Close-range self-blast avoidance and
+    // safe firing-position repositioning are enforced directly in AIRobot.
     if (self.hasArtillery && playerDetected && player.isPlayer &&
         state_ != AiState::Search &&
-        distancePlayer >= 24.0f && distancePlayer <= RocketSystem::kArtilleryMaxRange) {
+        distancePlayer <= RocketSystem::kArtilleryMaxRange) {
         intent_.fireArtillery = true;
         const float estFlight = std::clamp(std::sqrt(distancePlayer * 0.072f), 0.85f, 6.2f);
         Vector3 artLead = Vector3Scale(player.velocity, estFlight * 0.45f);
@@ -1076,12 +1078,18 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     }
 
     intent_.moveDir = normalizeXz(move);
-    Vector3 aimPoint = playerChest;
+    RobotPart chosenPart = RobotPart::Torso;
+    Vector3 aimPoint = Vector3Add(player.position, Vector3{0.0f, player.torsoHeight, 0.0f});
     if (!playerDetected && hasLastKnown_) {
-          aimPoint = Vector3Add(lastKnown_, Vector3{0.0f, kCoverChestHeight, 0.0f});
+        aimPoint = Vector3Add(lastKnown_, Vector3{0.0f, player.torsoHeight, 0.0f});
     } else if (!playerDetected) {
-        aimPoint = Vector3Add(selfChest, Vector3Scale(horizontalForward(self.yaw), 20.0f));
+        aimPoint = Vector3Add(
+            Vector3Add(self.position, Vector3{0.0f, player.torsoHeight, 0.0f}),
+            Vector3Scale(horizontalForward(self.yaw), 20.0f));
     } else {
+        chosenPart = chooseTargetPart(self, player, distancePlayer, dt);
+        aimPoint = targetPartAimPoint(player, chosenPart);
+
         const Vector3 toPlayer = normalizeXz(Vector3Subtract(player.position, self.position));
         const Vector3 right{toPlayer.z, 0.0f, -toPlayer.x};
         aimPoint = Vector3Add(aimPoint,
@@ -1098,12 +1106,15 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         }
         aimPoint = Vector3Add(aimPoint, lead);
 
-        // Head-hunt still targets at fighting range (small box, high value).
-        if (targetStationaryTime_ > kHeadHuntTime && distancePlayer < kHeadHuntRange) {
-            aimPoint.y = player.position.y + 2.85f;
+        // Head-hunt still targets at fighting range (high-value intact head box).
+        if (targetStationaryTime_ > kHeadHuntTime && distancePlayer < kHeadHuntRange &&
+            !player.partDestroyed[static_cast<int>(RobotPart::Head)]) {
+            chosenPart = RobotPart::Head;
+            aimPoint = Vector3Add(targetPartAimPoint(player, RobotPart::Head), lead);
         }
     }
     intent_.aimPoint = aimPoint;
+    intent_.aimedPart = chosenPart;
     intent_.state = state_;
 
     // Fire discipline: hold fire from a moving platform unless the muzzle is
@@ -1163,4 +1174,133 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
     debug_.distanceToTarget = distancePlayer;
     debug_.timeSinceSeen = timeSinceSeen_;
     return intent_;
+}
+
+RobotPart AiTactics::chooseTargetPart(const AiSelfSnapshot& self,
+                                      const AiTargetSnapshot& target,
+                                      float distance, float dt) {
+    if (!partAimSeeded_) {
+        partAimSeeded_ = true;
+        const uintptr_t addrMix =
+            reinterpret_cast<uintptr_t>(this) ^
+            (reinterpret_cast<uintptr_t>(self.entity) * static_cast<uintptr_t>(2654435761u));
+        partAimRng_ = static_cast<uint32_t>(addrMix ^ (addrMix >> 17)) | 1u;
+    }
+
+    auto nextFloat01 = [&]() -> float {
+        uint32_t x = partAimRng_;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        partAimRng_ = x ? x : 0x9e3779b9u;
+        return static_cast<float>(partAimRng_ & 0x00ffffffu) / 16777216.0f;
+    };
+
+    auto isPartAlive = [&](RobotPart p) -> bool {
+        const int idx = static_cast<int>(p);
+        return idx >= 0 && idx < kRobotPartCount && !target.partDestroyed[idx];
+    };
+
+    aimedPartTimer_ -= dt;
+    const bool currentAlive = isPartAlive(aimedPart_);
+    if (currentAlive && aimedPartTimer_ > 0.0f) {
+        return aimedPart_;
+    }
+
+    // Count intact parts and distribute aim across all 6 body parts:
+    // Torso, Head, ArmL, ArmR, LegL, LegR — strictly skipping destroyed parts.
+    constexpr RobotPart kAllParts[kRobotPartCount] = {
+        RobotPart::Head, RobotPart::Torso,
+        RobotPart::ArmL, RobotPart::ArmR,
+        RobotPart::LegL, RobotPart::LegR,
+    };
+    const float baseWeights[kRobotPartCount] = {
+        0.19f * (distance < 45.0f ? 1.15f : 1.0f),  // Head
+        0.24f,                                       // Torso
+        0.16f,                                       // ArmL
+        0.16f,                                       // ArmR
+        0.125f,                                      // LegL
+        0.125f,                                      // LegR
+    };
+
+    int aliveCount = 0;
+    for (int i = 0; i < kRobotPartCount; ++i) {
+        if (isPartAlive(kAllParts[i])) ++aliveCount;
+    }
+
+    if (aliveCount <= 0) {
+        aimedPart_ = RobotPart::Torso;
+        aimedPartTimer_ = 0.6f;
+        return aimedPart_;
+    }
+
+    float weights[kRobotPartCount]{};
+    float totalWeight = 0.0f;
+    for (int i = 0; i < kRobotPartCount; ++i) {
+        if (!isPartAlive(kAllParts[i])) continue;
+        float w = baseWeights[i];
+        // Strongly prefer switching to a different intact part when cycling.
+        if (aliveCount > 1 && kAllParts[i] == aimedPart_) {
+            w *= 0.12f;
+        }
+        weights[i] = w;
+        totalWeight += w;
+    }
+
+    RobotPart picked = aimedPart_;
+    if (totalWeight > 1e-6f) {
+        float roll = nextFloat01() * totalWeight;
+        for (int i = 0; i < kRobotPartCount; ++i) {
+            if (weights[i] <= 0.0f) continue;
+            if (roll <= weights[i]) {
+                picked = kAllParts[i];
+                break;
+            }
+            roll -= weights[i];
+            picked = kAllParts[i];
+        }
+    }
+
+    aimedPart_ = picked;
+    aimedPartTimer_ = 1.1f + nextFloat01() * 1.3f;
+    return aimedPart_;
+}
+
+Vector3 AiTactics::targetPartAimPoint(const AiTargetSnapshot& target, RobotPart part) {
+    const int idx = static_cast<int>(part);
+    if (target.hasPartCenters && idx >= 0 && idx < kRobotPartCount) {
+        return target.partCenters[idx];
+    }
+
+    // Fallback using target proportions & yaw (used in synthetic tests without a live rig).
+    const float cy = std::cos(target.yaw);
+    const float sy = std::sin(target.yaw);
+    const Vector3 right{cy, 0.0f, -sy};
+
+    switch (part) {
+        case RobotPart::Head:
+            return Vector3Add(target.position, Vector3{0.0f, target.headHeight, 0.0f});
+        case RobotPart::Torso:
+            return Vector3Add(target.position, Vector3{0.0f, target.torsoHeight, 0.0f});
+        case RobotPart::ArmL:
+            return Vector3Add(
+                Vector3Add(target.position, Vector3{0.0f, target.torsoHeight * 0.96f, 0.0f}),
+                Vector3Scale(right, -target.shoulderX));
+        case RobotPart::ArmR:
+            return Vector3Add(
+                Vector3Add(target.position, Vector3{0.0f, target.torsoHeight * 0.96f, 0.0f}),
+                Vector3Scale(right, target.shoulderX));
+        case RobotPart::LegL:
+            return Vector3Add(
+                Vector3Add(target.position, Vector3{0.0f, target.legHeight * 0.56f, 0.0f}),
+                Vector3Scale(right, -target.legOffsetX));
+        case RobotPart::LegR:
+            return Vector3Add(
+                Vector3Add(target.position, Vector3{0.0f, target.legHeight * 0.56f, 0.0f}),
+                Vector3Scale(right, target.legOffsetX));
+        case RobotPart::None:
+        case RobotPart::Count:
+            break;
+    }
+    return Vector3Add(target.position, Vector3{0.0f, target.torsoHeight, 0.0f});
 }

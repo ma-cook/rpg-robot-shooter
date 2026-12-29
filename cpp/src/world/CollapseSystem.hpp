@@ -82,6 +82,10 @@ public:
     /** Death-listener hook: evaluate the 40% rule for the floor that lost a piece. */
     void onPieceDeath(Damageable& entity);
 
+    /** Immediately collapse the building owning `piece` down to ground floor
+     *  (used when a colossal Titan-class robot walks into a building). */
+    bool collapseBuildingForPiece(const BuildingPiece* piece);
+
     /**
      * Integrate falling pieces, damage robots under falling pieces, and
      * crumble resting rubble that gets stepped on. Call once per frame.

@@ -39,6 +39,10 @@ public:
     };
 
     MechLoadout() { resetToStock(); }
+    ~MechLoadout();
+
+    MechLoadout(const MechLoadout&) = delete;
+    MechLoadout& operator=(const MechLoadout&) = delete;
 
     /** Reset all weapon hardpoints to the standard starting loadout for the chosen chassis. */
     void resetToStock(RobotClass chassis = RobotClass::Standard);
@@ -131,6 +135,8 @@ private:
     [[nodiscard]] ItemId weaponInSlot(Slot slot) const;
     void setWeaponInSlot(Slot slot, ItemId item);
 
+    void ensurePortraitTextures() const;
+    void unloadPortraits();
     void drawMechSchematic(const Rectangle& area, const PlayerRobot& player) const;
     void drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot& player,
                       const SkillSystem* skills, bool hovered, bool dragSource,
@@ -154,4 +160,9 @@ private:
     ItemId dragItem_ = ItemId::None;
     Vector2 dragMouse_{};
     int forcedHoverSlot_ = -1;
+    mutable bool portraitsAttempted_ = false;
+    mutable Texture2D sr1Portrait_{};
+    mutable Texture2D sr2Portrait_{};
+    mutable Texture2D sr1RiflePortrait_{};
+    mutable Texture2D sr2RiflePortrait_{};
 };

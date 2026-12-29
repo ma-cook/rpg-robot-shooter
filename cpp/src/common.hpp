@@ -44,6 +44,8 @@ enum class RobotPart {
     Count,
 };
 
+inline constexpr int kRobotPartCount = static_cast<int>(RobotPart::Count);
+
 /** Per-section health record for a robot. */
 struct PartVitals {
     float health = 0.0f;

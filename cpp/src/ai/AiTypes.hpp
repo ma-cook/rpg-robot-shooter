@@ -103,12 +103,24 @@ struct AiTargetSnapshot {
     bool dead = false;
     int teamId = -1;
     bool isPlayer = false;
+    // Actual robot proportions + live per-part aim centers and destruction state
+    // so AI robots aim accurately across ALL intact parts and immediately switch
+    // away from destroyed limbs instead of shooting knees or dead parts.
+    float torsoHeight = 4.5f;
+    float headHeight = 5.45f;
+    float legHeight = 2.98f;
+    float shoulderX = 1.15f;
+    float legOffsetX = 0.55f;
+    bool partDestroyed[kRobotPartCount]{};
+    Vector3 partCenters[kRobotPartCount]{};
+    bool hasPartCenters = false;
 };
 
 /** What the AI wants the physical robot to do this frame. */
 struct AiIntent {
     Vector3 moveDir{};  // normalized x/z direction, or zero to stand still
     Vector3 aimPoint{}; // world-space point the arms track
+    RobotPart aimedPart = RobotPart::Torso;
     bool fire = false;
     bool fireRocket = false;
     bool fireArtillery = false;

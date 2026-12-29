@@ -21,6 +21,10 @@ enum class MechSelectAction {
 class MechSelectMenu {
 public:
     MechSelectMenu() = default;
+    ~MechSelectMenu();
+
+    MechSelectMenu(const MechSelectMenu&) = delete;
+    MechSelectMenu& operator=(const MechSelectMenu&) = delete;
 
     /** Reset selection (defaults to SR2) when opening from Main Menu. */
     void open(StarterMech defaultChoice = StarterMech::SR2);
@@ -49,10 +53,17 @@ private:
 
     [[nodiscard]] Layout computeLayout() const;
     static bool hit(const Rectangle& r, Vector2 p);
-    static void drawMechCard(const Rectangle& card, StarterMech mech,
-                             bool selected, bool hovered);
+    void ensurePortraitTextures() const;
+    void unloadPortraits();
+    void drawMechCard(const Rectangle& card, StarterMech mech,
+                      bool selected, bool hovered) const;
     static void drawSchematicPreview(const Rectangle& box, StarterMech mech,
                                      Color accent);
 
     StarterMech selected_ = StarterMech::SR2;
+    bool armed_ = false;
+    float openCooldown_ = 0.0f;
+    mutable bool portraitsAttempted_ = false;
+    mutable Texture2D sr1Portrait_{};
+    mutable Texture2D sr2Portrait_{};
 };

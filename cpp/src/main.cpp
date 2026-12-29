@@ -1,4 +1,6 @@
+#include <chrono>
 #include <cstdlib>
+#include <future>
 
 #include "game/GameSession.hpp"
 #include "tests/SmokeTests.hpp"
@@ -14,6 +16,7 @@ int main(int argc, char** argv) {
     bool dashSmokeArg = false;
     bool citySmokeArg = false;
     bool survivalSmokeArg = false;
+    bool captureIntroArg = false;
     bool profileArg = false;
     float renderScaleSetting = 1.0f;
     bool autoRenderScaleSetting = true;
@@ -41,6 +44,8 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--smoke-survival") == 0) {
             smokeConfig = MatchConfig::survival();
             survivalSmokeArg = true;
+        } else if (std::strcmp(argv[i], "--capture-intro-cutscenes") == 0) {
+            captureIntroArg = true;
         } else if (std::strcmp(argv[i], "--ai-debug") == 0) {
             aiDebugArg = true;
         } else if (std::strcmp(argv[i], "--profile") == 0) {
@@ -74,6 +79,304 @@ int main(int argc, char** argv) {
         return passed ? 0 : 1;
     }
 
+    if (captureIntroArg) {
+        // Render authentic in-game 3D cutscene stills (SR1 & SR2) inside the actual
+        // dark underground Basement Small Robot Factory using the real engine shader,
+        // lighting, basement geometry, and RobotRig models.
+        CityLayout layout;
+        layout.arenaSize = 1200.0f;
+        layout.basement = makeCentralBasementSpec();
+        LightingSystem ls;
+        ls.init();
+        Arena arena(layout.arenaSize);
+        arena.configureLayout(layout);
+        arena.init(&ls);
+
+        const float fy = layout.basement.floorY;  // -24.0f
+        const Vector3 robotPos{0.0f, fy, 174.6f};
+        const Vector3 deskPos{0.0f, fy, 165.4f};
+
+        // Dark moody in-game basement lighting matching actual gameplay atmosphere:
+        //   1. Dim cold overhead gantry bay light above the towering mech
+        //   2. Cyan rim glow from the 3 rear fabrication reactor tubes
+        //   3. Subtle green-cyan terminal monitor light on the tiny hooded figure & desk
+        //   4. Faint low cool bounce on the robot's lower armor/weapons
+        //   5. Soft dim back-rim on the tiny hooded figure's hood & cloak shoulders
+        ls.registerPointLight(Vector3{0.0f, fy + 12.6f, 173.0f},
+                              Vector3{0.55f, 0.72f, 0.88f}, 1.30f, 26.0f, false, 0, true);
+        ls.registerPointLight(Vector3{0.0f, fy + 6.4f, 182.8f},
+                              Vector3{0.22f, 0.76f, 0.94f}, 1.50f, 20.0f, false, 0, true);
+        ls.registerPointLight(Vector3{deskPos.x, fy + 1.40f, deskPos.z + 0.15f},
+                              Vector3{0.24f, 0.90f, 0.66f}, 0.90f, 7.0f, false, 0, true);
+        ls.registerPointLight(Vector3{-3.4f, fy + 2.6f, 169.8f},
+                              Vector3{0.42f, 0.54f, 0.68f}, 0.55f, 14.0f, false, 0, true);
+        ls.registerPointLight(Vector3{1.15f, fy + 2.35f, 163.3f},
+                              Vector3{0.40f, 0.50f, 0.66f}, 0.50f, 6.2f, false, 0, true);
+
+        const auto drawHoodedOperatorAndDesk = [&]() {
+            const Color deskSteel = ColorHex(0x28303b);
+            const Color deskTrim  = ColorHex(0x414f62);
+            const Color chairCol  = ColorHex(0x1b212a);
+            const Color cloakDark = ColorHex(0x232a34);
+            const Color cloakMid  = ColorHex(0x313a48);
+            const Color hoodEdge  = ColorHex(0x3f4a5c);
+            const Color screenBg  = ColorHex(0x071210);
+            const Color screenGlow = Color{58, 228, 164, 255};
+            const Color cyanGlow   = Color{62, 212, 245, 255};
+
+            const float dx = deskPos.x;
+            const float dz = deskPos.z;
+
+            // Heavy dark floor umbilical cables running from the desk straight to the robot's cradle
+            for (const float cxOff : {-0.26f, 0.0f, 0.24f}) {
+                ls.drawCube(Vector3{dx + cxOff, fy + 0.06f, dz + 4.3f},
+                            Vector3{0.10f, 0.08f, 8.2f}, ColorHex(0x161a20), 0.0f,
+                            false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            }
+            ls.drawCube(Vector3{dx, fy + 0.11f, dz + 4.3f},
+                        Vector3{0.04f, 0.04f, 8.0f}, cyanGlow, 0.0f,
+                        true, 1.25f, 0.0f, 0.0f, SurfaceKind::Default);
+
+            // Industrial metal computer desk (human scale: ~0.78u tall, 2.25u wide)
+            ls.drawCube(Vector3{dx, fy + 0.76f, dz + 0.22f}, Vector3{2.25f, 0.09f, 0.96f},
+                        deskTrim, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            for (const float lx : {-1.02f, 1.02f}) {
+                ls.drawCube(Vector3{dx + lx, fy + 0.38f, dz + 0.22f},
+                            Vector3{0.10f, 0.76f, 0.86f}, deskSteel, 0.0f,
+                            false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            }
+            // Modesty back panel + side CPU tower under desk
+            ls.drawCube(Vector3{dx, fy + 0.44f, dz + 0.64f}, Vector3{2.05f, 0.62f, 0.08f},
+                        deskSteel, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx + 0.76f, fy + 0.30f, dz + 0.24f}, Vector3{0.34f, 0.56f, 0.58f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+
+            // Primary widescreen computer monitor + crisp terminal code/progress lines
+            ls.drawCube(Vector3{dx, fy + 0.90f, dz + 0.48f}, Vector3{0.18f, 0.22f, 0.14f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx, fy + 1.24f, dz + 0.46f}, Vector3{1.06f, 0.60f, 0.08f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx, fy + 1.24f, dz + 0.415f}, Vector3{0.98f, 0.52f, 0.02f},
+                        screenBg, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.14f, fy + 1.40f, dz + 0.40f}, Vector3{0.56f, 0.026f, 0.015f},
+                        screenGlow, 0.0f, true, 1.6f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.06f, fy + 1.32f, dz + 0.40f}, Vector3{0.72f, 0.022f, 0.015f},
+                        cyanGlow, 0.0f, true, 1.35f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.18f, fy + 1.24f, dz + 0.40f}, Vector3{0.46f, 0.022f, 0.015f},
+                        screenGlow, 0.0f, true, 1.45f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.08f, fy + 1.15f, dz + 0.40f}, Vector3{0.64f, 0.022f, 0.015f},
+                        cyanGlow, 0.0f, true, 1.3f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.02f, fy + 1.06f, dz + 0.40f}, Vector3{0.78f, 0.036f, 0.015f},
+                        screenGlow, 0.0f, true, 1.5f, 0.0f, 0.0f, SurfaceKind::Default);
+
+            // Angled side diagnostic monitor (dark screen with crisp cyan readout bars)
+            ls.drawCube(Vector3{dx - 0.78f, fy + 1.18f, dz + 0.34f}, Vector3{0.58f, 0.44f, 0.07f},
+                        chairCol, 0.32f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx - 0.76f, fy + 1.18f, dz + 0.305f}, Vector3{0.50f, 0.36f, 0.02f},
+                        screenBg, 0.32f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.75f, fy + 1.26f, dz + 0.292f}, Vector3{0.34f, 0.028f, 0.012f},
+                        cyanGlow, 0.32f, true, 1.35f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.75f, fy + 1.18f, dz + 0.292f}, Vector3{0.26f, 0.024f, 0.012f},
+                        screenGlow, 0.32f, true, 1.25f, 0.0f, 0.0f, SurfaceKind::Default);
+            ls.drawCube(Vector3{dx - 0.75f, fy + 1.10f, dz + 0.292f}, Vector3{0.38f, 0.024f, 0.012f},
+                        cyanGlow, 0.32f, true, 1.15f, 0.0f, 0.0f, SurfaceKind::Default);
+
+            // Keyboard with subtle green-cyan backlit deck
+            ls.drawCube(Vector3{dx, fy + 0.82f, dz + 0.05f}, Vector3{0.66f, 0.04f, 0.24f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx, fy + 0.845f, dz + 0.05f}, Vector3{0.58f, 0.015f, 0.17f},
+                        screenGlow, 0.0f, true, 0.90f, 0.0f, 0.0f, SurfaceKind::Default);
+
+            // Low-poly office chair beneath the tiny hooded figure (z = dz - 0.48)
+            const float czOp = dz - 0.48f;
+            ls.drawCube(Vector3{dx, fy + 0.22f, czOp}, Vector3{0.10f, 0.44f, 0.10f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx, fy + 0.05f, czOp}, Vector3{0.56f, 0.06f, 0.56f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx, fy + 0.46f, czOp + 0.04f}, Vector3{0.52f, 0.08f, 0.48f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            ls.drawCube(Vector3{dx, fy + 0.76f, czOp - 0.20f}, Vector3{0.46f, 0.52f, 0.07f},
+                        chairCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+
+            // Tiny seated hooded figure seen from behind (total seated height ~1.40u vs 5.9u robot!)
+            ls.drawCube(Vector3{dx, fy + 0.56f, czOp + 0.08f}, Vector3{0.46f, 0.26f, 0.42f},
+                        cloakDark, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Concrete);
+            for (const float legS : {-0.12f, 0.12f}) {
+                ls.drawCube(Vector3{dx + legS, fy + 0.24f, czOp + 0.26f},
+                            Vector3{0.14f, 0.46f, 0.16f}, cloakDark, 0.0f,
+                            false, 1.0f, 0.0f, 0.0f, SurfaceKind::Concrete);
+            }
+            // Slightly hunched cloaked torso & draped shoulders
+            ls.drawCube(Vector3{dx, fy + 0.88f, czOp + 0.06f}, Vector3{0.48f, 0.46f, 0.28f},
+                        cloakMid, 0.0f, false, 1.0f, 0.12f, 0.0f, SurfaceKind::Concrete, 0.84f);
+            ls.drawCube(Vector3{dx, fy + 1.06f, czOp + 0.10f}, Vector3{0.58f, 0.16f, 0.30f},
+                        hoodEdge, 0.0f, false, 1.0f, 0.14f, 0.0f, SurfaceKind::Concrete, 0.78f);
+            // Sleeved arms reaching forward onto the desk keyboard
+            for (const float armS : {-0.26f, 0.26f}) {
+                ls.drawCube(Vector3{dx + armS, fy + 0.94f, czOp + 0.24f},
+                            Vector3{0.13f, 0.14f, 0.34f}, cloakDark, -armS * 0.45f,
+                            false, 1.0f, 0.28f, 0.0f, SurfaceKind::Concrete);
+                ls.drawCube(Vector3{dx + armS * 0.72f, fy + 0.85f, dz + 0.00f},
+                            Vector3{0.11f, 0.10f, 0.24f}, cloakMid, -armS * 0.7f,
+                            false, 1.0f, 0.05f, 0.0f, SurfaceKind::Concrete);
+            }
+            // Pointed draped hood covering head from behind
+            ls.drawCube(Vector3{dx, fy + 1.24f, czOp + 0.14f}, Vector3{0.34f, 0.30f, 0.32f},
+                        hoodEdge, 0.0f, false, 1.0f, 0.08f, 0.0f, SurfaceKind::Concrete, 0.72f);
+            ls.drawCube(Vector3{dx, fy + 1.35f, czOp + 0.08f}, Vector3{0.24f, 0.12f, 0.26f},
+                        cloakMid, 0.0f, false, 1.0f, -0.22f, 0.0f, SurfaceKind::Concrete, 0.55f);
+            ls.drawCube(Vector3{dx, fy + 1.15f, czOp - 0.01f}, Vector3{0.30f, 0.20f, 0.12f},
+                        cloakDark, 0.0f, false, 1.0f, 0.26f, 0.0f, SurfaceKind::Concrete, 0.62f);
+        };
+
+        const auto captureForMech = [&](RobotClass cls, const char* outPath) {
+            RobotRig rig(cls == RobotClass::ScoutSR1 ? scoutSR1Build() : standardBuild());
+            if (cls == RobotClass::Standard) {
+                rig.setShoulderRockets(true, false);  // Player SR2 right-shoulder rocket pod
+            }
+            rig.setShader(ls.getShader());
+            rig.setMetalTexture(ls.robotMetalTexture());
+            rig.setVisorColor(kAllyVisorColor);
+            rig.position = robotPos;
+            rig.yaw = PI;
+            rig.pelvisYaw = PI;
+            rig.shoulderRocketLoaded = true;
+            rig.visible = true;
+            rig.hideFace = false;
+            rig.aimArmsAt(Vector3{0.0f, fy + 1.8f, 160.0f}, 0.0f);
+
+            Camera3D cam{};
+            // Low-angle framing behind & slightly over the tiny seated hooded figure
+            // so the full tiny operator + computer desk sit cleanly above the bottom
+            // dialogue box while the massive SR1/SR2 robot towers imposing ahead!
+            cam.position = Vector3{1.10f, fy + 2.02f, 161.35f};
+            cam.target = Vector3{-0.05f, fy + 2.55f, 174.6f};
+            cam.up = Vector3{0.0f, 1.0f, 0.0f};
+            cam.fovy = 50.0f;
+            cam.projection = CAMERA_PERSPECTIVE;
+            const float aspect =
+                static_cast<float>(GetScreenWidth()) /
+                std::max(1.0f, static_cast<float>(GetScreenHeight()));
+
+            for (int f = 0; f < 3; ++f) {
+                ls.update(0.016f);
+                const geom::Frustum frustum = geom::Frustum::fromCamera(cam, aspect);
+                BeginDrawing();
+                ClearBackground(kSkyColor);
+                BeginMode3D(cam);
+                ls.beginLighting(cam, &frustum, GetScreenWidth(), GetScreenHeight());
+                arena.draw(&ls, &cam.position, &frustum);
+                drawHoodedOperatorAndDesk();
+                ls.endWorldPass();
+                ls.bindRobotMetalMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness,
+                                          1.0f, 0.56f);
+                rig.draw();
+                EndMode3D();
+                EndDrawing();
+            }
+            Image img = LoadImageFromScreen();
+            ExportImage(img, outPath);
+            UnloadImage(img);
+        };
+
+        captureForMech(RobotClass::ScoutSR1, "assets/cutscenes/intro_sr1.png");
+        captureForMech(RobotClass::Standard, "assets/cutscenes/intro_sr2.png");
+
+        // Also capture crisp 560x800 portrait renders of the actual in-game SR1 & SR2
+        // robots (both stock pistol loadouts and 2H Rifle loadouts) for MechSelectMenu
+        // and the [U] MechLoadout menu!
+        {
+            LightingSystem pLs;
+            pLs.init();
+            const Vector3 stagePos{0.0f, 0.0f, 0.0f};
+            // Clean 3-point dark hangar studio lighting so the shiny dark metallic
+            // armor, weapons, visor, and shoulder rocket pop clearly in UI cards.
+            pLs.registerPointLight(Vector3{3.6f, 6.4f, 6.2f},
+                                   Vector3{0.82f, 0.90f, 1.00f}, 2.15f, 24.0f, false, 0, true);
+            pLs.registerPointLight(Vector3{-4.4f, 5.0f, -3.6f},
+                                   Vector3{0.34f, 0.80f, 1.00f}, 2.35f, 22.0f, false, 0, true);
+            pLs.registerPointLight(Vector3{-3.8f, 2.2f, 5.4f},
+                                   Vector3{0.58f, 0.66f, 0.78f}, 1.05f, 18.0f, false, 0, true);
+
+            constexpr int kPortW = 560;
+            constexpr int kPortH = 800;
+            RenderTexture2D rt = LoadRenderTexture(kPortW, kPortH);
+            const float portAspect = static_cast<float>(kPortW) / static_cast<float>(kPortH);
+
+            const auto capturePortrait = [&](RobotClass cls, bool withRifle, const char* outPath) {
+                RobotRig rig(cls == RobotClass::ScoutSR1 ? scoutSR1Build() : standardBuild());
+                if (cls == RobotClass::ScoutSR1) {
+                    rig.setShoulderRockets(false, true);
+                    if (withRifle) rig.setEquippedHandWeapons(false, false, true);
+                } else {
+                    rig.setShoulderRockets(true, false);
+                    if (withRifle) rig.setEquippedHandWeapons(false, false, true);
+                }
+                rig.setShader(pLs.getShader());
+                rig.setMetalTexture(pLs.robotMetalTexture());
+                rig.setVisorColor(kAllyVisorColor);
+                rig.position = stagePos;
+                // Slight heroic 18-degree turn so weapons, shoulder rocket, wings & depth read clearly.
+                const float heroYaw = (cls == RobotClass::ScoutSR1) ? -0.32f : 0.30f;
+                rig.yaw = heroYaw;
+                rig.pelvisYaw = heroYaw;
+                rig.shoulderRocketLoaded = true;
+                rig.visible = true;
+                rig.hideFace = false;
+                rig.aimArmsAt(Vector3{std::sin(heroYaw) * 16.0f, 2.9f, std::cos(heroYaw) * 16.0f},
+                              withRifle ? 0.12f : 0.0f);
+
+                Camera3D pCam{};
+                pCam.position = Vector3{0.0f, 3.65f, 12.8f};
+                pCam.target = Vector3{0.0f, 3.15f, 0.0f};
+                pCam.up = Vector3{0.0f, 1.0f, 0.0f};
+                pCam.fovy = 38.0f;
+                pCam.projection = CAMERA_PERSPECTIVE;
+                const geom::Frustum pFrust = geom::Frustum::fromCamera(pCam, portAspect);
+
+                for (int f = 0; f < 2; ++f) {
+                    pLs.update(0.016f);
+                    BeginTextureMode(rt);
+                    ClearBackground(Color{11, 16, 25, 255});
+                    BeginMode3D(pCam);
+                    pLs.beginLighting(pCam, &pFrust, kPortW, kPortH);
+                    // Subtle dark metallic hangar pedestal pad + glowing ring accent under feet
+                    pLs.drawCube(Vector3{0.0f, -0.14f, 0.0f}, Vector3{5.8f, 0.28f, 5.8f},
+                                 ColorHex(0x202a38), 0.0f, false, 1.0f, 0.0f, 0.0f,
+                                 SurfaceKind::Metal, 0.90f);
+                    pLs.drawCube(Vector3{0.0f, 0.01f, 0.0f}, Vector3{4.6f, 0.04f, 4.6f},
+                                 (cls == RobotClass::ScoutSR1) ? Color{244, 178, 64, 255}
+                                                               : Color{84, 188, 255, 255},
+                                 0.0f, true, 1.1f, 0.0f, 0.0f, SurfaceKind::Default);
+                    pLs.drawCube(Vector3{0.0f, 0.02f, 0.0f}, Vector3{4.25f, 0.05f, 4.25f},
+                                 ColorHex(0x161e2a), 0.0f, false, 1.0f, 0.0f, 0.0f,
+                                 SurfaceKind::Metal);
+                    pLs.endWorldPass();
+                    pLs.bindRobotMetalMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness,
+                                               1.0f, 0.56f);
+                    rig.draw();
+                    EndMode3D();
+                    EndTextureMode();
+                }
+
+                Image img = LoadImageFromTexture(rt.texture);
+                ImageFlipVertical(&img);
+                ExportImage(img, outPath);
+                UnloadImage(img);
+            };
+
+            capturePortrait(RobotClass::ScoutSR1, false, "assets/ui/mech_sr1.png");
+            capturePortrait(RobotClass::Standard, false, "assets/ui/mech_sr2.png");
+            capturePortrait(RobotClass::ScoutSR1, true,  "assets/ui/mech_sr1_rifle.png");
+            capturePortrait(RobotClass::Standard, true,  "assets/ui/mech_sr2_rifle.png");
+            UnloadRenderTexture(rt);
+        }
+
+        CloseAudioDevice();
+        CloseWindow();
+        return 0;
+    }
+
     enum class Screen {
         Main,
         MechSelect,
@@ -91,6 +394,9 @@ int main(int argc, char** argv) {
     pauseMenu.setRenderScale(renderScaleSetting, autoRenderScaleSetting);
     MatchConfig activeConfig = MatchConfig::survival();
     std::optional<Game> game;
+    std::future<CityLayout> pendingLayoutFuture;
+    bool pendingLayoutActive = false;
+    int cutsceneFramesDrawn = 0;
     bool shouldQuit = false;
     const bool smoke = smokeConfig.has_value();
     const int smokeStartFrames =
@@ -168,6 +474,13 @@ int main(int argc, char** argv) {
                     mechSelectMenu.open(StarterMech::SR2);
                     pauseMenu.close();
                     screen = Screen::MechSelect;
+                    // Draw immediately so raylib polls fresh input before
+                    // MechSelectMenu::update() runs (prevents New Game click
+                    // release from carrying over and skipping SR1/SR2 choice).
+                    BeginDrawing();
+                    ClearBackground(kSkyColor);
+                    mechSelectMenu.draw();
+                    EndDrawing();
                     continue;
                 }
                 if (action == MainMenuAction::LoadGame) {
@@ -176,6 +489,10 @@ int main(int argc, char** argv) {
                 }
                 if (action == MainMenuAction::Skirmish) {
                     screen = Screen::Skirmish;
+                    BeginDrawing();
+                    ClearBackground(kSkyColor);
+                    skirmishMenu.draw();
+                    EndDrawing();
                     continue;
                 }
                 if (action == MainMenuAction::Quit) {
@@ -198,13 +515,33 @@ int main(int argc, char** argv) {
             if (action == MechSelectAction::Start) {
                 activeConfig = mechSelectMenu.config();
                 pauseMenu.close();
+                if (pendingLayoutActive && pendingLayoutFuture.valid()) {
+                    pendingLayoutFuture.wait();
+                }
+                game.reset();
+                // Generate the Survival city layout asynchronously on a worker
+                // thread while the intro cutscene plays as a seamless loading screen!
+                const MatchConfig layoutCfg = activeConfig;
+                pendingLayoutFuture = std::async(std::launch::async, [layoutCfg]() {
+                    return Game::makeLayoutForConfig(layoutCfg);
+                });
+                pendingLayoutActive = true;
+                cutsceneFramesDrawn = 0;
                 introCutscene.start(activeConfig.starterMech);
                 screen = Screen::IntroCutscene;
+                BeginDrawing();
+                introCutscene.draw();
+                EndDrawing();
+                ++cutsceneFramesDrawn;
                 continue;
             }
             if (action == MechSelectAction::Back) {
                 menu = MainMenu{};
                 screen = Screen::Main;
+                BeginDrawing();
+                ClearBackground(kSkyColor);
+                menu.draw();
+                EndDrawing();
                 continue;
             }
 
@@ -216,11 +553,41 @@ int main(int argc, char** argv) {
         }
 
         if (screen == Screen::IntroCutscene) {
+            // 1. Advance background match loading across cutscene frames so the
+            //    world, lighting, audio, bases, factories, and 45 AI robots are
+            //    already loaded by the time the upload hits 100% (10.2 years).
+            if (cutsceneFramesDrawn >= 2) {
+                if (pendingLayoutActive && pendingLayoutFuture.valid() &&
+                    pendingLayoutFuture.wait_for(std::chrono::seconds(0)) ==
+                        std::future_status::ready) {
+                    CityLayout readyLayout = pendingLayoutFuture.get();
+                    pendingLayoutActive = false;
+                    game.emplace(activeConfig, std::move(readyLayout),
+                                 /*deferredLoad=*/true);
+                } else if (game && !game->isLoadComplete()) {
+                    const double stepBudget =
+                        introCutscene.isWaitingForLoad() ? 0.030 : 0.008;
+                    (void)game->stepDeferredLoad(stepBudget);
+                }
+            }
+
+            const bool matchReady =
+                !pendingLayoutActive && game.has_value() && game->isLoadComplete();
             const IntroCutsceneAction cutAction =
-                introCutscene.update(std::min(GetFrameTime(), kMaxFrameDelta));
+                introCutscene.update(std::min(GetFrameTime(), kMaxFrameDelta), matchReady);
             if (cutAction == IntroCutsceneAction::Finished) {
+                // Safety catch-up in case anything remained unfinalized.
+                if (pendingLayoutActive && pendingLayoutFuture.valid()) {
+                    CityLayout readyLayout = pendingLayoutFuture.get();
+                    pendingLayoutActive = false;
+                    game.emplace(activeConfig, std::move(readyLayout),
+                                 /*deferredLoad=*/false);
+                } else if (!game) {
+                    game.emplace(activeConfig);
+                } else if (!game->isLoadComplete()) {
+                    while (!game->stepDeferredLoad(1.0)) {}
+                }
                 introCutscene.unload();
-                game.emplace(activeConfig);
                 game->aiDebug = aiDebugArg;
                 game->profileEnabled_ = profileArg;
                 game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
@@ -236,6 +603,7 @@ int main(int argc, char** argv) {
             BeginDrawing();
             introCutscene.draw();
             EndDrawing();
+            ++cutsceneFramesDrawn;
             continue;
         }
 
@@ -737,6 +1105,9 @@ int main(int argc, char** argv) {
         return passed ? 0 : 1;
     }
 
+    if (pendingLayoutActive && pendingLayoutFuture.valid()) {
+        pendingLayoutFuture.wait();
+    }
     game.reset();
     CloseAudioDevice();
     CloseWindow();

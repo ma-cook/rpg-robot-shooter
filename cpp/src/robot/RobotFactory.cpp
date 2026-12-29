@@ -2528,13 +2528,18 @@ void RobotRig::poseWalk(float phase, float dt, float aimBlend,
 
     // Walk swagger (upper body + aim sway): strongest at a normal walk,
     // reduced by crouch and slow creeping, suppressed to zero by aiming.
+    // Small robots (SR1/SR2) damp body roll/sway/bob so the camera stays steady
+    // while keeping arm & reticle aim sway (swaggerAimYaw/Pitch) untouched.
     // Linear sway/bob scale with leg height so Large/Titan mechs carry
     // proportional weight on each heavy step.
     const float swaggerScale = hipBlend * swingScale;
     const float heightScale = build_.legHeight / 2.982f;
-    swaggerRoll = std::sin(phase) * kSwaggerRoll * swaggerScale;
-    swaggerSway = std::sin(phase) * kSwaggerSway * swaggerScale * heightScale;
-    swaggerBob = -std::abs(std::cos(phase)) * kSwaggerBob * swaggerScale * heightScale;
+    const bool isSmallRobot = (build_.robotClass == RobotClass::ScoutSR1 ||
+                               build_.robotClass == RobotClass::Standard);
+    const float bodySwayScale = isSmallRobot ? kSmallRobotBodySwaggerScale : 1.0f;
+    swaggerRoll = std::sin(phase) * kSwaggerRoll * swaggerScale * bodySwayScale;
+    swaggerSway = std::sin(phase) * kSwaggerSway * swaggerScale * heightScale * bodySwayScale;
+    swaggerBob = -std::abs(std::cos(phase)) * kSwaggerBob * swaggerScale * heightScale * bodySwayScale;
     swaggerAimYaw = std::sin(phase) * kSwaggerAimYaw * swaggerScale;
     swaggerAimPitch = std::sin(phase * 2.0f) * kSwaggerAimPitch * swaggerScale;
 
@@ -3080,6 +3085,33 @@ float RobotRig::shoulderRocketNozzleZ() const {
 
 Vector3 RobotRig::eyeWorld() const {
     return localToWorld(Vector3{0.0f, build_.eyeHeight, 0.0f});
+}
+
+Vector3 RobotRig::partAimWorld(RobotPart part) const {
+    switch (part) {
+        case RobotPart::Head:
+            return localToWorld(Vector3{0.0f, build_.headY, 0.0f});
+        case RobotPart::Torso:
+            return localToWorld(Vector3{0.0f, build_.torsoTopY, 0.0f});
+        case RobotPart::ArmL:
+            return localToWorld(Vector3{build_.shoulderX,
+                                        build_.shoulderY - build_.upperArmLen * 0.45f,
+                                        0.0f});
+        case RobotPart::ArmR:
+            return localToWorld(Vector3{-build_.shoulderX,
+                                        build_.shoulderY - build_.upperArmLen * 0.45f,
+                                        0.0f});
+        case RobotPart::LegL:
+            return localToWorldPelvis(Vector3{build_.legOffsetX,
+                                              build_.legHeight * 0.55f,
+                                              0.0f});
+        case RobotPart::LegR:
+            return localToWorldPelvis(Vector3{-build_.legOffsetX,
+                                              build_.legHeight * 0.55f,
+                                              0.0f});
+        default:
+            return localToWorld(Vector3{0.0f, build_.torsoTopY, 0.0f});
+    }
 }
 Vector3 RobotRig::headCenterWorld() const {
     return localToWorld(Vector3{0.0f, build_.headY, 0.0f});

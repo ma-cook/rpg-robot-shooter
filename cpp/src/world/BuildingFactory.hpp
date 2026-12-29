@@ -185,6 +185,8 @@ struct BuildingPiece : Damageable {
     SurfaceKind surfaceOverride = SurfaceKind::Count;
     /** Unlit glowing architectural neon/energy trim strip (baked with alpha = 0). */
     bool emissiveStrip = false;
+    /** Break apart immediately into debris when any robot walks/jumps through it (e.g. overhead highway signs). */
+    bool fragileWalkThrough = false;
     /** LightFixture render shape: 0 = round orb, 1 = oval lens. */
     int fixtureShape = 0;
     /**

@@ -21,6 +21,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "ai/AiTactics.hpp"
@@ -31,6 +32,7 @@
 #include "robot/RobotFactory.hpp"
 
 class Arena;
+class CollapseSystem;
 class DebrisSystem;
 class Highway;
 struct Building;
@@ -61,6 +63,8 @@ public:
 
     /** Attach the raised highway for ground-height movement (null = flat). */
     void setHighway(const Highway* highway) { highway_ = highway; }
+    /** Attach CollapseSystem so Titan-class robots collapse buildings immediately on contact. */
+    void setCollapseSystem(CollapseSystem* collapse) { collapseSystem_ = collapse; }
 
     /** Set the area searched before a hostile has been seen or heard. */
     void setSearchAnchor(const Vector3& position);
@@ -173,6 +177,13 @@ public:
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
     [[nodiscard]] bool crouching() const { return crouching_; }
     [[nodiscard]] float walkPhase() const { return walkPhase_; }
+    /** True while a Titan is actively relocating to avoid artillery self-blast damage. */
+    [[nodiscard]] bool isRepositioningForArtillery() const { return artilleryReposActive_; }
+    /** Predict whether an artillery shell fired from `(bodyPos, yawOverride)` toward
+     *  `targetWorld` clears all nearby obstacles & target distance without self-blast. */
+    [[nodiscard]] bool isArtilleryShotSafeFrom(const Vector3& bodyPos,
+                                               const Vector3& targetWorld,
+                                               float yawOverride) const;
     /** Smoke-test hook: force the dash charge gauge (0..kDashFuelMax). */
     void debugSetDashFuel(float fuel) { dashFuel_ = fuel; }
 
@@ -211,6 +222,9 @@ private:
     void fireShoulderRocket();
     /** Launch a high-arcing parabolic cannon shell from the right shoulder (Titan class). */
     void fireArtillery(const Vector3& targetWorld);
+    /** Search nearby walkable positions for a clear, self-blast-free artillery firing spot. */
+    [[nodiscard]] std::optional<Vector3> findSafeArtilleryPosition(
+        const Vector3& targetWorld) const;
     /** Track and independently fire the left-shoulder dual-rifle turret (Titan class). */
     void updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>& targets);
 
@@ -224,6 +238,7 @@ private:
     const Arena* arena_ = nullptr;
     TacticalMap* tacticalMap_ = nullptr;
     const Highway* highway_ = nullptr;
+    CollapseSystem* collapseSystem_ = nullptr;
     DebrisSystem* debris_ = nullptr;
     DamageSystem& damageSystem_;
     AiTactics tactics_;
@@ -259,6 +274,11 @@ private:
     bool gatlingNextLeft_ = true;
     float artilleryCooldownTimer_ = 1.5f;
     float artilleryTargetPitch_ = 0.42f;
+    bool artilleryReposActive_ = false;
+    Vector3 artilleryReposTarget_{};
+    Vector3 artilleryPendingTarget_{};
+    float artilleryReposTimer_ = 0.0f;
+    float artilleryReposSearchTimer_ = 0.0f;
     float shoulderTurretCooldownTimer_ = 0.8f;
 
     // Jump/jet state.

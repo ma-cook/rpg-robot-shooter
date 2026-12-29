@@ -367,7 +367,10 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
     const auto& dynamicEntities = damageSystem_.raycastEntities();
     splashScratch_.reserve(dynamicEntities.size() + 64);
     for (Damageable* entity : dynamicEntities) {
-        if (entity == nullptr || entity == direct || entity == source) continue;
+        if (entity == nullptr || entity == direct) continue;
+        // Standard shoulder rockets stay self-splash immune; heavy artillery
+        // explosions CAN damage their own Titan shooter if detonated too close.
+        if (!isArtillery && entity == source) continue;
         if (!damageSystem_.isAlive(*entity)) continue;
         if (Vector3DistanceSqr(entity->worldCenter(), point) <= splashSq) {
             splashScratch_.push_back(entity);

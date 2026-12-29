@@ -150,7 +150,9 @@ Highway createHighway(const Vector3& center, float halfLength, DamageSystem& dam
     return highway;
 }
 
-Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
+Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
+                      const std::vector<CityRoad>* roads,
+                      const CircularRoadSpec* circularRoad) {
     Highway highway;
     Building& building = highway.building;
     building.origin = spec.center;
@@ -160,6 +162,40 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
     highway.deckTop_ = spec.deckTop;
     building.floors = 1;
     building.collapsedFloors.assign(1, 0);
+
+    const auto isOnAnyRoad = [&](float x, float z, float pad) -> bool {
+        if (circularRoad != nullptr && circularRoad->enabled) {
+            const float dx = x - circularRoad->center.x;
+            const float dz = z - circularRoad->center.z;
+            const float r = std::hypot(dx, dz);
+            if (r >= circularRoad->radius - circularRoad->halfWidth - pad &&
+                r <= circularRoad->radius + circularRoad->halfWidth + pad) {
+                return true;
+            }
+        }
+        if (roads != nullptr) {
+            const Vector3 p{x, 0.0f, z};
+            for (const CityRoad& road : *roads) {
+                if (geom::pointNearObbXz(p, pad, road.center, road.half, road.yaw)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const auto addBreakableSignPiece = [&](const Vector3& center, const Vector3& size,
+                                           float yaw, Color col, float hp) -> int {
+        const int idx = static_cast<int>(building.pieces.size());
+        BuildingPiece* piece = addBuildingPiece(
+            building, damageSystem, PieceType::RoofEdge, -1,
+            center, size, yaw, col);
+        piece->health = hp;
+        piece->maxHealth = hp;
+        piece->surfaceOverride = SurfaceKind::Metal;
+        piece->fragileWalkThrough = true;
+        return idx;
+    };
 
     const int segmentCount = std::max(4, spec.segmentCount);
     const float step = 2.0f * PI / static_cast<float>(segmentCount);
@@ -361,41 +397,38 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
         }
 
         // 5. Overhead steel truss highway sign gantries spanning all 4 lanes.
+        //    Every sign panel, truss chord, and post is a fragile destructible
+        //    BuildingPiece so walking or jumping through them breaks them apart
+        //    into flying debris!
         if (i % 10 == 4 && !railSkippedAtMerge(i, 1.0f) && !railSkippedAtMerge(i, -1.0f)) {
-            const float gH = 7.4f;
+            const float gH = 6.5f;
             const float postX = halfW + 0.35f;
             for (const float sSide : {-1.0f, 1.0f}) {
-                building.visualDecors.push_back(VisualDecor{
-                    deckIdx, deckPt(sSide * postX, spec.deckTop + gH * 0.5f),
-                    Vector3{0.75f, gH, 0.75f}, yaw, 0.0f, 0.0f,
-                    colSteelGirder, SurfaceKind::Metal, false,
-                    LightingSystem::kFaceAll});
+                addBreakableSignPiece(
+                    deckPt(sSide * postX, spec.deckTop + gH * 0.5f),
+                    Vector3{0.75f, gH, 0.75f}, yaw, colSteelGirder, 22.0f);
             }
             // Twin horizontal truss chords spanning the 4-lane roadway.
-            building.visualDecors.push_back(VisualDecor{
-                deckIdx, deckPt(0.0f, spec.deckTop + gH - 0.35f),
-                Vector3{spec.deckWidth + 1.4f, 0.42f, 0.65f}, yaw, 0.0f, 0.0f,
-                colSteelGirder, SurfaceKind::Metal, false,
-                LightingSystem::kFaceAll});
-            building.visualDecors.push_back(VisualDecor{
-                deckIdx, deckPt(0.0f, spec.deckTop + gH - 1.55f),
-                Vector3{spec.deckWidth + 1.4f, 0.38f, 0.65f}, yaw, 0.0f, 0.0f,
-                colSteelGirder, SurfaceKind::Metal, false,
-                LightingSystem::kFaceAll});
-            // Dual illuminated green/teal overhead directional exit sign panels.
+            addBreakableSignPiece(
+                deckPt(0.0f, spec.deckTop + gH - 0.35f),
+                Vector3{spec.deckWidth + 1.4f, 0.42f, 0.65f}, yaw, colSteelGirder, 18.0f);
+            addBreakableSignPiece(
+                deckPt(0.0f, spec.deckTop + gH - 1.55f),
+                Vector3{spec.deckWidth + 1.4f, 0.38f, 0.65f}, yaw, colSteelGirder, 18.0f);
+            // Dual illuminated green/teal overhead directional exit sign panels
+            // positioned so even small robots walking along the deck smash straight
+            // through them into debris!
             for (const float sx : {-halfW * 0.46f, halfW * 0.46f}) {
+                const int signIdx = addBreakableSignPiece(
+                    deckPt(sx, spec.deckTop + gH - 1.15f),
+                    Vector3{6.4f, 2.15f, 0.40f}, yaw, colSignGreen, 16.0f);
                 building.visualDecors.push_back(VisualDecor{
-                    deckIdx, deckPt(sx, spec.deckTop + gH - 0.95f),
-                    Vector3{6.4f, 2.1f, 0.36f}, yaw, 0.0f, 0.0f,
-                    colSignGreen, SurfaceKind::Metal, false,
-                    LightingSystem::kFaceAll});
-                building.visualDecors.push_back(VisualDecor{
-                    deckIdx, deckPt(sx, spec.deckTop + gH - 0.95f, 0.22f),
+                    signIdx, deckPt(sx, spec.deckTop + gH - 1.15f, 0.24f),
                     Vector3{5.6f, 0.34f, 0.08f}, yaw, 0.0f, 0.0f,
                     colSignGlow, SurfaceKind::Default, true,
                     LightingSystem::kFaceAll});
                 building.visualDecors.push_back(VisualDecor{
-                    deckIdx, deckPt(sx, spec.deckTop + gH - 0.95f, -0.22f),
+                    signIdx, deckPt(sx, spec.deckTop + gH - 1.15f, -0.24f),
                     Vector3{5.6f, 0.34f, 0.08f}, yaw, 0.0f, 0.0f,
                     colSignGlow, SurfaceKind::Default, true,
                     LightingSystem::kFaceAll});
@@ -403,7 +436,12 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
         }
     }
 
-    // --- Support pillars every 2 segments; sculpted hammerhead piers ---------
+    // --- Support piers every 2 segments: road-clearing straddle portal bents --
+    //     When city road geometry is supplied, every bent straddles the edges
+    //     of any road running underneath (or steps clear of perpendicular
+    //     cross-streets / intersections) so NO pillar ever stands in the middle
+    //     of a road!
+    const float pierRoadPad = spec.pillarSize * 0.5f + 1.1f;
     const int boundaryCount = segmentCount / 2;
     for (int j = 0; j < boundaryCount; ++j) {
         const int boundary = 2 * j;
@@ -420,43 +458,71 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
                             static_cast<float>(segmentCount);
         const Vector3 base = ellipsePoint(angle);
         if (nearGap) {
-            addRubbleMound(building, damageSystem,
-                           0x7100u + static_cast<uint32_t>(boundary) * 131u,
-                           Vector3{base.x, 0.0f, base.z}, 0.0f, 2.4f, 2.4f, 2.2f,
-                           kStubChunks, -1);
-        } else {
-            const Vector3 nextP = ellipsePoint(angle + step * 0.5f);
-            const Vector3 prevP = ellipsePoint(angle - step * 0.5f);
+            if (!isOnAnyRoad(base.x, base.z, 2.2f)) {
+                addRubbleMound(building, damageSystem,
+                               0x7100u + static_cast<uint32_t>(boundary) * 131u,
+                               Vector3{base.x, 0.0f, base.z}, 0.0f, 2.4f, 2.4f, 2.2f,
+                               kStubChunks, -1);
+            }
+            continue;
+        }
+
+        const bool hasRoadLayout = (roads != nullptr && !roads->empty()) ||
+                                   (circularRoad != nullptr && circularRoad->enabled);
+        const float dAngles[5] = {0.0f, step * 0.45f, -step * 0.45f,
+                                  step * 0.90f, -step * 0.90f};
+        const float lateralMults[3] = {0.42f, 0.49f, 0.56f};
+        const int maxAngleTries = hasRoadLayout ? 5 : 1;
+        const int maxLatTries = hasRoadLayout ? 3 : 1;
+
+        bool placedBent = false;
+        for (int ai = 0; ai < maxAngleTries && !placedBent; ++ai) {
+            const float candAng = angle + dAngles[ai];
+            const Vector3 candBase = ellipsePoint(candAng);
+            const Vector3 nextP = ellipsePoint(candAng + step * 0.5f);
+            const Vector3 prevP = ellipsePoint(candAng - step * 0.5f);
             const float pyaw = std::atan2(nextP.x - prevP.x, nextP.z - prevP.z);
             const float cpy = std::cos(pyaw);
             const float spy = std::sin(pyaw);
-            const int pillarIdx = static_cast<int>(building.pieces.size());
-            addBuildingPiece(building, damageSystem, PieceType::Pillar, -1,
-                             Vector3{base.x, deckBottom * 0.5f, base.z},
-                             Vector3{spec.pillarSize, deckBottom, spec.pillarSize}, pyaw,
-                             pieceColor(PieceType::Pillar));
-            // Sculpted concrete hammerhead pier cap spanning the 4-lane deck width
-            // plus twin flanking rounded columns & concrete plinths.
-            building.visualDecors.push_back(VisualDecor{
-                pillarIdx, Vector3{base.x, deckBottom - 0.95f, base.z},
-                Vector3{spec.deckWidth - 2.4f, 1.35f, 2.25f}, pyaw, 0.0f, 0.0f,
-                colPierConcrete, SurfaceKind::Concrete, false,
-                LightingSystem::kFaceAll, DecorShape::Box, 0.88f});
-            const float twinOff = spec.deckWidth * 0.28f;
-            for (const float sideS : {-1.0f, 1.0f}) {
-                const float lx = sideS * twinOff;
-                const float wx = base.x + lx * cpy;
-                const float wz = base.z - lx * spy;
+
+            for (int li = 0; li < maxLatTries && !placedBent; ++li) {
+                const float twinOff = spec.deckWidth * lateralMults[li];
+                const float lxA = -twinOff;
+                const float lxB =  twinOff;
+                const float wxA = candBase.x + lxA * cpy;
+                const float wzA = candBase.z - lxA * spy;
+                const float wxB = candBase.x + lxB * cpy;
+                const float wzB = candBase.z - lxB * spy;
+                if (hasRoadLayout &&
+                    (isOnAnyRoad(wxA, wzA, pierRoadPad) ||
+                     isOnAnyRoad(wxB, wzB, pierRoadPad))) {
+                    continue;
+                }
+
+                // Twin flanking destructible concrete portal columns off the road,
+                // linked overhead by a sculpted hammerhead cap beam!
+                int firstPillarIdx = -1;
+                const Vector2 legPos[2] = {{wxA, wzA}, {wxB, wzB}};
+                for (int k = 0; k < 2; ++k) {
+                    const int pIdx = static_cast<int>(building.pieces.size());
+                    if (firstPillarIdx < 0) firstPillarIdx = pIdx;
+                    addBuildingPiece(building, damageSystem, PieceType::Pillar, -1,
+                                     Vector3{legPos[k].x, (deckBottom - 1.15f) * 0.5f, legPos[k].y},
+                                     Vector3{spec.pillarSize, deckBottom - 1.15f, spec.pillarSize},
+                                     pyaw, colPierConcrete);
+                    building.visualDecors.push_back(VisualDecor{
+                        pIdx, Vector3{legPos[k].x, 0.55f, legPos[k].y},
+                        Vector3{2.45f, 1.1f, 2.45f}, pyaw, 0.0f, 0.0f,
+                        colMedianConcrete, SurfaceKind::Concrete, false,
+                        LightingSystem::kFaceNoBottom, DecorShape::Box, 0.80f});
+                }
+                const float capSpan = std::max(spec.deckWidth - 1.2f, twinOff * 2.0f + 1.8f);
                 building.visualDecors.push_back(VisualDecor{
-                    pillarIdx, Vector3{wx, (deckBottom - 1.35f) * 0.5f, wz},
-                    Vector3{1.55f, deckBottom - 1.35f, 1.55f}, pyaw, 0.0f, 0.0f,
+                    firstPillarIdx, Vector3{candBase.x, deckBottom - 0.85f, candBase.z},
+                    Vector3{capSpan, 1.45f, 2.25f}, pyaw, 0.0f, 0.0f,
                     colPierConcrete, SurfaceKind::Concrete, false,
-                    LightingSystem::kFaceNoBottom, DecorShape::RoundColumn});
-                building.visualDecors.push_back(VisualDecor{
-                    pillarIdx, Vector3{wx, 0.55f, wz},
-                    Vector3{2.45f, 1.1f, 2.45f}, pyaw, 0.0f, 0.0f,
-                    colMedianConcrete, SurfaceKind::Concrete, false,
-                    LightingSystem::kFaceNoBottom, DecorShape::Box, 0.80f});
+                    LightingSystem::kFaceAll, DecorShape::Box, 0.88f});
+                placedBent = true;
             }
         }
     }
@@ -557,15 +623,38 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
                     colWhiteLine, SurfaceKind::Default, false,
                     LightingSystem::kFaceNoBottom});
             }
-            // Concrete support piers under elevated ramp sections so ramps never float.
+            // Concrete support piers under elevated ramp sections — skip or straddle
+            // if the ramp passes over a ground road!
             if (midH >= 2.8f && (k % 3 == 1) && !inMergeCurve) {
                 const float pierH = midH - spec.deckThickness * 0.85f;
                 if (pierH > 1.2f) {
-                    building.visualDecors.push_back(VisualDecor{
-                        rampPieceIdx, Vector3{midX, pierH * 0.5f, midZ},
-                        Vector3{1.4f, pierH, 1.4f}, yaw, 0.0f, 0.0f,
-                        colPierConcrete, SurfaceKind::Concrete, false,
-                        LightingSystem::kFaceNoBottom, DecorShape::RoundColumn});
+                    if (!isOnAnyRoad(midX, midZ, 1.8f)) {
+                        building.visualDecors.push_back(VisualDecor{
+                            rampPieceIdx, Vector3{midX, pierH * 0.5f, midZ},
+                            Vector3{1.4f, pierH, 1.4f}, yaw, 0.0f, 0.0f,
+                            colPierConcrete, SurfaceKind::Concrete, false,
+                            LightingSystem::kFaceNoBottom, DecorShape::RoundColumn});
+                    } else {
+                        const float sideOff = ramp.width * 0.5f + 1.4f;
+                        const float rxA = midX - sideOff * cosYaw;
+                        const float rzA = midZ + sideOff * sinYaw;
+                        const float rxB = midX + sideOff * cosYaw;
+                        const float rzB = midZ - sideOff * sinYaw;
+                        if (!isOnAnyRoad(rxA, rzA, 1.4f) && !isOnAnyRoad(rxB, rzB, 1.4f)) {
+                            for (const Vector2 lp : {Vector2{rxA, rzA}, Vector2{rxB, rzB}}) {
+                                building.visualDecors.push_back(VisualDecor{
+                                    rampPieceIdx, Vector3{lp.x, pierH * 0.5f, lp.y},
+                                    Vector3{1.2f, pierH, 1.2f}, yaw, 0.0f, 0.0f,
+                                    colPierConcrete, SurfaceKind::Concrete, false,
+                                    LightingSystem::kFaceNoBottom, DecorShape::RoundColumn});
+                            }
+                            building.visualDecors.push_back(VisualDecor{
+                                rampPieceIdx, Vector3{midX, pierH - 0.45f, midZ},
+                                Vector3{sideOff * 2.0f + 1.2f, 0.90f, 1.4f}, yaw, 0.0f, 0.0f,
+                                colPierConcrete, SurfaceKind::Concrete, false,
+                                LightingSystem::kFaceAll});
+                        }
+                    }
                 }
             }
 
@@ -642,23 +731,99 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem) {
                 }
             }
 
-            // Support pillars along East & West spans (skipping circular plaza,
-            // central tower, Weapons Factory Rocket Foundry interior [-418..-308],
-            // and curved flare junctions).
+            // Breakable overhead sign gantries on the East & West cross-branch spans
+            // (outside Central Tower, Rocket Foundry, and flare junctions).
             const bool insideRocketFoundry =
                 (rx > 350.0f) && (sx >= -418.0f && sx <= -308.0f);
+            if (!insideCentral && !inCurvedFlare && !insideRocketFoundry &&
+                std::fabs(sx - cx) > 105.0f && std::fabs(sx - cx) < railStopX - 24.0f &&
+                (i % 10 == 5)) {
+                const float gH = 6.5f;
+                const float postZ = branchHalfW + 0.35f;
+                for (const float sSide : {-1.0f, 1.0f}) {
+                    addBreakableSignPiece(
+                        Vector3{sx, spec.deckTop + gH * 0.5f, cz + sSide * postZ},
+                        Vector3{0.75f, gH, 0.75f}, 0.0f, colSteelGirder, 22.0f);
+                }
+                addBreakableSignPiece(
+                    Vector3{sx, spec.deckTop + gH - 0.35f, cz},
+                    Vector3{0.65f, 0.42f, branchW + 1.4f}, 0.0f, colSteelGirder, 18.0f);
+                addBreakableSignPiece(
+                    Vector3{sx, spec.deckTop + gH - 1.55f, cz},
+                    Vector3{0.65f, 0.38f, branchW + 1.4f}, 0.0f, colSteelGirder, 18.0f);
+                for (const float szOff : {-branchHalfW * 0.44f, branchHalfW * 0.44f}) {
+                    const int signIdx = addBreakableSignPiece(
+                        Vector3{sx, spec.deckTop + gH - 1.15f, cz + szOff},
+                        Vector3{0.40f, 2.15f, 5.4f}, 0.0f, colSignGreen, 16.0f);
+                    building.visualDecors.push_back(VisualDecor{
+                        signIdx, Vector3{sx + 0.24f, spec.deckTop + gH - 1.15f, cz + szOff},
+                        Vector3{0.08f, 0.34f, 4.6f}, 0.0f, 0.0f, 0.0f,
+                        colSignGlow, SurfaceKind::Default, true,
+                        LightingSystem::kFaceAll});
+                    building.visualDecors.push_back(VisualDecor{
+                        signIdx, Vector3{sx - 0.24f, spec.deckTop + gH - 1.15f, cz + szOff},
+                        Vector3{0.08f, 0.34f, 4.6f}, 0.0f, 0.0f, 0.0f,
+                        colSignGlow, SurfaceKind::Default, true,
+                        LightingSystem::kFaceAll});
+                }
+            }
+
+            // Road-clearing straddle portal piers along East & West spans:
+            // legs straddle OUTSIDE the East-West Central Avenue underneath
+            // (and step clear of cross-streets & the central circular ring road),
+            // linked overhead by a sculpted concrete portal cross-beam!
             const bool skipPillar =
-                std::fabs(sx - cx) < 60.0f ||
+                std::fabs(sx - cx) < 76.0f ||
                 insideRocketFoundry ||
                 std::fabs(sx - cx) > railStopX - 6.0f ||
                 (i % 2 != 0);
             if (!skipPillar) {
-                const float pierOff = branchHalfW - 2.6f;
-                for (const float sSide : {-1.0f, 1.0f}) {
-                    addBuildingPiece(building, damageSystem, PieceType::Pillar, -1,
-                                     Vector3{sx, deckBottom * 0.5f, cz + sSide * pierOff},
-                                     Vector3{spec.pillarSize, deckBottom, spec.pillarSize},
-                                     0.0f, colPierConcrete);
+                const bool hasRoadLayout =
+                    (roads != nullptr && !roads->empty()) ||
+                    (circularRoad != nullptr && circularRoad->enabled);
+                const float xNudges[5] = {0.0f, 4.0f, -4.0f, 7.5f, -7.5f};
+                const float zOffs[4] = {branchHalfW + 1.5f, branchHalfW + 2.8f,
+                                        branchHalfW + 4.2f, branchHalfW + 5.6f};
+                const int maxXN = hasRoadLayout ? 5 : 1;
+                const int maxZO = hasRoadLayout ? 4 : 1;
+
+                bool placedCrossBent = false;
+                for (int xi = 0; xi < maxXN && !placedCrossBent; ++xi) {
+                    const float cxCand = sx + xNudges[xi];
+                    if (std::fabs(cxCand - cx) < 74.0f ||
+                        std::fabs(cxCand - cx) > railStopX - 5.0f) {
+                        continue;
+                    }
+                    if ((rx > 350.0f) && (cxCand >= -420.0f && cxCand <= -306.0f)) continue;
+                    for (int zi = 0; zi < maxZO && !placedCrossBent; ++zi) {
+                        const float pierOff = zOffs[zi];
+                        if (hasRoadLayout &&
+                            (isOnAnyRoad(cxCand, cz - pierOff, pierRoadPad) ||
+                             isOnAnyRoad(cxCand, cz + pierOff, pierRoadPad))) {
+                            continue;
+                        }
+                        int firstPillarIdx = -1;
+                        for (const float sSide : {-1.0f, 1.0f}) {
+                            const int pIdx = static_cast<int>(building.pieces.size());
+                            if (firstPillarIdx < 0) firstPillarIdx = pIdx;
+                            addBuildingPiece(
+                                building, damageSystem, PieceType::Pillar, -1,
+                                Vector3{cxCand, (deckBottom - 1.15f) * 0.5f, cz + sSide * pierOff},
+                                Vector3{spec.pillarSize, deckBottom - 1.15f, spec.pillarSize},
+                                0.0f, colPierConcrete);
+                            building.visualDecors.push_back(VisualDecor{
+                                pIdx, Vector3{cxCand, 0.55f, cz + sSide * pierOff},
+                                Vector3{2.4f, 1.1f, 2.4f}, 0.0f, 0.0f, 0.0f,
+                                colMedianConcrete, SurfaceKind::Concrete, false,
+                                LightingSystem::kFaceNoBottom, DecorShape::Box, 0.80f});
+                        }
+                        building.visualDecors.push_back(VisualDecor{
+                            firstPillarIdx, Vector3{cxCand, deckBottom - 0.85f, cz},
+                            Vector3{2.2f, 1.45f, pierOff * 2.0f + 1.8f}, 0.0f, 0.0f, 0.0f,
+                            colPierConcrete, SurfaceKind::Concrete, false,
+                            LightingSystem::kFaceAll, DecorShape::Box, 0.88f});
+                        placedCrossBent = true;
+                    }
                 }
             }
         }
@@ -992,7 +1157,7 @@ void Highway::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                     ++aliveNow;
                 }
             }
-            const double cooldown = (aliveNow != sc.aliveCount) ? 0.20 : 1.50;
+            const double cooldown = (aliveNow != sc.aliveCount) ? 0.05 : 1.50;
             if (now - sc.lastBakeTime >= cooldown) {
                 bakeSector(s);
             }

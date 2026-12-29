@@ -524,366 +524,457 @@ struct Game {
     std::unordered_map<AIRobot*, int> aiHeadlightIds_;
     float headlightRefreshTimer_ = 0.0f;
 
-    explicit Game(MatchConfig matchConfig)
+    static constexpr int kLoadStageDone = 10;
+    int loadStage_ = 0;
+    size_t loadCursor_ = 0;
+    int loadLargeIndex_ = 0;
+    size_t loadFactoryPatrolStart_ = 0;
+    std::vector<SpawnPoint> loadSpawnsScratch_;
+
+    [[nodiscard]] static CityLayout makeLayoutForConfig(const MatchConfig& cfg) {
+        if (cfg.isSurvival()) return makeSurvivalCityLayout(/*southBaseRuined=*/true);
+        if (cfg.isTeamMode() || cfg.isFfa()) {
+            return makeSurvivalCityLayout(/*southBaseRuined=*/false);
+        }
+        return makeCityLayout();
+    }
+
+    [[nodiscard]] bool isLoadComplete() const { return loadStage_ >= kLoadStageDone; }
+
+    /**
+     * Advance match initialization incrementally within `maxStepSec` so the
+     * intro cutscene can render smoothly while the world, facilities, and AI
+     * robots finish loading in the background. Returns true once complete.
+     */
+    bool stepDeferredLoad(double maxStepSec = 0.008) {
+        if (loadStage_ >= kLoadStageDone) return true;
+        const double startTime = GetTime();
+        const auto withinBudget = [&]() -> bool {
+            return (GetTime() - startTime) < maxStepSec;
+        };
+
+        while (loadStage_ < kLoadStageDone) {
+            if (loadStage_ == 0) {
+                arena.configureLayout(cityLayout);
+                arena.init(&lighting);
+                lighting.init();
+                loadStage_ = 1;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 1) {
+                soundSystem.init();
+                laserSystem.setSoundSystem(&soundSystem);
+                rocketSystem.setSoundSystem(&soundSystem);
+
+                player.rig.setShader(lighting.getShader());
+                player.rig.setMetalTexture(lighting.robotMetalTexture());
+                // Player and allied visors glow blue; hostile AI visors glow red.
+                player.rig.setVisorColor(kAllyVisorColor);
+                mechLoadout.resetToStock(player.rig.build().robotClass);
+                mechLoadout.syncToRobot(player);
+                debrisSystem.setShader(lighting.getShader());
+                salvageSystem.setShader(lighting.getShader());
+                salvageSystem.setMetalTexture(lighting.robotMetalTexture());
+
+                buildings.reserve(cityLayout.buildings.size());
+                loadCursor_ = 0;
+                loadStage_ = 2;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 2) {
+                // Mixed-shape buildings in time-sliced batches so cutscenes stay smooth.
+                while (loadCursor_ < cityLayout.buildings.size()) {
+                    buildings.push_back(
+                        createBuilding(cityLayout.buildings[loadCursor_], damageSystem));
+                    arena.addBuildingPieces(buildings.back().pieces, damageSystem);
+                    ++loadCursor_;
+                    if ((loadCursor_ & 7u) == 0u && !withinBudget()) return false;
+                }
+                loadCursor_ = 0;
+                loadStage_ = 3;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 3) {
+                // Oval raised highway around the city + collapse & pre-ruined scrap.
+                highway = createHighway(cityLayout.highway, damageSystem,
+                                        &cityLayout.roads, &cityLayout.circularRoad);
+                arena.addBuildingPieces(highway.building.pieces, damageSystem);
+                collapseSystem.setHighway(&highway);
+                collapseSystem.onBuildingDestroyed([this](const Building& bld) {
+                    salvageSystem.spawnFromDestroyedBuilding(bld, &arena, &lighting,
+                                                             /*preDestroyed=*/false);
+                });
+                for (Building& bld : buildings) {
+                    if (bld.decay == BuildingDecay::TotalRuin) {
+                        bld.scrapSpawned = true;
+                        salvageSystem.spawnFromDestroyedBuilding(bld, &arena, &lighting,
+                                                                 /*preDestroyed=*/true);
+                    }
+                }
+                player.setHighway(&highway);
+                propsBuildings.reserve(cityLayout.props.size());
+                loadCursor_ = 0;
+                loadStage_ = 4;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 4) {
+                while (loadCursor_ < cityLayout.props.size()) {
+                    const std::vector<PropSpec>& group = cityLayout.props[loadCursor_];
+                    ++loadCursor_;
+                    if (!group.empty()) {
+                        propsBuildings.push_back(makePropsBuilding(group, damageSystem));
+                        arena.addBuildingPieces(propsBuildings.back().pieces, damageSystem);
+                    }
+                    if (!withinBudget()) return false;
+                }
+                loadCursor_ = 0;
+                loadStage_ = 5;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 5) {
+                if (loadCursor_ == 0) {
+                    MilitaryBaseSpec northSpec = cityLayout.militaryBase;
+                    if (config.isFfa()) northSpec.teamId = -1;
+                    militaryBase.configure(northSpec, damageSystem, &lighting);
+                    arena.setMilitaryBase(&militaryBase);
+                    ++loadCursor_;
+                    if (!withinBudget()) return false;
+                }
+                if (loadCursor_ == 1) {
+                    MilitaryBaseSpec southSpec = cityLayout.southMilitaryBase;
+                    if (config.isTeamMode()) {
+                        southSpec.teamId = kPlayerTeam;
+                    } else if (config.isFfa()) {
+                        southSpec.teamId = -1;
+                    }
+                    southMilitaryBase.configure(southSpec, damageSystem, &lighting);
+                    arena.setSouthMilitaryBase(&southMilitaryBase);
+                    ++loadCursor_;
+                    if (!withinBudget()) return false;
+                }
+                if (loadCursor_ == 2) {
+                    centralTower.configure(cityLayout.centralTower, &damageSystem, &lighting);
+                    arena.setCentralTower(&centralTower);
+                    arena.addRayOnlyPieces(centralTower.destructiblePieces(), damageSystem);
+                    ++loadCursor_;
+                    if (!withinBudget()) return false;
+                }
+                if (loadCursor_ == 3) {
+                    weaponsFactory.configure(cityLayout.weaponsFactory, &damageSystem, &lighting);
+                    arena.setWeaponsFactory(&weaponsFactory);
+                    arena.addRayOnlyPieces(weaponsFactory.destructiblePieces(), damageSystem);
+                    loadCursor_ = 0;
+                    loadStage_ = 6;
+                    if (!withinBudget()) return false;
+                }
+            } else if (loadStage_ == 6) {
+                if (loadCursor_ == 0) {
+                    raisedRailway.configure(cityLayout.railway, &lighting);
+                    arena.setRaisedRailway(&raisedRailway);
+                    northFrontier.configure(cityLayout.northFrontier, cityLayout.arenaSize, &lighting);
+                    arena.setNorthFrontier(&northFrontier);
+                    ++loadCursor_;
+                    if (!withinBudget()) return false;
+                }
+                if (loadCursor_ == 1) {
+                    instancedProps.configure(cityLayout, arena);
+                    billboards.configure(cityLayout, arena, buildings);
+                    cityChunks.configure(buildings);
+                    ++loadCursor_;
+                    if (!withinBudget()) return false;
+                }
+                if (loadCursor_ == 2) {
+                    tacticalMap.configure(&arena, &buildings, &highway);
+                    streetLights.init(arena.roads(), &arena);
+                    loadCursor_ = 0;
+                    loadStage_ = 7;
+                    if (!withinBudget()) return false;
+                }
+            } else if (loadStage_ == 7) {
+                player.teamId = kPlayerTeam;
+                configureSpawns();
+
+                if (config.isDuel()) {
+                    player.yaw = 0.0f;
+                } else if (config.isSurvival() && playerSpawn.y < -1.0f) {
+                    // Spawning inside the Basement North Side Room's Small Robot Factory:
+                    // face South (-Z, yaw = PI) out through the archway toward the main hall!
+                    player.yaw = PI;
+                } else if (config.isSurvival()) {
+                    player.yaw = 0.0f;
+                } else {
+                    player.yaw = std::atan2(-playerSpawn.x, -playerSpawn.z);
+                }
+                player.position = playerSpawn;
+                player.rig.position = player.position;
+                player.rig.yaw = player.yaw;
+                player.rig.pelvisYaw = player.yaw;
+
+                loadSpawnsScratch_.clear();
+                loadSpawnsScratch_.push_back(SpawnPoint{playerSpawn, kPlayerTeam, true});
+                for (int i = 0; i < config.aiCount(); ++i) {
+                    loadSpawnsScratch_.push_back(
+                        SpawnPoint{aiSpawns[static_cast<size_t>(i)], config.aiTeam(i), false});
+                }
+
+                aiRobots.reserve(static_cast<size_t>(config.aiCount()));
+                aiTargets.reserve(static_cast<size_t>(config.aiCount()));
+                loadFactoryPatrolStart_ =
+                    (config.isSurvival() && weaponsFactory.enabled() &&
+                     config.aiCount() >= static_cast<int>(weaponsFactory.patrolAssignments().size()))
+                        ? static_cast<size_t>(config.aiCount()) -
+                              weaponsFactory.patrolAssignments().size()
+                        : static_cast<size_t>(config.aiCount());
+                loadLargeIndex_ = 0;
+                loadCursor_ = 0;
+                loadStage_ = 8;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 8) {
+                // Deep dark anodized metallic palette: robots stand out sharply
+                // against the lighter matte concrete buildings & streets.
+                static constexpr unsigned int kAiBodyPalette[8] = {
+                    0x282d20,  // dark olive steel
+                    0x3c1f1a,  // dark crimson-rust alloy
+                    0x1e2530,  // dark blued gunmetal
+                    0x3a3224,  // dark burnished bronze
+                    0x1b2a20,  // dark forest steel
+                    0x361a24,  // dark metallic burgundy
+                    0x34261a,  // dark copper-umber
+                    0x1c1e26,  // dark obsidian graphite
+                };
+                while (static_cast<int>(loadCursor_) < config.aiCount()) {
+                    const int i = static_cast<int>(loadCursor_);
+                    RobotClass robotClass = RobotClass::Standard;
+                    const bool isFactoryPatrol =
+                        config.isSurvival() && weaponsFactory.enabled() &&
+                        static_cast<size_t>(i) >= loadFactoryPatrolStart_;
+                    if (config.isDuel()) {
+                        if (i == 0) robotClass = RobotClass::Heavy;
+                        else if (i >= 2) robotClass = RobotClass::Large;
+                    } else if (isFactoryPatrol) {
+                        const size_t pIdx = static_cast<size_t>(i) - loadFactoryPatrolStart_;
+                        robotClass = weaponsFactory.patrolAssignments()[pIdx].robotClass;
+                    } else if (config.isSurvival()) {
+                        if (i == 0 || i == static_cast<int>(loadFactoryPatrolStart_) / 2) {
+                            robotClass = RobotClass::Large;
+                        } else if (i == 8) {
+                            robotClass = RobotClass::Titan;
+                        } else if (i == 3 || i == 10 || i == 19 || i == 26 || i == 32) {
+                            robotClass = RobotClass::ScoutSR1;
+                        } else if (i % 4 == 1) {
+                            robotClass = RobotClass::Heavy;
+                        }
+                    }
+                    auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem, robotClass);
+                    const Vector3 spawn =
+                        isFactoryPatrol
+                            ? weaponsFactory.patrolAssignments()[static_cast<size_t>(i) - loadFactoryPatrolStart_].spawnPosition
+                            : aiSpawns[static_cast<size_t>(i)];
+                    robot->teamId = config.aiTeam(i);
+                    robot->position = spawn;
+                    robot->rig.position = spawn;
+                    robot->rig.yaw = robot->yaw;
+                    robot->rig.pelvisYaw = robot->yaw;
+                    robot->rig.setShader(lighting.getShader());
+                    robot->rig.setMetalTexture(lighting.robotMetalTexture());
+                    if (robotClass == RobotClass::Titan) {
+                        robot->rig.setColors(0x12151du, 0xe23224u);
+                    } else if (robotClass == RobotClass::Large) {
+                        const unsigned int titanBody = (loadLargeIndex_++ % 2 == 0) ? 0x181d25u : 0x1e241fu;
+                        const unsigned int titanAccent = (loadLargeIndex_ % 2 == 1) ? 0xe85a2au : 0xe08a24u;
+                        robot->rig.setColors(titanBody, titanAccent);
+                    } else if (robotClass == RobotClass::ScoutSR1) {
+                        robot->rig.setColors(0x1b222cu, 0xf0a830u);
+                    } else {
+                        robot->rig.setColors(
+                            kAiBodyPalette[static_cast<size_t>(i) % 8u], 0xd88a3a);
+                    }
+                    robot->rig.setVisorColor(robot->teamId == kPlayerTeam ? kAllyVisorColor
+                                                                          : kEnemyVisorColor);
+
+                    Vector3 nearest{};
+                    float nearestDistance = 1e30f;
+                    for (const SpawnPoint& candidate : loadSpawnsScratch_) {
+                        if (candidate.team == robot->teamId) continue;
+                        const float distance = distanceXz(spawn, candidate.position);
+                        if (distance < nearestDistance) {
+                            nearestDistance = distance;
+                            nearest = candidate.position;
+                        }
+                    }
+                    if (nearestDistance < 1e29f) {
+                        const Vector3 direction = toward(spawn, nearest);
+                        robot->yaw = std::atan2(direction.x, direction.z);
+                        robot->rig.yaw = robot->yaw;
+                        robot->rig.pelvisYaw = robot->yaw;
+                        robot->setSearchAnchor(nearest);
+                    } else {
+                        robot->setSearchAnchor(Vector3{});
+                    }
+                    robot->setWorld(&arena, &tacticalMap);
+                    robot->setHighway(&highway);
+                    robot->setCollapseSystem(&collapseSystem);
+                    if (isFactoryPatrol) {
+                        const size_t pIdx = static_cast<size_t>(i) - loadFactoryPatrolStart_;
+                        robot->setPatrolWaypoints(weaponsFactory.patrolAssignments()[pIdx].waypoints);
+                    }
+                    robot->setThinkPhase(static_cast<float>(i) /
+                                         static_cast<float>(std::max<size_t>(1, aiRobots.capacity())));
+                    aiRobots.push_back(std::move(robot));
+                    aiTargets.push_back(aiRobots.back().get());
+                    ++loadCursor_;
+                    if ((loadCursor_ & 3u) == 0u && !withinBudget()) return false;
+                }
+                loadSpawnsScratch_.clear();
+                loadSpawnsScratch_.shrink_to_fit();
+                loadStage_ = 9;
+                if (!withinBudget()) return false;
+            } else if (loadStage_ == 9) {
+                for (AIRobot* robot : aiTargets) {
+                    robot->onFire([this, robot](const LaserShot& shot) {
+                        handleAiShot(*robot, shot);
+                    });
+                    robot->onFireRocket([this, robot](const Vector3& origin, const Vector3& dir) {
+                        handleAiRocket(*robot, origin, dir);
+                    });
+                    robot->onFireArtillery([this, robot](const Vector3& origin, const Vector3& vel) {
+                        handleAiArtillery(*robot, origin, vel);
+                    });
+                    robot->onFireShoulderTurret([this, robot](const LaserShot& shot) {
+                        handleAiTurretShot(*robot, shot);
+                    });
+                }
+
+                // Stable robot refs for collapse interaction (falling-damage + stepping).
+                collapseRobots.push_back(CollapseSystem::RobotTarget{
+                    &player, &player.position, player.rig.build().topHeight,
+                    player.rig.build().radius, false, false});
+                for (const auto& robot : aiRobots) {
+                    const bool isTitan = robot->build().robotClass == RobotClass::Titan;
+                    const bool juggernaut =
+                        robot->build().robotClass == RobotClass::Large || isTitan;
+                    collapseRobots.push_back(CollapseSystem::RobotTarget{
+                        robot.get(), &robot->position, robot->build().topHeight,
+                        robot->build().radius, juggernaut, isTitan});
+                }
+
+                // Search areas: each AI wanders around its own spawn; team matches
+                // share one area per team (centered on the team's spawn row).
+                for (size_t i = 0; i < aiRobots.size(); ++i) {
+                    aiRobots[i]->setSearchCenter(aiSpawns[static_cast<size_t>(i)]);
+                }
+                if (config.isTeamMode()) {
+                    const int teamIds[2] = {kPlayerTeam, kEnemyTeam};
+                    for (int t = 0; t < 2; ++t) {
+                        Vector3 center{};
+                        int count = 0;
+                        for (size_t i = 0; i < aiRobots.size(); ++i) {
+                            if (aiRobots[i]->teamId == teamIds[t]) {
+                                center = Vector3Add(center, aiSpawns[static_cast<size_t>(i)]);
+                                ++count;
+                            }
+                        }
+                        if (count == 0) continue;
+                        teamSearchCenters_[t] =
+                            Vector3Scale(center, 1.0f / static_cast<float>(count));
+                        for (auto& robot : aiRobots) {
+                            if (robot->teamId == teamIds[t]) {
+                                robot->setSearchCenter(teamSearchCenters_[t]);
+                            }
+                        }
+                    }
+                } else if (config.isSurvival()) {
+                    for (auto& robot : aiRobots) {
+                        if (robot->build().robotClass == RobotClass::Large ||
+                            robot->build().robotClass == RobotClass::Titan) {
+                            robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
+                            robot->setSearchRadius(420.0f);
+                        } else {
+                            robot->setSearchRadius(kSurvivalSearchRadius);
+                        }
+                    }
+                } else if (config.isDuel()) {
+                    for (auto& robot : aiRobots) {
+                        if (robot->build().robotClass == RobotClass::Large) {
+                            robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
+                            robot->setSearchRadius(220.0f);
+                        }
+                    }
+                }
+
+                // Minimap world: actual building footprints + the highway deck strip.
+                {
+                    std::vector<MinimapRect> rects;
+                    rects.reserve(buildings.size() + 1);
+                    for (const Building& building : buildings) {
+                        const float hx = std::max(5.5f, (building.boundsMax.x - building.boundsMin.x) * 0.5f);
+                        const float hz = std::max(5.5f, (building.boundsMax.z - building.boundsMin.z) * 0.5f);
+                        rects.push_back(MinimapRect{
+                            Vector2{building.origin.x, building.origin.z}, Vector2{hx, hz}});
+                    }
+                    rects.push_back(MinimapRect{
+                        Vector2{highway.building.origin.x, highway.building.origin.z},
+                        Vector2{6.0f, 110.0f}});
+                    hud.setMinimapWorld(rects);
+                }
+
+                const float camFwdX = std::sin(player.yaw);
+                const float camFwdZ = std::cos(player.yaw);
+                camera.position = Vector3{player.position.x - camFwdX * 8.0f,
+                                          player.position.y + player.rig.build().eyeHeight,
+                                          player.position.z - camFwdZ * 8.0f};
+                camera.target = Vector3{player.position.x + camFwdX * 10.0f,
+                                        player.position.y + player.rig.build().eyeHeight,
+                                        player.position.z + camFwdZ * 10.0f};
+                camera.up = Vector3{0.0f, 1.0f, 0.0f};
+                camera.fovy = kCameraFov;
+                camera.projection = CAMERA_PERSPECTIVE;
+                cameraController.yaw = player.yaw;
+
+                for (const Building& building : buildings) {
+                    for (const auto& piece : building.pieces) {
+                        if (piece && piece->type == PieceType::LightFixture) {
+                            lightFixtures_.push_back(piece.get());
+                            const int cx = static_cast<int>(
+                                std::floor(piece->center.x / kFixtureCellSize));
+                            const int cz = static_cast<int>(
+                                std::floor(piece->center.z / kFixtureCellSize));
+                            fixtureCells_[fixtureCellKey(cx, cz)].push_back(piece.get());
+                        }
+                    }
+                }
+                basementLightIds_.assign(cityLayout.basement.lights.size(), -1);
+                repairBays.configure(cityLayout.repairBays, &lighting);
+                worldMap.configure(cityLayout, buildings);
+                worldMap.setMilitaryBase(&militaryBase);
+                worldMap.setSouthMilitaryBase(&southMilitaryBase);
+                worldMap.setWeaponsFactory(&weaponsFactory);
+                worldMap.revealAround(player.position);
+
+                for (size_t i = 0; i < buildings.size(); ++i) {
+                    const int bcx = static_cast<int>(std::floor(buildings[i].origin.x / kBuildingCellSize));
+                    const int bcz = static_cast<int>(std::floor(buildings[i].origin.z / kBuildingCellSize));
+                    buildingCells_[buildingCellKey(bcx, bcz)].push_back(i);
+                }
+                visibleNearScratch_.reserve(96);
+                visibleFarOrbsScratch_.reserve(128);
+
+                damageSystem.addDeathListener([this](Damageable& entity) { onRobotDeath(entity); });
+                loadStage_ = kLoadStageDone;
+                return true;
+            }
+        }
+        return loadStage_ >= kLoadStageDone;
+    }
+
+    Game(MatchConfig matchConfig, CityLayout prebuiltLayout, bool deferredLoad)
         : config(matchConfig.normalized()),
-          cityLayout(config.isSurvival()
-                         ? makeSurvivalCityLayout(/*southBaseRuined=*/true)
-                         : ((config.isTeamMode() || config.isFfa())
-                                ? makeSurvivalCityLayout(/*southBaseRuined=*/false)
-                                : makeCityLayout())),
+          cityLayout(std::move(prebuiltLayout)),
           arena(cityLayout.arenaSize, cityLayout.northExtension,
                 cityLayout.southExtension) {
-        arena.configureLayout(cityLayout);
-        arena.init(&lighting);
-        lighting.init();
-        soundSystem.init();
-        laserSystem.setSoundSystem(&soundSystem);
-        rocketSystem.setSoundSystem(&soundSystem);
-
-        player.rig.setShader(lighting.getShader());
-        player.rig.setMetalTexture(lighting.robotMetalTexture());
-        // Player and allied visors glow blue; hostile AI visors glow red.
-        player.rig.setVisorColor(kAllyVisorColor);
-        mechLoadout.resetToStock(player.rig.build().robotClass);
-        mechLoadout.syncToRobot(player);
-        debrisSystem.setShader(lighting.getShader());
-        salvageSystem.setShader(lighting.getShader());
-        salvageSystem.setMetalTexture(lighting.robotMetalTexture());
-
-        // Mixed-shape buildings from the deterministic mode-specific layout.
-        buildings.reserve(cityLayout.buildings.size());
-        for (const BuildingSpec& spec : cityLayout.buildings) {
-            buildings.push_back(createBuilding(spec, damageSystem));
+        if (!deferredLoad) {
+            while (!stepDeferredLoad(1.0e6)) {}
         }
-
-        // Oval raised highway around the whole city, with four diagonal ramps
-        // and four destroyed deck sections.
-          highway = createHighway(cityLayout.highway, damageSystem);
-          for (Building& building : buildings) {
-              arena.addBuildingPieces(building.pieces, damageSystem);
-          }
-          propsBuildings.reserve(cityLayout.props.size());
-          for (const std::vector<PropSpec>& group : cityLayout.props) {
-              if (group.empty()) continue;
-              propsBuildings.push_back(makePropsBuilding(group, damageSystem));
-              arena.addBuildingPieces(propsBuildings.back().pieces, damageSystem);
-          }
-          arena.addBuildingPieces(highway.building.pieces, damageSystem);
-        collapseSystem.setHighway(&highway);
-        collapseSystem.onBuildingDestroyed([this](const Building& bld) {
-            salvageSystem.spawnFromDestroyedBuilding(bld, &arena, &lighting,
-                                                     /*preDestroyed=*/false);
-        });
-        for (Building& bld : buildings) {
-            if (bld.decay == BuildingDecay::TotalRuin) {
-                bld.scrapSpawned = true;
-                salvageSystem.spawnFromDestroyedBuilding(bld, &arena, &lighting,
-                                                         /*preDestroyed=*/true);
-            }
-        }
-        player.setHighway(&highway);
-        {
-            MilitaryBaseSpec northSpec = cityLayout.militaryBase;
-            if (config.isFfa()) northSpec.teamId = -1;
-            militaryBase.configure(northSpec, damageSystem, &lighting);
-            arena.setMilitaryBase(&militaryBase);
-
-            MilitaryBaseSpec southSpec = cityLayout.southMilitaryBase;
-            if (config.isTeamMode()) {
-                southSpec.teamId = kPlayerTeam;
-            } else if (config.isFfa()) {
-                southSpec.teamId = -1;
-            }
-            southMilitaryBase.configure(southSpec, damageSystem, &lighting);
-            arena.setSouthMilitaryBase(&southMilitaryBase);
-        }
-        centralTower.configure(cityLayout.centralTower, &lighting);
-        arena.setCentralTower(&centralTower);
-        weaponsFactory.configure(cityLayout.weaponsFactory, &damageSystem, &lighting);
-        arena.setWeaponsFactory(&weaponsFactory);
-        arena.addRayOnlyPieces(weaponsFactory.destructiblePieces(), damageSystem);
-        raisedRailway.configure(cityLayout.railway, &lighting);
-        arena.setRaisedRailway(&raisedRailway);
-        northFrontier.configure(cityLayout.northFrontier, cityLayout.arenaSize, &lighting);
-        arena.setNorthFrontier(&northFrontier);
-        instancedProps.configure(cityLayout, arena);
-        billboards.configure(cityLayout, arena, buildings);
-        cityChunks.configure(buildings);
-        tacticalMap.configure(&arena, &buildings, &highway);
-
-        // Street-lamp placement needs the building footprints so poles are not
-        // generated inside facades.
-        streetLights.init(arena.roads(), &arena);
-
-        player.teamId = kPlayerTeam;
-        configureSpawns();
-
-        if (config.isDuel()) {
-            player.yaw = 0.0f;
-        } else if (config.isSurvival() && playerSpawn.y < -1.0f) {
-            // Spawning inside the Basement North Side Room's Small Robot Factory:
-            // face South (-Z, yaw = PI) out through the archway toward the main hall!
-            player.yaw = PI;
-        } else if (config.isSurvival()) {
-            player.yaw = 0.0f;
-        } else {
-            player.yaw = std::atan2(-playerSpawn.x, -playerSpawn.z);
-        }
-        player.position = playerSpawn;
-        player.rig.position = player.position;
-        player.rig.yaw = player.yaw;
-        player.rig.pelvisYaw = player.yaw;
-
-        std::vector<SpawnPoint> spawns;
-        spawns.push_back(SpawnPoint{playerSpawn, kPlayerTeam, true});
-        for (int i = 0; i < config.aiCount(); ++i) {
-            spawns.push_back(
-                SpawnPoint{aiSpawns[static_cast<size_t>(i)], config.aiTeam(i), false});
-        }
-
-        aiRobots.reserve(static_cast<size_t>(config.aiCount()));
-        aiTargets.reserve(static_cast<size_t>(config.aiCount()));
-        // Deep dark anodized metallic palette: robots stand out sharply
-        // against the lighter matte concrete buildings & streets.
-        static constexpr unsigned int kAiBodyPalette[8] = {
-            0x282d20,  // dark olive steel
-            0x3c1f1a,  // dark crimson-rust alloy
-            0x1e2530,  // dark blued gunmetal
-            0x3a3224,  // dark burnished bronze
-            0x1b2a20,  // dark forest steel
-            0x361a24,  // dark metallic burgundy
-            0x34261a,  // dark copper-umber
-            0x1c1e26,  // dark obsidian graphite
-        };
-        const size_t factoryPatrolStart =
-            (config.isSurvival() && weaponsFactory.enabled() &&
-             config.aiCount() >= static_cast<int>(weaponsFactory.patrolAssignments().size()))
-                ? static_cast<size_t>(config.aiCount()) - weaponsFactory.patrolAssignments().size()
-                : static_cast<size_t>(config.aiCount());
-        int largeIndex = 0;
-        for (int i = 0; i < config.aiCount(); ++i) {
-            // New Game (Survival) and Duel field small Standard mechs, medium
-            // Heavy bird mechs, and 2 colossal wandering 4-laser Large Titans.
-            // The final 9 Survival robots are dedicated Small & Medium patrols
-            // stationed inside the 3 East Weapons Factory buildings.
-            RobotClass robotClass = RobotClass::Standard;
-            const bool isFactoryPatrol =
-                config.isSurvival() && weaponsFactory.enabled() &&
-                static_cast<size_t>(i) >= factoryPatrolStart;
-            if (config.isDuel()) {
-                if (i == 0) robotClass = RobotClass::Heavy;
-                else if (i >= 2) robotClass = RobotClass::Large;
-            } else if (isFactoryPatrol) {
-                const size_t pIdx = static_cast<size_t>(i) - factoryPatrolStart;
-                robotClass = weaponsFactory.patrolAssignments()[pIdx].robotClass;
-            } else if (config.isSurvival()) {
-                if (i == 0 || i == static_cast<int>(factoryPatrolStart) / 2) {
-                    robotClass = RobotClass::Large;
-                } else if (i == 8) {
-                    robotClass = RobotClass::Titan;
-                } else if (i == 3 || i == 10 || i == 19 || i == 26 || i == 32) {
-                    // 5 extra SR1 agile recon scouts distributed across the map
-                    robotClass = RobotClass::ScoutSR1;
-                } else if (i % 4 == 1) {
-                    robotClass = RobotClass::Heavy;
-                }
-            }
-            auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem, robotClass);
-            const Vector3 spawn =
-                isFactoryPatrol
-                    ? weaponsFactory.patrolAssignments()[static_cast<size_t>(i) - factoryPatrolStart].spawnPosition
-                    : aiSpawns[static_cast<size_t>(i)];
-            robot->teamId = config.aiTeam(i);
-            robot->position = spawn;
-            robot->rig.position = spawn;
-            robot->rig.yaw = robot->yaw;
-            robot->rig.pelvisYaw = robot->yaw;
-              robot->rig.setShader(lighting.getShader());
-              robot->rig.setMetalTexture(lighting.robotMetalTexture());
-              if (robotClass == RobotClass::Titan) {
-                  robot->rig.setColors(0x12151du, 0xe23224u);
-              } else if (robotClass == RobotClass::Large) {
-                  const unsigned int titanBody = (largeIndex++ % 2 == 0) ? 0x181d25u : 0x1e241fu;
-                  const unsigned int titanAccent = (largeIndex % 2 == 1) ? 0xe85a2au : 0xe08a24u;
-                  robot->rig.setColors(titanBody, titanAccent);
-              } else if (robotClass == RobotClass::ScoutSR1) {
-                  robot->rig.setColors(0x1b222cu, 0xf0a830u);  // SR1 dark obsidian-titanium & amber-gold
-              } else {
-                  robot->rig.setColors(
-                      kAiBodyPalette[static_cast<size_t>(i) % 8u],
-                      0xd88a3a);  // warm hazard accent, distinct per-robot body
-              }
-              robot->rig.setVisorColor(robot->teamId == kPlayerTeam ? kAllyVisorColor
-                                                                    : kEnemyVisorColor);
-
-            Vector3 nearest{};
-            float nearestDistance = 1e30f;
-            for (const SpawnPoint& candidate : spawns) {
-                if (candidate.team == robot->teamId) continue;
-                const float distance = distanceXz(spawn, candidate.position);
-                if (distance < nearestDistance) {
-                    nearestDistance = distance;
-                    nearest = candidate.position;
-                }
-            }
-            if (nearestDistance < 1e29f) {
-                const Vector3 direction = toward(spawn, nearest);
-                robot->yaw = std::atan2(direction.x, direction.z);
-                robot->rig.yaw = robot->yaw;
-                robot->rig.pelvisYaw = robot->yaw;
-                robot->setSearchAnchor(nearest);
-            } else {
-                robot->setSearchAnchor(Vector3{});
-            }
-            robot->setWorld(&arena, &tacticalMap);
-            robot->setHighway(&highway);
-            if (isFactoryPatrol) {
-                const size_t pIdx = static_cast<size_t>(i) - factoryPatrolStart;
-                robot->setPatrolWaypoints(weaponsFactory.patrolAssignments()[pIdx].waypoints);
-            }
-            robot->setThinkPhase(static_cast<float>(i) /
-                                 static_cast<float>(std::max<size_t>(1, aiRobots.capacity())));
-            aiRobots.push_back(std::move(robot));
-            aiTargets.push_back(aiRobots.back().get());
-        }
-
-        for (AIRobot* robot : aiTargets) {
-            robot->onFire([this, robot](const LaserShot& shot) {
-                handleAiShot(*robot, shot);
-            });
-            robot->onFireRocket([this, robot](const Vector3& origin, const Vector3& dir) {
-                handleAiRocket(*robot, origin, dir);
-            });
-            robot->onFireArtillery([this, robot](const Vector3& origin, const Vector3& vel) {
-                handleAiArtillery(*robot, origin, vel);
-            });
-            robot->onFireShoulderTurret([this, robot](const LaserShot& shot) {
-                handleAiTurretShot(*robot, shot);
-            });
-        }
-
-        // Stable robot refs for collapse interaction (falling-damage + stepping).
-        collapseRobots.push_back(CollapseSystem::RobotTarget{
-            &player, &player.position, player.rig.build().topHeight,
-            player.rig.build().radius, false, false});
-        for (const auto& robot : aiRobots) {
-            const bool isTitan = robot->build().robotClass == RobotClass::Titan;
-            const bool juggernaut =
-                robot->build().robotClass == RobotClass::Large || isTitan;
-            collapseRobots.push_back(CollapseSystem::RobotTarget{
-                robot.get(), &robot->position, robot->build().topHeight,
-                robot->build().radius, juggernaut, isTitan});
-        }
-
-        // Search areas: each AI wanders around its own spawn; team matches
-        // share one area per team (centered on the team's spawn row).
-        for (size_t i = 0; i < aiRobots.size(); ++i) {
-            aiRobots[i]->setSearchCenter(aiSpawns[static_cast<size_t>(i)]);
-        }
-        if (config.isTeamMode()) {
-            const int teamIds[2] = {kPlayerTeam, kEnemyTeam};
-            for (int t = 0; t < 2; ++t) {
-                Vector3 center{};
-                int count = 0;
-                for (size_t i = 0; i < aiRobots.size(); ++i) {
-                    if (aiRobots[i]->teamId == teamIds[t]) {
-                        center = Vector3Add(center, aiSpawns[static_cast<size_t>(i)]);
-                        ++count;
-                    }
-                }
-                if (count == 0) continue;
-                teamSearchCenters_[t] =
-                    Vector3Scale(center, 1.0f / static_cast<float>(count));
-                for (auto& robot : aiRobots) {
-                    if (robot->teamId == teamIds[t]) {
-                        robot->setSearchCenter(teamSearchCenters_[t]);
-                    }
-                }
-            }
-        } else if (config.isSurvival()) {
-            // Survival hostiles patrol around their spawns, while the 2 Large
-            // robots and the roaming Titan Class colossus patrol the entire map.
-            for (auto& robot : aiRobots) {
-                if (robot->build().robotClass == RobotClass::Large ||
-                    robot->build().robotClass == RobotClass::Titan) {
-                    robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
-                    robot->setSearchRadius(420.0f);
-                } else {
-                    robot->setSearchRadius(kSurvivalSearchRadius);
-                }
-            }
-        } else if (config.isDuel()) {
-            // The 2 Large Titans in Duel roam broadly across the city streets.
-            for (auto& robot : aiRobots) {
-                if (robot->build().robotClass == RobotClass::Large) {
-                    robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
-                    robot->setSearchRadius(220.0f);
-                }
-            }
-        }
-
-        // Minimap world: actual building footprints + the highway deck strip.
-        {
-            std::vector<MinimapRect> rects;
-            rects.reserve(buildings.size() + 1);
-            for (const Building& building : buildings) {
-                const float hx = std::max(5.5f, (building.boundsMax.x - building.boundsMin.x) * 0.5f);
-                const float hz = std::max(5.5f, (building.boundsMax.z - building.boundsMin.z) * 0.5f);
-                rects.push_back(MinimapRect{
-                    Vector2{building.origin.x, building.origin.z}, Vector2{hx, hz}});
-            }
-            rects.push_back(MinimapRect{
-                Vector2{highway.building.origin.x, highway.building.origin.z},
-                Vector2{6.0f, 110.0f}});
-            hud.setMinimapWorld(rects);
-        }
-
-        const float camFwdX = std::sin(player.yaw);
-        const float camFwdZ = std::cos(player.yaw);
-        camera.position = Vector3{player.position.x - camFwdX * 8.0f,
-                                  player.position.y + player.rig.build().eyeHeight,
-                                  player.position.z - camFwdZ * 8.0f};
-        camera.target = Vector3{player.position.x + camFwdX * 10.0f,
-                                player.position.y + player.rig.build().eyeHeight,
-                                player.position.z + camFwdZ * 10.0f};
-        camera.up = Vector3{0.0f, 1.0f, 0.0f};
-        camera.fovy = kCameraFov;
-        camera.projection = CAMERA_PERSPECTIVE;
-        cameraController.yaw = player.yaw;
-
-        // Building light fixtures double as point lights: collect and bucket
-        // them spatially once so refreshFixtureLights only visits nearby cells.
-        for (const Building& building : buildings) {
-            for (const auto& piece : building.pieces) {
-                if (piece && piece->type == PieceType::LightFixture) {
-                    lightFixtures_.push_back(piece.get());
-                    const int cx = static_cast<int>(
-                        std::floor(piece->center.x / kFixtureCellSize));
-                    const int cz = static_cast<int>(
-                        std::floor(piece->center.z / kFixtureCellSize));
-                    fixtureCells_[fixtureCellKey(cx, cz)].push_back(piece.get());
-                }
-            }
-        }
-        basementLightIds_.assign(cityLayout.basement.lights.size(), -1);
-        repairBays.configure(cityLayout.repairBays, &lighting);
-        worldMap.configure(cityLayout, buildings);
-        worldMap.setMilitaryBase(&militaryBase);
-        worldMap.setSouthMilitaryBase(&southMilitaryBase);
-        worldMap.setWeaponsFactory(&weaponsFactory);
-        worldMap.revealAround(player.position);
-
-        // Index buildings in a 100u spatial grid for O(local) visibility queries.
-        for (size_t i = 0; i < buildings.size(); ++i) {
-            const int bcx = static_cast<int>(std::floor(buildings[i].origin.x / kBuildingCellSize));
-            const int bcz = static_cast<int>(std::floor(buildings[i].origin.z / kBuildingCellSize));
-            buildingCells_[buildingCellKey(bcx, bcz)].push_back(i);
-        }
-        visibleNearScratch_.reserve(96);
-        visibleFarOrbsScratch_.reserve(128);
-
-        damageSystem.addDeathListener([this](Damageable& entity) { onRobotDeath(entity); });
     }
+
+    explicit Game(MatchConfig matchConfig)
+        : Game(matchConfig, makeLayoutForConfig(matchConfig.normalized()),
+               /*deferredLoad=*/false) {}
 
     /**
      * Radius activation for building fixtures: every alive fixture within
@@ -1609,6 +1700,17 @@ struct Game {
         snapshot.dead = !damageSystem.isAlive(player);
         snapshot.teamId = player.teamId;
         snapshot.isPlayer = true;
+        const RobotBuild& b = player.rig.build();
+        snapshot.torsoHeight = b.torsoTopY;
+        snapshot.headHeight = b.headY;
+        snapshot.legHeight = b.legHeight;
+        snapshot.shoulderX = b.shoulderX;
+        snapshot.legOffsetX = b.legOffsetX;
+        snapshot.hasPartCenters = true;
+        for (int p = 0; p < kRobotPartCount; ++p) {
+            snapshot.partDestroyed[p] = player.parts[p].destroyed;
+            snapshot.partCenters[p] = player.rig.partAimWorld(static_cast<RobotPart>(p));
+        }
         return snapshot;
     }
 
@@ -1624,6 +1726,17 @@ struct Game {
         snapshot.maxShield = robot.maxShield;
         snapshot.dead = !damageSystem.isAlive(robot);
         snapshot.teamId = robot.teamId;
+        const RobotBuild& b = robot.build();
+        snapshot.torsoHeight = b.torsoTopY;
+        snapshot.headHeight = b.headY;
+        snapshot.legHeight = b.legHeight;
+        snapshot.shoulderX = b.shoulderX;
+        snapshot.legOffsetX = b.legOffsetX;
+        snapshot.hasPartCenters = true;
+        for (int p = 0; p < kRobotPartCount; ++p) {
+            snapshot.partDestroyed[p] = robot.parts[p].destroyed;
+            snapshot.partCenters[p] = robot.rig.partAimWorld(static_cast<RobotPart>(p));
+        }
         return snapshot;
     }
 
@@ -1876,6 +1989,7 @@ struct Game {
                                                               : kEnemyVisorColor);
         robot->setWorld(&arena, &tacticalMap);
         robot->setHighway(&highway);
+        robot->setCollapseSystem(&collapseSystem);
         const bool juggernaut = order.robotClass == RobotClass::Large ||
                                 order.robotClass == RobotClass::Titan;
         robot->setSearchRadius(juggernaut ? 420.0f : kSurvivalSearchRadius);

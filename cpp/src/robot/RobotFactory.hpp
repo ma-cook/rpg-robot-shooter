@@ -631,6 +631,8 @@ public:
 
     /** World-space thruster nozzle above the sole of `left`/right foot. */
     [[nodiscard]] Vector3 footWorld(bool left) const;
+    /** World-space aim center for a specific body part (Head/Torso/Arms/Legs). */
+    [[nodiscard]] Vector3 partAimWorld(RobotPart part) const;
 
     // --- Detail-glow anchors (team-colored emissive strips drawn by the
     // world pass; the player's also carry small point lights) -----------
@@ -745,9 +747,12 @@ private:
     // Walk swagger tuning (upper body + aim sway; starts slight, tuned from
     // --smoke-aim captures). All of it scales with (1 - aimBlend) and with the
     // crouch walk-amplitude scale, and settles to zero when idle/airborne.
+    // Small robots (SR1/SR2) use a damped body/camera walk sway so first-person
+    // movement feels steady while leaving arm & reticle aim sway untouched.
     static constexpr float kSwaggerRoll = 0.035f;      // body roll (rad)
     static constexpr float kSwaggerSway = 0.10f;       // lateral sway (units)
     static constexpr float kSwaggerBob = 0.05f;        // vertical dip (units)
+    static constexpr float kSmallRobotBodySwaggerScale = 0.35f;
     static constexpr float kSwaggerAimYaw = 0.03f;     // aim-sway yaw (rad)
     static constexpr float kSwaggerAimPitch = 0.015f;  // aim-sway pitch (rad)
     // Side-step shuffle (aiming gait): lateral leg abduction + step knee lift.

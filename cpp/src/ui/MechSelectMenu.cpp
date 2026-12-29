@@ -4,6 +4,28 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+
+namespace {
+Texture2D loadUiPortrait(const char* filename) {
+    const char* prefixes[] = {
+        "assets/ui/",
+        "../assets/ui/",
+        "cpp/assets/ui/",
+    };
+    char path[256];
+    for (const char* prefix : prefixes) {
+        std::snprintf(path, sizeof(path), "%s%s", prefix, filename);
+        if (!FileExists(path)) continue;
+        Texture2D tex = LoadTexture(path);
+        if (tex.id != 0) {
+            SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+            return tex;
+        }
+    }
+    return Texture2D{};
+}
+}  // namespace
 
 namespace {
 constexpr Color kBg{10, 14, 21, 248};
@@ -39,8 +61,31 @@ void drawStatBar(float x, float y, float w, const char* label,
 }
 }  // namespace
 
+MechSelectMenu::~MechSelectMenu() {
+    unloadPortraits();
+}
+
+void MechSelectMenu::unloadPortraits() {
+    if (IsWindowReady()) {
+        if (sr1Portrait_.id != 0) UnloadTexture(sr1Portrait_);
+        if (sr2Portrait_.id != 0) UnloadTexture(sr2Portrait_);
+    }
+    sr1Portrait_ = Texture2D{};
+    sr2Portrait_ = Texture2D{};
+    portraitsAttempted_ = false;
+}
+
+void MechSelectMenu::ensurePortraitTextures() const {
+    if (portraitsAttempted_ || !IsWindowReady()) return;
+    portraitsAttempted_ = true;
+    sr1Portrait_ = loadUiPortrait("mech_sr1.png");
+    sr2Portrait_ = loadUiPortrait("mech_sr2.png");
+}
+
 void MechSelectMenu::open(StarterMech defaultChoice) {
     selected_ = defaultChoice;
+    armed_ = false;
+    openCooldown_ = 0.16f;
 }
 
 MechSelectMenu::Layout MechSelectMenu::computeLayout() const {
@@ -77,6 +122,21 @@ bool MechSelectMenu::hit(const Rectangle& r, Vector2 p) {
 }
 
 MechSelectAction MechSelectMenu::update() {
+    const float dt = std::clamp(GetFrameTime(), 0.0f, 0.05f);
+    if (openCooldown_ > 0.0f) {
+        openCooldown_ = std::max(0.0f, openCooldown_ - dt);
+    }
+    const bool anyConfirmHeldOrReleased =
+        IsMouseButtonDown(MOUSE_BUTTON_LEFT) || IsMouseButtonReleased(MOUSE_BUTTON_LEFT) ||
+        InputManager::uiConfirmPressed() || InputManager::uiConfirmReleased() ||
+        IsKeyDown(KEY_ENTER) || IsKeyDown(KEY_KP_ENTER);
+    if (!armed_) {
+        if (openCooldown_ <= 0.0f && !anyConfirmHeldOrReleased) {
+            armed_ = true;
+        }
+        return MechSelectAction::None;
+    }
+
     if (InputManager::uiBackPressed()) return MechSelectAction::Back;
     const int pad = InputManager::activeGamepad();
     const bool padLeft = pad >= 0 && IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
@@ -287,7 +347,7 @@ void MechSelectMenu::drawSchematicPreview(const Rectangle& box, StarterMech mech
 }
 
 void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
-                                  bool selected, bool hovered) {
+                                  bool selected, bool hovered) const {
     const bool isSr1 = mech == StarterMech::SR1;
     const RobotBuild b = isSr1 ? scoutSR1Build() : standardBuild();
     const Color accent = isSr1 ? kSr1Accent : kSr2Accent;
@@ -329,7 +389,30 @@ void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
     const float previewW = std::min(196.0f, iw * 0.40f);
     const float previewH = 278.0f;
     const Rectangle previewBox{ix, y, previewW, previewH};
-    drawSchematicPreview(previewBox, mech, accent);
+    ensurePortraitTextures();
+    const Texture2D& portrait = isSr1 ? sr1Portrait_ : sr2Portrait_;
+    if (portrait.id != 0) {
+        DrawRectangleRec(previewBox, Color{11, 16, 25, 245});
+        const float texAspect =
+            static_cast<float>(portrait.width) / std::max(1.0f, static_cast<float>(portrait.height));
+        const float boxAspect = previewBox.width / std::max(1.0f, previewBox.height);
+        float drawW = previewBox.width - 4.0f;
+        float drawH = previewBox.height - 4.0f;
+        if (boxAspect > texAspect) {
+            drawW = drawH * texAspect;
+        } else {
+            drawH = drawW / texAspect;
+        }
+        const Rectangle src{0.0f, 0.0f, static_cast<float>(portrait.width),
+                            static_cast<float>(portrait.height)};
+        const Rectangle dst{previewBox.x + (previewBox.width - drawW) * 0.5f,
+                            previewBox.y + (previewBox.height - drawH) * 0.5f,
+                            drawW, drawH};
+        DrawTexturePro(portrait, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        DrawRectangleLinesEx(previewBox, 1.2f, selected ? accent : Color{52, 74, 102, 185});
+    } else {
+        drawSchematicPreview(previewBox, mech, accent);
+    }
 
     const float statX = ix + previewW + 18.0f;
     const float statW = iw - previewW - 18.0f;
