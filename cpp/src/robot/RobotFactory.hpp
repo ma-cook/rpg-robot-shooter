@@ -237,6 +237,8 @@ struct RobotBuild {
     bool shoulderLasers = false;      // true on 4-laser Large robots
     bool shoulderRocketRight = false; // visible shoulder-mounted rocket on right shoulder
     bool shoulderRocketLeft = false;  // visible shoulder-mounted rocket on left shoulder
+    bool shoulderMissileRight = false; // visible 3-cell homing missile pod on right shoulder
+    bool shoulderMissileLeft = false;  // visible 3-cell homing missile pod on left shoulder
     bool shoulderArtillery = false;   // Titan right-shoulder heavy arching artillery cannon (500u)
     bool shoulderTurret = false;      // Titan left-shoulder independent dual-rifle tracking turret
 
@@ -434,28 +436,35 @@ public:
     // Destroyed limbs (index 0 = left/-X right-visual, 1 = right/+X left-visual).
     bool armDestroyed[2] = {false, false};
     bool legDestroyed[2] = {false, false};
+    /** Optional per-part visibility mask (used for half-finished factory assembly rigs). */
+    bool partHidden[kRobotPartCount] = {false, false, false, false, false, false};
     /** Per-arm handheld weapon visibility (index 0 = -X right arm, 1 = +X left arm). */
     bool handWeaponVisible[2] = {true, true};
 
     /** Update equipped handheld weapons dynamically (e.g. from MechLoadout [U]). */
-    void setEquippedHandWeapons(bool rightArmWeapon, bool leftArmWeapon, bool twoHandedRifle) {
+    void setEquippedHandWeapons(bool rightArmWeapon, bool leftArmWeapon, bool twoHandedRifle,
+                                float rangeOverride = -1.0f, float damageOverride = -1.0f) {
         handWeaponVisible[0] = rightArmWeapon;
         handWeaponVisible[1] = leftArmWeapon;
         if (twoHandedRifle) {
             build_.weaponLoadout = WeaponLoadout::TwoHandedRifle;
-            build_.weaponRange = 350.0f;
-            build_.weaponDamage = 8.0f;
+            build_.weaponRange = rangeOverride > 0.0f ? rangeOverride : 350.0f;
+            build_.weaponDamage = damageOverride > 0.0f ? damageOverride : 8.0f;
         } else if (build_.robotClass == RobotClass::ScoutSR1 &&
                    (rightArmWeapon != leftArmWeapon)) {
             build_.weaponLoadout = WeaponLoadout::TwoHandedPistol;
-            build_.weaponRange = 200.0f;
-            build_.weaponDamage = 5.0f;
+            build_.weaponRange = rangeOverride > 0.0f ? rangeOverride : 200.0f;
+            build_.weaponDamage = damageOverride > 0.0f ? damageOverride : 5.0f;
         } else {
             build_.weaponLoadout = build_.robotClass == RobotClass::Large
                                        ? WeaponLoadout::DualRifles
                                        : WeaponLoadout::DualPistols;
-            build_.weaponRange = build_.robotClass == RobotClass::Large ? 350.0f : 200.0f;
-            build_.weaponDamage = build_.robotClass == RobotClass::Large ? 8.0f : 5.0f;
+            build_.weaponRange = rangeOverride > 0.0f
+                                     ? rangeOverride
+                                     : (build_.robotClass == RobotClass::Large ? 350.0f : 200.0f);
+            build_.weaponDamage = damageOverride > 0.0f
+                                      ? damageOverride
+                                      : (build_.robotClass == RobotClass::Large ? 8.0f : 5.0f);
         }
     }
 
@@ -606,8 +615,21 @@ public:
     [[nodiscard]] bool hasShoulderRocket(bool rightSide) const {
         return rightSide ? build_.shoulderRocketRight : build_.shoulderRocketLeft;
     }
+    /** Enable or disable visible 3-cell homing missile pods (right / left shoulder). */
+    void setShoulderMissiles(bool rightSide, bool leftSide) {
+        build_.shoulderMissileRight = rightSide;
+        build_.shoulderMissileLeft = leftSide;
+    }
+    [[nodiscard]] bool hasShoulderMissile(bool rightSide) const {
+        return rightSide ? build_.shoulderMissileRight : build_.shoulderMissileLeft;
+    }
+    [[nodiscard]] bool hasAnyShoulderMissile() const {
+        return build_.shoulderMissileRight || build_.shoulderMissileLeft;
+    }
     /** True while a rocket warhead is seated visibly in the launcher nozzle. */
     bool shoulderRocketLoaded = true;
+    /** True while the 3 homing missile warheads are seated visibly in the pod tubes. */
+    bool shoulderMissileLoaded = true;
     /** Titan Class animated weapon state (rotary gatling spin, artillery elevation, independent turret). */
     float gatlingSpinAngle = 0.0f;
     float artilleryPitch = 0.42f;       // radians upward from horizon
@@ -616,6 +638,8 @@ public:
 
     /** World-space shoulder-rocket pod nozzle tip (`rightSide`=true for player's right pod). */
     [[nodiscard]] Vector3 rocketMuzzleWorld(bool rightSide = true) const;
+    /** World-space forward launch tube tip (tubeIndex 0..2) of the 3-cell shoulder missile pod. */
+    [[nodiscard]] Vector3 missileMuzzleWorld(bool rightSide, int tubeIndex = 1) const;
     /** World-space muzzle tip of the Titan's right-shoulder large artillery cannon. */
     [[nodiscard]] Vector3 artilleryMuzzleWorld() const;
     /** World-space gimbal pivot of the Titan's left-shoulder independent dual-rifle turret. */

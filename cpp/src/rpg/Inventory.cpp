@@ -28,16 +28,38 @@ constexpr float kEpsilon = 1e-4f;
 }  // namespace
 
 const ItemDef& Inventory::itemDef(ItemId id) {
-    static const ItemDef kEmptyDef{"Empty", "", 1.0f, 0.0f, false, false, false, 0.0f, 0.0f, 0.0f, kMutedText};
-    static const ItemDef kScrapDef{"Scrap Metal", "SCRAP", kScrapMaxStackTons, 1.0f, false, false, false, 0.0f, 0.0f, 0.0f, kScrapColor};
-    static const ItemDef kPistolDef{"Laser Pistol", "PISTOL", 0.4f, 0.4f, true, false, false, 2.0f, 5.0f, 200.0f, Color{102, 218, 255, 255}};
-    static const ItemDef kRifleDef{"Laser Rifle", "RIFLE", 0.8f, 0.8f, true, true, false, 2.0f, 8.0f, 350.0f, Color{255, 162, 68, 255}};
-    static const ItemDef kRocketDef{"Rocket Pod", "ROCKET", 1.0f, 1.0f, true, false, true, 0.0f, 30.0f, 75.0f, Color{248, 112, 64, 255}};
+    static const ItemDef kEmptyDef{"Empty", "", 1.0f, 0.0f, false, false, false, false, 0.0f, 0.0f, 0.0f, kMutedText};
+    static const ItemDef kScrapDef{"Scrap Metal", "SCRAP", kScrapMaxStackTons, 1.0f, false, false, false, false, 0.0f, 0.0f, 0.0f, kScrapColor};
+    static const ItemDef kPistolDef{"Laser Pistol", "PISTOL", 0.4f, 0.4f, true, false, false, false, 2.0f, 5.0f, 200.0f, Color{102, 218, 255, 255}};
+    static const ItemDef kRifleDef{"Laser Rifle", "RIFLE", 0.8f, 0.8f, true, false, true, false, 2.0f, 8.0f, 350.0f, Color{255, 162, 68, 255}};
+    static const ItemDef kRocketDef{"Rocket Pod", "ROCKET", 1.0f, 1.0f, true, false, false, true, 0.0f, 30.0f, 75.0f, Color{248, 112, 64, 255}};
+    static const ItemDef kMissileDef{"Missile Pod", "MISSILE", 1.0f, 1.0f, true, false, false, true, 0.0f, 18.0f, 500.0f, Color{255, 74, 92, 255}};
+    static const ItemDef kSteelDef{"Steel", "STEEL (2X)", 1.0f, 1.0f, false, false, false, false, 0.0f, 0.0f, 0.0f, Color{176, 212, 242, 255}};
+    static const ItemDef kPistolMk2Def{"Mk-II Pulse Pistol", "PISTOL II", 0.4f, 0.4f, true, false, false, false, 1.8f, 6.5f, 240.0f, Color{84, 245, 224, 255}};
+    static const ItemDef kRifleMk2Def{"Mk-II Rail Rifle", "RIFLE II", 0.8f, 0.8f, true, false, true, false, 1.8f, 10.5f, 420.0f, Color{255, 214, 86, 255}};
+    static const ItemDef kRocketMk2Def{"Mk-II Siege Rocket", "ROCKET II", 1.0f, 1.0f, true, false, false, true, 0.0f, 40.0f, 105.0f, Color{255, 168, 54, 255}};
+    static const ItemDef kPartHeadDef{"SR2 Head Unit", "HEAD", 0.4f, 0.4f, false, true, false, false, 0.0f, 38.0f, 0.0f, Color{110, 232, 185, 255}};
+    static const ItemDef kPartTorsoDef{"SR2 Torso Core", "TORSO", 0.8f, 0.8f, false, true, false, false, 0.0f, 125.0f, 0.0f, Color{110, 232, 185, 255}};
+    static const ItemDef kPartArmDef{"SR2 Servo Arm", "ARM", 0.5f, 0.5f, false, true, false, false, 0.0f, 50.0f, 0.0f, Color{110, 232, 185, 255}};
+    static const ItemDef kPartLegDef{"SR2 Stride Leg", "LEG", 0.6f, 0.6f, false, true, false, false, 0.0f, 63.0f, 0.0f, Color{110, 232, 185, 255}};
+    static const ItemDef kPartReactorDef{"Mk-I Fusion Reactor", "REACTOR", 0.8f, 0.8f, false, true, false, false, 50.0f, 7.0f, 0.0f, Color{116, 218, 255, 255}};
+    static const ItemDef kPartJumpJetsDef{"SR2 Jump Jets", "JUMP JETS", 0.5f, 0.5f, false, true, false, false, 5.0f, 34.0f, 0.0f, Color{255, 188, 76, 255}};
     switch (id) {
-        case ItemId::ScrapMetal:        return kScrapDef;
-        case ItemId::LaserPistol:       return kPistolDef;
-        case ItemId::LaserRifle:        return kRifleDef;
-        case ItemId::ShoulderRocketPod: return kRocketDef;
+        case ItemId::ScrapMetal:           return kScrapDef;
+        case ItemId::LaserPistol:          return kPistolDef;
+        case ItemId::LaserRifle:           return kRifleDef;
+        case ItemId::ShoulderRocketPod:    return kRocketDef;
+        case ItemId::ShoulderMissilePod:   return kMissileDef;
+        case ItemId::Steel:                return kSteelDef;
+        case ItemId::LaserPistolMk2:       return kPistolMk2Def;
+        case ItemId::LaserRifleMk2:        return kRifleMk2Def;
+        case ItemId::ShoulderRocketPodMk2: return kRocketMk2Def;
+        case ItemId::PartHead:             return kPartHeadDef;
+        case ItemId::PartTorso:            return kPartTorsoDef;
+        case ItemId::PartArm:              return kPartArmDef;
+        case ItemId::PartLeg:              return kPartLegDef;
+        case ItemId::PartReactor:          return kPartReactorDef;
+        case ItemId::PartJumpJets:         return kPartJumpJetsDef;
         case ItemId::None: break;
     }
     return kEmptyDef;
@@ -62,6 +84,18 @@ float Inventory::totalWeightOf(ItemId id) const {
         if (slot.id == id && !slot.empty()) total += slot.weightTons;
     }
     return total;
+}
+
+float Inventory::spendScrapEquivalent(float scrapCostTons) {
+    if (scrapCostTons <= kEpsilon) return 0.0f;
+    float paid = removeItem(ItemId::ScrapMetal, scrapCostTons);
+    const float remaining = scrapCostTons - paid;
+    if (remaining > kEpsilon) {
+        const float steelNeeded = remaining / kSteelScrapMultiplier;
+        const float steelSpent = removeItem(ItemId::Steel, steelNeeded);
+        paid += steelSpent * kSteelScrapMultiplier;
+    }
+    return paid;
 }
 
 int Inventory::usedSlotCount() const {
@@ -454,28 +488,53 @@ void Inventory::drawOverlay() const {
 
         if (filled) {
             const ItemDef& def = itemDef(slot.id);
-            if (slot.id == ItemId::ScrapMetal) {
-                ui::drawScrapMetalIcon(sx + 24.0f, sy + 7.0f, 30.0f);
+            if (slot.id == ItemId::ScrapMetal || slot.id == ItemId::Steel) {
+                if (slot.id == ItemId::Steel) {
+                    ui::drawSteelIcon(sx + 24.0f, sy + 7.0f, 30.0f);
+                } else {
+                    ui::drawScrapMetalIcon(sx + 24.0f, sy + 7.0f, 30.0f);
+                }
                 const char* amt = TextFormat("%.2f t", slot.weightTons);
                 const int amtW = MeasureText(amt, 13);
                 DrawText(amt, static_cast<int>(sx + slotW - 8.0f - amtW),
                          static_cast<int>(sy + 11.0f), 13, def.accent);
-                const char* cap = TextFormat("/ %.1ft", def.maxStackTons);
+                const char* cap = (slot.id == ItemId::Steel)
+                                      ? "2X SCRAP"
+                                      : TextFormat("/ %.1ft", def.maxStackTons);
                 const int capW = MeasureText(cap, 10);
                 DrawText(cap, static_cast<int>(sx + slotW - 8.0f - capW),
-                         static_cast<int>(sy + 26.0f), 10, kMutedText);
+                         static_cast<int>(sy + 26.0f), 10,
+                         slot.id == ItemId::Steel ? Color{140, 232, 255, 225} : kMutedText);
                 const Rectangle bar{sx + 6.0f, sy + kSlotH - 10.0f, slotW - 12.0f, 5.0f};
                 DrawRectangleRec(bar, kTrackBg);
                 const float stackFrac = std::clamp(slot.weightTons / def.maxStackTons, 0.0f, 1.0f);
                 DrawRectangleRec(Rectangle{bar.x, bar.y, bar.width * stackFrac, bar.height},
                                  def.accent);
             } else {
-                if (slot.id == ItemId::LaserPistol) {
-                    ui::drawPistolIcon(sx + 22.0f, sy + 8.0f, 28.0f);
-                } else if (slot.id == ItemId::LaserRifle) {
-                    ui::drawRifleIcon(sx + 20.0f, sy + 8.0f, 32.0f);
-                } else if (slot.id == ItemId::ShoulderRocketPod) {
-                    ui::drawRocketPodIcon(sx + 22.0f, sy + 8.0f, 28.0f);
+                if (slot.id == ItemId::LaserPistol || slot.id == ItemId::LaserPistolMk2) {
+                    ui::drawPistolIcon(sx + 22.0f, sy + 8.0f, 28.0f,
+                                       slot.id == ItemId::LaserPistolMk2 ? def.accent : WHITE);
+                } else if (slot.id == ItemId::LaserRifle || slot.id == ItemId::LaserRifleMk2) {
+                    ui::drawRifleIcon(sx + 20.0f, sy + 8.0f, 32.0f,
+                                      slot.id == ItemId::LaserRifleMk2 ? def.accent : WHITE);
+                } else if (slot.id == ItemId::ShoulderRocketPod ||
+                           slot.id == ItemId::ShoulderRocketPodMk2) {
+                    ui::drawRocketPodIcon(sx + 22.0f, sy + 8.0f, 28.0f,
+                                          slot.id == ItemId::ShoulderRocketPodMk2 ? def.accent : WHITE);
+                } else if (slot.id == ItemId::ShoulderMissilePod) {
+                    ui::drawMissilePodIcon(sx + 22.0f, sy + 8.0f, 28.0f);
+                } else if (slot.id == ItemId::PartHead) {
+                    ui::drawMechPartIcon(0, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                } else if (slot.id == ItemId::PartTorso) {
+                    ui::drawMechPartIcon(1, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                } else if (slot.id == ItemId::PartArm) {
+                    ui::drawMechPartIcon(2, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                } else if (slot.id == ItemId::PartLeg) {
+                    ui::drawMechPartIcon(3, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                } else if (slot.id == ItemId::PartReactor) {
+                    ui::drawMechPartIcon(4, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                } else if (slot.id == ItemId::PartJumpJets) {
+                    ui::drawMechPartIcon(5, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
                 }
                 const int lblW = MeasureText(def.shortLabel, 11);
                 DrawText(def.shortLabel, static_cast<int>(sx + slotW - 8.0f - lblW),
@@ -484,7 +543,9 @@ void Inventory::drawOverlay() const {
                 const int wtW = MeasureText(wt, 10);
                 DrawText(wt, static_cast<int>(sx + slotW - 8.0f - wtW),
                          static_cast<int>(sy + 27.0f), 10, kMutedText);
-                const char* tag = def.twoHanded ? "2-HAND" : (def.shoulderWeapon ? "SHOULDER" : "1-HAND");
+                const char* tag = def.isMechPart
+                                      ? "MECH PART"
+                                      : (def.twoHanded ? "2-HAND" : (def.shoulderWeapon ? "SHOULDER" : "1-HAND"));
                 DrawText(tag, static_cast<int>(sx + 8.0f),
                          static_cast<int>(sy + kSlotH - 13.0f), 9, Fade(kBodyText, 0.72f));
             }

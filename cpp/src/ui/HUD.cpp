@@ -389,6 +389,7 @@ void HUD::draw() {
                              (jumpjetMaxFuel_ > 0.0f ? 1 : 0) +
                              (dashMaxFuel_ > 0.0f ? 1 : 0) +
                              (rocketReady_ >= 0.0f ? 1 : 0) +
+                             (missileLock_.equipped ? 1 : 0) +
                              (expVisible_ ? 1 : 0);
         const float panelHeight = kPanelHeaderHeight + kDiagramHeight +
                                   static_cast<float>(fuelRows) * kJumpjetRowHeight;
@@ -451,6 +452,13 @@ void HUD::draw() {
                 rocketReady_ < 1.0f ? Fade(kRocketBar, 0.42f) : kRocketBar;
             drawFuelRow(rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight,
                         rocketReady_ * 100.0f, 100.0f, rocketColor, "RKT");
+        }
+        if (missileLock_.equipped) {
+            constexpr Color kMissileBar{255, 66, 78, 255};
+            const Color missileColor =
+                missileLock_.cooldownReady < 1.0f ? Fade(kMissileBar, 0.42f) : kMissileBar;
+            drawFuelRow(rowsY + static_cast<float>(rowIndex++) * kJumpjetRowHeight,
+                        missileLock_.cooldownReady * 100.0f, 100.0f, missileColor, "MSL");
         }
         if (expVisible_) {
             const float expRowY =
@@ -516,6 +524,117 @@ void HUD::draw() {
         if (spectating_) {
             drawCenteredPanelText(TextFormat("SPECTATING ALLY %d", spectatorNumber_), 48,
                                   kSpectatorFontSize);
+        }
+    }
+
+    // --- Shoulder Missile Target-Lock Red Square & Weapons Lock Meter --------
+    if (!gameOver_ && missileLock_.active && missileLock_.onScreen) {
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) *
+                                                   (missileLock_.locked ? 11.0f : 6.0f));
+        // Tighten the red tracking square slightly as lock approaches 100%.
+        const float tighten = 1.0f + (1.0f - missileLock_.lockFrac) * 0.22f;
+        const float sz = std::clamp(missileLock_.boxSize * tighten, 38.0f, 190.0f);
+        const float half = sz * 0.5f;
+        const float bx = missileLock_.screenCenter.x - half;
+        const float by = missileLock_.screenCenter.y - half;
+        const Rectangle sq{bx, by, sz, sz};
+
+        const Color redMain =
+            missileLock_.locked
+                ? Color{255, static_cast<unsigned char>(34 + 34 * pulse),
+                        static_cast<unsigned char>(42 + 24 * pulse), 245}
+                : (missileLock_.losingLock
+                       ? Color{255, 118, 52, static_cast<unsigned char>(160 + 85 * pulse)}
+                       : Color{242, 48, 54, 225});
+        const Color redDim = Fade(redMain, 0.45f);
+
+        // Crisp red square outline around the target.
+        DrawRectangleLinesEx(sq, missileLock_.locked ? 2.4f : 1.7f, redMain);
+
+        // Reinforced red corner brackets for high-visibility tactical lock feel.
+        const float br = std::clamp(sz * 0.22f, 8.0f, 22.0f);
+        const float th = missileLock_.locked ? 3.2f : 2.4f;
+        // Top-left
+        DrawLineEx(Vector2{bx - 1.0f, by}, Vector2{bx + br, by}, th, redMain);
+        DrawLineEx(Vector2{bx, by - 1.0f}, Vector2{bx, by + br}, th, redMain);
+        // Top-right
+        DrawLineEx(Vector2{bx + sz - br, by}, Vector2{bx + sz + 1.0f, by}, th, redMain);
+        DrawLineEx(Vector2{bx + sz, by - 1.0f}, Vector2{bx + sz, by + br}, th, redMain);
+        // Bottom-left
+        DrawLineEx(Vector2{bx - 1.0f, by + sz}, Vector2{bx + br, by + sz}, th, redMain);
+        DrawLineEx(Vector2{bx, by + sz - br}, Vector2{bx, by + sz + 1.0f}, th, redMain);
+        // Bottom-right
+        DrawLineEx(Vector2{bx + sz - br, by + sz}, Vector2{bx + sz + 1.0f, by + sz}, th, redMain);
+        DrawLineEx(Vector2{bx + sz, by + sz - br}, Vector2{bx + sz, by + sz + 1.0f}, th, redMain);
+
+        // Subtle center lock diamond when fully locked.
+        if (missileLock_.locked) {
+            const float cx = missileLock_.screenCenter.x;
+            const float cy = missileLock_.screenCenter.y;
+            const float d = 7.0f;
+            DrawLineEx(Vector2{cx, cy - d}, Vector2{cx + d, cy}, 1.6f, redDim);
+            DrawLineEx(Vector2{cx + d, cy}, Vector2{cx, cy + d}, 1.6f, redDim);
+            DrawLineEx(Vector2{cx, cy + d}, Vector2{cx - d, cy}, 1.6f, redDim);
+            DrawLineEx(Vector2{cx - d, cy}, Vector2{cx, cy - d}, 1.6f, redDim);
+        }
+
+        // Top tag: lock status + range.
+        const char* statusTag =
+            missileLock_.locked
+                ? (missileLock_.cooldownReady >= 0.999f ? "LOCKED [MMB]" : "LOCKED (RELOAD)")
+                : (missileLock_.losingLock ? "REACQUIRE" : "LOCKING");
+        const char* header = TextFormat("%s  %.0fm", statusTag, missileLock_.distance);
+        const int hdrFont = 11;
+        const int hdrW = MeasureText(header, hdrFont);
+        const float hdrX = missileLock_.screenCenter.x - static_cast<float>(hdrW) * 0.5f;
+        const float hdrY = by - 16.0f;
+        DrawRectangle(static_cast<int>(hdrX - 4.0f), static_cast<int>(hdrY - 2.0f),
+                      hdrW + 8, hdrFont + 4, Color{10, 12, 18, 185});
+        DrawText(header, static_cast<int>(hdrX), static_cast<int>(hdrY), hdrFont, redMain);
+
+        // Weapons Lock Meter directly underneath the red square!
+        const float meterW = std::max(74.0f, sz);
+        const float meterH = 7.0f;
+        const float meterX = missileLock_.screenCenter.x - meterW * 0.5f;
+        const float meterY = by + sz + 7.0f;
+        const Rectangle meterTrack{meterX, meterY, meterW, meterH};
+        DrawRectangleRec(meterTrack, Color{12, 14, 20, 215});
+        DrawRectangleLinesEx(meterTrack, 1.0f, redMain);
+        const float lockFillW = (meterW - 2.0f) * std::clamp(missileLock_.lockFrac, 0.0f, 1.0f);
+        if (lockFillW > 0.5f) {
+            const Color fillCol = missileLock_.locked ? Color{255, 56, 64, 250}
+                                                      : Color{238, 62, 68, 235};
+            DrawRectangleRec(Rectangle{meterX + 1.0f, meterY + 1.0f, lockFillW, meterH - 2.0f},
+                             fillCol);
+        }
+
+        // Percentage / lock timer caption under the meter.
+        const int pct = static_cast<int>(std::clamp(missileLock_.lockFrac, 0.0f, 1.0f) * 100.0f + 0.5f);
+        const char* meterCaption =
+            missileLock_.locked
+                ? "WEAPONS LOCK 100%"
+                : TextFormat("LOCK %d%%", pct);
+        const int capFont = 10;
+        const int capW = MeasureText(meterCaption, capFont);
+        DrawText(meterCaption,
+                 static_cast<int>(missileLock_.screenCenter.x - static_cast<float>(capW) * 0.5f),
+                 static_cast<int>(meterY + meterH + 3.0f), capFont, redMain);
+
+        // When reticle moves off target, show remaining grace window & 1s re-acquire bar.
+        if (missileLock_.losingLock) {
+            const float graceY = meterY + meterH + 15.0f;
+            const Rectangle graceTrack{meterX, graceY, meterW, 4.0f};
+            DrawRectangleRec(graceTrack, Color{14, 14, 18, 200});
+            const float gFill = meterW * std::clamp(missileLock_.graceFrac, 0.0f, 1.0f);
+            if (gFill > 0.5f) {
+                DrawRectangleRec(Rectangle{meterX, graceY, gFill, 4.0f},
+                                 Color{255, 168, 56, 235});
+            }
+            if (missileLock_.reacquireFrac > 0.01f) {
+                const float rFill = meterW * std::clamp(missileLock_.reacquireFrac, 0.0f, 1.0f);
+                DrawRectangleRec(Rectangle{meterX, graceY, rFill, 4.0f},
+                                 Color{110, 245, 140, 245});
+            }
         }
     }
 

@@ -3013,7 +3013,9 @@ bool runCombatSmokeTests() {
                          (b.rampBottomZ - b.rampTopZ) >= 60.0f &&
                          b.rampTopZ < -100.0f &&
                          b.hasGate && b.hasSideRoom && b.hasSmallRobotFactory &&
-                         b.pillars.size() >= 18 && b.sideRoomPillars.size() >= 4 &&
+                         b.hasAllySideRoom &&
+                         b.pillars.size() == 16 && b.sideRoomPillars.size() == 2 &&
+                         b.allyRoomPillars.size() == 2 &&
                          hasEastBypass && hasWestBypass && rampMiddleClear;
 
         // Walk player robot smoothly North down the South ramp from street (rampTopZ - 2, y=0)
@@ -3655,6 +3657,11 @@ bool runCombatSmokeTests() {
 
         // 4. Approach from -forward side, walk inside bay, open Repair Slider popup,
         //    screenshot it with Inventory panel icon visible, then run 5s cycle at 100%!
+        // Park AI bots far south so the North Base Titan doesn't interrupt the isolated repair-bay test.
+        for (auto& bot : bayGame.aiRobots) {
+            bot->position = Vector3{0.0f, 0.0f, -520.0f};
+            bot->rig.position = bot->position;
+        }
         bayGame.player.position = Vector3Add(northBay.position, Vector3Scale(fwd, -5.2f));
         bayGame.player.rig.position = bayGame.player.position;
         bayGame.frame(kSmokeDelta);  // registers approach from -forward side!
@@ -4365,13 +4372,17 @@ bool runCombatSmokeTests() {
 
         if (heavyBot != nullptr && largeBot != nullptr) {
             heavyBot->position = Vector3{0.0f, 0.0f, 18.0f};
+            heavyBot->yaw = 0.0f;
             heavyBot->rig.position = heavyBot->position;
+            heavyBot->rig.yaw = 0.0f;
             heavyBot->shield = 0.0f;
             lGame.damageSystem.applyDamage(*heavyBot, 5000.0f, heavyBot->position,
                                            RobotPart::Torso);
 
             largeBot->position = Vector3{22.0f, 0.0f, 18.0f};
+            largeBot->yaw = 0.0f;
             largeBot->rig.position = largeBot->position;
+            largeBot->rig.yaw = 0.0f;
             largeBot->shield = 0.0f;
             lGame.damageSystem.applyDamage(*largeBot, 5000.0f, largeBot->position,
                                            RobotPart::Torso);
@@ -4396,6 +4407,8 @@ bool runCombatSmokeTests() {
                 lGame.player.position = Vector3{firstRiflePos.x, 0.0f, firstRiflePos.z - 5.2f};
                 lGame.player.rig.position = lGame.player.position;
                 lGame.player.yaw = 0.0f;
+                lGame.player.rig.yaw = 0.0f;
+                lGame.player.rig.pelvisYaw = 0.0f;
                 lGame.cameraController.firstPerson = true;
                 lGame.cameraController.yaw = 0.0f;
                 lGame.cameraController.pitch = -0.82f;
@@ -5601,8 +5614,14 @@ bool runCombatSmokeTests() {
                 ++survLarge;
             }
         }
+        const MilitaryBaseSpec& northMb = detailGame.cityLayout.militaryBase;
+        const Vector3 northGatePos{northMb.center.x, 0.0f, northMb.center.z - northMb.halfZ};
+        const bool titanNearNorthBase =
+            survTitanPtr != nullptr &&
+            Vector3Distance(survTitanPtr->position, northGatePos) < 50.0f &&
+            survTitanPtr->position.z < northGatePos.z - 4.0f;
         const bool titanSurvivalSpawnOk =
-            survTitans == 1 && survLarge == 2 &&
+            survTitans == 1 && survLarge == 2 && titanNearNorthBase &&
             detailGame.aiRobots.size() == kMaxSurvivalAiRobots;
 
         // Verify dual rotary gatlings fire ~100 shots/sec up to 300u, arcing
@@ -6650,10 +6669,12 @@ bool runCombatSmokeTests() {
             near(pSr1Game.player.maxEnergy, kLaserEnergyMax) &&
             pSr1Game.mechLoadout.rightHand() == ItemId::LaserPistol &&
             pSr1Game.mechLoadout.leftHand() == ItemId::None &&
-            pSr1Game.mechLoadout.rightShoulder() == ItemId::None &&
+            pSr1Game.mechLoadout.rightShoulder() == ItemId::ShoulderMissilePod &&
             pSr1Game.mechLoadout.leftShoulder() == ItemId::ShoulderRocketPod &&
             pSr1Game.player.rig.hasShoulderRocket(false) &&
             !pSr1Game.player.rig.hasShoulderRocket(true) &&
+            pSr1Game.player.rig.hasShoulderMissile(true) &&
+            !pSr1Game.player.rig.hasShoulderMissile(false) &&
             std::strcmp(pb.partNames.head, "SR1-R1 RECON HEAD") == 0 &&
             std::strcmp(pb.partNames.reactor, "MK-I FUSION CORE") == 0;
 
@@ -7981,6 +8002,713 @@ bool runCombatSmokeTests() {
              "titan-artillery-collapse-smoke: canopyRepos=%d closeRepos=%d instantCollapse=%d",
              titanArtillerySafeReposOk, titanArtilleryCloseReposOk,
              titanWalkCollapseInstantOk);
+
+    // --- Shoulder-Mounted 3-Cell Homing Missile Launcher + Weapons Lock ------
+    // Verifies:
+    //  1) SR2 mounts missile pod on spare Left shoulder, SR1 on spare Right shoulder.
+    //  2) 30% of SR1/SR2 AI in New Game (Survival) carry it; 100% of Skirmish AI carry it.
+    //  3) 3.0s lock-on required before MMB fires; losing reticle drops lock unless
+    //     re-acquired for >= 1.0s within the grace window.
+    //  4) Fires 3 homing missiles at a time up to 500u range, launching forward
+    //     horizontally or arcing upward over buildings based on aim pitch.
+    //  5) AI robots follow the same 3.0s lock rule and fire 3-missile salvos.
+    //  6) HUD projects the red tracking square + weapons lock meter underneath.
+    bool mslMountsOk = false;
+    bool mslDistOk = false;
+    bool mslLockRulesOk = false;
+    bool mslSalvoRangeHudOk = false;
+    bool mslArcOverBldOk = false;
+    bool mslAiFireOk = false;
+    {
+        // 1. Player SR1 & SR2 spare-shoulder mounts + New Game 30% vs Skirmish 100%.
+        Game survGame(MatchConfig::survival(kMaxSurvivalAiRobots, StarterMech::SR2));
+        survGame.smokeMode = true;
+        MatchConfig sr1DuelCfg = MatchConfig::duel();
+        sr1DuelCfg.starterMech = StarterMech::SR1;
+        Game sr1Game(sr1DuelCfg);
+        sr1Game.smokeMode = true;
+        Game teamGame(MatchConfig::team(2, 2));
+        teamGame.smokeMode = true;
+
+        mslMountsOk =
+            survGame.mechLoadout.leftShoulder() == ItemId::ShoulderMissilePod &&
+            survGame.mechLoadout.rightShoulder() == ItemId::ShoulderRocketPod &&
+            survGame.player.rig.hasShoulderMissile(false) &&
+            !survGame.player.rig.hasShoulderMissile(true) &&
+            sr1Game.mechLoadout.rightShoulder() == ItemId::ShoulderMissilePod &&
+            sr1Game.mechLoadout.leftShoulder() == ItemId::ShoulderRocketPod &&
+            sr1Game.player.rig.hasShoulderMissile(true) &&
+            !sr1Game.player.rig.hasShoulderMissile(false);
+
+        int survSmallTotal = 0;
+        int survSmallWithMsl = 0;
+        for (const auto& bot : survGame.aiRobots) {
+            const RobotClass c = bot->build().robotClass;
+            if (c == RobotClass::Standard || c == RobotClass::ScoutSR1) {
+                ++survSmallTotal;
+                if (bot->hasShoulderMissile()) ++survSmallWithMsl;
+            }
+        }
+        const float survRatio =
+            survSmallTotal > 0 ? static_cast<float>(survSmallWithMsl) /
+                                     static_cast<float>(survSmallTotal)
+                               : 0.0f;
+        bool allDuelHaveMsl = !sr1Game.aiRobots.empty();
+        for (const auto& bot : sr1Game.aiRobots) {
+            if (!bot->hasShoulderMissile()) allDuelHaveMsl = false;
+        }
+        bool allTeamHaveMsl = !teamGame.aiRobots.empty();
+        for (const auto& bot : teamGame.aiRobots) {
+            if (!bot->hasShoulderMissile()) allTeamHaveMsl = false;
+        }
+        mslDistOk = survSmallTotal >= 10 && survRatio >= 0.25f && survRatio <= 0.35f &&
+                    allDuelHaveMsl && allTeamHaveMsl;
+
+        // 2. Exact MissileLockTracker rules (3.0s lock, 1.0s re-acquire within grace, loss if < 1s).
+        {
+            Damageable dummyA, dummyB;
+            MissileLockTracker tr;
+            // Hold reticle on dummyA for 2.4s -> NOT locked yet.
+            for (int f = 0; f < 144; ++f) tr.update(kSmokeDelta, &dummyA, true);
+            const bool notEarly = tr.isActive() && !tr.isLocked() && tr.lockFraction() > 0.75f;
+            // Hold 0.7s more (total 3.1s) -> LOCKED!
+            for (int f = 0; f < 42; ++f) tr.update(kSmokeDelta, &dummyA, true);
+            const bool lockedAt3s = tr.isLocked() && tr.lockFraction() >= 0.999f;
+
+            // Leave target for 1.2s, then return for >= 1.05s within grace -> lock PRESERVED!
+            for (int f = 0; f < 72; ++f) tr.update(kSmokeDelta, nullptr, true);
+            const bool inGrace = tr.losingLock && tr.isLocked();
+            for (int f = 0; f < 64; ++f) tr.update(kSmokeDelta, &dummyA, true);
+            const bool savedBy1s = tr.isLocked() && !tr.losingLock;
+
+            // Leave target for 1.8s, briefly graze for 0.4s (< 1.0s), then leave for 1.2s -> LOST!
+            for (int f = 0; f < 108; ++f) tr.update(kSmokeDelta, nullptr, true);
+            for (int f = 0; f < 24; ++f) tr.update(kSmokeDelta, &dummyA, true);
+            for (int f = 0; f < 72; ++f) tr.update(kSmokeDelta, nullptr, true);
+            const bool lostUnder1s = !tr.isLocked() && !tr.isActive();
+
+            // Fresh acquire on dummyB works cleanly.
+            for (int f = 0; f < 185; ++f) tr.update(kSmokeDelta, &dummyB, true);
+            const bool lockedB = tr.isLocked() && tr.target == &dummyB;
+            mslLockRulesOk = notEarly && lockedAt3s && inGrace && savedBy1s &&
+                             lostUnder1s && lockedB;
+        }
+
+        // 3. Player lock-on HUD (red square + lock meter), MMB 3-missile salvo, 500u range!
+        {
+            Game mGame(MatchConfig::duel());
+            mGame.smokeMode = true;
+            // Park extra bots out of sight; place target #0 cleanly 420u away on flat sky lane
+            // (testing > 350u rifle range and <= 500u missile range!).
+            for (size_t i = 1; i < mGame.aiRobots.size(); ++i) {
+                mGame.aiRobots[i]->position = Vector3{0.0f, 0.0f, -520.0f};
+                mGame.aiRobots[i]->rig.position = mGame.aiRobots[i]->position;
+            }
+            AIRobot* tgt = mGame.aiRobots[0].get();
+            // Elevated clear-sky test lane (y=120) so no city buildings interfere with 420u LOS.
+            mGame.player.position = Vector3{0.0f, 120.0f, -180.0f};
+            mGame.player.rig.position = mGame.player.position;
+            mGame.player.yaw = 0.0f;
+            mGame.player.rig.yaw = 0.0f;
+            mGame.player.rig.pelvisYaw = 0.0f;
+            mGame.cameraController.firstPerson = true;
+            mGame.cameraController.yaw = 0.0f;
+            mGame.cameraController.pitch = 0.0f;
+
+            // First confirm target at 540u (> 500u max range) CANNOT acquire lock.
+            tgt->position = Vector3{0.0f, 120.0f, 360.0f};
+            tgt->rig.position = tgt->position;
+            mGame.cameraController.syncTransformAndAim();
+            for (int f = 0; f < 30; ++f) mGame.updatePlayerMissileLock(kSmokeDelta);
+            const bool blockedPast500 = !mGame.playerMissileLock().isActive();
+
+            // Move target to 420u (inside 500u range), hold reticle on it for 3.1s.
+            tgt->position = Vector3{0.0f, 120.0f, 240.0f};
+            tgt->rig.position = tgt->position;
+            mGame.cameraController.syncTransformAndAim();
+            // Cannot fire before lock completes.
+            mGame.updatePlayerMissileLock(kSmokeDelta);
+            const bool blockedBeforeLock = !mGame.firePlayerMissiles();
+            for (int f = 0; f < 190; ++f) {
+                mGame.cameraController.syncTransformAndAim();
+                mGame.updatePlayerMissileLock(kSmokeDelta);
+            }
+            mGame.updateHud();
+            const HudMissileLock& hLock = mGame.hud.missileLock();
+            const bool hudLockOk =
+                hLock.equipped && hLock.active && hLock.locked && hLock.onScreen &&
+                hLock.lockFrac >= 0.99f && hLock.distance > 400.0f && hLock.distance <= 500.0f;
+
+            // Capture screenshot of the red tracking square + weapons lock meter on a closer
+            // target (42u away on the street) so visual verification is crystal clear!
+            {
+                const Vector3 savedP = mGame.player.position;
+                const Vector3 savedT = tgt->position;
+                mGame.player.position = Vector3{0.0f, 0.0f, -20.0f};
+                mGame.player.rig.position = mGame.player.position;
+                tgt->position = Vector3{0.0f, 0.0f, 22.0f};
+                tgt->rig.position = tgt->position;
+                mGame.cameraController.syncTransformAndAim();
+                mGame.updateHud();
+                mGame.lighting.update(kSmokeDelta);
+                mGame.draw();
+                mGame.draw();
+                TakeScreenshot("smoke-missile-lock.png");
+                mGame.player.position = savedP;
+                mGame.player.rig.position = savedP;
+                tgt->position = savedT;
+                tgt->rig.position = savedT;
+                mGame.cameraController.syncTransformAndAim();
+            }
+
+            // Fire via middle-mouse trigger -> spawns 3 homing missiles pointing horizontally!
+            const float hpBefore = tgt->totalPartsHealth() + mGame.damageSystem.getShield(*tgt);
+            mGame.input.setMissileState(true);
+            const bool fired = mGame.firePlayerMissiles();
+            mGame.input.setMissileState(false);
+            const int spawnedCount = mGame.rocketSystem.homingMissileCount();
+            const RocketSystem::RocketState m0 = mGame.rocketSystem.rocketState(0);
+            const bool horizLaunchOk =
+                m0.isHomingMissile && m0.velocity.z > 60.0f && std::fabs(m0.velocity.y) < 12.0f;
+
+            // Step RocketSystem up to 8s so the 3-missile salvo homes across 420u and hits!
+            for (int f = 0; f < 480; ++f) {
+                mGame.rocketSystem.update(kSmokeDelta);
+                if (mGame.rocketSystem.homingMissileCount() == 0) break;
+            }
+            const float hpAfter = tgt->totalPartsHealth() + mGame.damageSystem.getShield(*tgt);
+            const bool hitAt420u = hpAfter < hpBefore - 15.0f;
+
+            mslSalvoRangeHudOk = blockedPast500 && blockedBeforeLock && hudLockOk &&
+                                 fired && spawnedCount == 3 && horizLaunchOk && hitAt420u;
+        }
+
+        // 4. Upward aim-angle arc clears a tall intervening building and hits target behind it!
+        {
+            DamageSystem aDs;
+            Arena aArena(400.0f);
+            BuildingSpec wallSpec{};
+            wallSpec.position = Vector3{0.0f, 0.0f, 24.0f};
+            wallSpec.floorsOverride = 3;  // ~13u tall building right between shooter and target
+            wallSpec.yaw = 0.0f;
+            wallSpec.seed = 42u;
+            std::vector<Building> aBlds;
+            aBlds.push_back(createBuilding(wallSpec, aDs));
+            aArena.addBuildingPieces(aBlds[0].pieces, aDs);
+            const float bldTopY = aBlds[0].boundsMax.y;
+
+            RocketSystem aRockets(aDs, &aArena, nullptr, nullptr);
+            PlayerRobot shooter(aDs, &aArena, nullptr);
+            shooter.position = Vector3{0.0f, 0.0f, 0.0f};
+            shooter.rig.position = shooter.position;
+            shooter.rig.setShoulderMissiles(false, true);
+
+            AIRobot targetBot(aDs, nullptr, RobotClass::Standard);
+            targetBot.teamId = kEnemyTeam;
+            targetBot.position = Vector3{0.0f, 0.0f, 76.0f};
+            targetBot.rig.position = targetBot.position;
+            const float hpBefore = targetBot.totalPartsHealth() + aDs.getShield(targetBot);
+
+            // Pitch up ~50 deg to loft the 3-missile salvo cleanly over the building!
+            constexpr float kUpPitch = 0.88f;
+            const Vector3 loftDir{0.0f, std::sin(kUpPitch), std::cos(kUpPitch)};
+            Vector3 origins[3] = {
+                shooter.rig.missileMuzzleWorld(false, 0),
+                shooter.rig.missileMuzzleWorld(false, 1),
+                shooter.rig.missileMuzzleWorld(false, 2),
+            };
+            const bool loftFired = aRockets.fireMissileSalvo(
+                origins, loftDir, &shooter, &targetBot,
+                Vector3{0.0f, targetBot.build().torsoTopY, 76.0f},
+                targetBot.build().torsoTopY, true);
+            float peakY = 0.0f;
+            for (int f = 0; f < 300; ++f) {
+                aRockets.update(kSmokeDelta);
+                for (int i = 0; i < aRockets.rocketCount(); ++i) {
+                    peakY = std::max(peakY, aRockets.rocketState(i).position.y);
+                }
+                if (aRockets.homingMissileCount() == 0) break;
+            }
+            const float hpAfter = targetBot.totalPartsHealth() + aDs.getShield(targetBot);
+            mslArcOverBldOk = loftFired && peakY > bldTopY + 3.0f && hpAfter < hpBefore - 15.0f;
+        }
+
+        // 5. AI robot equipped with shoulder missiles acquires 3.0s lock and fires 3 missiles!
+        {
+            DamageSystem aiDs;
+            Arena aiArena(400.0f);
+            TacticalMap aiMap;
+            aiMap.configure(&aiArena, nullptr, nullptr);
+            AIRobot mslAi(aiDs, nullptr, RobotClass::Standard);
+            mslAi.teamId = kEnemyTeam;
+            mslAi.setWorld(&aiArena, &aiMap);
+            mslAi.rig.setShoulderMissiles(false, true);
+            mslAi.position = Vector3{0.0f, 0.0f, 0.0f};
+            mslAi.yaw = 0.0f;
+            mslAi.rig.position = mslAi.position;
+            mslAi.rig.yaw = 0.0f;
+
+            PlayerRobot targetP(aiDs, &aiArena, nullptr);
+            targetP.teamId = kPlayerTeam;
+            targetP.position = Vector3{0.0f, 0.0f, 80.0f};
+            AiTargetSnapshot pSnap{};
+            pSnap.entity = &targetP;
+            pSnap.position = targetP.position;
+            pSnap.yaw = PI;
+            pSnap.health = targetP.health;
+            pSnap.maxHealth = targetP.maxHealth;
+            pSnap.teamId = kPlayerTeam;
+            pSnap.isPlayer = true;
+            pSnap.torsoHeight = targetP.rig.build().torsoTopY;
+            mslAi.notifyAttackedBy(&targetP, targetP.position);
+
+            int aiSalvoEvents = 0;
+            bool aiLockedBefore3s = false;
+            mslAi.onFireMissile([&](const AIRobot::MissileLaunchEvent& ev) {
+                if (ev.target == &targetP) ++aiSalvoEvents;
+            });
+            for (int f = 0; f < 240; ++f) {
+                mslAi.update(kSmokeDelta, {pSnap});
+                if (f < 150 && aiSalvoEvents > 0) aiLockedBefore3s = true;
+                if (aiSalvoEvents > 0) break;
+            }
+            mslAiFireOk = !aiLockedBefore3s && aiSalvoEvents >= 1;
+        }
+    }
+    passed = passed && mslMountsOk && mslDistOk && mslLockRulesOk &&
+             mslSalvoRangeHudOk && mslArcOverBldOk && mslAiFireOk;
+    TraceLog(LOG_INFO,
+             "shoulder-missile-smoke: mounts=%d dist=%d lockRules=%d salvoRangeHud=%d arcBld=%d aiFire=%d",
+             mslMountsOk, mslDistOk, mslLockRulesOk, mslSalvoRangeHudOk,
+             mslArcOverBldOk, mslAiFireOk);
+
+    // --- Shipping Containers (Open City/Yard + 3 Unopened Factory Crates),
+    //     Steel (2x Scrap Cost), and Upgraded Mk-II Weapons -------------------
+    bool scOpenScatterOk = false;
+    bool scFactoryLootOk = false;
+    bool scSteelDoubleOk = false;
+    bool scMk2WeaponsOk = false;
+    bool scSaveLoadOk = false;
+    {
+        Game scGame(MatchConfig::survival(kMaxSurvivalAiRobots, StarterMech::SR2));
+        scGame.smokeMode = true;
+
+        // 1. Open shipping containers scattered around empty city areas AND factory yard.
+        const auto& allC = scGame.shippingContainers.containers();
+        bool cityClearOfBlds = true;
+        for (const auto& c : allC) {
+            if (c.isLootable || c.inWeaponsFactory) continue;
+            for (const BuildingSpec& b : scGame.cityLayout.buildings) {
+                const float dx = c.position.x - b.position.x;
+                const float dz = c.position.z - b.position.z;
+                if (dx * dx + dz * dz < 8.0f * 8.0f) {
+                    cityClearOfBlds = false;
+                    break;
+                }
+            }
+        }
+        scOpenScatterOk =
+            scGame.shippingContainers.openCityCount() >= 20 &&
+            scGame.shippingContainers.openFactoryYardCount() >= 6 &&
+            cityClearOfBlds;
+
+        // 2. Verify 3 unopened factory containers (1 per building: Handgun, Rifle, Rocket),
+        //    each inside its building footprint holding 1.0t Steel + matching Mk-II weapon.
+        int foundBuildings[3] = {0, 0, 0};
+        bool lootDefsOk = (scGame.shippingContainers.lootableCount() == 3);
+        Vector3 lootPositions[3]{};
+        for (const auto& c : allC) {
+            if (!c.isLootable) continue;
+            if (c.factoryBuildingIdx < 0 || c.factoryBuildingIdx > 2) {
+                lootDefsOk = false;
+                continue;
+            }
+            const int bi = c.factoryBuildingIdx;
+            ++foundBuildings[bi];
+            lootPositions[bi] = c.position;
+            const auto& fp = scGame.weaponsFactory.facilityFootprints()[static_cast<size_t>(bi)];
+            const bool insideBld =
+                c.position.x > fp.minXZ.x && c.position.x < fp.maxXZ.x &&
+                c.position.z > fp.minXZ.y && c.position.z < fp.maxXZ.y;
+            const ItemId expectedWep =
+                (bi == 0) ? ItemId::LaserPistolMk2
+                          : ((bi == 1) ? ItemId::LaserRifleMk2 : ItemId::ShoulderRocketPodMk2);
+            if (!insideBld || c.opened || std::fabs(c.steelRemainingTons - 1.0f) > 1e-3f ||
+                c.weaponItem != expectedWep || c.weaponTaken) {
+                lootDefsOk = false;
+            }
+        }
+        lootDefsOk = lootDefsOk && foundBuildings[0] == 1 && foundBuildings[1] == 1 &&
+                     foundBuildings[2] == 1;
+
+        // Capture screenshot of the unopened Handgun Factory container + [E] prompt,
+        // then walk up and loot all 3 factory containers with [E]!
+        scGame.player.position = Vector3{lootPositions[0].x + 9.5f, 0.0f, lootPositions[0].z};
+        scGame.player.rig.position = scGame.player.position;
+        scGame.player.yaw = -PI * 0.5f;  // face -X toward the crate doors
+        scGame.player.rig.yaw = scGame.player.yaw;
+        scGame.cameraController.firstPerson = true;
+        scGame.cameraController.yaw = -PI * 0.5f;
+        scGame.cameraController.pitch = -0.10f;
+        scGame.cameraController.syncTransformAndAim();
+        scGame.hud.setPointerLocked(true);
+        scGame.updateHud();
+        scGame.lighting.update(kSmokeDelta);
+        scGame.draw();
+        scGame.draw();
+        TakeScreenshot("smoke-factory-crate.png");
+
+        bool allOpened = true;
+        for (int bi = 0; bi < 3; ++bi) {
+            const Vector3 approach{lootPositions[bi].x + 8.5f, 0.0f, lootPositions[bi].z};
+            std::string msg;
+            if (!scGame.shippingContainers.tryInteract(approach, scGame.inventory, &msg, &scGame.lighting)) {
+                allOpened = false;
+            }
+        }
+        scGame.shippingContainers.update(1.0f);  // doors swing fully open
+        scFactoryLootOk =
+            lootDefsOk && allOpened &&
+            std::fabs(scGame.inventory.totalWeightOf(ItemId::Steel) - 3.0f) < 1e-3f &&
+            scGame.inventory.totalWeightOf(ItemId::LaserPistolMk2) > 0.35f &&
+            scGame.inventory.totalWeightOf(ItemId::LaserRifleMk2) > 0.75f &&
+            scGame.inventory.totalWeightOf(ItemId::ShoulderRocketPodMk2) > 0.95f;
+
+        // 3. Steel counts as DOUBLE toward scrap metal costs (3.0t Steel == 6.0t scrap value;
+        //    repairing a 5.0t damaged Repair Bay leaves exactly 0.5t Steel == 1.0t scrap eq!).
+        const float eqBefore = scGame.inventory.effectiveScrapValueTons();
+        const bool bayRepairedWithSteel =
+            scGame.repairBays.repairDamagedBay(0, scGame.inventory, &scGame.lighting);
+        const float steelLeft = scGame.inventory.totalWeightOf(ItemId::Steel);
+        const float eqAfter = scGame.inventory.effectiveScrapValueTons();
+        scSteelDoubleOk =
+            std::fabs(eqBefore - 6.0f) < 1e-3f &&
+            bayRepairedWithSteel &&
+            !scGame.repairBays.bays()[0].damaged &&
+            std::fabs(steelLeft - 0.5f) < 1e-3f &&
+            std::fabs(eqAfter - 1.0f) < 1e-3f;
+
+        // 4. Upgraded Mk-II weapons have better stats & fire with upgraded stats!
+        const ItemDef& p1 = Inventory::itemDef(ItemId::LaserPistol);
+        const ItemDef& p2 = Inventory::itemDef(ItemId::LaserPistolMk2);
+        const ItemDef& r1 = Inventory::itemDef(ItemId::LaserRifle);
+        const ItemDef& r2 = Inventory::itemDef(ItemId::LaserRifleMk2);
+        const ItemDef& k1 = Inventory::itemDef(ItemId::ShoulderRocketPod);
+        const ItemDef& k2 = Inventory::itemDef(ItemId::ShoulderRocketPodMk2);
+        const bool defsBetter =
+            p2.weaponDamage > p1.weaponDamage && p2.weaponRange > p1.weaponRange &&
+            p2.weaponEnergyUse < p1.weaponEnergyUse &&
+            r2.weaponDamage > r1.weaponDamage && r2.weaponRange > r1.weaponRange &&
+            r2.weaponEnergyUse < r1.weaponEnergyUse &&
+            k2.weaponDamage > k1.weaponDamage && k2.weaponRange > k1.weaponRange &&
+            RocketSystem::kMk2Cooldown < RocketSystem::kCooldown;
+
+        // Equip Mk-II Rail Rifle & Mk-II Siege Rocket from inventory and verify combat stats!
+        int mk2RifleSlot = -1;
+        int mk2RocketSlot = -1;
+        for (int s = 0; s < Inventory::kSlotCount; ++s) {
+            const ItemId sid = scGame.inventory.slots()[static_cast<size_t>(s)].id;
+            if (sid == ItemId::LaserRifleMk2) mk2RifleSlot = s;
+            if (sid == ItemId::ShoulderRocketPodMk2) mk2RocketSlot = s;
+        }
+        const bool eqMk2Rifle =
+            mk2RifleSlot >= 0 &&
+            scGame.mechLoadout.equipFromInventorySlot(
+                mk2RifleSlot, MechLoadout::Slot::LeftHand, scGame.inventory);
+        const bool eqMk2Rocket =
+            mk2RocketSlot >= 0 &&
+            scGame.mechLoadout.equipFromInventorySlot(
+                mk2RocketSlot, MechLoadout::Slot::RightShoulder, scGame.inventory);
+        scGame.mechLoadout.syncToRobot(scGame.player);
+        scGame.rocketSystem.setRocketPodUpgraded(scGame.mechLoadout.hasMk2ShoulderRocket());
+
+        // Fire Mk-II Rail Rifle at a 390u sky target (beyond 350u stock rifle, inside 420u Mk-II!).
+        scGame.player.position = Vector3{0.0f, 130.0f, 0.0f};
+        scGame.player.rig.position = scGame.player.position;
+        scGame.player.yaw = 0.0f;
+        scGame.player.rig.yaw = 0.0f;
+        scGame.player.rig.aimArms(0.0f, 1.0f);
+        BuildingPiece farMk2Target;
+        farMk2Target.type = PieceType::WallPanel;
+        farMk2Target.center = Vector3{0.0f, 135.0f, 390.0f};
+        farMk2Target.half = Vector3{10.0f, 10.0f, 1.0f};
+        farMk2Target.health = farMk2Target.maxHealth = 100.0f;
+        farMk2Target.baseColor = WHITE;
+        scGame.damageSystem.registerEntity(farMk2Target);
+        const Vector3 farAim{0.0f, 135.0f, 390.0f};
+        scGame.firePlayerVolley(&farAim);
+        const bool mk2RifleHit390 = std::fabs(farMk2Target.health - (100.0f - r2.weaponDamage)) < 1e-2f;
+        const bool mk2RocketStatOk =
+            scGame.mechLoadout.hasMk2ShoulderRocket() &&
+            std::fabs(scGame.rocketSystem.activeCooldown() - RocketSystem::kMk2Cooldown) < 1e-3f;
+        scMk2WeaponsOk = defsBetter && eqMk2Rifle && eqMk2Rocket &&
+                         mk2RifleHit390 && mk2RocketStatOk;
+
+        // 5. Save/Load persistence of looted containers, Steel, and equipped Mk-II weapons!
+        const std::string scSaveDir = "saves_containers_smoke";
+        const GameSaveData scSnap = scGame.captureSaveData();
+        GameSaveData scReloaded{};
+        if (SaveSystem::saveToSlot(0, scSnap, scSaveDir) &&
+            SaveSystem::loadFromSlot(0, scReloaded, scSaveDir)) {
+            Game loadedSc(scReloaded.config);
+            loadedSc.smokeMode = true;
+            loadedSc.applySaveData(scReloaded);
+            const auto states = loadedSc.shippingContainers.captureLootStates();
+            bool allLootedSaved = (states.size() == 3);
+            for (const auto& st : states) {
+                if (!st.opened || st.steelRemainingTons > 1e-3f || !st.weaponTaken) {
+                    allLootedSaved = false;
+                }
+            }
+            scSaveLoadOk =
+                allLootedSaved &&
+                std::fabs(loadedSc.inventory.totalWeightOf(ItemId::Steel) - 0.5f) < 1e-3f &&
+                loadedSc.mechLoadout.leftHand() == ItemId::LaserRifleMk2 &&
+                loadedSc.mechLoadout.rightShoulder() == ItemId::ShoulderRocketPodMk2;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(scSaveDir, ec);
+    }
+    passed = passed && scOpenScatterOk && scFactoryLootOk && scSteelDoubleOk &&
+             scMk2WeaponsOk && scSaveLoadOk;
+    TraceLog(LOG_INFO,
+             "shipping-containers-steel-smoke: openScatter=%d factoryLoot=%d steel2x=%d mk2Weapons=%d saveLoad=%d",
+             scOpenScatterOk, scFactoryLootOk, scSteelDoubleOk, scMk2WeaponsOk, scSaveLoadOk);
+
+    // --- Basement 60% Fewer Pillars + East Ally Side Room + Half-Finished SR2
+    //     Assembly Terminal + Allied Companion AI (Follow / Sentry / Return) ---
+    bool afPillarsAndRoomOk = false;
+    bool afHalfFinishedOk = false;
+    bool afTerminalWarningOk = false;
+    bool afFollowAndAttackOk = false;
+    bool afSentryModeOk = false;
+    bool afReturnAndDockOk = false;
+    bool afSaveLoadOk = false;
+    {
+        Game afGame(MatchConfig::survival());
+        afGame.smokeMode = true;
+        const BasementSpec& b = afGame.cityLayout.basement;
+
+        // 1. 60% fewer main basement pillars (40 -> 16) + East Ally Side Room
+        //    matching the North side room footprint (88u x 64u) right nearby.
+        const float northW = b.sideRoomMaxX - b.sideRoomMinX;
+        const float northD = b.sideRoomMaxZ - b.sideRoomMinZ;
+        const float eastW  = b.allyRoomMaxZ - b.allyRoomMinZ;
+        const float eastD  = b.allyRoomMaxX - b.allyRoomMinX;
+        afPillarsAndRoomOk =
+            b.enabled && b.hasAllySideRoom &&
+            b.pillars.size() == 16 &&
+            std::fabs(northW - eastW) < 0.5f &&
+            std::fabs(northD - eastD) < 0.5f &&
+            afGame.arena.inBasementAllySideRoom(b.allyFactoryPos.x, b.allyFactoryPos.z);
+
+        // 2. Half-finished SR2 starts with ONLY 1 Leg (LeftLeg), Torso, and Head.
+        const RobotRig& drig = afGame.allyFactory.displayRig();
+        afHalfFinishedOk =
+            afGame.allyFactory.enabled() &&
+            !afGame.allyFactory.isPoweredUp() &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::Head) == ItemId::PartHead &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::Torso) == ItemId::PartTorso &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::LeftLeg) == ItemId::PartLeg &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::RightLeg) == ItemId::None &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::LeftArm) == ItemId::None &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::RightArm) == ItemId::None &&
+            afGame.allyFactory.slotItem(AllyFactorySystem::Slot::Reactor) == ItemId::None &&
+            !drig.partHidden[static_cast<int>(RobotPart::Head)] &&
+            !drig.partHidden[static_cast<int>(RobotPart::Torso)] &&
+            !drig.partHidden[static_cast<int>(RobotPart::LegL)] &&
+            drig.partHidden[static_cast<int>(RobotPart::LegR)] &&
+            drig.partHidden[static_cast<int>(RobotPart::ArmL)] &&
+            drig.partHidden[static_cast<int>(RobotPart::ArmR)];
+
+        // Capture screenshot of the East Ally Side Room factory bay holding the
+        // half-finished 1-leg SR2 upright with overhead cables & stabilizer clamps!
+        afGame.player.position = Vector3{b.allyFactoryPos.x - 16.0f, b.floorY, b.allyFactoryPos.z - 8.0f};
+        afGame.player.rig.position = afGame.player.position;
+        afGame.player.yaw = std::atan2(b.allyFactoryPos.x - afGame.player.position.x,
+                                       b.allyFactoryPos.z - afGame.player.position.z);
+        afGame.player.rig.yaw = afGame.player.yaw;
+        afGame.cameraController.firstPerson = true;
+        afGame.cameraController.yaw = afGame.player.yaw;
+        afGame.cameraController.pitch = 0.04f;
+        afGame.cameraController.syncTransformAndAim();
+        afGame.hud.setPointerLocked(true);
+        afGame.lighting.update(kSmokeDelta);
+        afGame.refreshFixtureLights(afGame.camera.position);
+        afGame.updateHeadlights();
+        afGame.updateHud();
+        afGame.draw();
+        afGame.draw();
+        TakeScreenshot("smoke-ally-factory.png");
+
+        // 3. Cannot power up while missing core parts; collect spare parts cache
+        //    from the workshop crate, open CRT Assembly Terminal (capture screenshot),
+        //    install the 4 missing core parts -> missing optional parts warning triggers ->
+        //    confirmPowerUp() succeeds!
+        const auto blockedAct = afGame.allyFactory.requestPowerUp();
+        const bool blockedWhenMissingCore =
+            !afGame.allyFactory.canPowerUp() &&
+            blockedAct == AllyFactorySystem::UiAction::None &&
+            !afGame.allyFactory.isWarningOpen();
+
+        const bool gotParts = afGame.allyFactory.collectSparePartsCache(afGame.inventory);
+        afGame.allyFactory.openTerminal();
+        afGame.inventory.setOpen(true);
+        afGame.draw();
+        afGame.draw();
+        TakeScreenshot("smoke-ally-terminal.png");
+
+        const auto findInvSlot = [&](ItemId id) -> int {
+            for (int s = 0; s < Inventory::kSlotCount; ++s) {
+                if (afGame.inventory.slots()[static_cast<size_t>(s)].id == id) return s;
+            }
+            return -1;
+        };
+        const bool instLeg = afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::PartLeg), AllyFactorySystem::Slot::RightLeg, afGame.inventory);
+        const bool instArmL = afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::PartArm), AllyFactorySystem::Slot::LeftArm, afGame.inventory);
+        const bool instArmR = afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::PartArm), AllyFactorySystem::Slot::RightArm, afGame.inventory);
+        const bool instReactor = afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::PartReactor), AllyFactorySystem::Slot::Reactor, afGame.inventory);
+
+        const bool readyAfterCore = afGame.allyFactory.canPowerUp() &&
+                                    afGame.allyFactory.hasMissingOptionalParts();
+        const auto warnAct = afGame.allyFactory.requestPowerUp();
+        const bool warningOpened =
+            warnAct == AllyFactorySystem::UiAction::None && afGame.allyFactory.isWarningOpen();
+        const auto confirmAct = afGame.allyFactory.confirmPowerUp();
+        afTerminalWarningOk =
+            blockedWhenMissingCore && gotParts &&
+            instLeg && instArmL && instArmR && instReactor &&
+            readyAfterCore && warningOpened &&
+            confirmAct == AllyFactorySystem::UiAction::PowerUpAlly;
+
+        // Also equip a pair of Laser Pistols so the powered-up ally can shoot targets!
+        afGame.inventory.addItem(ItemId::LaserPistol, Inventory::itemDef(ItemId::LaserPistol).unitWeightTons);
+        afGame.inventory.addItem(ItemId::LaserPistol, Inventory::itemDef(ItemId::LaserPistol).unitWeightTons);
+        (void)afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::LaserPistol), AllyFactorySystem::Slot::LeftHand, afGame.inventory);
+        (void)afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::LaserPistol), AllyFactorySystem::Slot::RightHand, afGame.inventory);
+        afGame.allyFactory.closeTerminal();
+        afGame.inventory.setOpen(false);
+
+        // 4. Power up ally -> spawns live companion SR2; verify Follow movement +
+        //    attacking an enemy target in range!
+        AIRobot* ally = afGame.spawnCompanionAlly(nullptr, afGame.allyFactory.factoryFacingYaw(),
+                                                  AllyCommandMode::Follow);
+        // Place player & ally in the wide basement hall so Follow & combat have clear LOS.
+        const Vector3 allyStart{20.0f, b.floorY, 40.0f};
+        ally->position = allyStart;
+        ally->rig.position = allyStart;
+        afGame.player.position = Vector3{20.0f, b.floorY, -25.0f};
+        afGame.player.rig.position = afGame.player.position;
+        for (int f = 0; f < 90; ++f) {
+            afGame.frame(kSmokeDelta);
+        }
+        const float movedTowardPlayer = allyStart.z - ally->position.z;
+
+        // Place a live enemy right in front of the ally and mark it as player's target!
+        AIRobot* testEnemy = nullptr;
+        for (const auto& bot : afGame.aiRobots) {
+            if (bot->teamId == kEnemyTeam && afGame.damageSystem.isAlive(*bot) &&
+                bot->build().robotClass == RobotClass::Standard) {
+                testEnemy = bot.get();
+                break;
+            }
+        }
+        bool followDamagedEnemy = false;
+        if (testEnemy != nullptr) {
+            testEnemy->position = Vector3{20.0f, b.floorY, ally->position.z - 28.0f};
+            testEnemy->rig.position = testEnemy->position;
+            afGame.lastPlayerTarget_ = testEnemy;
+            const float effBefore =
+                testEnemy->totalPartsHealth() + afGame.damageSystem.getShield(*testEnemy);
+            for (int f = 0; f < 90; ++f) {
+                afGame.frame(kSmokeDelta);
+            }
+            const float effAfter =
+                testEnemy->totalPartsHealth() + afGame.damageSystem.getShield(*testEnemy);
+            followDamagedEnemy = effAfter < effBefore - 1.0f;
+        }
+        afFollowAndAttackOk =
+            ally != nullptr && afGame.allyFactory.isPoweredUp() &&
+            ally->teamId == kPlayerTeam &&
+            movedTowardPlayer > 8.0f && followDamagedEnemy;
+
+        // 5. Sentry Mode: switch ally to Sentry, walk player far away -> ally stays
+        //    planted at its Sentry spot while shooting enemies in range!
+        afGame.allyFactory.setCommandMode(AllyCommandMode::Sentry);
+        const Vector3 sentryAnchor = ally->position;
+        afGame.player.position = Vector3{-65.0f, b.floorY, -60.0f};
+        afGame.player.rig.position = afGame.player.position;
+        bool sentryShotEnemy = false;
+        if (testEnemy != nullptr && afGame.damageSystem.isAlive(*testEnemy)) {
+            testEnemy->position = Vector3{sentryAnchor.x + 26.0f, b.floorY, sentryAnchor.z};
+            testEnemy->rig.position = testEnemy->position;
+            const float effBefore =
+                testEnemy->totalPartsHealth() + afGame.damageSystem.getShield(*testEnemy);
+            for (int f = 0; f < 75; ++f) {
+                afGame.frame(kSmokeDelta);
+            }
+            const float effAfter =
+                testEnemy->totalPartsHealth() + afGame.damageSystem.getShield(*testEnemy);
+            sentryShotEnemy = effAfter < effBefore - 1.0f;
+        }
+        const float sentryDrift = Vector3Distance(sentryAnchor, ally->position);
+        afSentryModeOk = sentryDrift < 0.5f && sentryShotEnemy;
+
+        // 6. Return to Factory: command ally back to East Basement Ally Factory,
+        //    simulate until it walks through the archway and docks automatically!
+        if (testEnemy != nullptr) {
+            testEnemy->position = Vector3{-240.0f, 0.0f, -240.0f};
+            testEnemy->rig.position = testEnemy->position;
+        }
+        afGame.allyFactory.setCommandMode(AllyCommandMode::ReturningToFactory);
+        for (int f = 0; f < 1400; ++f) {
+            afGame.frame(kSmokeDelta);
+            if (!afGame.allyFactory.isPoweredUp() && afGame.companionAi_ == nullptr) break;
+        }
+        // Once docked back in the factory bay, verify parts can be removed/changed again!
+        const bool canEditAgain =
+            !afGame.allyFactory.isPoweredUp() &&
+            afGame.companionAi_ == nullptr &&
+            afGame.allyFactory.removeSlotToInventory(
+                AllyFactorySystem::Slot::RightHand, afGame.inventory);
+        afReturnAndDockOk = canEditAgain;
+
+        // 7. Save/Load persistence: re-install pistol, power up, save, reload, and verify!
+        (void)afGame.allyFactory.installFromInventorySlot(
+            findInvSlot(ItemId::LaserPistol), AllyFactorySystem::Slot::RightHand, afGame.inventory);
+        AIRobot* ally2 = afGame.spawnCompanionAlly(nullptr, afGame.allyFactory.factoryFacingYaw(),
+                                                   AllyCommandMode::Sentry);
+        const Vector3 savedAllyPos = ally2->position;
+        const std::string afSaveDir = "saves_ally_factory_smoke";
+        const GameSaveData afSnap = afGame.captureSaveData();
+        GameSaveData afReloaded{};
+        if (SaveSystem::saveToSlot(0, afSnap, afSaveDir) &&
+            SaveSystem::loadFromSlot(0, afReloaded, afSaveDir)) {
+            Game loadedAf(afReloaded.config);
+            loadedAf.smokeMode = true;
+            loadedAf.applySaveData(afReloaded);
+            afSaveLoadOk =
+                loadedAf.allyFactory.isPoweredUp() &&
+                loadedAf.allyFactory.commandMode() == AllyCommandMode::Sentry &&
+                loadedAf.companionAi_ != nullptr &&
+                Vector3Distance(loadedAf.companionAi_->position, savedAllyPos) < 0.25f &&
+                loadedAf.allyFactory.slotItem(AllyFactorySystem::Slot::Reactor) == ItemId::PartReactor;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(afSaveDir, ec);
+    }
+    passed = passed && afPillarsAndRoomOk && afHalfFinishedOk && afTerminalWarningOk &&
+             afFollowAndAttackOk && afSentryModeOk && afReturnAndDockOk && afSaveLoadOk;
+    TraceLog(LOG_INFO,
+             "ally-factory-smoke: pillarsAndRoom=%d halfFinished=%d terminalWarn=%d followAttack=%d sentry=%d returnDock=%d saveLoad=%d",
+             afPillarsAndRoomOk, afHalfFinishedOk, afTerminalWarningOk,
+             afFollowAndAttackOk, afSentryModeOk, afReturnAndDockOk, afSaveLoadOk);
 
     passed = passed && hiddenFaceCullOk && facadeTrimOk && visualDecorOk &&
              instancedPropsOk && midLodOk && chunkDetachOk;

@@ -198,14 +198,16 @@ void InputManager::applyGamepadSnapshot(const GamepadSnapshot& snap, float dt,
         jumpjetHeld_ = true;
     }
 
-    // 9. Face buttons: X interacts, Y changes view (1st / 3rd person).
+    // 9. Face buttons: X interacts, Y changes view (1st / 3rd person); D-Pad Right fires missiles.
     if (snap.xPressed) interactPressed_ = true;
     if (snap.yPressed) viewToggled_ = true;
+    if (snap.dpadRightPressed) missilePressed_ = true;
 }
 
 void InputManager::update(bool allowPointerLock, float dt) {
     firePressed_ = false;
     rocketPressed_ = false;
+    missilePressed_ = false;
     interactPressed_ = false;
     inventoryToggled_ = false;
     worldMapToggled_ = false;
@@ -261,6 +263,7 @@ void InputManager::update(bool allowPointerLock, float dt) {
             mouseFire_ = false;
         }
         rocketPressed_ = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+        missilePressed_ = IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE);
     }
 
     fire_ = mouseFire_;
@@ -296,6 +299,7 @@ void InputManager::update(bool allowPointerLock, float dt) {
         snap.backPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE_LEFT);
         snap.dpadUpPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_UP);
         snap.dpadLeftPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+        snap.dpadRightPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
     }
     applyGamepadSnapshot(snap, dt > 0.0f ? dt : GetFrameTime(), allowPointerLock);
 }
@@ -337,6 +341,7 @@ void InputManager::reset() {
     fire_ = false;
     firePressed_ = false;
     rocketPressed_ = false;
+    missilePressed_ = false;
     interactPressed_ = false;
     inventoryToggled_ = false;
     worldMapToggled_ = false;

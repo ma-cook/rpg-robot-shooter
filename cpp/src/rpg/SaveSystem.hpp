@@ -16,9 +16,11 @@
 #include "ai/AIRobot.hpp"
 #include "common.hpp"
 #include "core/MatchConfig.hpp"
+#include "rpg/AllyFactorySystem.hpp"
 #include "rpg/Inventory.hpp"
 #include "rpg/SalvageSystem.hpp"
 #include "rpg/SkillSystem.hpp"
+#include "world/ShippingContainerSystem.hpp"
 
 struct SavedAiRobot {
     RobotClass robotClass = RobotClass::Standard;
@@ -114,6 +116,11 @@ struct GameSaveData {
     /** RPG Skill points (unspent + per-skill invested ranks). */
     int unspentSkillPoints = 0;
     std::array<int, SkillSystem::kSkillCount> skillPoints{};
+    /** Lootable Weapons Factory shipping container states (opened, steel, weaponTaken). */
+    std::vector<SavedContainerState> lootContainers;
+    /** Basement Ally Factory (half-finished SR2 + powered-up ally companion state). */
+    bool hasAllyFactoryState = false;
+    SavedAllyFactoryState allyFactoryState{};
 };
 
 struct SaveSlotSummary {

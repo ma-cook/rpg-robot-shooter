@@ -198,4 +198,122 @@ inline void drawRocketPodIcon(float x, float y, float size, Color tint = WHITE) 
     DrawRectangleRec(Rectangle{x + s * 0.34f, y + s * 0.66f, s * 0.18f, s * 0.20f}, dark);
 }
 
+/** Crisp 2D vector icon for a Shoulder-Mounted 3-Cell Homing Missile Pod. */
+inline void drawMissilePodIcon(float x, float y, float size, Color tint = WHITE) {
+    const float s = std::max(12.0f, size);
+    const Color body = Color{
+        static_cast<unsigned char>((140 * tint.r) / 255),
+        static_cast<unsigned char>((154 * tint.g) / 255),
+        static_cast<unsigned char>((172 * tint.b) / 255), tint.a};
+    const Color dark = Color{
+        static_cast<unsigned char>((48 * tint.r) / 255),
+        static_cast<unsigned char>((56 * tint.g) / 255),
+        static_cast<unsigned char>((68 * tint.b) / 255), tint.a};
+    const Color warhead = Color{
+        static_cast<unsigned char>((255 * tint.r) / 255),
+        static_cast<unsigned char>((68 * tint.g) / 255),
+        static_cast<unsigned char>((84 * tint.b) / 255), tint.a};
+
+    // Armored multi-cell pod casing + rear exhaust vents.
+    DrawRectangleRec(Rectangle{x + s * 0.14f, y + s * 0.20f, s * 0.56f, s * 0.48f}, body);
+    DrawRectangleLinesEx(Rectangle{x + s * 0.14f, y + s * 0.20f, s * 0.56f, s * 0.48f}, 1.0f, warhead);
+    DrawRectangleRec(Rectangle{x + s * 0.05f, y + s * 0.26f, s * 0.09f, s * 0.36f}, dark);
+    // 3 forward launch cells + 3 crimson homing missile warheads pointing right.
+    const float rowYs[3] = {0.29f, 0.44f, 0.59f};
+    for (float ry : rowYs) {
+        DrawRectangleRec(Rectangle{x + s * 0.68f, y + s * (ry - 0.05f), s * 0.10f, s * 0.10f}, dark);
+        DrawTriangle(Vector2{x + s * 0.94f, y + s * ry},
+                     Vector2{x + s * 0.77f, y + s * (ry - 0.06f)},
+                     Vector2{x + s * 0.77f, y + s * (ry + 0.06f)}, warhead);
+    }
+    // Shoulder mounting pylon underneath.
+    DrawRectangleRec(Rectangle{x + s * 0.34f, y + s * 0.68f, s * 0.18f, s * 0.18f}, dark);
+}
+
+/** Crisp 2D vector icon for Refined Steel Alloy (counts 2x toward scrap metal costs). */
+inline void drawSteelIcon(float x, float y, float size, Color tint = WHITE) {
+    const float s = std::max(10.0f, size);
+    const Color dark = Color{
+        static_cast<unsigned char>((64 * tint.r) / 255),
+        static_cast<unsigned char>((82 * tint.g) / 255),
+        static_cast<unsigned char>((106 * tint.b) / 255), tint.a};
+    const Color mid = Color{
+        static_cast<unsigned char>((146 * tint.r) / 255),
+        static_cast<unsigned char>((182 * tint.g) / 255),
+        static_cast<unsigned char>((216 * tint.b) / 255), tint.a};
+    const Color bright = Color{
+        static_cast<unsigned char>((218 * tint.r) / 255),
+        static_cast<unsigned char>((238 * tint.g) / 255),
+        static_cast<unsigned char>((255 * tint.b) / 255), tint.a};
+
+    // Stacked twin machined steel alloy ingots / I-beam bars with specular sheen.
+    DrawRectangleRounded(Rectangle{x + s * 0.10f, y + s * 0.54f, s * 0.80f, s * 0.28f}, 0.15f, 3, dark);
+    DrawRectangleRounded(Rectangle{x + s * 0.12f, y + s * 0.56f, s * 0.76f, s * 0.12f}, 0.15f, 3, mid);
+    DrawRectangleLinesEx(Rectangle{x + s * 0.10f, y + s * 0.54f, s * 0.80f, s * 0.28f}, 1.0f, bright);
+
+    DrawRectangleRounded(Rectangle{x + s * 0.18f, y + s * 0.22f, s * 0.64f, s * 0.28f}, 0.15f, 3, mid);
+    DrawRectangleRounded(Rectangle{x + s * 0.20f, y + s * 0.24f, s * 0.60f, s * 0.10f}, 0.15f, 3, bright);
+    DrawRectangleLinesEx(Rectangle{x + s * 0.18f, y + s * 0.22f, s * 0.64f, s * 0.28f}, 1.0f, bright);
+
+    // "2X" metallic stamp glint lines.
+    DrawLineEx(Vector2{x + s * 0.26f, y + s * 0.36f}, Vector2{x + s * 0.74f, y + s * 0.36f},
+               std::max(1.0f, s * 0.05f), dark);
+    DrawLineEx(Vector2{x + s * 0.18f, y + s * 0.70f}, Vector2{x + s * 0.82f, y + s * 0.70f},
+               std::max(1.0f, s * 0.05f), bright);
+}
+
+/** Crisp 2D vector icon for a salvageable Mech Part (kind: 0=Head, 1=Torso, 2=Arm, 3=Leg, 4=Reactor, 5=JumpJets). */
+inline void drawMechPartIcon(int kind, float x, float y, float size, Color accent) {
+    const float s = std::max(12.0f, size);
+    const float cx = x + s * 0.5f;
+    const float cy = y + s * 0.5f;
+    const Color steel{148, 172, 198, 255};
+    const Color dark{40, 50, 66, 255};
+    switch (kind) {
+        case 0:  // Head
+            DrawRectangleRounded(Rectangle{cx - s * 0.30f, cy - s * 0.28f, s * 0.60f, s * 0.54f}, 0.22f, 4, steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.22f), static_cast<int>(cy - s * 0.08f),
+                          static_cast<int>(s * 0.44f), static_cast<int>(s * 0.15f), accent);
+            break;
+        case 1:  // Torso
+            DrawRectangleRounded(Rectangle{cx - s * 0.36f, cy - s * 0.32f, s * 0.72f, s * 0.62f}, 0.14f, 4, steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.15f), static_cast<int>(cy - s * 0.12f),
+                          static_cast<int>(s * 0.30f), static_cast<int>(s * 0.22f), accent);
+            break;
+        case 2:  // Arm
+            DrawRectangle(static_cast<int>(cx - s * 0.15f), static_cast<int>(cy - s * 0.36f),
+                          static_cast<int>(s * 0.30f), static_cast<int>(s * 0.30f), steel);
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy - s * 0.02f), s * 0.13f, accent);
+            DrawRectangle(static_cast<int>(cx - s * 0.13f), static_cast<int>(cy + s * 0.06f),
+                          static_cast<int>(s * 0.26f), static_cast<int>(s * 0.30f), dark);
+            break;
+        case 3:  // Leg
+            DrawRectangle(static_cast<int>(cx - s * 0.16f), static_cast<int>(cy - s * 0.36f),
+                          static_cast<int>(s * 0.32f), static_cast<int>(s * 0.30f), steel);
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.12f, accent);
+            DrawRectangle(static_cast<int>(cx - s * 0.14f), static_cast<int>(cy + s * 0.04f),
+                          static_cast<int>(s * 0.28f), static_cast<int>(s * 0.24f), steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.20f), static_cast<int>(cy + s * 0.26f),
+                          static_cast<int>(s * 0.44f), static_cast<int>(s * 0.11f), accent);
+            break;
+        case 4:  // Reactor
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.36f, dark);
+            DrawCircleLines(static_cast<int>(cx), static_cast<int>(cy), s * 0.34f, steel);
+            DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.18f, accent);
+            break;
+        default:  // JumpJets
+            DrawRectangle(static_cast<int>(cx - s * 0.28f), static_cast<int>(cy - s * 0.28f),
+                          static_cast<int>(s * 0.22f), static_cast<int>(s * 0.46f), steel);
+            DrawRectangle(static_cast<int>(cx + s * 0.06f), static_cast<int>(cy - s * 0.28f),
+                          static_cast<int>(s * 0.22f), static_cast<int>(s * 0.46f), steel);
+            DrawTriangle(Vector2{cx - s * 0.26f, cy + s * 0.20f},
+                         Vector2{cx - s * 0.17f, cy + s * 0.40f},
+                         Vector2{cx - s * 0.08f, cy + s * 0.20f}, accent);
+            DrawTriangle(Vector2{cx + s * 0.08f, cy + s * 0.20f},
+                         Vector2{cx + s * 0.17f, cy + s * 0.40f},
+                         Vector2{cx + s * 0.26f, cy + s * 0.20f}, accent);
+            break;
+    }
+}
+
 }  // namespace ui

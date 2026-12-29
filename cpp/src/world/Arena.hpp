@@ -24,6 +24,7 @@ class LightingSystem;
 class MilitaryBaseSystem;
 class NorthFrontierSystem;
 class RaisedRailwaySystem;
+class ShippingContainerSystem;
 class WeaponsFactorySystem;
 
 class Arena {
@@ -66,6 +67,10 @@ public:
     void setRaisedRailway(const RaisedRailwaySystem* railway) { raisedRailway_ = railway; }
     /** Attach the North Canyon, Futuristic Bridge, Mountain Range & Blocked Tunnel. */
     void setNorthFrontier(const NorthFrontierSystem* frontier) { northFrontier_ = frontier; }
+    /** Attach scattered open & factory lootable shipping containers for collision/nav/raycasts. */
+    void setShippingContainers(const ShippingContainerSystem* containers) {
+        shippingContainers_ = containers;
+    }
 
     /** Central underground basement specification (disabled on isolated arenas). */
     [[nodiscard]] const BasementSpec& basement() const { return basement_; }
@@ -74,6 +79,7 @@ public:
     void updateBasement(float dt, const std::vector<Vector3>& robotPositions);
     [[nodiscard]] float basementGateOpenFrac() const { return basementGateOpenFrac_; }
     [[nodiscard]] bool inBasementSideRoom(float x, float z, float margin = 0.0f) const;
+    [[nodiscard]] bool inBasementAllySideRoom(float x, float z, float margin = 0.0f) const;
 
     /** True when (x, z) falls inside the open street ramp trench into the basement. */
     [[nodiscard]] bool inBasementRampOpening(float x, float z,
@@ -299,6 +305,8 @@ private:
     const RaisedRailwaySystem* raisedRailway_ = nullptr;
     /** Non-owning pointer to North Canyon, Bridge, Mountains & Blocked Tunnel (optional). */
     const NorthFrontierSystem* northFrontier_ = nullptr;
+    /** Non-owning pointer to scattered open & factory lootable shipping containers (optional). */
+    const ShippingContainerSystem* shippingContainers_ = nullptr;
     /** North frontier canyon spec cached from CityLayout for sand ground cutout. */
     NorthFrontierSpec northFrontierSpec_{};
     /** Terrain cell size: physical ground and rendered cubes share it. */

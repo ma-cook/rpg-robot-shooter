@@ -72,3 +72,11 @@ constexpr float kMovingThreshold = 0.5f;         // speed (u/s) that counts as m
 constexpr float kLaserEnergyMax = 50.0f;
 constexpr float kLaserCostPerBolt = 2.0f;
 constexpr float kLaserEnergyRegen = 7.0f;
+
+/** Command mode for the player-assembled SR2 ally built in the Basement Ally Factory. */
+enum class AllyCommandMode {
+    Docked = 0,          // Powered down & cradled inside Basement Ally Factory
+    Follow,              // Following player & attacking player's target or nearby hostiles
+    Sentry,              // Holding current position & firing at enemies in range
+    ReturningToFactory,  // Navigating back to Basement Ally Factory to dock for part changes
+};

@@ -15,6 +15,22 @@ struct HudTarget {
     const char* classTag = nullptr;
 };
 
+/** Screen-space missile weapons-lock tracking square + lock-on meter underneath. */
+struct HudMissileLock {
+    bool active = false;        // true while acquiring lock or locked onto a target
+    bool locked = false;        // true when full 3.0s weapons lock achieved
+    bool losingLock = false;    // true when off-target inside grace/re-acquire window
+    bool onScreen = false;      // projected target is in front of the camera
+    Vector2 screenCenter{};     // 2D screen position of the target
+    float boxSize = 72.0f;      // screen-space width & height of the red tracking square
+    float lockFrac = 0.0f;      // 0..1 weapons lock meter fill
+    float graceFrac = 1.0f;     // 1..0 remaining grace time before lock drops
+    float reacquireFrac = 0.0f; // 0..1 progress of the 1.0s re-acquire hold
+    float distance = 0.0f;      // range to target (up to 500u)
+    float cooldownReady = 1.0f; // 0..1 missile pod reload readiness
+    bool equipped = false;      // player has a shoulder missile pod equipped
+};
+
 /** World-space XZ rectangle shown on the minimap (building, deck strip...). */
 struct MinimapRect {
     Vector2 center{};
@@ -50,6 +66,9 @@ public:
     void setEnergy(float energy, float maxEnergy);
     /** Rocket pod readiness 0..1 (1 = ready); < 0 hides the row. */
     void setRocketReady(float ready);
+    /** Shoulder missile pod targeting square, weapons-lock meter, and MSL readiness bar. */
+    void setMissileLock(const HudMissileLock& lockState) { missileLock_ = lockState; }
+    [[nodiscard]] const HudMissileLock& missileLock() const { return missileLock_; }
 
     /** New-game RPG experience level and bar (hidden when `visible` is false). */
     void setExperience(bool visible, int level, int currentExp, int nextLevelExp,
@@ -116,6 +135,7 @@ private:
     float energy_ = 0.0f;
     float maxEnergy_ = 0.0f;
     float rocketReady_ = -1.0f;  // < 0 hides the rocket row
+    HudMissileLock missileLock_{};
     bool pointerLocked_ = false;
     bool gameOver_ = false;
     bool allowRespawn_ = false;

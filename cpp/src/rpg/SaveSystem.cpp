@@ -178,6 +178,26 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
 
     out << "PLAYER_MECH " << static_cast<int>(data.config.starterMech) << '\n';
 
+    out << "CONTAINERS " << data.lootContainers.size() << '\n';
+    for (const SavedContainerState& c : data.lootContainers) {
+        out << (c.opened ? 1 : 0) << ' ' << c.steelRemainingTons << ' '
+            << (c.weaponTaken ? 1 : 0) << '\n';
+    }
+
+    if (data.hasAllyFactoryState) {
+        const SavedAllyFactoryState& af = data.allyFactoryState;
+        out << "ALLY_FACTORY " << (af.poweredUp ? 1 : 0) << ' '
+            << static_cast<int>(af.mode) << ' '
+            << (af.hasLiveSnapshot ? 1 : 0) << ' '
+            << (af.sparePartsTaken ? 1 : 0) << ' '
+            << af.allyPosition.x << ' ' << af.allyPosition.y << ' ' << af.allyPosition.z << ' '
+            << af.allyYaw << ' ' << af.allyHealth << ' ' << af.allyShield;
+        for (ItemId id : af.slots) {
+            out << ' ' << static_cast<int>(id);
+        }
+        out << '\n';
+    }
+
     out.flush();
     return out.good();
 }
@@ -412,6 +432,42 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
                 (mechId == static_cast<int>(StarterMech::SR1))
                     ? StarterMech::SR1
                     : StarterMech::SR2;
+        } else if (optTag == "CONTAINERS") {
+            size_t cCount = 0;
+            if (!(in >> cCount)) break;
+            loaded.lootContainers.reserve(cCount);
+            for (size_t i = 0; i < cCount; ++i) {
+                SavedContainerState c{};
+                int op = 0, wt = 0;
+                if (!(in >> op >> c.steelRemainingTons >> wt)) break;
+                c.opened = (op != 0);
+                c.weaponTaken = (wt != 0);
+                loaded.lootContainers.push_back(c);
+            }
+        } else if (optTag == "ALLY_FACTORY") {
+            SavedAllyFactoryState af{};
+            int pUp = 0, modeInt = 0, hasSnap = 0, spareTaken = 0;
+            if (!(in >> pUp >> modeInt >> hasSnap >> spareTaken >>
+                  af.allyPosition.x >> af.allyPosition.y >> af.allyPosition.z >>
+                  af.allyYaw >> af.allyHealth >> af.allyShield)) {
+                break;
+            }
+            af.poweredUp = (pUp != 0);
+            af.mode = static_cast<AllyCommandMode>(modeInt);
+            af.hasLiveSnapshot = (hasSnap != 0);
+            af.sparePartsTaken = (spareTaken != 0);
+            bool ok = true;
+            for (size_t i = 0; i < af.slots.size(); ++i) {
+                int sid = 0;
+                if (!(in >> sid)) {
+                    ok = false;
+                    break;
+                }
+                af.slots[i] = static_cast<ItemId>(sid);
+            }
+            if (!ok) break;
+            loaded.hasAllyFactoryState = true;
+            loaded.allyFactoryState = af;
         } else {
             break;
         }

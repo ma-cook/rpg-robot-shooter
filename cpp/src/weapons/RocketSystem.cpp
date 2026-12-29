@@ -152,8 +152,9 @@ RocketSystem::~RocketSystem() {
 }
 
 bool RocketSystem::fire(const Vector3& origin, const Vector3& direction,
-                        Damageable* source) {
+                        Damageable* source, bool upgradedMk2) {
     if (cooldownTimer_ > 0.0f) return false;
+    rocketPodMk2_ = upgradedMk2;
     cooldownTimer_ = activeCooldown();
     Rocket rocket;
     rocket.position = origin;
@@ -165,8 +166,9 @@ bool RocketSystem::fire(const Vector3& origin, const Vector3& direction,
     }
     rocket.velocity = Vector3Scale(dir, kCruiseSpeed);
     rocket.source = source;
-    rocket.directDamage = kDirectDamage * playerDamageMult_;
-    rocket.splashDamage = kSplashDamage * playerDamageMult_;
+    rocket.directDamage = (upgradedMk2 ? kMk2DirectDamage : kDirectDamage) * playerDamageMult_;
+    rocket.splashDamage = (upgradedMk2 ? kMk2SplashDamage : kSplashDamage) * playerDamageMult_;
+    rocket.cruiseDistance = upgradedMk2 ? kMk2CruiseDistance : kCruiseDistance;
     rockets_.push_back(rocket);
     return true;
 }
@@ -230,6 +232,79 @@ bool RocketSystem::fireArtilleryShell(const Vector3& origin,
     return true;
 }
 
+bool RocketSystem::fireMissileSalvo(const Vector3 origins[3],
+                                    const Vector3& launchDirection,
+                                    Damageable* source,
+                                    const Damageable* homingTarget,
+                                    const Vector3& initialTargetPos,
+                                    float targetAimHeight,
+                                    bool isPlayer) {
+    if (isPlayer) {
+        if (missileCooldownTimer_ > 0.0f) return false;
+        missileCooldownTimer_ = activeMissileCooldown();
+    }
+
+    Vector3 dir = launchDirection;
+    if (Vector3LengthSqr(dir) < 1e-8f) {
+        dir = Vector3{0.0f, 0.0f, 1.0f};
+    } else {
+        dir = Vector3Normalize(dir);
+    }
+
+    // Build orthonormal basis around launchDirection for subtle 3-tube fan spread.
+    const Vector3 worldUp =
+        std::fabs(dir.y) > 0.94f ? Vector3{0.0f, 0.0f, 1.0f} : Vector3{0.0f, 1.0f, 0.0f};
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(worldUp, dir));
+    const Vector3 up = Vector3Normalize(Vector3CrossProduct(dir, right));
+
+    // Upward launch pitch extends the initial climb phase so lofted salvos
+    // rise cleanly over intervening buildings before arcing down onto the target.
+    const float upPitch = std::asin(std::clamp(dir.y, -1.0f, 1.0f));
+    const float climbSec =
+        upPitch > 0.10f ? std::clamp(0.16f + upPitch * 0.72f, 0.16f, 0.95f) : 0.12f;
+
+    const Vector2 fan[kMissileSalvoCount] = {
+        {-0.048f, -0.022f},  // tube 0: slight left-lower fan
+        { 0.0f,    0.042f},  // tube 1: slight upper fan
+        { 0.048f, -0.022f},  // tube 2: slight right-lower fan
+    };
+    const float dmgMult = isPlayer ? playerDamageMult_ : 1.0f;
+
+    for (int t = 0; t < kMissileSalvoCount; ++t) {
+        Vector3 tubeDir = Vector3Add(
+            dir, Vector3Add(Vector3Scale(right, fan[t].x), Vector3Scale(up, fan[t].y)));
+        tubeDir = Vector3Normalize(tubeDir);
+
+        Rocket m;
+        m.position = origins[t];
+        m.velocity = Vector3Scale(tubeDir, kMissileSpeed);
+        m.launchDelay = static_cast<float>(t) * kMissileSalvoStagger;
+        m.source = source;
+        m.directDamage = kMissileDirectDamage * dmgMult;
+        m.splashDamage = kMissileSplashDamage * dmgMult;
+        m.splashRadius = kMissileSplashRadius;
+        m.gravity = 0.0f;
+        m.isHomingMissile = true;
+        m.homingTarget = homingTarget;
+        m.lastTargetPos = initialTargetPos;
+        m.targetAimHeight = targetAimHeight;
+        m.climbDuration = climbSec;
+        m.maxRange = kMissileMaxRange;
+        m.speed = kMissileSpeed;
+        m.launchedSound = (t == 0);  // tube 0 sound played by caller; tubes 1 & 2 on release
+        rockets_.push_back(m);
+    }
+    return true;
+}
+
+int RocketSystem::homingMissileCount() const {
+    int count = 0;
+    for (const Rocket& r : rockets_) {
+        if (r.isHomingMissile) ++count;
+    }
+    return count;
+}
+
 RocketSystem::RocketState RocketSystem::rocketState(int index) const {
     RocketState state;
     if (index < 0 || index >= static_cast<int>(rockets_.size())) return state;
@@ -237,6 +312,7 @@ RocketSystem::RocketState RocketSystem::rocketState(int index) const {
     state.position = rocket.position;
     state.velocity = rocket.velocity;
     state.traveled = rocket.traveled;
+    state.isHomingMissile = rocket.isHomingMissile;
     return state;
 }
 
@@ -429,15 +505,67 @@ void RocketSystem::update(float dt) {
     if (cooldownTimer_ > 0.0f) {
         cooldownTimer_ = std::max(0.0f, cooldownTimer_ - dt);
     }
+    if (missileCooldownTimer_ > 0.0f) {
+        missileCooldownTimer_ = std::max(0.0f, missileCooldownTimer_ - dt);
+    }
 
     for (size_t i = rockets_.size(); i-- > 0;) {
         Rocket& rocket = rockets_[i];
+        if (rocket.launchDelay > 0.0f) {
+            rocket.launchDelay -= dt;
+            if (rocket.launchDelay > 0.0f) continue;
+            if (!rocket.launchedSound) {
+                rocket.launchedSound = true;
+                if (sound_ != nullptr) {
+                    sound_->playWeapon(WeaponSound::Rocket, rocket.position, false);
+                }
+                if (lighting_ != nullptr) {
+                    lighting_->registerPointLight(rocket.position, Vector3{1.0f, 0.36f, 0.24f},
+                                                  4.0f, 14.0f, false, 0, false, 0.12f);
+                }
+            }
+        }
         rocket.age += dt;
 
-        if (rocket.isArtillery) {
+        if (rocket.isHomingMissile) {
+            // Update live target aim point while locked target survives.
+            if (rocket.homingTarget != nullptr && damageSystem_.isAlive(*rocket.homingTarget)) {
+                Vector3 liveCenter = rocket.homingTarget->worldCenter();
+                liveCenter.y += rocket.targetAimHeight;
+                rocket.lastTargetPos = liveCenter;
+            }
+            // After initial launch-angle climb (clearing buildings when lofted),
+            // smoothly steer toward the locked target at constant missile speed.
+            if (rocket.age >= rocket.climbDuration) {
+                const Vector3 toTarget = Vector3Subtract(rocket.lastTargetPos, rocket.position);
+                const float toLen = Vector3Length(toTarget);
+                if (toLen > 0.25f) {
+                    const Vector3 desired = Vector3Scale(toTarget, 1.0f / toLen);
+                    Vector3 cur = rocket.velocity;
+                    const float curLen = Vector3Length(cur);
+                    cur = (curLen > 1e-5f) ? Vector3Scale(cur, 1.0f / curLen) : desired;
+                    const float dot = std::clamp(Vector3DotProduct(cur, desired), -1.0f, 1.0f);
+                    const float angle = std::acos(dot);
+                    // Tighten turn rate as missile approaches terminal homing phase.
+                    const float turnRate = (toLen < 35.0f) ? (kMissileTurnRate * 1.65f) : kMissileTurnRate;
+                    const float maxStep = turnRate * dt;
+                    Vector3 newDir = desired;
+                    if (angle > maxStep && angle > 1e-4f) {
+                        const float blend = maxStep / angle;
+                        // Slerp along great circle between cur and desired.
+                        const float sinA = std::sin(angle);
+                        const float w0 = std::sin((1.0f - blend) * angle) / sinA;
+                        const float w1 = std::sin(blend * angle) / sinA;
+                        newDir = Vector3Normalize(
+                            Vector3Add(Vector3Scale(cur, w0), Vector3Scale(desired, w1)));
+                    }
+                    rocket.velocity = Vector3Scale(newDir, rocket.speed);
+                }
+            }
+        } else if (rocket.isArtillery) {
             // Pure ballistic gravity arc from launch until impact (up to 500u).
             rocket.velocity.y -= rocket.gravity * dt;
-        } else if (rocket.traveled >= kCruiseDistance) {
+        } else if (rocket.traveled >= rocket.cruiseDistance) {
             // Phase 1 (motor burn): straight flight at cruise speed. Phase 2
             // (burnout, past kCruiseDistance): drag bleeds momentum while gravity
             // pulls the rocket down.
@@ -448,7 +576,8 @@ void RocketSystem::update(float dt) {
 
         integrate(rocket, dt);
 
-        if (rocket.age >= kMaxAge || rocket.position.y < -25.0f) {
+        if (rocket.age >= kMaxAge || rocket.position.y < -25.0f ||
+            (rocket.isHomingMissile && rocket.traveled >= rocket.maxRange)) {
             rockets_.erase(rockets_.begin() + static_cast<long>(i));
             continue;
         }
@@ -463,13 +592,18 @@ void RocketSystem::update(float dt) {
 }
 
 void RocketSystem::drawRocketBody(const Rocket& rocket) const {
+    if (rocket.launchDelay > 0.0f) return;
     Vector3 axis = rocket.velocity;
     if (Vector3LengthSqr(axis) < 1e-8f) axis = Vector3{0.0f, 1.0f, 0.0f};
     axis = Vector3Normalize(axis);
     const Quaternion q = QuaternionFromVector3ToVector3(Vector3{0.0f, 1.0f, 0.0f}, axis);
     const Matrix rotation = QuaternionToMatrix(q);
-    const float rScale = rocket.isArtillery ? kRocketRadius * 2.35f : kRocketRadius;
-    const float lScale = rocket.isArtillery ? kRocketLength * 2.15f : kRocketLength;
+    const float rScale = rocket.isArtillery
+                             ? kRocketRadius * 2.35f
+                             : (rocket.isHomingMissile ? kRocketRadius * 0.85f : kRocketRadius);
+    const float lScale = rocket.isArtillery
+                             ? kRocketLength * 2.15f
+                             : (rocket.isHomingMissile ? kRocketLength * 0.94f : kRocketLength);
     const Matrix transform = MatrixMultiply(
         MatrixMultiply(MatrixScale(rScale, lScale, rScale),
                        rotation),
@@ -478,7 +612,13 @@ void RocketSystem::drawRocketBody(const Rocket& rocket) const {
 
     // Exhaust glow / incandescent artillery shell tracer at the tail.
     const Vector3 tail = Vector3Add(rocket.position, Vector3Scale(axis, -lScale * 0.5f));
-    drawSphereBurst(tail, rocket.isArtillery ? 0.52f : 0.22f, kExhaustColor);
+    const Color exhaustCol = rocket.isHomingMissile ? ColorHex(0xff4238) : kExhaustColor;
+    drawSphereBurst(tail, rocket.isArtillery ? 0.52f : (rocket.isHomingMissile ? 0.26f : 0.22f),
+                    exhaustCol);
+    if (rocket.isHomingMissile) {
+        const Vector3 nose = Vector3Add(rocket.position, Vector3Scale(axis, lScale * 0.48f));
+        drawSphereBurst(nose, 0.14f, ColorHex(0xff2a3c));
+    }
 }
 
 void RocketSystem::drawSphereBurst(const Vector3& position, float radius,

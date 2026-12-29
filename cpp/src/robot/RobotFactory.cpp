@@ -439,6 +439,7 @@ struct RobotRig::SharedMeshes {
     Mesh twoHandRifle{};
     Mesh shoulderCannon{};
     Mesh shoulderRocketEmpty{}, shoulderRocketLoaded{};
+    Mesh shoulderMissileEmpty{}, shoulderMissileLoaded{};
     Mesh artillery{};
     Mesh turretBase{};
     Mesh turretHead{}, turretOptic{};
@@ -1537,6 +1538,72 @@ struct RobotRig::SharedMeshes {
             });
         }
 
+        // --- Visible Forward-Pointing 3-Cell Shoulder-Mounted Homing Missile Pod ---
+        {
+            MeshBuilder body, accent, detail, warhead, sensor;
+            const float r = b.lowerArmWidth * (isScout ? 0.56f : 0.45f);
+            const float len = b.barrelLength * 3.05f;
+            const Color cMissileTip = ColorHex(0xd82834);
+            const Color cSeekerRed  = ColorHex(0xff3444);
+
+            // Angled heavy mounting pylon bolted onto the shoulder pauldron.
+            detail.addArmorWedge(Vector3{0.0f, -r * 1.12f, -len * 0.04f},
+                                 r * 0.92f, len * 0.28f, r * 0.56f, len * 0.16f,
+                                 r * 1.16f, 0.0f, len * 0.04f, -0.18f, 0.0f, 0.0f);
+            detail.addBevelBox(Vector3{0.0f, -r * 1.56f, -len * 0.04f},
+                               Vector3{r * 1.16f, r * 0.24f, len * 0.34f}, 0.08f);
+
+            // Sleek chamfered trapezoidal 3-cell armored missile pod casing pointing +Z.
+            body.addBevelBox(Vector3{0.0f, r * 0.04f, len * 0.12f},
+                             Vector3{r * 2.15f, r * 1.88f, len * 0.96f}, 0.12f);
+            // Sloped dorsal stealth armor cowl + recessed exhaust louver block at rear.
+            body.addArmorWedge(Vector3{0.0f, r * 1.10f, len * 0.10f},
+                               r * 1.86f, r * 0.34f, r * 1.10f, r * 0.16f,
+                               len * 0.78f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            detail.addBevelBox(Vector3{0.0f, r * 0.04f, -len * 0.40f},
+                               Vector3{r * 1.82f, r * 1.48f, len * 0.16f}, 0.08f);
+
+            // Side laser-designator lock-on targeting pod + crimson optic lens.
+            for (const float sSide : {-1.0f, 1.0f}) {
+                accent.addArmorWedge(
+                    Vector3{sSide * r * 1.18f, 0.0f, len * 0.18f},
+                    r * 0.22f, r * 0.96f, r * 0.08f, r * 0.48f,
+                    len * 0.66f, sSide * r * 0.10f, 0.0f, PI * 0.5f, 0.0f, -sSide * 0.22f);
+            }
+            detail.addBevelBox(Vector3{0.0f, r * 1.32f, len * 0.34f},
+                               Vector3{r * 0.58f, r * 0.34f, len * 0.34f}, 0.08f);
+            sensor.addBevelBox(Vector3{0.0f, r * 1.32f, len * 0.52f},
+                               Vector3{r * 0.42f, r * 0.20f, len * 0.06f}, 0.04f);
+
+            // 3 distinct forward-pointing triangular-cluster missile launch cells
+            // (tube 0 = lower-left, tube 1 = top-center, tube 2 = lower-right).
+            const Vector2 tubeOffs[3] = {
+                {-r * 0.52f, -r * 0.38f},
+                { 0.0f,       r * 0.46f},
+                { r * 0.52f, -r * 0.38f},
+            };
+            for (const Vector2& to : tubeOffs) {
+                // Dark cylindrical launch barrel lip extending cleanly out the front face.
+                detail.addHexDrum(Vector3{to.x, to.y, len * 0.56f},
+                                  r * 0.38f, r * 0.42f, len * 0.36f, 6,
+                                  PI * 0.5f, 0.0f, 0.0f);
+                // Loaded crimson-tipped homing missile warhead protruding forward.
+                warhead.addHexDrum(Vector3{to.x, to.y, len * 0.78f},
+                                   r * 0.26f, r * 0.04f, len * 0.26f, 6,
+                                   PI * 0.5f, 0.0f, 0.0f);
+            }
+
+            shoulderMissileEmpty = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}},
+                {&detail, cWeaponBarrel, {}}, {&sensor, cSeekerRed, {}},
+            });
+            shoulderMissileLoaded = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}},
+                {&detail, cWeaponBarrel, {}}, {&sensor, cSeekerRed, {}},
+                {&warhead, cMissileTip, {}},
+            });
+        }
+
         // --- Titan Right-Shoulder Large Artillery Cannon (500u arcing shells) ---
         if (b.shoulderArtillery) {
             MeshBuilder body, accent, detail;
@@ -1646,6 +1713,8 @@ struct RobotRig::SharedMeshes {
         freeMesh(shoulderCannon);
         freeMesh(shoulderRocketEmpty);
         freeMesh(shoulderRocketLoaded);
+        freeMesh(shoulderMissileEmpty);
+        freeMesh(shoulderMissileLoaded);
         freeMesh(artillery);
         freeMesh(turretBase);
         freeMesh(turretHead);
@@ -2749,6 +2818,8 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     // --- Legs (pelvis space): 1 DrawMesh per thigh, shin+knee, and foot ------
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
+        const int legPartIdx = static_cast<int>(left ? RobotPart::LegL : RobotPart::LegR);
+        if (partHidden[legPartIdx]) continue;
         const LegPose leg = legPose(left);
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
@@ -2761,8 +2832,10 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     }
 
     // --- Lower torso / pelvis & Upper torso (1 DrawMesh each) ----------------
-    drawPart(*this, m.torsoBottom, mat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
-    drawPart(*this, m.torsoTop, mat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
+    if (!partHidden[static_cast<int>(RobotPart::Torso)]) {
+        drawPart(*this, m.torsoBottom, mat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
+        drawPart(*this, m.torsoTop, mat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
+    }
 
     // --- Articulated dorsal shoulder laser cannons (Large 4-laser Titan) -----
     if (build_.shoulderLasers && m.shoulderCannon.vertexCount > 0) {
@@ -2788,6 +2861,27 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         }
     }
 
+    // --- Visible forward-pointing 3-cell homing missile pod(s) ---------------
+    if (build_.shoulderMissileRight || build_.shoulderMissileLeft) {
+        const Mesh& mMesh =
+            shoulderMissileLoaded ? m.shoulderMissileLoaded : m.shoulderMissileEmpty;
+        if (mMesh.vertexCount > 0) {
+            const bool mounts[2] = {build_.shoulderMissileRight, build_.shoulderMissileLeft};
+            for (int idx = 0; idx < 2; ++idx) {
+                if (!mounts[idx]) continue;
+                const bool rightSide = (idx == 0);
+                Vector3 pivot = shoulderRocketPivot(rightSide);
+                // If a rocket pod also sits on this same shoulder (e.g. Skirmish Large),
+                // elevate the missile pod cleanly above/inboard of the rocket pod.
+                if (hasShoulderRocket(rightSide)) {
+                    pivot.y += build_.torsoTopHeight * 0.42f;
+                    pivot.x *= 0.84f;
+                }
+                drawPart(*this, mMesh, mat, part(pivot, -armAimPitch), body);
+            }
+        }
+    }
+
     // --- Titan Right-Shoulder Large Artillery Cannon (1 DrawMesh) ------------
     if (build_.shoulderArtillery && m.artillery.vertexCount > 0) {
         drawPart(*this, m.artillery, mat, part(shoulderArtilleryPivot(), -artilleryPitch), body);
@@ -2807,7 +2901,7 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     }
 
     // --- Head / neck / visor (2 DrawMesh calls total) ------------------------
-    if (!hideFace && !omitHead) {
+    if (!hideFace && !omitHead && !partHidden[static_cast<int>(RobotPart::Head)]) {
         const Matrix headXf = placed(Vector3{0.0f, build_.headY, 0.0f});
         drawPart(*this, m.head, mat, headXf, body);
         drawPart(*this, m.visor, visorMat, headXf, body);
@@ -2816,7 +2910,8 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     // --- Arms + Mechanical Hands + Handheld Weapons --------------------------
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
-        if (armDestroyed[left ? 0 : 1]) continue;
+        if (armDestroyed[left ? 0 : 1] ||
+            partHidden[static_cast<int>(left ? RobotPart::ArmL : RobotPart::ArmR)]) continue;
         const ArmPose arm = armPose(left);
 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
@@ -3025,7 +3120,8 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const
     // Intact Arms (body space, hugging independent arm aiming transforms)
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
-        if (armDestroyed[left ? 0 : 1]) continue;
+        if (armDestroyed[left ? 0 : 1] ||
+            partHidden[static_cast<int>(left ? RobotPart::ArmL : RobotPart::ArmR)]) continue;
         const ArmPose arm = armPose(left);
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
         drawPart(*this, m.upperArm, shieldMaterial_,
@@ -3133,6 +3229,31 @@ Vector3 RobotRig::rocketMuzzleWorld(bool rightSide) const {
     const Vector3 pivot = shoulderRocketPivot(rightSide);
     const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
     return localToWorld(Vector3Add(pivot, Vector3Scale(aimDir, shoulderRocketNozzleZ())));
+}
+
+Vector3 RobotRig::missileMuzzleWorld(bool rightSide, int tubeIndex) const {
+    Vector3 pivot = shoulderRocketPivot(rightSide);
+    if (hasShoulderRocket(rightSide)) {
+        pivot.y += build_.torsoTopHeight * 0.42f;
+        pivot.x *= 0.84f;
+    }
+    const bool isScout = (build_.robotClass == RobotClass::ScoutSR1);
+    const float r = build_.lowerArmWidth * (isScout ? 0.56f : 0.45f);
+    const float len = build_.barrelLength * 3.05f;
+    const Vector2 tubeOffs[3] = {
+        {-r * 0.52f, -r * 0.38f},
+        { 0.0f,       r * 0.46f},
+        { r * 0.52f, -r * 0.38f},
+    };
+    const int idx = std::clamp(tubeIndex, 0, 2);
+    const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+    const Vector3 upDir{0.0f, std::cos(armAimPitch), -std::sin(armAimPitch)};
+    const Vector3 localTip = Vector3Add(
+        pivot,
+        Vector3Add(
+            Vector3Add(Vector3Scale(aimDir, len * 0.86f), Vector3Scale(upDir, tubeOffs[idx].y)),
+            Vector3{tubeOffs[idx].x, 0.0f, 0.0f}));
+    return localToWorld(localTip);
 }
 
 Vector3 RobotRig::shoulderArtilleryPivot() const {
@@ -3367,6 +3488,27 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
             testObb(center,
                     Vector3{build_.lowerArmWidth * 0.48f, build_.lowerArmWidth * 0.48f,
                             len * 0.56f},
+                    -armAimPitch, RobotPart::Torso, false, swaggerRoll);
+        }
+    }
+
+    // Shoulder-mounted 3-cell homing missile pods.
+    if (build_.shoulderMissileRight || build_.shoulderMissileLeft) {
+        const float len = build_.barrelLength * 3.05f;
+        const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+        const bool mounts[2] = {build_.shoulderMissileRight, build_.shoulderMissileLeft};
+        for (int idx = 0; idx < 2; ++idx) {
+            if (!mounts[idx]) continue;
+            const bool rightSide = (idx == 0);
+            Vector3 pivot = shoulderRocketPivot(rightSide);
+            if (hasShoulderRocket(rightSide)) {
+                pivot.y += build_.torsoTopHeight * 0.42f;
+                pivot.x *= 0.84f;
+            }
+            const Vector3 center = Vector3Add(pivot, Vector3Scale(aimDir, len * 0.20f));
+            testObb(center,
+                    Vector3{build_.lowerArmWidth * 0.52f, build_.lowerArmWidth * 0.48f,
+                            len * 0.54f},
                     -armAimPitch, RobotPart::Torso, false, swaggerRoll);
         }
     }

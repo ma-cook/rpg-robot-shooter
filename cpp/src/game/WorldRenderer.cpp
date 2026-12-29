@@ -61,9 +61,11 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     game.militaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.southMilitaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.weaponsFactory.draw(game.lighting, &frustum, camPos, game.lighting.time());
+    game.shippingContainers.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.raisedRailway.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.northFrontier.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.repairBays.draw(game.lighting, &frustum, game.lighting.time());
+    game.allyFactory.drawScaffolding(game.lighting, game.lighting.time());
     game.streetLights.draw(&frustum, &camPos);
     game.billboards.queueFrames(game.lighting, &frustum, &camPos);
 
@@ -156,6 +158,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     for (const Game::VisibleRobotRef& vr : game.visibleRobotsScratch_) {
         vr.robot->draw(vr.lod);
     }
+    game.allyFactory.drawRig();
     game.salvageSystem.draw(&frustum, &camPos);
 
     game.lighting.clearNormalMap();
@@ -178,7 +181,9 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     // 3. Unlit additive world effects (lasers, explosions, beacons, base coils, torch cones).
     game.laserSystem.draw(camPos);
     game.salvageSystem.drawEffects(game.player.position, game.lighting.time());
+    game.shippingContainers.drawEffects(camPos, game.lighting.time());
     game.repairBays.drawEffects(game.lighting.time());
+    game.allyFactory.drawEffects(game.lighting.time());
     game.militaryBase.drawEffects(camPos, game.lighting.time());
     game.southMilitaryBase.drawEffects(camPos, game.lighting.time());
     game.northFrontier.drawEffects(camPos, game.lighting.time());
@@ -222,6 +227,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     }
     game.worldMap.draw(game.player.position, game.player.yaw, game.repairBays);
     game.repairBays.drawUi(game.player, game.inventory);
+    game.allyFactory.drawUi(game.inventory, game.companionAi_);
     if (overlayMenu != nullptr && overlayMenu->isOpen()) {
         overlayMenu->draw();
     }

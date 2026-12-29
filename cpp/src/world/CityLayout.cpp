@@ -1142,38 +1142,48 @@ BasementSpec makeCentralBasementSpec() {
     b.sideRoomMinZ = 172.0f;
     b.sideRoomMaxZ = 236.0f;
     b.sideDoorHalfW = 12.0f;          // 24u wide fortified archway into North side room
+    b.hasAllySideRoom = true;
+    b.allyFactoryPos = Vector3{136.0f, b.floorY, 128.0f};
+    b.allyRoomMinX = 100.0f;
+    b.allyRoomMaxX = 164.0f;
+    b.allyRoomMinZ = 84.0f;
+    b.allyRoomMaxZ = 172.0f;
+    b.allyDoorCenterZ = 128.0f;
+    b.allyDoorHalfW = 12.0f;
     b.pillarSize = 2.6f;
 
-    // Evenly spaced concrete support pillars across the deeper main hall
-    // (keeping clear lanes for the South ramp, blast gate, side-room arch, and repair bay).
-    static constexpr float kPillarXs[6] = {
-        -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f};
-    static constexpr float kPillarZs[9] = {
-        -140.0f, -104.0f, -72.0f, -40.0f, -8.0f, 24.0f, 64.0f, 102.0f, 138.0f};
+    // Sparse concrete support pillars across the deeper main hall (~60% fewer pillars
+    // than the original 40-pillar grid: 16 wide-spaced pillars keeping wide open sightlines
+    // and clear corridors for the ramp, blast gate, repair bay, and both side-room arches).
+    static constexpr float kPillarXs[4] = {-74.0f, -26.0f, 26.0f, 74.0f};
+    static constexpr float kPillarZs[5] = {-136.0f, -68.0f, 0.0f, 68.0f, 136.0f};
     for (float px : kPillarXs) {
         for (float pz : kPillarZs) {
             // Keep the shifted South ramp trench and blast gate landing corridor wide open.
             if (pz >= b.rampTopZ - 6.0f && pz <= b.rampBottomZ + 20.0f &&
-                std::fabs(px - b.rampX) < 22.0f) {
+                std::fabs(px - b.rampX) < 30.0f) {
                 continue;
             }
             // Keep the west-side basement repair bay (-76, -36) and portals clear.
-            if (px <= -58.0f && pz >= -58.0f && pz <= -14.0f) continue;
-            // Keep the North side-room archway approach clear.
+            if (px <= -58.0f && pz >= -72.0f && pz <= -14.0f) continue;
+            // Keep the North side-room archway & Ally side-room archway approaches clear.
             if (std::fabs(px) < 20.0f && pz > 128.0f) continue;
+            if (px > 58.0f && std::fabs(pz - b.allyDoorCenterZ) < 24.0f) continue;
             b.pillars.push_back(Vector3{px, 0.0f, pz});
         }
     }
 
-    // 4 heavy support pillars inside the excavated North side room (88u x 64u).
+    // 2 sparse support pillars inside each excavated 88u x 64u side room.
     b.sideRoomPillars = {
-        Vector3{-24.0f, 0.0f, 194.0f},
-        Vector3{ 24.0f, 0.0f, 194.0f},
-        Vector3{-24.0f, 0.0f, 220.0f},
-        Vector3{ 24.0f, 0.0f, 220.0f},
+        Vector3{-26.0f, 0.0f, 204.0f},
+        Vector3{ 26.0f, 0.0f, 204.0f},
+    };
+    b.allyRoomPillars = {
+        Vector3{132.0f, 0.0f, 102.0f},
+        Vector3{132.0f, 0.0f, 154.0f},
     };
 
-    // Overhead industrial lights illuminating main hall, South ramp, and North side room.
+    // Overhead industrial lights illuminating main hall, South ramp, and both side rooms.
     static constexpr float kLightXs[5] = {-76.0f, -38.0f, 0.0f, 38.0f, 76.0f};
     static constexpr float kLightZs[7] = {-136.0f, -96.0f, -48.0f, 0.0f, 48.0f, 96.0f, 136.0f};
     for (float lx : kLightXs) {
@@ -1185,10 +1195,14 @@ BasementSpec makeCentralBasementSpec() {
             b.lights.push_back(Vector3{lx, b.ceilingY - 0.35f, lz});
         }
     }
-    // Side room & Small Robot Factory overhead ceiling strip lights.
+    // North side room & Player Small Robot Factory overhead ceiling strip lights.
     b.lights.push_back(Vector3{-18.0f, b.ceilingY - 0.35f, 204.0f});
     b.lights.push_back(Vector3{ 18.0f, b.ceilingY - 0.35f, 204.0f});
     b.lights.push_back(Vector3{  0.0f, b.ceilingY - 0.35f, 214.0f});
+    // Ally side room & Ally Small Robot Factory overhead ceiling strip lights.
+    b.lights.push_back(Vector3{132.0f, b.ceilingY - 0.35f, 110.0f});
+    b.lights.push_back(Vector3{132.0f, b.ceilingY - 0.35f, 146.0f});
+    b.lights.push_back(Vector3{142.0f, b.ceilingY - 0.35f, 128.0f});
     // South ramp approach beacons & wall-mounted descent sconce lights along the shifted trench.
     b.lights.push_back(Vector3{b.rampX - b.rampHalfWidth - 0.6f, 2.0f, b.rampTopZ - 0.5f});
     b.lights.push_back(Vector3{b.rampX + b.rampHalfWidth + 0.6f, 2.0f, b.rampTopZ - 0.5f});
@@ -1711,7 +1725,10 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
             sp.z >= mb.center.z - mb.halfZ - 14.0f &&
             sp.z <= mb.center.z + mb.halfZ + 14.0f) {
             if (std::fabs(sp.x) < 40.0f) {
-                sp.z = mb.center.z - mb.halfZ - 26.0f;
+                // Place directly on the open North Military Base front-gate apron,
+                // strictly outside inBaseOrFactory (z < halfZ - 14) and clear of both
+                // the Front Gate (z=358) and the raised highway north edge (z=332).
+                sp.z = mb.center.z - mb.halfZ - 16.0f;
             } else {
                 sp.x = (sp.x >= 0.0f ? 1.0f : -1.0f) * (mb.halfX + 28.0f);
             }

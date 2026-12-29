@@ -81,13 +81,40 @@ void drawWeaponIcon(ItemId id, Rectangle r, Color accent) {
     const float iy = r.y + (r.height - sz) * 0.5f;
     switch (id) {
         case ItemId::LaserPistol:
+        case ItemId::LaserPistolMk2:
             ui::drawPistolIcon(ix, iy, sz, accent);
             break;
         case ItemId::LaserRifle:
+        case ItemId::LaserRifleMk2:
             ui::drawRifleIcon(ix, iy, sz, accent);
             break;
         case ItemId::ShoulderRocketPod:
+        case ItemId::ShoulderRocketPodMk2:
             ui::drawRocketPodIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::ShoulderMissilePod:
+            ui::drawMissilePodIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::Steel:
+            ui::drawSteelIcon(ix, iy, sz, accent);
+            break;
+        case ItemId::PartHead:
+            ui::drawMechPartIcon(0, ix, iy, sz, accent);
+            break;
+        case ItemId::PartTorso:
+            ui::drawMechPartIcon(1, ix, iy, sz, accent);
+            break;
+        case ItemId::PartArm:
+            ui::drawMechPartIcon(2, ix, iy, sz, accent);
+            break;
+        case ItemId::PartLeg:
+            ui::drawMechPartIcon(3, ix, iy, sz, accent);
+            break;
+        case ItemId::PartReactor:
+            ui::drawMechPartIcon(4, ix, iy, sz, accent);
+            break;
+        case ItemId::PartJumpJets:
+            ui::drawMechPartIcon(5, ix, iy, sz, accent);
             break;
         case ItemId::ScrapMetal:
             ui::drawScrapMetalIcon(ix, iy, sz, accent);
@@ -195,16 +222,18 @@ void MechLoadout::ensurePortraitTextures() const {
 
 void MechLoadout::resetToStock(RobotClass chassis) {
     if (chassis == RobotClass::ScoutSR1) {
-        // SR1 Recon starts with a single handgun gripped with both hands
-        // plus a left-shoulder mounted rocket pod.
+        // SR1 Recon starts with a single handgun gripped with both hands,
+        // a left-shoulder mounted rocket pod, and a right-shoulder 3-cell missile pod.
         leftHand_ = ItemId::None;
         rightHand_ = ItemId::LaserPistol;
         leftShoulder_ = ItemId::ShoulderRocketPod;
-        rightShoulder_ = ItemId::None;
+        rightShoulder_ = ItemId::ShoulderMissilePod;
     } else {
+        // SR2 Standard starts with dual pistols, a right-shoulder rocket pod,
+        // and a left-shoulder 3-cell homing missile pod.
         leftHand_ = ItemId::LaserPistol;
         rightHand_ = ItemId::LaserPistol;
-        leftShoulder_ = ItemId::None;
+        leftShoulder_ = ItemId::ShoulderMissilePod;
         rightShoulder_ = ItemId::ShoulderRocketPod;
     }
     dragSource_ = DragSource::None;
@@ -233,10 +262,11 @@ void MechLoadout::restoreWeapons(ItemId leftHand, ItemId rightHand,
                                  ItemId leftShoulder, ItemId rightShoulder) {
     leftHand_ = leftHand;
     rightHand_ = rightHand;
-    // Enforce two-handed invariant cleanly.
-    if (leftHand_ == ItemId::LaserRifle || rightHand_ == ItemId::LaserRifle) {
-        leftHand_ = ItemId::LaserRifle;
-        rightHand_ = ItemId::LaserRifle;
+    // Enforce two-handed invariant cleanly (preserving Stock vs Mk-II rifle).
+    if (isRifleItem(leftHand_) || isRifleItem(rightHand_)) {
+        const ItemId rifleId = isRifleItem(leftHand_) ? leftHand_ : rightHand_;
+        leftHand_ = rifleId;
+        rightHand_ = rifleId;
     }
     leftShoulder_ = leftShoulder;
     rightShoulder_ = rightShoulder;
@@ -244,11 +274,38 @@ void MechLoadout::restoreWeapons(ItemId leftHand, ItemId rightHand,
 
 void MechLoadout::syncToRobot(PlayerRobot& player) const {
     const bool rifle = hasTwoHandedRifle();
-    const bool rightPistol = rightHand_ == ItemId::LaserPistol;
-    const bool leftPistol = leftHand_ == ItemId::LaserPistol;
-    player.rig.setEquippedHandWeapons(rightPistol, leftPistol, rifle);
-    player.rig.setShoulderRockets(rightShoulder_ == ItemId::ShoulderRocketPod,
-                                  leftShoulder_ == ItemId::ShoulderRocketPod);
+    const bool rightPistol = isPistolItem(rightHand_);
+    const bool leftPistol = isPistolItem(leftHand_);
+    float range = 200.0f;
+    float damage = 5.0f;
+    if (rifle) {
+        const ItemDef& def = Inventory::itemDef(leftHand_);
+        range = def.weaponRange;
+        damage = def.weaponDamage;
+    } else if (rightPistol || leftPistol) {
+        float bestRange = 0.0f;
+        float dmgSum = 0.0f;
+        int count = 0;
+        if (rightPistol) {
+            const ItemDef& d = Inventory::itemDef(rightHand_);
+            bestRange = std::max(bestRange, d.weaponRange);
+            dmgSum += d.weaponDamage;
+            ++count;
+        }
+        if (leftPistol) {
+            const ItemDef& d = Inventory::itemDef(leftHand_);
+            bestRange = std::max(bestRange, d.weaponRange);
+            dmgSum += d.weaponDamage;
+            ++count;
+        }
+        range = bestRange;
+        damage = count > 0 ? (dmgSum / static_cast<float>(count)) : 5.0f;
+    }
+    player.rig.setEquippedHandWeapons(rightPistol, leftPistol, rifle, range, damage);
+    player.rig.setShoulderRockets(isRocketPodItem(rightShoulder_),
+                                  isRocketPodItem(leftShoulder_));
+    player.rig.setShoulderMissiles(rightShoulder_ == ItemId::ShoulderMissilePod,
+                                   leftShoulder_ == ItemId::ShoulderMissilePod);
 }
 
 bool MechLoadout::isWeaponSlot(Slot slot) {
@@ -275,6 +332,8 @@ MechLoadout::Slot MechLoadout::bestEquipSlotFor(ItemId item) const {
     if (def.shoulderWeapon) {
         if (rightShoulder_ == ItemId::None) return Slot::RightShoulder;
         if (leftShoulder_ == ItemId::None) return Slot::LeftShoulder;
+        if (rightShoulder_ == item && leftShoulder_ != item) return Slot::LeftShoulder;
+        if (leftShoulder_ == item && rightShoulder_ != item) return Slot::RightShoulder;
         return Slot::RightShoulder;
     }
     if (def.twoHanded) {
@@ -358,7 +417,7 @@ bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
         if (newDef.twoHanded) {
             // Two-handed rifle replaces BOTH hand weapon slots!
             if (hasTwoHandedRifle()) {
-                displaced[displacedCount++] = ItemId::LaserRifle;
+                displaced[displacedCount++] = leftHand_;
             } else {
                 if (leftHand_ != ItemId::None) displaced[displacedCount++] = leftHand_;
                 if (rightHand_ != ItemId::None) displaced[displacedCount++] = rightHand_;
@@ -367,7 +426,7 @@ bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
             // One-handed pistol: if currently holding a 2H rifle, return the rifle
             // and clear both hand slots before placing the pistol.
             if (hasTwoHandedRifle()) {
-                displaced[displacedCount++] = ItemId::LaserRifle;
+                displaced[displacedCount++] = leftHand_;
             } else {
                 const ItemId cur = weaponInSlot(targetSlot);
                 if (cur != ItemId::None) displaced[displacedCount++] = cur;
@@ -780,9 +839,29 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
         DrawCircle(static_cast<int>(px + 16.0f * s), static_cast<int>(py + 19.0f * s),
                    6.5f * s, Color{255, 142, 62, 255});
     };
+    const auto drawMissilePod = [&](float sideDir) {
+        const float px = cx + sideDir * 66.0f * s - 17.0f * s;
+        const float py = top + 32.0f * s;
+        DrawRectangle(static_cast<int>(cx + sideDir * 56.0f * s - 5.0f * s),
+                      static_cast<int>(py + 36.0f * s),
+                      static_cast<int>(10.0f * s), static_cast<int>(26.0f * s), armorDark);
+        DrawRectangleRounded(Rectangle{px, py, 34.0f * s, 40.0f * s}, 0.16f, 4, armorMid);
+        DrawRectangleLinesEx(Rectangle{px, py, 34.0f * s, 40.0f * s}, 1.5f, Color{255, 74, 92, 255});
+        const Vector2 cells[3] = {
+            {px + 17.0f * s, py + 12.0f * s},
+            {px + 10.5f * s, py + 27.0f * s},
+            {px + 23.5f * s, py + 27.0f * s},
+        };
+        for (const Vector2& c : cells) {
+            DrawCircle(static_cast<int>(c.x), static_cast<int>(c.y), 5.4f * s, armorDark);
+            DrawCircle(static_cast<int>(c.x), static_cast<int>(c.y), 3.3f * s, Color{255, 68, 84, 255});
+        }
+    };
     // Viewer right (+1) = mech's Right Shoulder; viewer left (-1) = mech's Left Shoulder.
-    if (leftShoulder_ == ItemId::ShoulderRocketPod) drawPod(-1.0f);
-    if (rightShoulder_ == ItemId::ShoulderRocketPod) drawPod(1.0f);
+    if (isRocketPodItem(leftShoulder_)) drawPod(-1.0f);
+    if (isRocketPodItem(rightShoulder_)) drawPod(1.0f);
+    if (leftShoulder_ == ItemId::ShoulderMissilePod) drawMissilePod(-1.0f);
+    if (rightShoulder_ == ItemId::ShoulderMissilePod) drawMissilePod(1.0f);
 
     // --- Legs (Left Leg = viewer left, Right Leg = viewer right) ---
     const auto drawLeg = [&](float sideDir, RobotPart part) {
@@ -1150,16 +1229,28 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                        ? "SHOULDER WEAPON"
                        : (def.twoHanded ? "TWO-HANDED WEAPON (BOTH HANDS)" : "ONE-HANDED WEAPON");
         accent = def.accent;
-        if (item == ItemId::ShoulderRocketPod) {
+        if (isRocketPodItem(item)) {
+            const bool mk2 = (item == ItemId::ShoulderRocketPodMk2);
             const float dmg =
                 def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float splash =
-                10.0f * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+                (mk2 ? 14.0f : 10.0f) * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float cd =
-                3.0f * (skills ? skills->kineticReloadMultiplier() : 1.0f);
+                (mk2 ? 2.5f : 3.0f) * (skills ? skills->kineticReloadMultiplier() : 1.0f);
             lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
             lines[lineCount++] = TextFormat("DAMAGE: %.1f DIRECT (+%.1f SPLASH)", dmg, splash);
             lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+        } else if (item == ItemId::ShoulderMissilePod) {
+            const float dmg =
+                def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+            const float splash =
+                8.0f * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+            const float cd =
+                6.0f * (skills ? skills->kineticReloadMultiplier() : 1.0f);
+            lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
+            lines[lineCount++] = TextFormat("DAMAGE: %.1f x 3 SALVO (+%.1f SPLASH)", dmg, splash);
+            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS  (3.0s LOCK-ON)", def.weaponRange);
+            lines[lineCount++] = "FIRE: MIDDLE MOUSE CLICK (LOCKED)";
         } else {
             const float cost =
                 def.weaponEnergyUse * (skills ? skills->laserEnergyCostMultiplier() : 1.0f);
@@ -1185,6 +1276,28 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
         const ItemDef& def = Inventory::itemDef(s.id);
         if (def.isWeapon) {
             fillWeaponTooltip(s.id);
+        } else if (s.id == ItemId::Steel) {
+            title = def.name;
+            subtitle = "REFINED ALLOY (2X SCRAP VALUE)";
+            accent = def.accent;
+            lines[lineCount++] = TextFormat("STACK WEIGHT: %.2f / %.1f TONS",
+                                            s.weightTons, def.maxStackTons);
+            lines[lineCount++] = TextFormat("REPAIR VALUE: %.2f SCRAP TONS (2X)",
+                                            s.weightTons * Inventory::kSteelScrapMultiplier);
+            lines[lineCount++] = "COUNTS DOUBLE AT REPAIR BAYS";
+        } else if (def.isMechPart) {
+            title = def.name;
+            subtitle = "ALLY FACTORY MECH PART";
+            accent = def.accent;
+            if (s.id == ItemId::PartReactor) {
+                lines[lineCount++] = "MAX ENERGY: 50 | REGEN: 7.0/s";
+            } else if (s.id == ItemId::PartJumpJets) {
+                lines[lineCount++] = "JUMP FUEL: 5.0s | THRUST: 34 u/s^2";
+            } else {
+                lines[lineCount++] = TextFormat("HIT POINTS: %.0f HP", def.weaponDamage);
+            }
+            lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS", def.unitWeightTons);
+            lines[lineCount++] = "INSTALL AT BASEMENT ALLY FACTORY";
         } else {
             title = def.name;
             subtitle = "SALVAGE MATERIAL";

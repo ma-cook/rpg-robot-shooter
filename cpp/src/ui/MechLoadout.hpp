@@ -61,14 +61,43 @@ public:
     [[nodiscard]] ItemId leftShoulder() const { return leftShoulder_; }
     [[nodiscard]] ItemId rightShoulder() const { return rightShoulder_; }
 
+    [[nodiscard]] static bool isPistolItem(ItemId id) {
+        return id == ItemId::LaserPistol || id == ItemId::LaserPistolMk2;
+    }
+    [[nodiscard]] static bool isRifleItem(ItemId id) {
+        return id == ItemId::LaserRifle || id == ItemId::LaserRifleMk2;
+    }
+    [[nodiscard]] static bool isRocketPodItem(ItemId id) {
+        return id == ItemId::ShoulderRocketPod || id == ItemId::ShoulderRocketPodMk2;
+    }
+
     [[nodiscard]] bool hasTwoHandedRifle() const {
-        return leftHand_ == ItemId::LaserRifle && rightHand_ == ItemId::LaserRifle;
+        return isRifleItem(leftHand_) && isRifleItem(rightHand_);
     }
     [[nodiscard]] bool hasHandWeapon(bool rightSide) const {
         return (rightSide ? rightHand_ : leftHand_) != ItemId::None;
     }
     [[nodiscard]] bool hasShoulderRocket(bool rightSide) const {
-        return (rightSide ? rightShoulder_ : leftShoulder_) == ItemId::ShoulderRocketPod;
+        return isRocketPodItem(rightSide ? rightShoulder_ : leftShoulder_);
+    }
+    [[nodiscard]] bool hasMk2ShoulderRocket() const {
+        return leftShoulder_ == ItemId::ShoulderRocketPodMk2 ||
+               rightShoulder_ == ItemId::ShoulderRocketPodMk2;
+    }
+    [[nodiscard]] float activeHandEnergyCost() const {
+        if (hasTwoHandedRifle()) return Inventory::itemDef(leftHand_).weaponEnergyUse;
+        float sum = 0.0f;
+        int n = 0;
+        if (rightHand_ != ItemId::None) { sum += Inventory::itemDef(rightHand_).weaponEnergyUse; ++n; }
+        if (leftHand_ != ItemId::None) { sum += Inventory::itemDef(leftHand_).weaponEnergyUse; ++n; }
+        return n > 0 ? (sum / static_cast<float>(n)) : kLaserCostPerBolt;
+    }
+    [[nodiscard]] bool hasShoulderMissile(bool rightSide) const {
+        return (rightSide ? rightShoulder_ : leftShoulder_) == ItemId::ShoulderMissilePod;
+    }
+    [[nodiscard]] bool hasAnyShoulderMissile() const {
+        return leftShoulder_ == ItemId::ShoulderMissilePod ||
+               rightShoulder_ == ItemId::ShoulderMissilePod;
     }
 
     /** Restore equipped weapon IDs when loading a saved game. */
@@ -151,7 +180,7 @@ private:
     Tab activeTab_ = Tab::Loadout;
     ItemId leftHand_ = ItemId::LaserPistol;
     ItemId rightHand_ = ItemId::LaserPistol;
-    ItemId leftShoulder_ = ItemId::None;
+    ItemId leftShoulder_ = ItemId::ShoulderMissilePod;
     ItemId rightShoulder_ = ItemId::ShoulderRocketPod;
 
     DragSource dragSource_ = DragSource::None;

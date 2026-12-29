@@ -435,6 +435,19 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                                 Color{220, 248, 255, 230});
             }
         }
+        if (basement_.hasAllySideRoom) {
+            const Vector2 aTL = worldToMapPixel(basement_.allyRoomMaxX, basement_.allyRoomMaxZ, mapRect);
+            const Vector2 aBR = worldToMapPixel(basement_.allyRoomMinX, basement_.allyRoomMinZ, mapRect);
+            const Rectangle aRect{aTL.x, aTL.y, aBR.x - aTL.x, aBR.y - aTL.y};
+            DrawRectangleRec(aRect, kBasementFill);
+            DrawRectangleLinesEx(aRect, 1.2f, kBasementOutline);
+            const Vector2 afp = worldToMapPixel(basement_.allyFactoryPos.x,
+                                                basement_.allyFactoryPos.z, mapRect);
+            DrawCircle(static_cast<int>(afp.x), static_cast<int>(afp.y), 4.5f,
+                       Color{88, 242, 162, 255});
+            DrawCircleLines(static_cast<int>(afp.x), static_cast<int>(afp.y), 7.0f,
+                            Color{210, 255, 232, 230});
+        }
     }
 
     // 3. Roads (asphalt ribbons + subtle center line + circular central ring road).

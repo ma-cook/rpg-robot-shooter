@@ -30,6 +30,7 @@
 #include "core/DamageSystem.hpp"
 #include "core/LaserShot.hpp"
 #include "robot/RobotFactory.hpp"
+#include "weapons/RocketSystem.hpp"
 
 class Arena;
 class CollapseSystem;
@@ -89,6 +90,16 @@ public:
     void setPatrolWaypoints(std::vector<Vector3> waypoints);
     [[nodiscard]] bool hasPatrolRoute() const { return !patrolWaypoints_.empty(); }
 
+    /** Configure player-assembled companion AI behavior (Follow / Sentry / ReturningToFactory). */
+    void setCompanionMode(bool isCompanion, AllyCommandMode mode,
+                          const Vector3& followPos,
+                          const Damageable* priorityTarget,
+                          const Vector3& factoryHome);
+    [[nodiscard]] bool isPlayerCompanion() const { return isCompanion_; }
+    [[nodiscard]] AllyCommandMode companionMode() const { return companionMode_; }
+    [[nodiscard]] bool hasReachedFactoryHome() const;
+    void setJumpJetsInstalled(bool installed);
+
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
 
@@ -112,6 +123,22 @@ public:
 
     /** Register a callback invoked whenever a Titan's independent shoulder turret fires. */
     void onFireShoulderTurret(std::function<void(const LaserShot&)> callback);
+
+    /** Data emitted when an AI robot launches a 3-missile homing salvo. */
+    struct MissileLaunchEvent {
+        Vector3 origins[3]{};
+        Vector3 launchDirection{0.0f, 0.0f, 1.0f};
+        const Damageable* target = nullptr;
+        Vector3 targetPos{};
+        float targetAimHeight = 3.5f;
+    };
+
+    /** Register a callback invoked whenever an AI fires its shoulder-mounted missile pod. */
+    void onFireMissile(std::function<void(const MissileLaunchEvent&)> callback);
+
+    /** Current weapons-lock state for this AI robot's shoulder missile pod. */
+    [[nodiscard]] const MissileLockTracker& missileLock() const { return missileLock_; }
+    [[nodiscard]] bool hasShoulderMissile() const { return rig.hasAnyShoulderMissile(); }
 
     /** Report an audible hostile volley; nearby shots update the last-known threat. */
     void notifyHostileShot(const Vector3& shotPosition, int sourceTeam);
@@ -227,6 +254,8 @@ private:
         const Vector3& targetWorld) const;
     /** Track and independently fire the left-shoulder dual-rifle turret (Titan class). */
     void updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>& targets);
+    /** Track 3s weapons lock & fire 3-missile homing salvos (arcing over buildings if blocked). */
+    void updateShoulderMissiles(float dt, const std::vector<AiTargetSnapshot>& targets);
 
     // Mobility helpers (player-parity physics, see PlayerRobot).
     bool tryJump();
@@ -268,6 +297,9 @@ private:
     std::vector<std::function<void(const Vector3&, const Vector3&)>> rocketCallbacks_;
     std::vector<std::function<void(const Vector3&, const Vector3&)>> artilleryCallbacks_;
     std::vector<std::function<void(const LaserShot&)>> shoulderTurretCallbacks_;
+    std::vector<std::function<void(const MissileLaunchEvent&)>> missileCallbacks_;
+    MissileLockTracker missileLock_{};
+    float missileCooldownTimer_ = 0.0f;
     float rocketCooldownTimer_ = 0.0f;
     float gatlingFireAccum_ = 0.0f;
     float gatlingBurstHold_ = 0.0f;
@@ -295,7 +327,19 @@ private:
     float dashFuel_ = robotMove::kDashFuelMax;
     float dashRegenTimer_ = 0.0f;
 
-    // Held crouch stance this frame (suppressed while dashing/airborne).
+    /** Held crouch stance this frame (suppressed while dashing/airborne). */
     bool crouching_ = false;
     RobotDeathCause deathCause_ = RobotDeathCause::None;
+
+    // Player-assembled companion AI state (Basement Ally Factory SR2).
+    bool isCompanion_ = false;
+    AllyCommandMode companionMode_ = AllyCommandMode::Docked;
+    Vector3 companionFollowPos_{};
+    const Damageable* companionPriorityTarget_ = nullptr;
+    Vector3 companionFactoryHome_{136.0f, -24.0f, 128.0f};
+    std::vector<Vector3> companionNavPath_;
+    size_t companionNavIdx_ = 0;
+    float companionRepathTimer_ = 0.0f;
+    float companionFireCooldown_ = 0.0f;
+    bool jumpJetsInstalled_ = true;
 };

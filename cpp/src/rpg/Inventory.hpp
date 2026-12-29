@@ -21,6 +21,17 @@ enum class ItemId {
     LaserPistol,
     LaserRifle,
     ShoulderRocketPod,
+    ShoulderMissilePod,
+    Steel,
+    LaserPistolMk2,
+    LaserRifleMk2,
+    ShoulderRocketPodMk2,
+    PartHead,
+    PartTorso,
+    PartArm,
+    PartLeg,
+    PartReactor,
+    PartJumpJets,
 };
 
 struct ItemDef {
@@ -29,6 +40,7 @@ struct ItemDef {
     float maxStackTons = 1.0f;
     float unitWeightTons = 1.0f;
     bool isWeapon = false;
+    bool isMechPart = false;
     bool twoHanded = false;
     bool shoulderWeapon = false;
     float weaponEnergyUse = 0.0f;
@@ -59,6 +71,8 @@ public:
     static constexpr float kBuildingScrapTons = 1.0f;
     /** Scrap recovered when scrapping a weapon or part from the inventory dropdown menu. */
     static constexpr float kScrapItemYieldTons = 0.2f;
+    /** Steel counts as double (2x) toward scrap metal repair costs. */
+    static constexpr float kSteelScrapMultiplier = 2.0f;
 
     enum class ContextAction {
         None = 0,
@@ -74,9 +88,9 @@ public:
     };
 
     [[nodiscard]] static const ItemDef& itemDef(ItemId id);
-    /** True for any equippable/scrappable weapon or mech part (excludes raw ScrapMetal). */
+    /** True for any equippable/scrappable weapon or mech part (excludes raw ScrapMetal & Steel). */
     [[nodiscard]] static bool isActionableItem(ItemId id) {
-        return id != ItemId::None && id != ItemId::ScrapMetal;
+        return id != ItemId::None && id != ItemId::ScrapMetal && id != ItemId::Steel;
     }
 
     /** Current combined weight across all slots (tons). */
@@ -85,6 +99,17 @@ public:
     [[nodiscard]] float remainingCapacityTons() const;
     /** Total weight of a specific item type currently carried. */
     [[nodiscard]] float totalWeightOf(ItemId id) const;
+    /** Effective scrap-metal purchasing power: ScrapMetal (1x) + Steel (2x). */
+    [[nodiscard]] float effectiveScrapValueTons() const {
+        return totalWeightOf(ItemId::ScrapMetal) +
+               kSteelScrapMultiplier * totalWeightOf(ItemId::Steel);
+    }
+    /**
+     * Spend `scrapCostTons` worth of scrap value (using ScrapMetal at 1x first,
+     * then Steel at 2x so 0.5t Steel pays 1.0t of scrap cost).
+     * @returns actual scrap-equivalent value spent.
+     */
+    float spendScrapEquivalent(float scrapCostTons);
     /** Number of non-empty slots (0..10). */
     [[nodiscard]] int usedSlotCount() const;
     [[nodiscard]] bool isFullFor(ItemId id) const;

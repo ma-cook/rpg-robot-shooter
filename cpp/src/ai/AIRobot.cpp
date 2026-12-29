@@ -89,6 +89,44 @@ void AIRobot::setPatrolWaypoints(std::vector<Vector3> waypoints) {
     patrolIndex_ = 0;
 }
 
+void AIRobot::setCompanionMode(bool isCompanion, AllyCommandMode mode,
+                               const Vector3& followPos,
+                               const Damageable* priorityTarget,
+                               const Vector3& factoryHome) {
+    isCompanion_ = isCompanion;
+    if (companionMode_ != mode) {
+        companionMode_ = mode;
+        companionNavPath_.clear();
+        companionNavIdx_ = 0;
+        companionRepathTimer_ = 0.0f;
+    }
+    companionFollowPos_ = followPos;
+    companionPriorityTarget_ = priorityTarget;
+    companionFactoryHome_ = factoryHome;
+    if (isCompanion_) {
+        activeTimer_ = std::max(activeTimer_, 2.0f);
+    }
+}
+
+bool AIRobot::hasReachedFactoryHome() const {
+    if (!isCompanion_ || companionMode_ != AllyCommandMode::ReturningToFactory) {
+        return false;
+    }
+    const float dx = position.x - companionFactoryHome_.x;
+    const float dz = position.z - companionFactoryHome_.z;
+    return (dx * dx + dz * dz <= 14.5f * 14.5f) && (position.y < -15.0f);
+}
+
+void AIRobot::setJumpJetsInstalled(bool installed) {
+    jumpJetsInstalled_ = installed;
+    if (!installed) {
+        jumpjetFuel_ = 0.0f;
+        jumpjetActive_ = false;
+    } else if (jumpjetFuel_ <= 0.0f) {
+        jumpjetFuel_ = build().maxJumpjetFuel;
+    }
+}
+
 void AIRobot::setSearchAnchor(const Vector3& position) {
     tactics_.setSearchAnchor(position);
 }
@@ -109,6 +147,10 @@ void AIRobot::onFireArtillery(
 
 void AIRobot::onFireShoulderTurret(std::function<void(const LaserShot&)> callback) {
     if (callback) shoulderTurretCallbacks_.push_back(std::move(callback));
+}
+
+void AIRobot::onFireMissile(std::function<void(const MissileLaunchEvent&)> callback) {
+    if (callback) missileCallbacks_.push_back(std::move(callback));
 }
 
 void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
@@ -206,6 +248,214 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         if (cachedIntent_.state != AiState::Search) activeTimer_ = kLodCombatMemory;
     }
 
+    // Companion AI override (player-assembled SR2 from the Basement Ally Factory):
+    // handles Follow (wingman + player target priority), Sentry (hold position &
+    // fire at any enemy in range), and ReturningToFactory (walk home to dock).
+    if (isCompanion_ && health > 0.0f) {
+        activeTimer_ = std::max(activeTimer_, 2.0f);
+        companionFireCooldown_ = std::max(0.0f, companionFireCooldown_ - dt);
+        companionRepathTimer_ = std::max(0.0f, companionRepathTimer_ - dt);
+
+        const Vector3 eyePos = rig.eyeWorld();
+        const float engageRange = std::max(build().weaponRange, 200.0f);
+        const auto pickTargetAim = [&](const AiTargetSnapshot& t) -> Vector3 {
+            static constexpr RobotPart kOrder[6] = {
+                RobotPart::Torso, RobotPart::Head, RobotPart::ArmL,
+                RobotPart::ArmR,  RobotPart::LegL, RobotPart::LegR,
+            };
+            for (RobotPart p : kOrder) {
+                if (!t.partDestroyed[static_cast<int>(p)] && t.hasPartCenters) {
+                    return t.partCenters[static_cast<int>(p)];
+                }
+            }
+            return Vector3Add(t.position, Vector3{0.0f, t.torsoHeight, 0.0f});
+        };
+
+        const AiTargetSnapshot* chosenTarget = nullptr;
+        float bestDist = 1e30f;
+        if (companionMode_ == AllyCommandMode::Follow ||
+            companionMode_ == AllyCommandMode::Sentry) {
+            for (const AiTargetSnapshot& cand : targets) {
+                if (cand.entity == nullptr || cand.dead || cand.teamId == teamId) continue;
+                const Vector3 chest = pickTargetAim(cand);
+                const float dist = Vector3Distance(eyePos, chest);
+                if (dist > engageRange) continue;
+                const bool clearLos =
+                    (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(eyePos, chest));
+                if (!clearLos) continue;
+                if (cand.entity == companionPriorityTarget_) {
+                    chosenTarget = &cand;
+                    break;
+                }
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    chosenTarget = &cand;
+                }
+            }
+        }
+
+        const auto steerTowardPoint = [&](const Vector3& dest, bool useNav) -> Vector3 {
+            Vector3 steer = dest;
+            if (useNav && tacticalMap_ != nullptr && tacticalMap_->ready() &&
+                position.y >= -6.0f && dest.y >= -6.0f) {
+                if (companionRepathTimer_ <= 0.0f || companionNavPath_.empty()) {
+                    companionRepathTimer_ = 1.25f;
+                    companionNavPath_.clear();
+                    companionNavIdx_ = 0;
+                    const Vector3 snapped =
+                        tacticalMap_->snapToWalkable(dest).value_or(dest);
+                    tacticalMap_->findPath(position, snapped, companionNavPath_);
+                }
+                while (companionNavIdx_ < companionNavPath_.size()) {
+                    const Vector3& wp = companionNavPath_[companionNavIdx_];
+                    const float wdx = wp.x - position.x;
+                    const float wdz = wp.z - position.z;
+                    if (wdx * wdx + wdz * wdz <= 3.5f * 3.5f) {
+                        ++companionNavIdx_;
+                    } else {
+                        steer = wp;
+                        break;
+                    }
+                }
+            }
+            Vector3 d{steer.x - position.x, 0.0f, steer.z - position.z};
+            const float len = Vector3Length(d);
+            return (len > 1e-4f) ? Vector3Scale(d, 1.0f / len) : Vector3{};
+        };
+
+        AiIntent compIntent{};
+        compIntent.state = (chosenTarget != nullptr) ? AiState::Engage : AiState::Search;
+        compIntent.crouch = false;
+        compIntent.dash = false;
+        compIntent.jump = false;
+        compIntent.jetting = false;
+
+        if (companionMode_ == AllyCommandMode::Sentry) {
+            // SENTRY MODE: stay anchored at current position; track & shoot hostiles in range.
+            compIntent.moveDir = Vector3{};
+            if (chosenTarget != nullptr) {
+                compIntent.aimPoint = pickTargetAim(*chosenTarget);
+                compIntent.armRaise = 1.0f;
+                const float dTarget = Vector3Distance(position, chosenTarget->position);
+                if (companionFireCooldown_ <= 0.0f && dTarget <= build().weaponRange) {
+                    compIntent.fire = true;
+                    companionFireCooldown_ = 0.26f;
+                }
+                if (dTarget >= 16.0f && dTarget <= 200.0f && rocketCooldownTimer_ <= 0.0f &&
+                    (build().shoulderRocketRight || build().shoulderRocketLeft)) {
+                    compIntent.fireRocket = true;
+                }
+            } else {
+                const float sweep = yaw + 0.32f * dt;
+                compIntent.aimPoint = Vector3Add(
+                    position, Vector3{std::sin(sweep) * 20.0f, build().shoulderY,
+                                      std::cos(sweep) * 20.0f});
+                compIntent.armRaise = 0.0f;
+            }
+        } else if (companionMode_ == AllyCommandMode::ReturningToFactory) {
+            // RETURN TO FACTORY: navigate cleanly down South Basement Ramp -> East Archway -> Cradle.
+            Vector3 goal = companionFactoryHome_;
+            bool useSurfaceNav = false;
+            const bool underground = position.y < -6.0f;
+            if (!underground) {
+                const Vector3 rampTop{0.0f, 0.0f, -172.0f};
+                if (std::fabs(position.x) > 8.0f || position.z > -162.0f) {
+                    goal = rampTop;
+                    useSurfaceNav = true;
+                } else {
+                    goal = Vector3{0.0f, -24.0f, -98.0f};
+                }
+            } else if (position.x < 96.0f) {
+                if (position.z < 92.0f && std::fabs(position.x) > 12.0f) {
+                    goal = Vector3{0.0f, -24.0f, position.z + 24.0f};
+                } else if (position.z < 104.0f) {
+                    goal = Vector3{0.0f, -24.0f, 108.0f};
+                } else {
+                    goal = Vector3{98.0f, -24.0f, 128.0f};
+                }
+            }
+            compIntent.moveDir = steerTowardPoint(goal, useSurfaceNav);
+            const Vector3 lookDir =
+                Vector3LengthSqr(compIntent.moveDir) > 1e-4f
+                    ? compIntent.moveDir
+                    : Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+            compIntent.aimPoint = Vector3Add(
+                position, Vector3{lookDir.x * 24.0f, build().shoulderY, lookDir.z * 24.0f});
+            compIntent.armRaise = 0.0f;
+        } else {
+            // FOLLOW MODE: follow player across rooms/ramp/city while attacking targets in range.
+            const bool allyUnderground = position.y < -6.0f;
+            const bool playerUnderground = companionFollowPos_.y < -6.0f;
+            const float distToPlayer = Vector3Distance(position, companionFollowPos_);
+            const bool needMove =
+                (allyUnderground != playerUnderground) || (distToPlayer > 11.5f);
+            if (needMove) {
+                Vector3 goal = companionFollowPos_;
+                bool useSurfaceNav = false;
+                if (allyUnderground && position.x > 98.0f &&
+                    (!playerUnderground || companionFollowPos_.x <= 98.0f)) {
+                    goal = Vector3{92.0f, -24.0f, 128.0f};  // exit East Ally Side Room archway
+                } else if (allyUnderground && !playerUnderground) {
+                    if (position.z > -94.0f && std::fabs(position.x) > 14.0f) {
+                        goal = Vector3{0.0f, -24.0f, std::max(-94.0f, position.z - 20.0f)};
+                    } else if (position.z > -96.0f) {
+                        goal = Vector3{0.0f, -24.0f, -100.0f};
+                    } else {
+                        goal = Vector3{0.0f, 0.0f, -172.0f};
+                    }
+                } else if (!allyUnderground && playerUnderground) {
+                    if (std::fabs(position.x) > 8.0f || position.z > -162.0f) {
+                        goal = Vector3{0.0f, 0.0f, -172.0f};
+                        useSurfaceNav = true;
+                    } else {
+                        goal = Vector3{0.0f, -24.0f, -98.0f};
+                    }
+                } else if (!allyUnderground && !playerUnderground && distToPlayer > 22.0f) {
+                    useSurfaceNav = true;
+                }
+                compIntent.moveDir = steerTowardPoint(goal, useSurfaceNav);
+            }
+
+            if (chosenTarget != nullptr) {
+                compIntent.aimPoint = pickTargetAim(*chosenTarget);
+                compIntent.armRaise = 1.0f;
+                const float dTarget = Vector3Distance(position, chosenTarget->position);
+                if (companionFireCooldown_ <= 0.0f && dTarget <= build().weaponRange) {
+                    compIntent.fire = true;
+                    companionFireCooldown_ = 0.28f;
+                }
+                if (dTarget >= 16.0f && dTarget <= 200.0f && rocketCooldownTimer_ <= 0.0f &&
+                    (build().shoulderRocketRight || build().shoulderRocketLeft)) {
+                    compIntent.fireRocket = true;
+                }
+            } else if (Vector3LengthSqr(compIntent.moveDir) > 1e-4f) {
+                compIntent.aimPoint = Vector3Add(
+                    position, Vector3{compIntent.moveDir.x * 24.0f, build().shoulderY,
+                                      compIntent.moveDir.z * 24.0f});
+                compIntent.armRaise = 0.0f;
+            } else {
+                compIntent.aimPoint = Vector3Add(
+                    position, Vector3{std::sin(yaw) * 20.0f, build().shoulderY,
+                                      std::cos(yaw) * 20.0f});
+                compIntent.armRaise = 0.0f;
+            }
+        }
+
+        cachedIntent_ = compIntent;
+        hasThinkIntent_ = true;
+        applyIntent(cachedIntent_, dt);
+        if (rig.hasAnyShoulderMissile() &&
+            companionMode_ != AllyCommandMode::ReturningToFactory) {
+            updateShoulderMissiles(dt, targets);
+        }
+        cachedIntent_.fire = false;
+        cachedIntent_.fireRocket = false;
+        cachedIntent_.fireArtillery = false;
+        cachedIntent_.dash = false;
+        cachedIntent_.jump = false;
+        return;
+    }
+
     // Factory-built replacement march: walk out of the factory bay, through
     // the base blast gate, and navigate to the destroyed robot's location to
     // take up its search area (yields immediately if engaged in combat).
@@ -291,6 +541,9 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     applyIntent(cachedIntent_, dt);
     if (build().shoulderTurret) {
         updateShoulderTurret(dt, targets);
+    }
+    if (rig.hasAnyShoulderMissile()) {
+        updateShoulderMissiles(dt, targets);
     }
     // These commands are edge/pulse intents. Movement, aim, jet sustain and
     // stance remain cached until the next tactical think.
@@ -998,6 +1251,106 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
     }
 }
 
+void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapshot>& targets) {
+    if (missileCooldownTimer_ > 0.0f) {
+        missileCooldownTimer_ = std::max(0.0f, missileCooldownTimer_ - dt);
+    }
+    rig.shoulderMissileLoaded = (missileCooldownTimer_ <= 0.0f);
+
+    if (health <= 0.0f || parts[static_cast<int>(RobotPart::Torso)].destroyed ||
+        lod_ == AiLod::Dormant) {
+        missileLock_.reset();
+        return;
+    }
+
+    const Vector3 eyePos = rig.eyeWorld();
+    Vector3 aimDir = Vector3Subtract(aimTarget_, eyePos);
+    if (Vector3LengthSqr(aimDir) < 1e-6f) {
+        aimDir = Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+    } else {
+        aimDir = Vector3Normalize(aimDir);
+    }
+
+    // Track which enemy robot the AI's reticle/aim line is holding on (within 500u & LOS).
+    const Damageable* reticleEnemy = nullptr;
+    float bestDot = 0.945f;  // ~19 deg reticle cone for AI tracking
+    const AiTargetSnapshot* lockedSnap = nullptr;
+    bool trackedValid = false;
+
+    for (const AiTargetSnapshot& cand : targets) {
+        if (cand.entity == nullptr || cand.dead || cand.teamId == teamId) continue;
+        const Vector3 chest = Vector3Add(cand.position, Vector3{0.0f, cand.torsoHeight, 0.0f});
+        const float dist = Vector3Distance(eyePos, chest);
+        const bool inRange = dist <= RocketSystem::kMissileMaxRange && dist >= 6.0f;
+
+        if (cand.entity == missileLock_.target) {
+            if (inRange) {
+                trackedValid = true;
+                lockedSnap = &cand;
+            }
+        }
+        if (!inRange) continue;
+
+        const Vector3 toCand = Vector3Scale(Vector3Subtract(chest, eyePos), 1.0f / dist);
+        const float dot = Vector3DotProduct(aimDir, toCand);
+        if (dot > bestDot) {
+            if (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(eyePos, chest)) {
+                bestDot = dot;
+                reticleEnemy = cand.entity;
+            }
+        }
+    }
+
+    missileLock_.update(dt, reticleEnemy, trackedValid);
+
+    if (missileLock_.isLocked() && missileCooldownTimer_ <= 0.0f &&
+        lockedSnap != nullptr && !missileCallbacks_.empty()) {
+        const bool useRight = rig.hasShoulderMissile(true);
+        MissileLaunchEvent ev{};
+        for (int t = 0; t < 3; ++t) {
+            ev.origins[t] = rig.missileMuzzleWorld(useRight, t);
+        }
+        const Vector3 targetChest = Vector3Add(
+            lockedSnap->position, Vector3{0.0f, lockedSnap->torsoHeight, 0.0f});
+        ev.target = lockedSnap->entity;
+        ev.targetPos = targetChest;
+        ev.targetAimHeight = lockedSnap->torsoHeight;
+
+        const Vector3 podCenter = ev.origins[1];
+        const bool directClear =
+            (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(podCenter, targetChest));
+        if (directClear) {
+            Vector3 d = Vector3Subtract(targetChest, podCenter);
+            ev.launchDirection = (Vector3LengthSqr(d) > 1e-6f)
+                                     ? Vector3Normalize(d)
+                                     : Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+        } else {
+            // Building blocks direct line of sight: loft the 3-missile salvo upward
+            // at ~48 deg so it arcs cleanly over the building and homes onto the target!
+            Vector3 horiz{targetChest.x - podCenter.x, 0.0f, targetChest.z - podCenter.z};
+            const float hLen = Vector3Length(horiz);
+            if (hLen > 1e-4f) {
+                horiz = Vector3Scale(horiz, 1.0f / hLen);
+            } else {
+                horiz = Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+            }
+            constexpr float kLoftPitch = 0.84f;  // ~48 deg upward arc over buildings
+            ev.launchDirection = Vector3Normalize(Vector3{
+                horiz.x * std::cos(kLoftPitch),
+                std::sin(kLoftPitch),
+                horiz.z * std::cos(kLoftPitch),
+            });
+        }
+
+        missileCooldownTimer_ = RocketSystem::kMissileCooldown;
+        rig.shoulderMissileLoaded = false;
+        missileLock_.reset();
+        for (const auto& cb : missileCallbacks_) {
+            cb(ev);
+        }
+    }
+}
+
 void AIRobot::fireShoulderRocket() {
     if (rocketCallbacks_.empty() || rocketCooldownTimer_ > 0.0f) return;
     if (parts[static_cast<int>(RobotPart::Torso)].destroyed) return;
@@ -1035,7 +1388,7 @@ bool AIRobot::tryJump() {
 }
 
 bool AIRobot::tryActivateJumpjet() {
-    if (grounded_ || jumpjetActive_ || speedScale() < 1.0f ||
+    if (!jumpJetsInstalled_ || grounded_ || jumpjetActive_ || speedScale() < 1.0f ||
         jumpjetFuel_ <= 0.0f) {
         return false;
     }
@@ -1250,14 +1603,20 @@ void AIRobot::fire() {
     const bool leftAlive = !parts[static_cast<int>(RobotPart::ArmL)].destroyed;
     const bool rightAlive = !parts[static_cast<int>(RobotPart::ArmR)].destroyed;
     const bool hasShoulderLasers = b.shoulderLasers && health > 0.0f;
+    const bool fireLeftSlot =
+        singleTwoHanded ? false : (leftAlive && rig.handWeaponVisible[0]);
+    const bool fireRightSlot =
+        singleTwoHanded ? (rightAlive || leftAlive)
+                        : (rightAlive && rig.handWeaponVisible[1]);
+    if (!fireLeftSlot && !fireRightSlot && !hasShoulderLasers) return;
 
     const LaserShot shot{
         rig.muzzleWorld(true),
         rig.muzzleWorld(false),
         aimTarget_,
         this,
-        singleTwoHanded ? false : leftAlive,
-        singleTwoHanded ? (rightAlive || leftAlive) : rightAlive,
+        fireLeftSlot,
+        fireRightSlot,
         hasShoulderLasers ? rig.muzzleShoulderWorld(true) : Vector3{},
         hasShoulderLasers ? rig.muzzleShoulderWorld(false) : Vector3{},
         hasShoulderLasers,

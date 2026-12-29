@@ -46,6 +46,7 @@ public:
         bool backPressed = false;
         bool dpadUpPressed = false;
         bool dpadLeftPressed = false;
+        bool dpadRightPressed = false;
     };
 
     /** First connected gamepad slot [0..3], or -1 if none is attached. */
@@ -110,6 +111,8 @@ public:
     [[nodiscard]] bool dashPressed() const { return dashPressed_; }
     /** One-frame edge: right-click or Xbox LT pulled (rocket trigger). */
     [[nodiscard]] bool rocketPressed() const { return rocketPressed_; }
+    /** One-frame edge: middle-mouse click or Xbox D-Pad Right (homing missile trigger). */
+    [[nodiscard]] bool missilePressed() const { return missilePressed_; }
     /** One-frame edge: E or Xbox X was pressed this frame (interact/examine/repair). */
     [[nodiscard]] bool interactPressed() const { return interactPressed_; }
     /** One-frame edge: I or Xbox D-Pad Up was pressed this frame (toggle inventory). */
@@ -142,6 +145,9 @@ public:
 
     /** Smoke-test hook for scripted rocket (RMB / LT) input. */
     void setRocketState(bool pressed) { rocketPressed_ = pressed; }
+
+    /** Smoke-test hook for scripted missile (MMB / D-Pad Right) input. */
+    void setMissileState(bool pressed) { missilePressed_ = pressed; }
 
     /** Smoke-test hook for scripted WASD input. */
     void setMoveState(bool forward, bool back, bool left, bool right) {
@@ -192,6 +198,7 @@ private:
     bool fire_ = false;
     bool firePressed_ = false;
     bool rocketPressed_ = false;
+    bool missilePressed_ = false;
     bool interactPressed_ = false;
     bool inventoryToggled_ = false;
     bool worldMapToggled_ = false;

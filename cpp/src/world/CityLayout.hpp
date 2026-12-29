@@ -105,9 +105,20 @@ struct BasementSpec {
     float sideRoomMinZ = 172.0f;
     float sideRoomMaxZ = 236.0f;
     float sideDoorHalfW = 12.0f;  // 24u wide reinforced archway into the side room
+    // Second fortified side room off the +X wall close to the North side room
+    // (same 88u x 64u dimensions) housing the Ally Small Robot Factory!
+    bool hasAllySideRoom = true;
+    Vector3 allyFactoryPos{136.0f, -24.0f, 128.0f};  // faces -X (yaw = -PI/2) out archway
+    float allyRoomMinX = 100.0f;                     // = halfX
+    float allyRoomMaxX = 164.0f;                     // 64u deep (same as North side room)
+    float allyRoomMinZ = 84.0f;                      // 88u wide (same as North side room)
+    float allyRoomMaxZ = 172.0f;                     // adjacent to North side room!
+    float allyDoorCenterZ = 128.0f;
+    float allyDoorHalfW = 12.0f;                     // 24u wide reinforced archway
     float pillarSize = 2.6f;
     std::vector<Vector3> pillars;          // main hall pillar centers at (x, 0, z)
-    std::vector<Vector3> sideRoomPillars;  // side room pillar centers at (x, 0, z)
+    std::vector<Vector3> sideRoomPillars;  // North side room pillar centers at (x, 0, z)
+    std::vector<Vector3> allyRoomPillars;  // Ally side room pillar centers at (x, 0, z)
     std::vector<Vector3> lights;           // underground ceiling/ramp/side-room lights
 };
 

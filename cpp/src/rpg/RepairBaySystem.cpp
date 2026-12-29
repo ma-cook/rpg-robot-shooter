@@ -484,7 +484,7 @@ bool RepairBaySystem::tryInteract(const PlayerRobot& player, const Inventory& in
 
     // Default slider to 100% if affordable (or maximum affordable % otherwise).
     const RepairBreakdown br = evaluateRepair(player);
-    const float carried = inventory.totalWeightOf(ItemId::ScrapMetal);
+    const float carried = inventory.effectiveScrapValueTons();
     if (!br.needsRepair || carried >= br.fullCostTons - 1e-3f) {
         sliderFrac_ = 1.0f;
     } else if (br.fullCostTons > 1e-4f) {
@@ -509,14 +509,14 @@ bool RepairBaySystem::repairDamagedBay(int bayIndex, Inventory& inventory,
     Bay& bay = bays_[static_cast<size_t>(bayIndex)];
     if (!bay.damaged) return false;
 
-    const float carried = inventory.totalWeightOf(ItemId::ScrapMetal);
+    const float carried = inventory.effectiveScrapValueTons();
     if (carried + 1e-3f < kFacilityRepairCostTons) {
-        pendingToast_ = TextFormat("INSUFFICIENT SCRAP METAL (NEED %.1ft)",
+        pendingToast_ = TextFormat("INSUFFICIENT SCRAP / STEEL (NEED %.1ft SCRAP EQ)",
                                    kFacilityRepairCostTons);
         return false;
     }
 
-    const float spent = inventory.removeItem(ItemId::ScrapMetal, kFacilityRepairCostTons);
+    const float spent = inventory.spendScrapEquivalent(kFacilityRepairCostTons);
     if (spent + 1e-3f < kFacilityRepairCostTons) {
         return false;
     }
@@ -546,14 +546,14 @@ bool RepairBaySystem::startRobotRepair(int bayIndex, float sliderFrac, PlayerRob
     }
 
     const float cost = br.fullCostTons * frac;
-    const float carried = inventory.totalWeightOf(ItemId::ScrapMetal);
+    const float carried = inventory.effectiveScrapValueTons();
     if (carried + 1e-3f < cost) {
-        pendingToast_ = "INSUFFICIENT SCRAP METAL";
+        pendingToast_ = "INSUFFICIENT SCRAP / STEEL";
         return false;
     }
 
     if (cost > 1e-4f) {
-        inventory.removeItem(ItemId::ScrapMetal, cost);
+        inventory.spendScrapEquivalent(cost);
     }
 
     // Determine opposite-side exit direction:
@@ -713,7 +713,7 @@ void RepairBaySystem::drawDamagedModal(const Inventory& inventory) const {
     const Rectangle repairBtn{btnX, py + 118.0f, kBtnW, kBtnH};
     const Rectangle exitBtn{btnX, py + 176.0f, kBtnW, kBtnH};
 
-    const float carried = inventory.totalWeightOf(ItemId::ScrapMetal);
+    const float carried = inventory.effectiveScrapValueTons();
     const bool canAfford = carried + 1e-3f >= kFacilityRepairCostTons;
 
     // 1. Repair button
@@ -787,7 +787,7 @@ void RepairBaySystem::drawRepairModal(const PlayerRobot& player,
                      12, kSubText);
 
     const RepairBreakdown br = evaluateRepair(player);
-    const float carried = inventory.totalWeightOf(ItemId::ScrapMetal);
+    const float carried = inventory.effectiveScrapValueTons();
     const float selectedCost = br.fullCostTons * sliderFrac_;
     const bool canAfford = br.needsRepair && sliderFrac_ > 1e-4f &&
                            (carried + 1e-3f >= selectedCost);
