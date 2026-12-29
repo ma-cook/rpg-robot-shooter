@@ -43,7 +43,7 @@ void CameraController::updateLook(float /*dt*/) {
 
     if (spectatorTarget_ != nullptr) {
         firstPerson = false;
-    } else if (IsKeyPressed(KEY_V)) {
+    } else if (input_.viewToggled()) {
         firstPerson = !firstPerson;
     }
 }

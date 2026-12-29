@@ -35,8 +35,11 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     const float aspect = static_cast<float>(renderW) / static_cast<float>(renderH);
     const geom::Frustum frustum = geom::Frustum::fromCamera(game.camera, aspect);
-    game.lighting.beginLighting(game.camera, &frustum, renderW, renderH);
     BeginMode3D(game.camera);
+    // Procedural starry night sky dome + Milky Way + moon drawn behind all
+    // world geometry with depth test/write disabled (default unlit shader).
+    game.lighting.drawSky(game.camera);
+    game.lighting.beginLighting(game.camera, &frustum, renderW, renderH);
 
     const Vector3 camPos = game.camera.position;
     beginBuildingCacheFrame();  // budget static-mesh bakes across frames
@@ -48,52 +51,96 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     game.lastFrameCachedBuildings_ =
         game.cityChunks.draw(game.buildings, game.lighting, &frustum, camPos);
 
-    // Street props, oval highway, North Military Base, East Weapons Factory,
-    // repair bays, and street lamps.
+    // Street props, 8-sector oval highway, North Military Base, East Weapons
+    // Factory, chunked south railway & north frontier, repair bays, and lamps.
     for (const Building& props : game.propsBuildings) {
         props.draw(&game.lighting, &frustum, &camPos);
     }
-    game.highway.building.draw(&game.lighting, &frustum, &camPos);
+    game.highway.draw(&game.lighting, &frustum, &camPos);
+    game.centralTower.draw(game.lighting, &frustum, camPos);
     game.militaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
+    game.southMilitaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.weaponsFactory.draw(game.lighting, &frustum, camPos, game.lighting.time());
+    game.raisedRailway.draw(game.lighting, &frustum, camPos, game.lighting.time());
+    game.northFrontier.draw(game.lighting, &frustum, camPos, game.lighting.time());
     game.repairBays.draw(game.lighting, &frustum, game.lighting.time());
-    game.streetLights.draw(&frustum);
-    game.billboards.queueFrames(game.lighting);
+    game.streetLights.draw(&frustum, &camPos);
+    game.billboards.queueFrames(game.lighting, &frustum, &camPos);
 
     // Flush all queued foreground static meshes grouped by SurfaceKind (<= 8
     // PBR/normal-map binds total) and GPU-instanced sculpted street props
-    // (<= 10 DrawMeshInstanced calls) BEFORE drawing the Arena ground slab so
-    // hardware Early-Z skips shading every ground pixel hidden behind buildings!
+    // (<= 10 DrawMeshInstanced calls) BEFORE drawing the spatially tiled Arena
+    // ground so hardware Early-Z skips ground pixels hidden behind buildings!
     game.lighting.flushStaticCubeMeshes();
     game.instancedProps.draw(game.lighting, &frustum, camPos);
-    game.arena.draw(&game.lighting, &camPos);
+    game.arena.draw(&game.lighting, &camPos, &frustum);
     game.billboards.drawFaces(game.lighting, &frustum, camPos, game.lighting.time());
 
     game.drawPlayerJumpjet();
     game.drawDashTrails();
     game.drawVisorGlows();
 
-    // Robots beyond the far rig tier render as one batched cube each, folded
-    // into the world pass (squared-distance fog/LOD checks avoid sqrt).
+    // Single-pass AI visibility + crowd-adaptive LOD classification:
+    // collect visible rigs, sort front-to-back (aids Early-Z and caps Full-LOD
+    // to the nearest 6-8 fighters when 15+ robots swarm the player at once).
     const float fogEndSq = LightingSystem::kFogEnd * LightingSystem::kFogEnd;
     const float boxLodSq = kRigLodFarDistance * kRigLodFarDistance;
     const float midLodSq = kRigLodMidDistance * kRigLodMidDistance;
     game.lastFrameRigBoxes_ = 0;
+    game.visibleRobotsScratch_.clear();
+    game.visibleRobotsScratch_.reserve(game.aiRobots.size());
     for (const auto& robot : game.aiRobots) {
         if (!robot->rig.visible) continue;
-        const Vector3 center = Vector3Add(
-            robot->position, Vector3{0.0f, robot->build().topHeight * 0.5f, 0.0f});
+        const float topH = robot->build().topHeight;
+        const Vector3 center = Vector3Add(robot->position, Vector3{0.0f, topH * 0.5f, 0.0f});
         const float distSq = Vector3DistanceSqr(camPos, center);
-        if (distSq > fogEndSq || distSq < boxLodSq) continue;
-        if (!frustum.intersectsSphere(center, robot->build().topHeight)) continue;
-        game.lighting.drawCube(
-            center,
-            Vector3{robot->build().radius * 2.0f, robot->build().topHeight,
-                    robot->build().radius * 2.0f},
-            robot->rig.baseColor(), robot->yaw, false, 1.0f, 0.0f, 0.0f,
-            SurfaceKind::Metal);
-        ++game.lastFrameRigBoxes_;
+        if (distSq > fogEndSq) continue;
+        if (!frustum.intersectsSphere(center, topH)) continue;
+        if (distSq >= boxLodSq) {
+            game.lighting.drawCube(
+                center,
+                Vector3{robot->build().radius * 2.0f, topH, robot->build().radius * 2.0f},
+                robot->rig.baseColor(), robot->yaw, false, 1.0f, 0.0f, 0.0f,
+                SurfaceKind::Metal);
+            ++game.lastFrameRigBoxes_;
+        } else {
+            game.visibleRobotsScratch_.push_back(
+                Game::VisibleRobotRef{robot.get(), RigLod::Core, distSq});
+        }
     }
+    std::sort(game.visibleRobotsScratch_.begin(), game.visibleRobotsScratch_.end(),
+              [](const Game::VisibleRobotRef& a, const Game::VisibleRobotRef& b) {
+                  return a.distSq < b.distSq;
+              });
+    const int crowdCount = static_cast<int>(game.visibleRobotsScratch_.size());
+    const int maxFullRigs = (crowdCount > 14) ? 6 : 8;
+    const float crowdBoxSq =
+        (crowdCount > 16) ? (115.0f * 115.0f) : boxLodSq;
+    int fullAssigned = 0;
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < game.visibleRobotsScratch_.size(); ++i) {
+        Game::VisibleRobotRef vr = game.visibleRobotsScratch_[i];
+        if (vr.distSq >= crowdBoxSq) {
+            const float topH = vr.robot->build().topHeight;
+            const Vector3 center =
+                Vector3Add(vr.robot->position, Vector3{0.0f, topH * 0.5f, 0.0f});
+            game.lighting.drawCube(
+                center,
+                Vector3{vr.robot->build().radius * 2.0f, topH, vr.robot->build().radius * 2.0f},
+                vr.robot->rig.baseColor(), vr.robot->yaw, false, 1.0f, 0.0f, 0.0f,
+                SurfaceKind::Metal);
+            ++game.lastFrameRigBoxes_;
+            continue;
+        }
+        if (vr.distSq < midLodSq && fullAssigned < maxFullRigs) {
+            vr.lod = RigLod::Full;
+            ++fullAssigned;
+        } else {
+            vr.lod = RigLod::Core;
+        }
+        game.visibleRobotsScratch_[writeIdx++] = vr;
+    }
+    game.visibleRobotsScratch_.resize(writeIdx);
 
     game.lighting.endWorldPass();
     if (game.profileEnabled_) {
@@ -103,23 +150,17 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     }
 
     // 2. Dynamic articulated robot rigs, salvage, debris, lasers, and rockets.
-    game.lighting.setMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness, 1.0f);
+    game.lighting.bindRobotMetalMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness,
+                                         1.0f, 0.56f);
     game.player.draw();
-    for (const auto& robot : game.aiRobots) {
-        if (!robot->rig.visible) continue;
-        const Vector3 center = Vector3Add(
-            robot->position, Vector3{0.0f, robot->build().topHeight * 0.5f, 0.0f});
-        const float distSq = Vector3DistanceSqr(camPos, center);
-        if (distSq > fogEndSq || distSq >= boxLodSq) continue;
-        if (!frustum.intersectsSphere(center, robot->build().topHeight)) continue;
-        const RigLod lod = (distSq < midLodSq) ? RigLod::Full : RigLod::Core;
-        robot->draw(lod);
+    for (const Game::VisibleRobotRef& vr : game.visibleRobotsScratch_) {
+        vr.robot->draw(vr.lod);
     }
     game.salvageSystem.draw(&frustum, &camPos);
 
+    game.lighting.clearNormalMap();
     game.lighting.setMaterial();
-    game.debrisSystem.draw(&frustum);
-    game.laserSystem.draw();
+    game.debrisSystem.draw(&frustum, &game.lighting);
     game.rocketSystem.draw();
 
     if (game.aiDebug) {
@@ -134,10 +175,13 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     game.lighting.endLighting();
 
-    // 3. Unlit additive world effects (explosions, beacons, base coils, torch cones).
+    // 3. Unlit additive world effects (lasers, explosions, beacons, base coils, torch cones).
+    game.laserSystem.draw(camPos);
     game.salvageSystem.drawEffects(game.player.position, game.lighting.time());
     game.repairBays.drawEffects(game.lighting.time());
     game.militaryBase.drawEffects(camPos, game.lighting.time());
+    game.southMilitaryBase.drawEffects(camPos, game.lighting.time());
+    game.northFrontier.drawEffects(camPos, game.lighting.time());
     game.drawVolumetricHeadlightCones(frustum);
 
     EndMode3D();
@@ -149,7 +193,18 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
                             -static_cast<float>(renderH)};
         const Rectangle dst{0.0f, 0.0f, static_cast<float>(screenW),
                             static_cast<float>(screenH)};
-        DrawTexturePro(scaledTarget->texture, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (Shader* fxaa = game.ensureFxaaShader()) {
+            const float res[2] = {static_cast<float>(renderW),
+                                  static_cast<float>(renderH)};
+            if (game.fxaaResLoc_ >= 0) {
+                SetShaderValue(*fxaa, game.fxaaResLoc_, res, SHADER_UNIFORM_VEC2);
+            }
+            BeginShaderMode(*fxaa);
+            DrawTexturePro(scaledTarget->texture, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            EndShaderMode();
+        } else {
+            DrawTexturePro(scaledTarget->texture, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        }
     }
 
     // 4. Crisp native-resolution 2D HUD & modal overlays.
@@ -157,6 +212,14 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     game.hud.draw();
     game.inventory.drawOverlay();
     game.mechLoadout.draw(game.player, game.inventory, &game.skills);
+    if (game.inventory.isContextMenuOpen()) {
+        const int cSlot = game.inventory.contextMenuSlot();
+        const ItemId cId =
+            (cSlot >= 0 && cSlot < Inventory::kSlotCount)
+                ? game.inventory.slots()[static_cast<size_t>(cSlot)].id
+                : ItemId::None;
+        game.inventory.drawContextMenu(game.mechLoadout.equipActionLabelFor(cId));
+    }
     game.worldMap.draw(game.player.position, game.player.yaw, game.repairBays);
     game.repairBays.drawUi(game.player, game.inventory);
     if (overlayMenu != nullptr && overlayMenu->isOpen()) {

@@ -222,7 +222,7 @@ void SalvageSystem::ensureRifleMesh() const {
     if (metalTexture_.id != 0) {
         rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
     }
-    rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x88c8e8);
+    rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0xa8bdd4);
     rifleMeshReady_ = true;
 }
 
@@ -738,6 +738,11 @@ void SalvageSystem::draw(const geom::Frustum* frustum,
         if (owner == nullptr) continue;
 
         const Vector3 center = pieceInteractPos(piece);
+        // Fog/distance cull dead robot wreckage so off-district corpses cost 0 draw calls.
+        if (cameraPos != nullptr &&
+            Vector3DistanceSqr(*cameraPos, center) > maxDistSq) {
+            continue;
+        }
         const float boundR = piece.kind == PieceKind::FallenBody
                                  ? owner->build().topHeight
                                  : owner->build().legHeight * 1.4f;

@@ -43,6 +43,8 @@ public:
 
     /** Supply North Military Base facility footprints for the map overlay. */
     void setMilitaryBase(const MilitaryBaseSystem* base);
+    /** Supply South Robot Base facility footprints for the map overlay. */
+    void setSouthMilitaryBase(const MilitaryBaseSystem* base);
     /** Supply East Weapons Factory compound footprints for the map overlay. */
     void setWeaponsFactory(const WeaponsFactorySystem* factory);
 
@@ -87,11 +89,19 @@ private:
     void unloadResources();
 
     float arenaSize_ = CityLayout::kDefaultArenaSize;
+    float northExtension_ = 0.0f;
+    float southExtension_ = 0.0f;
     std::vector<CityRoad> roads_;
+    CircularRoadSpec circularRoad_{};
+    CentralTowerSpec centralTower_{};
     HighwaySpec highway_{};
+    RaisedRailwaySpec railway_{};
+    NorthFrontierSpec northFrontier_{};
     BasementSpec basement_{};
     MilitaryBaseSpec militaryBase_{};
     std::vector<MilitaryBaseSystem::FacilityFootprint> baseFacilities_;
+    MilitaryBaseSpec southMilitaryBase_{};
+    std::vector<MilitaryBaseSystem::FacilityFootprint> southBaseFacilities_;
     WeaponsFactorySpec weaponsFactory_{};
     std::vector<WeaponsFactorySystem::FacilityFootprint> factoryFacilities_;
     std::vector<MapBuilding> buildings_;

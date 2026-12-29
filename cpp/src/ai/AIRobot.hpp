@@ -34,6 +34,7 @@ class Arena;
 class DebrisSystem;
 class Highway;
 struct Building;
+struct BuildingPiece;
 
 /** How an AI robot was destroyed (drives torso explosion vs head-kill topple). */
 enum class RobotDeathCause {
@@ -125,6 +126,8 @@ public:
     void update(float dt, const std::vector<AiTargetSnapshot>& targets);
     /** Spread tactical decision work across frames while retaining full-rate physics. */
     void setThinkPhase(float phase);
+    /** Crowd-aware think multiplier (>= 1.0): keeps closest fighters at 10 Hz, scales outer crowd. */
+    void setCrowdThinkScale(float scale) { crowdThinkScale_ = std::max(1.0f, scale); }
 
     /**
      * Spatial simulation tier (see AiLod): recomputed each update from the
@@ -169,6 +172,7 @@ public:
     [[nodiscard]] float dashFuel() const { return dashFuel_; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
     [[nodiscard]] bool crouching() const { return crouching_; }
+    [[nodiscard]] float walkPhase() const { return walkPhase_; }
     /** Smoke-test hook: force the dash charge gauge (0..kDashFuelMax). */
     void debugSetDashFuel(float fuel) { dashFuel_ = fuel; }
 
@@ -238,6 +242,8 @@ private:
     AiLod lod_ = AiLod::Active;
     float activeTimer_ = 0.0f;  // combat memory: stay Active while > 0
     float thinkPhase_ = 1.0f;   // normalized spawn stagger (0..1]
+    float crowdThinkScale_ = 1.0f;
+    std::vector<BuildingPiece*> crushScratch_;
 
     Vector3 aimTarget_{0.0f, 2.0f, 0.0f};
     float pelvisYaw_ = -2.498f;

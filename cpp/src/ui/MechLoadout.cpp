@@ -1,5 +1,7 @@
 #include "ui/MechLoadout.hpp"
 
+#include "core/Input.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -37,16 +39,16 @@ const char* slotTitle(MechLoadout::Slot slot) {
     return "";
 }
 
-const char* stockPartName(MechLoadout::Slot slot) {
+const char* stockPartName(MechLoadout::Slot slot, const ChassisPartNames& names) {
     switch (slot) {
-        case MechLoadout::Slot::Head:     return "MK-I SENSOR HEAD";
-        case MechLoadout::Slot::Torso:    return "MK-I ARMORED CORE";
-        case MechLoadout::Slot::LeftArm:  return "MK-I MANIPULATOR";
-        case MechLoadout::Slot::RightArm: return "MK-I MANIPULATOR";
-        case MechLoadout::Slot::LeftLeg:  return "MK-I STRIDE LEG";
-        case MechLoadout::Slot::RightLeg: return "MK-I STRIDE LEG";
-        case MechLoadout::Slot::Reactor:  return "MK-I FUSION CORE";
-        case MechLoadout::Slot::JumpJets: return "MK-I THRUST PACK";
+        case MechLoadout::Slot::Head:     return names.head;
+        case MechLoadout::Slot::Torso:    return names.torso;
+        case MechLoadout::Slot::LeftArm:  return names.leftArm;
+        case MechLoadout::Slot::RightArm: return names.rightArm;
+        case MechLoadout::Slot::LeftLeg:  return names.leftLeg;
+        case MechLoadout::Slot::RightLeg: return names.rightLeg;
+        case MechLoadout::Slot::Reactor:  return names.reactor;
+        case MechLoadout::Slot::JumpJets: return names.jumpJets;
         default: return "";
     }
 }
@@ -142,11 +144,20 @@ Color partHealthColor(const PartVitals& pv) {
 }
 }  // namespace
 
-void MechLoadout::resetToStock() {
-    leftHand_ = ItemId::LaserPistol;
-    rightHand_ = ItemId::LaserPistol;
-    leftShoulder_ = ItemId::None;
-    rightShoulder_ = ItemId::ShoulderRocketPod;
+void MechLoadout::resetToStock(RobotClass chassis) {
+    if (chassis == RobotClass::ScoutSR1) {
+        // SR1 Recon starts with a single handgun gripped with both hands
+        // plus a left-shoulder mounted rocket pod.
+        leftHand_ = ItemId::None;
+        rightHand_ = ItemId::LaserPistol;
+        leftShoulder_ = ItemId::ShoulderRocketPod;
+        rightShoulder_ = ItemId::None;
+    } else {
+        leftHand_ = ItemId::LaserPistol;
+        rightHand_ = ItemId::LaserPistol;
+        leftShoulder_ = ItemId::None;
+        rightShoulder_ = ItemId::ShoulderRocketPod;
+    }
     dragSource_ = DragSource::None;
     dragItem_ = ItemId::None;
     dragInventoryIndex_ = -1;
@@ -208,6 +219,50 @@ bool MechLoadout::weaponFitsSlot(ItemId item, Slot slot) {
     if (!def.isWeapon) return false;
     if (def.shoulderWeapon) return isShoulderWeaponSlot(slot);
     return isHandWeaponSlot(slot);
+}
+
+MechLoadout::Slot MechLoadout::bestEquipSlotFor(ItemId item) const {
+    const ItemDef& def = Inventory::itemDef(item);
+    if (def.shoulderWeapon) {
+        if (rightShoulder_ == ItemId::None) return Slot::RightShoulder;
+        if (leftShoulder_ == ItemId::None) return Slot::LeftShoulder;
+        return Slot::RightShoulder;
+    }
+    if (def.twoHanded) {
+        return Slot::LeftHand;  // occupies both LeftHand and RightHand
+    }
+    // One-handed weapon: prefer an empty hand slot, otherwise replace Right Hand.
+    if (rightHand_ == ItemId::None) return Slot::RightHand;
+    if (leftHand_ == ItemId::None) return Slot::LeftHand;
+    return Slot::RightHand;
+}
+
+const char* MechLoadout::equipActionLabelFor(ItemId item) const {
+    const ItemDef& def = Inventory::itemDef(item);
+    if (!def.isWeapon) return "EQUIP";
+    if (def.twoHanded) return "EQUIP (BOTH HANDS)";
+    const Slot target = bestEquipSlotFor(item);
+    switch (target) {
+        case Slot::RightHand:     return "EQUIP (RIGHT HAND)";
+        case Slot::LeftHand:      return "EQUIP (LEFT HAND)";
+        case Slot::RightShoulder: return "EQUIP (R. SHOULDER)";
+        case Slot::LeftShoulder:  return "EQUIP (L. SHOULDER)";
+        default:                  return "EQUIP";
+    }
+}
+
+bool MechLoadout::equipBestSlotFromInventory(int invSlotIdx, Inventory& inventory,
+                                             PlayerRobot& player,
+                                             std::string* messageOut) {
+    if (invSlotIdx < 0 || invSlotIdx >= Inventory::kSlotCount) return false;
+    const InventorySlot src = inventory.slots()[static_cast<size_t>(invSlotIdx)];
+    if (src.empty()) return false;
+    const Slot target = bestEquipSlotFor(src.id);
+    const bool ok = equipFromInventorySlot(invSlotIdx, target, inventory, messageOut);
+    if (ok) {
+        syncToRobot(player);
+    }
+    return ok;
 }
 
 ItemId MechLoadout::weaponInSlot(Slot slot) const {
@@ -459,7 +514,7 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
     dragMouse_ = mouse;
 
     // Top-bar Loadout / Skills tab switching.
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    if (InputManager::uiConfirmPressed()) {
         if (CheckCollisionPointRec(mouse, layout.loadoutTab)) {
             setActiveTab(Tab::Loadout);
             return false;
@@ -472,7 +527,7 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
 
     // Skills tab interaction: click [+] on any skill row to invest 1 point.
     if (activeTab_ == Tab::Skills) {
-        if (skills != nullptr && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+        if (skills != nullptr && InputManager::uiConfirmReleased()) {
             for (int i = 0; i < SkillSystem::kSkillCount; ++i) {
                 if (!CheckCollisionPointRec(mouse, layout.skillPlusBtns[i])) continue;
                 const SkillId id = static_cast<SkillId>(i);
@@ -498,7 +553,7 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
     bool changed = false;
 
     // Begin drag on left-mouse press over a weapon in Inventory or a weapon slot.
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    if (InputManager::uiConfirmPressed()) {
         const int invHit = inventory.hitTestSlot(mouse);
         if (invHit >= 0) {
             const InventorySlot s = inventory.slots()[static_cast<size_t>(invHit)];
@@ -524,7 +579,7 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
     }
 
     // Complete drop on left-mouse release.
-    if (dragSource_ != DragSource::None && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+    if (dragSource_ != DragSource::None && InputManager::uiConfirmReleased()) {
         const int slotHit = hitTestLoadoutSlot(layout, mouse);
         const bool overInventory =
             inventory.isOpen() && CheckCollisionPointRec(mouse, inventory.overlayPanelRect());
@@ -650,19 +705,26 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
     drawLeg(1.0f, RobotPart::LegR);
 
     // --- Pelvis / Lower Torso ---
+    const bool isScout = player.rig.build().robotClass == RobotClass::ScoutSR1;
+    const float wScale = isScout ? 0.76f : 1.0f;
     const Color torsoCol = partTint(RobotPart::Torso, armorLight);
-    DrawRectangleRounded(Rectangle{cx - 42.0f * s, top + 178.0f * s, 84.0f * s, 44.0f * s},
+    DrawRectangleRounded(Rectangle{cx - 42.0f * wScale * s, top + 178.0f * s,
+                                   84.0f * wScale * s, 44.0f * s},
                          0.15f, 4, armorMid);
-    DrawRectangleLinesEx(Rectangle{cx - 42.0f * s, top + 178.0f * s, 84.0f * s, 44.0f * s},
+    DrawRectangleLinesEx(Rectangle{cx - 42.0f * wScale * s, top + 178.0f * s,
+                                   84.0f * wScale * s, 44.0f * s},
                          1.5f, outline);
 
     // --- Upper Torso / Chest Core + Reactor Window ---
-    DrawRectangleRounded(Rectangle{cx - 56.0f * s, top + 82.0f * s, 112.0f * s, 102.0f * s},
+    DrawRectangleRounded(Rectangle{cx - 56.0f * wScale * s, top + 82.0f * s,
+                                   112.0f * wScale * s, 102.0f * s},
                          0.14f, 4, torsoCol);
-    DrawRectangleLinesEx(Rectangle{cx - 56.0f * s, top + 82.0f * s, 112.0f * s, 102.0f * s},
+    DrawRectangleLinesEx(Rectangle{cx - 56.0f * wScale * s, top + 82.0f * s,
+                                   112.0f * wScale * s, 102.0f * s},
                          1.8f, outline);
     // Chest armor bevel plates + glowing Fusion Reactor core.
-    DrawRectangleRounded(Rectangle{cx - 34.0f * s, top + 98.0f * s, 68.0f * s, 54.0f * s},
+    DrawRectangleRounded(Rectangle{cx - 34.0f * wScale * s, top + 98.0f * s,
+                                   68.0f * wScale * s, 54.0f * s},
                          0.16f, 4, armorDark);
     DrawCircle(static_cast<int>(cx), static_cast<int>(top + 124.0f * s), 16.0f * s,
                Color{42, 130, 220, 120});
@@ -673,15 +735,33 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
     const Color headCol = partTint(RobotPart::Head, armorLight);
     DrawRectangle(static_cast<int>(cx - 12.0f * s), static_cast<int>(top + 66.0f * s),
                   static_cast<int>(24.0f * s), static_cast<int>(18.0f * s), armorDark);
-    DrawRectangleRounded(Rectangle{cx - 26.0f * s, top + 20.0f * s, 52.0f * s, 48.0f * s},
+    const float headW = (isScout ? 42.0f : 52.0f) * s;
+    DrawRectangleRounded(Rectangle{cx - headW * 0.5f, top + 20.0f * s, headW, 48.0f * s},
                          0.22f, 4, headCol);
-    DrawRectangleLinesEx(Rectangle{cx - 26.0f * s, top + 20.0f * s, 52.0f * s, 48.0f * s},
+    DrawRectangleLinesEx(Rectangle{cx - headW * 0.5f, top + 20.0f * s, headW, 48.0f * s},
                          1.6f, outline);
-    // Visor slit.
-    DrawRectangleRounded(Rectangle{cx - 20.0f * s, top + 36.0f * s, 40.0f * s, 12.0f * s},
-                         0.3f, 4, accentCyan);
-    DrawRectangle(static_cast<int>(cx - 16.0f * s), static_cast<int>(top + 39.0f * s),
-                  static_cast<int>(32.0f * s), static_cast<int>(4.0f * s), Color{215, 248, 255, 255});
+    if (isScout) {
+        // SR1 twin recon ear fins + V-chevron & vertical diamond visor!
+        DrawTriangle(Vector2{cx - headW * 0.45f, top + 24.0f * s},
+                     Vector2{cx - headW * 0.85f, top + 4.0f * s},
+                     Vector2{cx - headW * 0.25f, top + 22.0f * s}, accentCyan);
+        DrawTriangle(Vector2{cx + headW * 0.25f, top + 22.0f * s},
+                     Vector2{cx + headW * 0.85f, top + 4.0f * s},
+                     Vector2{cx + headW * 0.45f, top + 24.0f * s}, accentCyan);
+        DrawLineEx(Vector2{cx - 16.0f * s, top + 34.0f * s},
+                   Vector2{cx, top + 42.0f * s}, 4.5f * s, accentCyan);
+        DrawLineEx(Vector2{cx + 16.0f * s, top + 34.0f * s},
+                   Vector2{cx, top + 42.0f * s}, 4.5f * s, accentCyan);
+        DrawRectangle(static_cast<int>(cx - 3.5f * s), static_cast<int>(top + 38.0f * s),
+                      static_cast<int>(7.0f * s), static_cast<int>(16.0f * s),
+                      Color{215, 248, 255, 255});
+    } else {
+        // SR2 flat rectangular visor slit.
+        DrawRectangleRounded(Rectangle{cx - 20.0f * s, top + 36.0f * s, 40.0f * s, 12.0f * s},
+                             0.3f, 4, accentCyan);
+        DrawRectangle(static_cast<int>(cx - 16.0f * s), static_cast<int>(top + 39.0f * s),
+                      static_cast<int>(32.0f * s), static_cast<int>(4.0f * s), Color{215, 248, 255, 255});
+    }
 
     // --- Arms + Handheld Weapons ---
     const auto drawArm = [&](float sideDir, RobotPart part, ItemId handWeapon) {
@@ -850,7 +930,8 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
     }
 
     drawStockPartIcon(slot, iconBox, accent);
-    DrawText(stockPartName(slot), textX, nameY, 12, Color{226, 236, 248, 255});
+    DrawText(stockPartName(slot, player.rig.build().partNames), textX, nameY, 12,
+             Color{226, 236, 248, 255});
     DrawText(subText, textX, subY, 11, accent);
 }
 
@@ -1020,7 +1101,7 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                 fillWeaponTooltip(item);
             }
         } else {
-            title = stockPartName(slot);
+            title = stockPartName(slot, player.rig.build().partNames);
             subtitle = slotTitle(slot);
             const auto fillLimb = [&](RobotPart part) {
                 const PartVitals& pv = player.parts[static_cast<int>(part)];

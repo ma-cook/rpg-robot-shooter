@@ -10,14 +10,8 @@
 #include "world/Highway.hpp"
 
 namespace {
-/** How quickly the upper body turns toward its aim point (rad/s blend). */
-constexpr float kAimTurnRate = 12.0f;
 /** How quickly the pelvis turns toward the movement direction. */
 constexpr float kPelvisTurnRate = 10.0f;
-/** Angular speed of the leg-swing sine wave while moving (rad/s). */
-constexpr float kWalkCycleSpeed = 10.0f;
-/** Walk-cycle speed multiplier while crouched (slower, heavier steps). */
-constexpr float kCrouchWalkCycleScale = 0.5f;
 /** How quickly the arm stance blends between hip-fire and raised aim. */
 constexpr float kRaiseBlendRate = 12.0f;
 /** Per-frame movement below this counts as standing still. */
@@ -54,6 +48,8 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
     shield = maxShield = profile.shield;
     energy = maxEnergy = profile.maxEnergy;
     energyRegenRate = profile.energyRegen;
+    jumpjetFuel_ = profile.maxJumpjetFuel;
+    dashFuel_ = profile.maxDashFuel;
 
     // Sectional health from the class profile (heavy has +30% on each part).
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
@@ -118,7 +114,10 @@ void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
     // Gunfire is audible across the player detection distance (kPlayerDetectionRange).
     if (sourceTeam == teamId) return;
     const float hearRange = (sourceTeam == kPlayerTeam) ? kPlayerDetectionRange : kSensorRange;
-    if (Vector3Distance(shotPosition, position) <= hearRange) {
+    const float dx = shotPosition.x - position.x;
+    const float dy = shotPosition.y - position.y;
+    const float dz = shotPosition.z - position.z;
+    if (dx * dx + dy * dy + dz * dz <= hearRange * hearRange) {
         tactics_.noteHostileShot(shotPosition);
     }
 }
@@ -181,7 +180,8 @@ void AIRobot::updateLod(const std::vector<AiTargetSnapshot>& targets, float dt) 
 void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     if (dt <= 0.0f) return;
     updateLod(targets, dt);
-    const float thinkInterval = thinkIntervalFor(lod_);
+    const float thinkInterval =
+        thinkIntervalFor(lod_) * (lod_ == AiLod::Active ? crowdThinkScale_ : 1.0f);
     thinkAccumulator_ += dt;
     if ((!phaseScheduled_ && !hasThinkIntent_) ||
         thinkAccumulator_ >= thinkInterval) {
@@ -391,9 +391,10 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         if (dashTimer_ <= 0.0f) {
             dashing_ = false;
             dashTimer_ = 0.0f;
-            // The cooldown starts when the dash ends; updateDashFuel is
-            // suspended while dashing so the charge refills afterward.
-            dashRegenTimer_ = robotMove::kDashCooldown;
+            // Refill resumes as soon as the dash ends proportional to fuel spent.
+            dashRegenTimer_ =
+                ((robotMove::kDashFuelMax - dashFuel_) / robotMove::kDashFuelMax) *
+                robotMove::kDashCooldown;
         }
     }
 
@@ -401,7 +402,17 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     const Vector3 aimFlat = Vector3{aimTarget_.x - position.x, 0.0f, aimTarget_.z - position.z};
     if (Vector3LengthSqr(aimFlat) > 1e-6f) {
         const float desiredYaw = std::atan2(aimFlat.x, aimFlat.z);
-        yaw += wrapAngle(desiredYaw - yaw) * (1.0f - std::exp(-kAimTurnRate * dt));
+        // Weighty class-scaled torso rotation speed: arms track the exact 3D
+        // target independently ahead of the torso within realistic shoulder ROM!
+        float torsoTurnRate = 5.5f;
+        switch (build().robotClass) {
+            case RobotClass::ScoutSR1: torsoTurnRate = 6.8f; break;
+            case RobotClass::Standard: torsoTurnRate = 5.5f; break;
+            case RobotClass::Heavy:    torsoTurnRate = 4.0f; break;
+            case RobotClass::Large:    torsoTurnRate = 2.6f; break;
+            case RobotClass::Titan:    torsoTurnRate = 1.9f; break;
+        }
+        yaw += wrapAngle(desiredYaw - yaw) * (1.0f - std::exp(-torsoTurnRate * dt));
         yaw = wrapAngle(yaw);
     }
 
@@ -432,7 +443,7 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
                 const float crushR = build().radius + 1.15f;
                 const float yBot = position.y + 0.1f;
                 const float yTop = position.y + build().topHeight;
-                std::vector<BuildingPiece*> toCrush;
+                crushScratch_.clear();
                 for (BuildingPiece* piece : arena_->piecesInRadius(position, crushR)) {
                     if (piece == nullptr || piece->health <= 0.0f ||
                         piece->state != PieceState::Standing) {
@@ -445,10 +456,10 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
                     const float dz = position.z - piece->center.z;
                     const float span = std::max(piece->half.x, piece->half.z) + crushR;
                     if (dx * dx + dz * dz <= span * span) {
-                        toCrush.push_back(piece);
+                        crushScratch_.push_back(piece);
                     }
                 }
-                for (BuildingPiece* piece : toCrush) {
+                for (BuildingPiece* piece : crushScratch_) {
                     if (piece->health > 0.0f) {
                         damageSystem_.applyDamage(*piece, 1.0e6f, position);
                     }
@@ -459,7 +470,10 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
                 contacted != nullptr && intendedSpeed > 0.0f) {
                 if (dashing_ || isLarge) {
                     damageSystem_.applyDamage(*contacted, 1.0e6f, position);
-                } else {
+                } else if (tactics_.debug().state != AiState::Search &&
+                           patrolWaypoints_.empty()) {
+                    // Only apply walk-ram chip damage in active combat, not while
+                    // wandering/patrolling past highway pillars, props, and walls.
                     damageSystem_.applyDamage(*contacted,
                                               intendedSpeed * kRamDamagePerSpeedSecond * dt,
                                               position);
@@ -483,28 +497,39 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         rig.setDashing(dashing_);
         rig.updateJumpAnimation(dt);
 
-        const float horiz = std::sqrt(aimFlat.x * aimFlat.x + aimFlat.z * aimFlat.z);
-        float pitch;
-        if (horiz > 0.05f) {
-            pitch = std::atan2(aimTarget_.y - rig.shoulderHeight(), horiz);
-        } else {
-            pitch = aimTarget_.y >= rig.shoulderHeight() ? RobotRig::kMaxArmPitch
-                                                         : -RobotRig::kMaxArmPitch;
-        }
         // Shoulder-aim pose while firing windows are open (raise blend, as if
-        // the AI were holding Shift).
+        // the AI were holding Shift); arms independently aim directly at aimTarget_
+        // regardless of current torso yaw, clamped to realistic shoulder ROM.
         const float raiseTarget = intent.armRaise;
         raiseBlend_ += (raiseTarget - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
-        rig.aimArms(pitch, raiseBlend_);
+        rig.aimArmsAt(aimTarget_, raiseBlend_);
 
-        const float moved = Vector3Distance(previous, position);
-        if (moved > kWalkMoveEpsilon) {
-            walkPhase_ += dt * kWalkCycleSpeed *
-                          (crouching_ ? kCrouchWalkCycleScale : 1.0f);
-            rig.poseWalk(walkPhase_, dt);
+        const float actualDx = position.x - previous.x;
+        const float actualDz = position.z - previous.z;
+        const float distXZ = std::sqrt(actualDx * actualDx + actualDz * actualDz);
+        if (!dashing_ && grounded_ && distXZ > kWalkMoveEpsilon) {
+            const float actDirX = actualDx / distXZ;
+            const float actDirZ = actualDz / distXZ;
+            const float sinP = std::sin(rig.pelvisYaw);
+            const float cosP = std::cos(rig.pelvisYaw);
+            const float forwardWeight = actDirX * sinP + actDirZ * cosP;
+            const float strafeWeight = -actDirX * cosP + actDirZ * sinP;
+            const float actualSpeed = distXZ / dt;
+            const float refStanceSpeed =
+                build().speed * (crouching_ ? robotMove::kCrouchSpeedScale : 1.0f);
+            const float strideScale =
+                RobotRig::walkStrideScale(actualSpeed, refStanceSpeed);
+            walkPhase_ += rig.walkPhaseDelta(distXZ, raiseBlend_, forwardWeight,
+                                             strafeWeight, strideScale);
+            if (walkPhase_ > 2.0f * PI * 1000.0f) {
+                walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
+            }
+            rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight,
+                         strideScale);
         } else {
             rig.settleWalk(dt);
         }
+        rig.poseJump();
     }
 
     if (rig.flashTimer > 0.0f) rig.flashTimer = std::max(0.0f, rig.flashTimer - dt);
@@ -872,23 +897,27 @@ void AIRobot::updateJumpjetFuel(float dt) {
     if (jumpjetRegenTimer_ > 0.0f) {
         jumpjetRegenTimer_ = std::max(0.0f, jumpjetRegenTimer_ - dt);
     }
-    if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < robotMove::kJumpjetFuelMax) {
+    const float maxJet = build().maxJumpjetFuel;
+    if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < maxJet) {
         jumpjetFuel_ =
-            std::min(robotMove::kJumpjetFuelMax, jumpjetFuel_ + robotMove::kJumpjetRegenRate * dt);
+            std::min(maxJet, jumpjetFuel_ + robotMove::kJumpjetRegenRate * dt);
     }
 }
 
 void AIRobot::updateDashFuel(float dt) {
-    if (dashing_) return;  // the charge is spent at ignition; the cooldown
-                           // starts when the dash ends
+    if (dashing_) return;  // fuel refills continuously once a dash ends
 
-    if (dashRegenTimer_ > 0.0f) {
-        dashRegenTimer_ = std::max(0.0f, dashRegenTimer_ - dt);
+    const float maxDash = build().maxDashFuel;
+    if (dashFuel_ < maxDash) {
         dashFuel_ = std::min(
-            robotMove::kDashFuelMax,
-            dashFuel_ + (robotMove::kDashFuelMax / robotMove::kDashCooldown) * dt);
-        if (dashRegenTimer_ <= 0.0f) dashFuel_ = robotMove::kDashFuelMax;  // ready
+            maxDash,
+            dashFuel_ + (maxDash / robotMove::kDashCooldown) * dt);
     }
+    dashRegenTimer_ =
+        (dashFuel_ < maxDash)
+            ? ((maxDash - dashFuel_) / maxDash) *
+                  robotMove::kDashCooldown
+            : 0.0f;
 }
 
 void AIRobot::draw(RigLod lod) const { rig.draw(lod); }
@@ -975,7 +1004,9 @@ void AIRobot::fire() {
     if (fireCallbacks_.empty()) return;
 
     const RobotBuild& b = build();
-    const bool twoHandRifle = b.weaponLoadout == WeaponLoadout::TwoHandedRifle;
+    const bool singleTwoHanded =
+        b.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
+        b.weaponLoadout == WeaponLoadout::TwoHandedPistol;
     const bool leftAlive = !parts[static_cast<int>(RobotPart::ArmL)].destroyed;
     const bool rightAlive = !parts[static_cast<int>(RobotPart::ArmR)].destroyed;
     const bool hasShoulderLasers = b.shoulderLasers && health > 0.0f;
@@ -985,8 +1016,8 @@ void AIRobot::fire() {
         rig.muzzleWorld(false),
         aimTarget_,
         this,
-        twoHandRifle ? false : leftAlive,
-        rightAlive,
+        singleTwoHanded ? false : leftAlive,
+        singleTwoHanded ? (rightAlive || leftAlive) : rightAlive,
         hasShoulderLasers ? rig.muzzleShoulderWorld(true) : Vector3{},
         hasShoulderLasers ? rig.muzzleShoulderWorld(false) : Vector3{},
         hasShoulderLasers,

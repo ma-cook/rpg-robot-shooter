@@ -34,12 +34,16 @@ class CollapseSystem {
 public:
     /** Destroyed-ratio threshold per floor (strictly greater triggers). */
     static constexpr float kCollapseRatio = 0.40f;
+    /** Delay (seconds) before metal pillars collapse down to the collapsed floor. */
+    static constexpr float kPillarCollapseDelay = 0.5f;
     /** Vertical gravity for falling pieces (matches DebrisSystem). */
     static constexpr float kGravity = 22.0f;
     /** Landing damage: 10 + 4 * (half-extent sum), clamped to [10, 70]. */
     static constexpr float kFallDamageScale = 4.0f;
     static constexpr float kFallDamageMin = 10.0f;
     static constexpr float kFallDamageMax = 70.0f;
+    /** Titan-class robots take 80% less damage from collapsing buildings (0.20x). */
+    static constexpr float kTitanFallDamageMultiplier = 0.20f;
     /** Ground rest margin under the thinnest half-extent. */
     static constexpr float kRestMargin = 0.05f;
     /** Failsafe: pieces below this height stop simulating. */
@@ -52,6 +56,7 @@ public:
         float height = kRobotTopHeight;
         float radius = kRobotRadius;
         bool isLarge = false;
+        bool isTitan = false;
     };
 
     /**

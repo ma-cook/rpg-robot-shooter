@@ -35,8 +35,10 @@ public:
     void configure(const CityLayout& layout, const Arena& arena,
                    const std::vector<Building>& buildings);
 
-    /** Queue the baked steel frame VBO (call before flushStaticCubeMeshes). */
-    void queueFrames(const LightingSystem& lighting) const;
+    /** Queue visible baked steel frame cells (call before flushStaticCubeMeshes). */
+    void queueFrames(const LightingSystem& lighting,
+                     const geom::Frustum* frustum = nullptr,
+                     const Vector3* cameraPos = nullptr) const;
 
     /** Draw all visible emissive billboard faces in 1 batched pass (call before endWorldPass). */
     void drawFaces(const LightingSystem& lighting, const geom::Frustum* frustum,
@@ -66,12 +68,20 @@ private:
         Color tint{255, 255, 255, 255};
     };
 
+    struct FrameCell {
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        Vector3 boundsCenter{};
+        float boundsRadius = 0.0f;
+        Mesh mesh{};
+    };
+
     void buildAtlasTexture();
     void bakeFrameMesh();
 
     Texture2D atlasTexture_{};
     bool atlasReady_ = false;
-    Mesh frameMesh_{};
+    std::vector<FrameCell> frameCells_;
 
     std::vector<BoardSign> boards_;
     struct FrameBox {

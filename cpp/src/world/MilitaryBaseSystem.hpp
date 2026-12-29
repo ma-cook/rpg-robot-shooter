@@ -31,6 +31,7 @@
 class Arena;
 class DebrisSystem;
 class LaserSystem;
+class SoundSystem;
 class TacticalMap;
 
 namespace geom {
@@ -83,10 +84,17 @@ public:
         bool isFront = true;
     };
 
+    /** Candidate combatant for automated dual-rifle turret engagement. */
+    struct TurretTarget {
+        Vector3 position{};
+        int teamId = 0;
+        float aimHeight = 3.6f;
+    };
+
     /** Individual automated Dual-Rifle Turret mounted atop one of the 8 guard towers. */
     class TurretEntity : public Damageable {
     public:
-        TurretEntity(DamageSystem& ds, const Vector3& pivotWorld, int idx);
+        TurretEntity(DamageSystem& ds, const Vector3& pivotWorld, int idx, int owningTeam = 1);
         ~TurretEntity() override;
 
         void takeDamage(float amount, const Vector3& hitPoint) override;
@@ -149,7 +157,16 @@ public:
     void shutdown(LightingSystem* lighting);
 
     [[nodiscard]] bool enabled() const { return spec_.enabled; }
+    [[nodiscard]] bool isRuined() const { return spec_.ruined; }
+    [[nodiscard]] bool isOperational() const { return spec_.enabled && !spec_.ruined; }
     [[nodiscard]] const MilitaryBaseSpec& spec() const { return spec_; }
+    [[nodiscard]] int liveTurretCount() const {
+        int n = 0;
+        for (const auto& t : turrets_) {
+            if (t && !t->destroyed && t->health > 0.0f) ++n;
+        }
+        return n;
+    }
 
     /** Queue a replacement robot to be fabricated in 3 minutes (180s). */
     void queueReplacement(RobotClass robotClass, const Vector3& destroyedPos,
@@ -157,7 +174,8 @@ public:
 
     /**
      * Advance gate animations, 8 automated dual-rifle turrets (tracking + firing
-     * at the player when in range and LOS), and 3-minute factory production queues.
+     * at hostile targets when in range and LOS), and 3-minute factory queues.
+     * No-op when `spec_.ruined` is true.
      */
     std::vector<CompletedOrder> update(
         float dt,
@@ -168,7 +186,9 @@ public:
         const TacticalMap* tacticalMap,
         LaserSystem* laserSystem,
         DebrisSystem* debrisSystem,
-        LightingSystem* lighting);
+        LightingSystem* lighting,
+        SoundSystem* soundSystem = nullptr,
+        const std::vector<TurretTarget>* combatTargets = nullptr);
 
     /** Fast-forward factory timers (for smoke tests). */
     std::vector<CompletedOrder> advanceProductionOnly(float dt);
@@ -240,6 +260,19 @@ private:
         float taper = 1.0f;
     };
 
+    [[nodiscard]] float mapZ(float refZ) const {
+        const float dz = refZ - 468.0f;
+        return spec_.center.z + (spec_.mirrorZ ? -dz : dz);
+    }
+    [[nodiscard]] std::pair<float, float> mapZSpan(float refZ0, float refZ1) const {
+        const float a = mapZ(refZ0);
+        const float b = mapZ(refZ1);
+        return {std::min(a, b), std::max(a, b)};
+    }
+    [[nodiscard]] Color primaryAccentColor() const;
+    void addRubbleCluster(const Vector3& center, float radiusX, float radiusZ,
+                          int pieces, unsigned int seed);
+
     void buildGeometry(DamageSystem& damageSystem, LightingSystem* lighting);
     void buildPerimeterAndTowers(DamageSystem& damageSystem, LightingSystem* lighting);
     void buildSmallFactory(LightingSystem* lighting);
@@ -259,6 +292,10 @@ private:
     void addDecorPrism(const Vector3& center, const Vector3& size, Color color,
                        SurfaceKind surface = SurfaceKind::Metal,
                        float taper = 1.0f, float yaw = 0.0f);
+    void addDetailedFactoryFacade(float x0, float x1, float z0, float z1,
+                                  float y0, float y1, bool alongX, float outSign,
+                                  Color panelCol, Color trimCol, Color glowCol,
+                                  float skipCenter = -9999.0f, float skipHalf = 0.0f);
     void ensureStaticCache(const LightingSystem& lighting) const;
     void drawBlastGate(const BlastGate& gate, const LightingSystem& lighting,
                        const geom::Frustum* frustum, const Vector3& cameraPos) const;

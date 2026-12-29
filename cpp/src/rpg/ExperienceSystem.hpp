@@ -50,6 +50,13 @@ public:
     /** Convenience wrapper for destroying an enemy AI robot. */
     GainResult awardForRobotKill(RobotClass robotClass);
 
+    /**
+     * Respawn death penalty: deduct `fraction` (default 20%) of the player's
+     * current XP progress toward their next level (clamped at 0, never
+     * demoting level). Returns the exact XP deducted.
+     */
+    int applyDeathPenalty(float fraction = 0.20f);
+
     void reset();
     void restore(int level, int currentExp, int totalExp);
 

@@ -9,6 +9,7 @@
 #include <string>
 
 #include "common.hpp"
+#include "robot/RobotFactory.hpp"
 #include "rpg/Inventory.hpp"
 #include "rpg/SkillSystem.hpp"
 
@@ -39,8 +40,8 @@ public:
 
     MechLoadout() { resetToStock(); }
 
-    /** Reset all weapon hardpoints to the standard starting loadout. */
-    void resetToStock();
+    /** Reset all weapon hardpoints to the standard starting loadout for the chosen chassis. */
+    void resetToStock(RobotClass chassis = RobotClass::Standard);
 
     /** Toggle / query the [U] Mech Loadout overlay. */
     void setOpen(bool open);
@@ -72,6 +73,15 @@ public:
 
     /** Push equipped hand and shoulder weapons onto the 3D PlayerRobot rig. */
     void syncToRobot(PlayerRobot& player) const;
+
+    /** Pick the appropriate target loadout slot for an inventory weapon/part. */
+    [[nodiscard]] Slot bestEquipSlotFor(ItemId item) const;
+    /** Concise dropdown label describing the target slot (e.g. "EQUIP (BOTH HANDS)"). */
+    [[nodiscard]] const char* equipActionLabelFor(ItemId item) const;
+    /** Equip the item in `invSlotIdx` into its appropriate loadout slot and sync rig. */
+    bool equipBestSlotFromInventory(int invSlotIdx, Inventory& inventory,
+                                    PlayerRobot& player,
+                                    std::string* messageOut = nullptr);
 
     /**
      * Programmatic equip/unequip operations (used by both mouse drag-and-drop

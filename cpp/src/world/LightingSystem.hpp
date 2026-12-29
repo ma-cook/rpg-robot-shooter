@@ -100,9 +100,13 @@ public:
     void endLighting() const;
 
     /**
-     * Draw sky (simple gradient background).
-     * Now a no-op - sky is drawn via ClearBackground in main.
+     * Draw the procedural starry night sky dome (deep midnight sky gradient,
+     * Milky Way dust band, twinkling multi-magnitude starfield, and night moon)
+     * centered on `camera.position`. Call inside BeginMode3D() BEFORE world
+     * geometry; renders behind all geometry with depth test/write disabled.
      */
+    void drawSky(const Camera3D& camera) const;
+    /** Legacy no-op overload kept for call-site compatibility. */
     void drawSky() const;
 
     /**
@@ -235,10 +239,21 @@ public:
     /**
      * Draw `count` GPU-instanced copies of `mesh` using the shared tiled PBR
      * lighting shader (lighting_instanced.vs + lighting.fs + LightBlock/TileBlock).
-     * Falls back cleanly to a no-op if instancing failed to initialize.
+     * When `useMaterialColor` is true, tints all instances by `tint` instead of
+     * vertex color (used by DebrisSystem rubble chunks).
      */
     void drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
-                           const Matrix* transforms, int count) const;
+                           const Matrix* transforms, int count,
+                           Color tint = WHITE,
+                           bool useMaterialColor = false) const;
+
+    /**
+     * Switch lighting shader vertex-color mode:
+     *   0 = material colDiffuse only,
+     *   1 = world vertex color (+ alpha=0 emissive & macro breakup),
+     *   2 = merged dynamic mesh vertex color * colDiffuse (robot rigs).
+     */
+    void setVertexColorMode(int mode) const;
 
     /** True if the GPU-instanced PBR shader compiled and bound its UBOs. */
     [[nodiscard]] bool instancedReady() const { return instancedReady_; }
@@ -293,6 +308,16 @@ public:
      * Set physical material properties for the next drawing pass.
      */
     void setMaterial(float metallic = 0.0f, float roughness = 0.7f, float ao = 1.0f) const;
+
+    /**
+     * Bind shiny machined-alloy PBR parameters and brushed-metal normal map
+     * on texture slot 1 for robot rigs and salvage wreckage.
+     */
+    void bindRobotMetalMaterial(float metallic, float roughness, float ao = 1.0f,
+                                float normalStrength = 0.50f) const;
+
+    /** Disable normal-map perturbation on texture slot 1 after the robot pass. */
+    void clearNormalMap() const;
 
     /**
      * Temporary ambient floor for the following draws (0 = the default
@@ -517,6 +542,17 @@ private:
     mutable Material coneMaterial_{};
     mutable bool coneAssetsReady_ = false;
     void ensureConeAssets() const;
+
+    /** Procedural starry night sky dome, twinkling stars, and moon (lazy). */
+    mutable Mesh skyDomeMesh_{};
+    mutable Mesh starSteadyMesh_{};
+    mutable Mesh starTwinkleMesh_{};
+    mutable Mesh moonMesh_{};
+    mutable Material skyDomeMaterial_{};
+    mutable Material starMaterial_{};
+    mutable Material moonMaterial_{};
+    mutable bool skyAssetsReady_ = false;
+    void ensureSkyAssets() const;
   };
 
 /**

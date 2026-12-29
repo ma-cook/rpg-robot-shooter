@@ -7,8 +7,16 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
+
+enum class LaserWeaponKind : uint8_t {
+    Handgun = 0,
+    Rifle,
+    Gatling
+};
 
 struct LaserShot {
     Vector3 muzzleLeft{};
@@ -24,4 +32,5 @@ struct LaserShot {
     float range = 200.0f;           // 200u for pistols, 350u for rifles
     float damage = 5.0f;            // 5 for pistols, 8 (+3) for rifles
     float energyCost = -1.0f;       // < 0 uses default kLaserCostPerBolt
+    LaserWeaponKind weaponKind = LaserWeaponKind::Handgun;
 };

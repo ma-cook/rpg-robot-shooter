@@ -176,6 +176,8 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
     }
     out << '\n';
 
+    out << "PLAYER_MECH " << static_cast<int>(data.config.starterMech) << '\n';
+
     out.flush();
     return out.good();
 }
@@ -403,6 +405,13 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
                     loaded.skillPoints[i] = pts;
                 }
             }
+        } else if (optTag == "PLAYER_MECH") {
+            int mechId = 0;
+            if (!(in >> mechId)) break;
+            loaded.config.starterMech =
+                (mechId == static_cast<int>(StarterMech::SR1))
+                    ? StarterMech::SR1
+                    : StarterMech::SR2;
         } else {
             break;
         }

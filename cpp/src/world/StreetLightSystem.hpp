@@ -33,8 +33,9 @@ public:
      */
     void update(float dt, const Vector3& cameraPos);
 
-    /** Draw every pole, arm, housing and emissive lens (frustum-culled). */
-    void draw(const geom::Frustum* frustum = nullptr) const;
+    /** Draw every pole, arm, housing and emissive lens (frustum & fog culled). */
+    void draw(const geom::Frustum* frustum = nullptr,
+              const Vector3* cameraPos = nullptr) const;
 
     [[nodiscard]] const std::vector<int>& lightIds() const { return lightIds_; }
     /** Number of placed lamp posts (flickering and steady). */
@@ -55,6 +56,18 @@ private:
         uint32_t flickerSeed = 0;
     };
 
+    struct RankedLamp {
+        float distance = 0.0f;
+        StreetLight* lamp = nullptr;
+    };
+    struct PoleCell {
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        Vector3 boundsCenter{};
+        float boundsRadius = 0.0f;
+        std::unique_ptr<StaticCubeMeshCache> cache;
+    };
+
     void generateLights(const std::vector<Arena::RoadSegment>& roads,
                         const Arena* arena);
     int registerLamp(const StreetLight& light);
@@ -63,7 +76,9 @@ private:
     LightingSystem* lighting_;
     std::vector<StreetLight> lights_;
     std::vector<int> lightIds_;
-    mutable std::unique_ptr<StaticCubeMeshCache> poleCache_;
+    std::vector<RankedLamp> candidatesScratch_;
+    mutable std::vector<PoleCell> poleCells_;
+    mutable bool poleCacheBuilt_ = false;
     float lodRefreshTimer_ = 0.0f;
     int activeLampCount_ = 0;
     bool ready_ = false;

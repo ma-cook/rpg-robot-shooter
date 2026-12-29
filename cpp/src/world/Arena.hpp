@@ -18,9 +18,12 @@
 #include "world/LightingSystem.hpp"
 
 class BuildingPiece;
+class CentralTowerSystem;
 class CityLayout;
 class LightingSystem;
 class MilitaryBaseSystem;
+class NorthFrontierSystem;
+class RaisedRailwaySystem;
 class WeaponsFactorySystem;
 
 class Arena {
@@ -32,10 +35,15 @@ public:
     /** Thickness of the four boundary walls. */
     static constexpr float kWallThickness = 1.5f;
 
-    explicit Arena(float arenaSize = kArenaSize);
+    explicit Arena(float arenaSize = kArenaSize, float northExtension = 0.0f,
+                   float southExtension = 0.0f);
     ~Arena();
 
     [[nodiscard]] float size() const { return arenaSize_; }
+    [[nodiscard]] float northExtension() const { return northExtension_; }
+    [[nodiscard]] float southExtension() const { return southExtension_; }
+    [[nodiscard]] float minZ() const { return -arenaSize_ * 0.5f - southExtension_; }
+    [[nodiscard]] float maxZ() const { return arenaSize_ * 0.5f + northExtension_; }
 
     /**
      * Initialize arena geometry and register with LightingSystem.
@@ -48,11 +56,24 @@ public:
 
     /** Attach the North AI Military Base for collision, HQ floors/ramps, and raycasts. */
     void setMilitaryBase(const MilitaryBaseSystem* base) { militaryBase_ = base; }
+    /** Attach the South Robot Base (ruined in New Game, operational in Skirmish). */
+    void setSouthMilitaryBase(const MilitaryBaseSystem* base) { southMilitaryBase_ = base; }
+    /** Attach the 6-story Central Landmark Tower for collision, floors/ramps, and raycasts. */
+    void setCentralTower(const CentralTowerSystem* tower) { centralTower_ = tower; }
     /** Attach the East Run-Down Weapons Factory for collision, multi-floor ramps, and raycasts. */
     void setWeaponsFactory(const WeaponsFactorySystem* factory) { weaponsFactory_ = factory; }
+    /** Attach the South East-to-West Raised Railway for pier collision, viaduct deck, and raycasts. */
+    void setRaisedRailway(const RaisedRailwaySystem* railway) { raisedRailway_ = railway; }
+    /** Attach the North Canyon, Futuristic Bridge, Mountain Range & Blocked Tunnel. */
+    void setNorthFrontier(const NorthFrontierSystem* frontier) { northFrontier_ = frontier; }
 
     /** Central underground basement specification (disabled on isolated arenas). */
     [[nodiscard]] const BasementSpec& basement() const { return basement_; }
+
+    /** Advance animated fortified basement blast gate based on nearby robot positions. */
+    void updateBasement(float dt, const std::vector<Vector3>& robotPositions);
+    [[nodiscard]] float basementGateOpenFrac() const { return basementGateOpenFrac_; }
+    [[nodiscard]] bool inBasementSideRoom(float x, float z, float margin = 0.0f) const;
 
     /** True when (x, z) falls inside the open street ramp trench into the basement. */
     [[nodiscard]] bool inBasementRampOpening(float x, float z,
@@ -107,6 +128,10 @@ public:
     /** Overload taking the DamageSystem for call-site symmetry with markRaySpatiallyIndexed. */
     void addBuildingPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces,
                            DamageSystem& damageSystem);
+    /** Index destructible pieces in Arena's ray/splash grid only (for facilities
+     *  like WeaponsFactorySystem that own their own multi-floor collision/ramps). */
+    void addRayOnlyPieces(const std::vector<std::unique_ptr<class BuildingPiece>>& pieces,
+                          DamageSystem& damageSystem);
 
     /** Static geometry candidates along a ray; exact hits remain caller-owned. */
     [[nodiscard]] const std::vector<BuildingPiece*>& rayCandidates(
@@ -168,9 +193,10 @@ public:
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
 
-    /** Draw ground, roads, grass, boundary walls, and basement ceiling lights. */
+    /** Draw ground, roads, boundary walls, and basement (frustum/fog-culled by tile). */
     void draw(const LightingSystem* lighting = nullptr,
-              const Vector3* cameraPos = nullptr) const;
+              const Vector3* cameraPos = nullptr,
+              const geom::Frustum* frustum = nullptr) const;
 
     /** Road network bounds for rendering. */
     struct RoadSegment {
@@ -214,6 +240,8 @@ private:
     std::vector<BoundingBox> obstacles_;  // boundary walls, for raycasts
     std::vector<PieceBox> buildingBoxes_;  // standing building pieces
     float arenaSize_ = kArenaSize;
+    float northExtension_ = 0.0f;
+    float southExtension_ = 0.0f;
     int gridDim_ = 25;
     std::vector<std::vector<size_t>> grid_;
     std::vector<BuildingPiece*> rayPieces_;
@@ -229,21 +257,42 @@ private:
     std::vector<GrassPatch> grassPatches_;
 
     /**
-     * Static ground cover (base slab, roads, grass grid, boundary walls) baked
-     * into one world-space mesh on the first lit draw — thousands of axis-
-     * aligned cubes on the big survival map collapse into a single DrawMesh.
-     * The ground never changes, so the cache lives for the arena's lifetime.
+     * Static ground cover split into frustum/fog-culled ~300u spatial tiles
+     * plus a dedicated underground basement cache (skipped when far from the
+     * central ramp above ground). Built lazily on the first lit draw.
      */
-    mutable std::unique_ptr<StaticCubeMeshCache> drawCache_;
+    struct GroundTile {
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        Vector3 boundsCenter{};
+        float boundsRadius = 0.0f;
+        std::unique_ptr<StaticCubeMeshCache> cache;
+    };
+    mutable std::vector<GroundTile> groundTiles_;
+    mutable std::unique_ptr<StaticCubeMeshCache> basementCache_;
+    mutable bool drawCachesBuilt_ = false;
 
     /** Traversable terrain hills (from the city layout). */
     std::vector<HillSpec> hills_;
-    /** Central 4-block underground basement with single ramp access. */
+    /** Central underground basement with ramp, fortified gate, and side room. */
     BasementSpec basement_;
+    float basementGateOpenFrac_ = 0.0f;
+    /** Circular central ring road rendered smoothly around (0, 0). */
+    CircularRoadSpec circularRoad_{};
     /** Non-owning pointer to North AI Military Base (optional). */
     const MilitaryBaseSystem* militaryBase_ = nullptr;
+    /** Non-owning pointer to South Robot Base (optional). */
+    const MilitaryBaseSystem* southMilitaryBase_ = nullptr;
+    /** Non-owning pointer to 6-story Central Landmark Tower (optional). */
+    const CentralTowerSystem* centralTower_ = nullptr;
     /** Non-owning pointer to East Run-Down Weapons Factory Compound (optional). */
     const WeaponsFactorySystem* weaponsFactory_ = nullptr;
+    /** Non-owning pointer to South East-to-West Raised Railway Viaduct (optional). */
+    const RaisedRailwaySystem* raisedRailway_ = nullptr;
+    /** Non-owning pointer to North Canyon, Bridge, Mountains & Blocked Tunnel (optional). */
+    const NorthFrontierSystem* northFrontier_ = nullptr;
+    /** North frontier canyon spec cached from CityLayout for sand ground cutout. */
+    NorthFrontierSpec northFrontierSpec_{};
     /** Terrain cell size: physical ground and rendered cubes share it. */
     static constexpr float kHillCellSize = 2.0f;
 };

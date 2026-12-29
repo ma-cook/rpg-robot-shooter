@@ -61,10 +61,24 @@ float buildingFootprintRadius(const BuildingSpec& spec) {
 
 bool buildingOverlapsRoads(const BuildingSpec& spec,
                            const std::vector<CityRoad>& roads,
-                           float sidewalkMargin = 3.6f) {
+                           float sidewalkMargin = 3.6f,
+                           const CircularRoadSpec* circularRoad = nullptr) {
     const float sx = spec.footprintScaleX > 0.1f ? spec.footprintScaleX : 1.0f;
     const float sz = spec.footprintScaleZ > 0.1f ? spec.footprintScaleZ : 1.0f;
     const float pad = std::max(6.5f * sx, 6.5f * sz) + sidewalkMargin;
+    if (circularRoad != nullptr && circularRoad->enabled) {
+        const float dx = spec.position.x - circularRoad->center.x;
+        const float dz = spec.position.z - circularRoad->center.z;
+        const float clearR = circularRoad->radius + circularRoad->halfWidth + pad;
+        if (dx * dx + dz * dz < clearR * clearR) return true;
+    }
+    // Also keep the widened & extended SOUTH basement ramp island
+    // (z in [-140, -52], |x| <= 21) clear of buildings so surrounding streets &
+    // ramp approaches stay unobstructed.
+    if (spec.position.z + pad > -140.0f && spec.position.z - pad < -52.0f &&
+        std::fabs(spec.position.x) < 21.0f + pad * 0.5f) {
+        return true;
+    }
     for (const CityRoad& road : roads) {
         if (geom::pointNearObbXz(spec.position, pad, road.center, road.half, road.yaw)) {
             return true;
@@ -87,29 +101,292 @@ bool buildingOverlapsOthers(const BuildingSpec& candidate,
     return false;
 }
 
+CircularRoadSpec makeCentralCircularRoadSpec() {
+    CircularRoadSpec c;
+    c.enabled = true;
+    c.center = Vector3{0.0f, 0.0f, 0.0f};
+    c.radius = 88.0f;      // r in [81.0, 95.0] encircling expanded 60x144 Central Complex
+    c.halfWidth = 7.0f;
+    return c;
+}
+
+CentralTowerSpec makeCentralTowerSpec() {
+    CentralTowerSpec t;
+    t.enabled = true;
+    t.center = Vector3{0.0f, 0.0f, 0.0f};
+    t.halfX = 30.0f;       // 60u room width
+    t.halfZ = 72.0f;       // 144u deep (3 full-size 60x48 ground rooms along Z)
+    t.roomDepth = 48.0f;   // each ground & 2nd-floor room is 60u x 48u
+    t.towerCenterZ = 48.0f;
+    t.floors = 6;          // 6 stories x 13.0u = 78.0u tall (+ spire)
+    t.floorHeight = 13.0f; // exact factory compound floor height
+    t.highwayDeckTop = 9.6f;
+    t.highwayHalfWidth = 9.0f;
+    return t;
+}
+
 /**
- * Single colossal 10-story landmark tower at the center of the map:
- * footprint is half a standard 6x2 city block (~54u x 36u), and each of its
- * 10 storeys is twice the height of a standard building floor (6.0u/floor).
+ * Upgrade buildings ringing the central circular plaza into sleek futuristic
+ * half-destroyed skyscrapers (capped strictly <= 14 floors) and fill remaining
+ * pockets around the central plaza with additional sleek futuristic towers.
  */
-BuildingSpec makeCentralLandmarkSpec() {
-    BuildingSpec spec;
-    spec.position = Vector3{0.0f, 0.0f, 0.0f};
-    spec.yaw = 0.0f;
-    spec.shape = BuildingShape::Square;
-    spec.variant = 0;
-    spec.seed = 7777;
-    spec.decay = BuildingDecay::None;
-    spec.floorsOverride = 10;
-    spec.footprintScaleX = 4.5f;  // 54u wide (half of 6-column block)
-    spec.footprintScaleZ = 3.0f;  // 36u deep (2-row block depth)
-    spec.floorHeight = kFloorHeight * 2.0f;
-    spec.isLandmark = true;
-    return spec;
+void styleAndPopulateCentralSkyscrapers(CityLayout& layout, int& buildingIndex,
+                                        const HighwaySpec& highway, unsigned int seed,
+                                        float maxRadius, int extraCount) {
+    // 1. Convert existing buildings surrounding the enlarged central circular road
+    //    into sleek futuristic half-destroyed skyscrapers (9..14 planned floors).
+    for (size_t i = 0; i < layout.buildings.size(); ++i) {
+        BuildingSpec& b = layout.buildings[i];
+        const float dist = std::hypot(b.position.x, b.position.z);
+        if (dist < 100.0f || dist > maxRadius) continue;
+        // Keep railway clearance respected for tall towers near the south railway.
+        if (layout.railway.enabled &&
+            std::fabs(b.position.z - layout.railway.z) < layout.railway.width + 18.0f) {
+            continue;
+        }
+        const uint32_t s = hash32(seed ^ static_cast<uint32_t>(i * 7919u + 0x5A11u));
+        b.style = BuildingStyle::Futuristic;
+        b.decay = (s % 3u == 0u) ? BuildingDecay::TopFloorLost : BuildingDecay::TopHalfLost;
+        b.floorsOverride = 9 + static_cast<int>((s >> 4) % 6u);  // 9..14 floors (<= 14)
+        const uint32_t shapePick = (s >> 8) % 3u;
+        if (shapePick == 0u) b.shape = BuildingShape::Octagon;
+        else if (shapePick == 1u) b.shape = BuildingShape::HalfSquareHalfOctagon;
+        else b.shape = BuildingShape::Square;
+    }
+
+    // 2. Populate open downtown pockets right outside the enlarged circular ring road
+    //    with additional futuristic half-destroyed sleek skyscrapers (10..14 floors).
+    int placed = 0;
+    for (int attempt = 0; attempt < extraCount * 40 && placed < extraCount; ++attempt) {
+        const uint32_t s = hash32(seed ^ (static_cast<uint32_t>(attempt) * 5381u + 0x7713u));
+        const float angle = randFromSeed(s, 0.0f, 2.0f * PI);
+        const float rFrac = std::sqrt(randFromSeed(s ^ 0x19u, 0.0f, 1.0f));
+        const float radius = 108.0f + rFrac * std::max(10.0f, maxRadius - 108.0f);
+        const float x = std::cos(angle) * radius;
+        const float z = std::sin(angle) * radius;
+
+        // Keep repair bays, duel boulevard sightline, and South ramp approaches clear.
+        if (std::fabs(x - 28.0f) <= 24.0f &&
+            (std::fabs(z - 128.0f) <= 24.0f || std::fabs(z + 130.0f) <= 24.0f)) {
+            continue;
+        }
+        if (z <= -88.0f && z >= -184.0f && std::fabs(x) <= 26.0f) continue;
+        if (std::fabs(x + 84.0f) <= 18.0f && z >= -52.0f && z <= 72.0f) continue;
+
+        BuildingSpec spec;
+        spec.position = Vector3{x, 0.0f, z};
+        const uint32_t shapePick = (s >> 3) % 3u;
+        spec.shape = shapePick == 0u ? BuildingShape::Octagon
+                                     : (shapePick == 1u ? BuildingShape::HalfSquareHalfOctagon
+                                                        : BuildingShape::Square);
+        spec.variant = static_cast<int>((s >> 7) % 3u);
+        spec.yaw = ((s >> 10) % 4u) * (PI * 0.25f);
+        spec.seed = 62000 + buildingIndex * 1297;
+        spec.style = BuildingStyle::Futuristic;
+        spec.decay = (s % 3u == 0u) ? BuildingDecay::TopFloorLost : BuildingDecay::TopHalfLost;
+        spec.floorsOverride = 10 + static_cast<int>((s >> 14) % 5u);  // 10..14 floors (<= 14!)
+        spec.footprintScaleX = 1.05f + randFromSeed(s ^ 0x22u, 0.0f, 0.30f);
+        spec.footprintScaleZ = 1.05f + randFromSeed(s ^ 0x33u, 0.0f, 0.30f);
+
+        if (buildingOverlapsHighway(spec, highway, 5.0f)) continue;
+        if (layout.railway.enabled &&
+            buildingIntersectsRaisedRailway(spec, layout.railway, 4.5f)) {
+            continue;
+        }
+        if (buildingOverlapsRoads(spec, layout.roads, 3.6f, &layout.circularRoad)) continue;
+        if (buildingOverlapsOthers(spec, layout.buildings, 5.0f)) continue;
+
+        layout.buildings.push_back(spec);
+        ++buildingIndex;
+        ++placed;
+    }
+}
+
+/**
+ * Estimate a building's standing roof height for railway vertical clearance checks.
+ */
+float estimatedBuildingRoofHeight(const BuildingSpec& spec) {
+    int floors = spec.floorsOverride;
+    if (floors <= 0) {
+        // Matches BuildingFactory's default 3-7 floor deterministic formula.
+        const uint32_t h = hash32(static_cast<uint32_t>(spec.seed) ^ 0x45d9f3bu);
+        floors = 3 + static_cast<int>(h % 5u);
+    }
+    if (spec.decay == BuildingDecay::TotalRuin) return 3.2f;
+    if (spec.decay == BuildingDecay::TopHalfLost) floors = std::max(2, floors / 2 + 1);
+    else if (spec.decay == BuildingDecay::TopFloorLost) floors = std::max(2, floors - 1);
+    return 0.6f + static_cast<float>(floors) * spec.floorHeight + 1.8f;
+}
+
+/**
+ * If a building overlaps the widened 4-lane highway (or raised railway), try
+ * nudging it cleanly out of the way along the nearest local normal before
+ * giving up, so buildings shift aside rather than leaving bare gaps.
+ */
+bool tryPlaceBuildingClear(BuildingSpec& spec,
+                           const CityLayout& layout,
+                           const HighwaySpec* highway,
+                           const RaisedRailwaySpec* railway,
+                           float highwayMargin = 3.5f,
+                           float roadMargin = 2.5f,
+                           float otherGap = 2.5f) {
+    const float half = layout.arenaSize * 0.5f - 18.0f;
+    const auto validAt = [&](const BuildingSpec& cand) {
+        if (std::fabs(cand.position.x) > half || std::fabs(cand.position.z) > half) {
+            return false;
+        }
+        if (highway != nullptr && buildingOverlapsHighway(cand, *highway, highwayMargin)) {
+            return false;
+        }
+        if (railway != nullptr && railway->enabled &&
+            buildingIntersectsRaisedRailway(cand, *railway, 3.5f)) {
+            return false;
+        }
+        if (buildingOverlapsRoads(cand, layout.roads, roadMargin, &layout.circularRoad)) {
+            return false;
+        }
+        if (buildingOverlapsOthers(cand, layout.buildings, otherGap)) return false;
+        return true;
+    };
+
+    if (validAt(spec)) return true;
+
+    // Nudge if the obstacle was the highway, railway, or enlarged central ring road.
+    const bool hitHighway =
+        highway != nullptr && buildingOverlapsHighway(spec, *highway, highwayMargin);
+    const bool hitRailway =
+        railway != nullptr && railway->enabled &&
+        buildingIntersectsRaisedRailway(spec, *railway, 3.5f);
+    const bool hitCentralRing =
+        layout.circularRoad.enabled &&
+        (std::hypot(spec.position.x - layout.circularRoad.center.x,
+                    spec.position.z - layout.circularRoad.center.z) <
+         layout.circularRoad.radius + layout.circularRoad.halfWidth +
+             buildingFootprintRadius(spec) + roadMargin);
+    if (!hitHighway && !hitRailway && !hitCentralRing) return false;
+
+    Vector2 pushDir{0.0f, 1.0f};
+    if (hitCentralRing && !hitHighway && !hitRailway) {
+        const float dx = spec.position.x - layout.circularRoad.center.x;
+        const float dz = spec.position.z - layout.circularRoad.center.z;
+        const float dLen = std::hypot(dx, dz);
+        if (dLen > 1e-4f) {
+            pushDir = Vector2{dx / dLen, dz / dLen};
+        }
+    } else if (hitRailway && !hitHighway) {
+        pushDir = Vector2{0.0f, spec.position.z >= railway->z ? 1.0f : -1.0f};
+    } else if (highway != nullptr) {
+        const float rx = std::max(1.0f, highway->radiusX);
+        const float rz = std::max(1.0f, highway->radiusZ);
+        const float dx = spec.position.x - highway->center.x;
+        const float dz = spec.position.z - highway->center.z;
+        const float nx = dx / (rx * rx);
+        const float nz = dz / (rz * rz);
+        const float nLen = std::sqrt(nx * nx + nz * nz);
+        if (nLen > 1e-6f) {
+            const float normE = std::sqrt((dx / rx) * (dx / rx) + (dz / rz) * (dz / rz));
+            const float sign = (normE >= 1.0f) ? 1.0f : -1.0f;
+            pushDir = Vector2{sign * nx / nLen, sign * nz / nLen};
+        }
+    }
+    const Vector2 tang{-pushDir.y, pushDir.x};
+
+    static constexpr float kDists[9] = {7.0f, 12.0f, 18.0f, 25.0f, 34.0f, 44.0f, 56.0f, 68.0f, 82.0f};
+    static constexpr float kTangOffsets[3] = {0.0f, 7.0f, -7.0f};
+    const Vector3 origPos = spec.position;
+    for (float dist : kDists) {
+        for (float sign : {1.0f, -1.0f}) {
+            if (hitCentralRing && sign < 0.0f) continue;  // always push outward from central ring
+            for (float tOff : kTangOffsets) {
+                BuildingSpec cand = spec;
+                cand.position.x = origPos.x + pushDir.x * (dist * sign) + tang.x * tOff;
+                cand.position.z = origPos.z + pushDir.y * (dist * sign) + tang.y * tOff;
+                if (validAt(cand)) {
+                    spec.position = cand.position;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Connect every highway on/off ramp ground touchdown cleanly to the nearest
+ * real city avenue using axis-aligned asphalt connector roads so ramps never
+ * dump onto bare sand.
+ */
+void connectHighwayRampsToRoads(CityLayout& layout) {
+    const float bound = layout.arenaSize * 0.5f - 10.0f;
+    const auto addConn = [&](float x0, float x1, float z0, float z1) {
+        x0 = std::clamp(x0, -bound, bound);
+        x1 = std::clamp(x1, -bound, bound);
+        z0 = std::clamp(z0, -bound, bound);
+        z1 = std::clamp(z1, -bound, bound);
+        if (x1 - x0 < 2.0f || z1 - z0 < 2.0f) return;
+        CityRoad r;
+        r.center = Vector3{(x0 + x1) * 0.5f, 0.02f, (z0 + z1) * 0.5f};
+        r.half = Vector3{(x1 - x0) * 0.5f, 0.01f, (z1 - z0) * 0.5f};
+        r.yaw = 0.0f;
+        layout.roads.push_back(r);
+    };
+
+    const size_t baseRoadCount = layout.roads.size();
+    for (const HighwayRampSpec& ramp : layout.highway.ramps) {
+        const HighwayRampPoint base = sampleHighwayRamp(layout.highway, ramp, 0.0f);
+        const float halfW = std::max(5.2f, ramp.width * 0.55f);
+
+        // Paved landing apron directly beneath the ramp touchdown mouth.
+        addConn(base.x - halfW - 3.5f, base.x + halfW + 3.5f,
+                base.z - halfW - 3.5f, base.z + halfW + 3.5f);
+
+        // Find the nearest existing E-W road (along X) and N-S road (along Z)
+        // that span near the ramp base, and pave a direct connector spur to
+        // whichever is closer (or both if both are close) so every ramp lands
+        // squarely on the live road grid.
+        float bestEwDist = 1e30f;
+        float bestEwZ = base.z;
+        float bestNsDist = 1e30f;
+        float bestNsX = base.x;
+        for (size_t i = 0; i < baseRoadCount; ++i) {
+            const CityRoad& rd = layout.roads[i];
+            const bool alongX = rd.half.x >= rd.half.z;
+            if (alongX) {
+                if (base.x >= rd.center.x - rd.half.x - 16.0f &&
+                    base.x <= rd.center.x + rd.half.x + 16.0f) {
+                    const float d = std::fabs(base.z - rd.center.z);
+                    if (d < bestEwDist) {
+                        bestEwDist = d;
+                        bestEwZ = rd.center.z;
+                    }
+                }
+            } else {
+                if (base.z >= rd.center.z - rd.half.z - 16.0f &&
+                    base.z <= rd.center.z + rd.half.z + 16.0f) {
+                    const float d = std::fabs(base.x - rd.center.x);
+                    if (d < bestNsDist) {
+                        bestNsDist = d;
+                        bestNsX = rd.center.x;
+                    }
+                }
+            }
+        }
+
+        if (bestEwDist <= bestNsDist && bestEwDist < 120.0f) {
+            const float zMin = std::min(base.z, bestEwZ) - halfW;
+            const float zMax = std::max(base.z, bestEwZ) + halfW;
+            addConn(base.x - halfW, base.x + halfW, zMin, zMax);
+        } else if (bestNsDist < 120.0f) {
+            const float xMin = std::min(base.x, bestNsX) - halfW;
+            const float xMax = std::max(base.x, bestNsX) + halfW;
+            addConn(xMin, xMax, base.z - halfW, base.z + halfW);
+        }
+    }
 }
 
 void addBlock(CityLayout& layout, float blockX, float blockZ, int blockIndex,
-              int& buildingIndex, const HighwaySpec* highway = nullptr) {
+              int& buildingIndex, const HighwaySpec* highway = nullptr,
+              const RaisedRailwaySpec* railway = nullptr) {
     static constexpr float kColOffsets[6] = {-60.0f, -36.0f, -12.0f, 12.0f, 36.0f, 60.0f};
     static constexpr float kRowOffsets[2] = {-12.0f, 12.0f};
     static constexpr float kYaws[4] = {0.0f, PI * 0.5f, PI, -PI * 0.5f};
@@ -130,11 +407,9 @@ void addBlock(CityLayout& layout, float blockX, float blockZ, int blockIndex,
             spec.floorsOverride = 0;
             ++buildingIndex;
 
-            if (highway != nullptr && buildingOverlapsHighway(spec, *highway)) {
+            if (!tryPlaceBuildingClear(spec, layout, highway, railway, 3.5f, 2.5f, 2.5f)) {
                 continue;
             }
-            if (buildingOverlapsRoads(spec, layout.roads, 2.5f)) continue;
-            if (buildingOverlapsOthers(spec, layout.buildings, 2.5f)) continue;
             layout.buildings.push_back(spec);
         }
     }
@@ -158,40 +433,43 @@ void buildRoads(CityLayout& layout, bool withCentralPlaza) {
     };
 
     if (withCentralPlaza) {
-        // Central cross avenues split cleanly around the 54x36 central 10-story
-        // landmark and merge into a grand plaza ring boulevard framing all 4
-        // sides of the tower. On the east approach (x in [38, 96]), the avenue
-        // splits in 2 around the basement ramp island so traffic passes cleanly
-        // along the North (z=+12.8) and South (z=-12.8) sides of the ramp.
-        addX(0.0f, 8.0f, -kHalf, -38.0f);
-        addX(12.8f, 4.4f, 38.0f, 98.0f);   // North split bypass alongside ramp
-        addX(-12.8f, 4.4f, 38.0f, 98.0f);  // South split bypass alongside ramp
-        addZ(94.0f, 5.5f, -17.2f, 17.2f);  // East merge connector past ramp mouth
-        addX(0.0f, 5.0f, 84.0f, 94.0f);    // Paved ramp entry apron
-        addX(0.0f, 8.0f, 94.0f, kHalf);    // East avenue continuing past split
-        addZ(0.0f, 8.0f, -kHalf, -28.0f);
-        addZ(0.0f, 8.0f, 28.0f, kHalf);
-
-        // Plaza ring framing the central landmark (x in [-27, 27], z in [-18, 18]).
-        addX(-31.0f, 6.5f, -45.0f, 45.0f);
-        addX(31.0f, 6.5f, -45.0f, 45.0f);
-        addZ(-38.0f, 6.5f, -37.5f, 37.5f);
-        addZ(38.0f, 6.5f, -37.5f, 37.5f);
+        // Larger circular ring road (r = 88u, halfW = 7u -> [81..95]) encircling
+        // the expanded 60x144 Central Complex + 4 cardinal avenues (N/E/S/W).
+        // South (-Z) avenue splits cleanly into East & West bypass lanes around
+        // the shifted South basement ramp trench (z in [-166, -100], x in [-8.5, +8.5]).
+        layout.circularRoad = makeCentralCircularRoadSpec();
+        addX(0.0f, 8.0f, -kHalf, -88.0f);       // East cardinal avenue
+        addX(0.0f, 8.0f, 88.0f, kHalf);         // West cardinal avenue
+        addZ(0.0f, 8.0f, 88.0f, kHalf);         // North cardinal avenue
+        addZ(-15.8f, 4.4f, -176.0f, -88.0f);    // East bypass lane alongside South ramp
+        addZ( 15.8f, 4.4f, -176.0f, -88.0f);    // West bypass lane alongside South ramp
+        addX(-174.0f, 5.5f, -20.2f, 20.2f);     // South merge connector past ramp mouth
+        addZ(0.0f, 8.5f, -174.0f, -166.0f);     // Paved entry apron flush with South ramp mouth
+        addZ(0.0f, 8.0f, -kHalf, -174.0f);      // South cardinal avenue continuing past split
     } else {
         // Standard cross avenues (used for tiled outer survival districts).
         addX(0.0f, 8.0f, -kHalf, kHalf);
         addZ(0.0f, 8.0f, -kHalf, kHalf);
     }
 
-    // Team spawn avenues: clear east-west streets at z = +/-110.
-    addX(-110.0f, 6.0f, -kHalf, kHalf);
-    addX(110.0f, 6.0f, -kHalf, kHalf);
-
-    // Inner district ring: roads around the four 6x2 blocks.
-    addX(-70.0f, 6.0f, -184.0f, 184.0f);
-    addX(70.0f, 6.0f, -184.0f, 184.0f);
-    addZ(-178.0f, 6.0f, -110.0f, 110.0f);
-    addZ(178.0f, 6.0f, -110.0f, 110.0f);
+    // Team spawn avenues & inner district ring (shifted outward around larger central ring).
+    if (withCentralPlaza) {
+        addX(-146.0f, 6.0f, -kHalf, -20.0f);
+        addX(-146.0f, 6.0f,  20.0f, kHalf);
+        addX( 146.0f, 6.0f, -kHalf, kHalf);
+        addX(-108.0f, 6.0f, -214.0f, -20.0f);
+        addX(-108.0f, 6.0f,  20.0f,  214.0f);
+        addX( 108.0f, 6.0f, -214.0f, 214.0f);
+        addZ(-210.0f, 6.0f, -146.0f, 146.0f);
+        addZ( 210.0f, 6.0f, -146.0f, 146.0f);
+    } else {
+        addX(-110.0f, 6.0f, -kHalf, kHalf);
+        addX( 110.0f, 6.0f, -kHalf, kHalf);
+        addX(-70.0f, 6.0f, -184.0f, 184.0f);
+        addX( 70.0f, 6.0f, -184.0f, 184.0f);
+        addZ(-178.0f, 6.0f, -110.0f, 110.0f);
+        addZ( 178.0f, 6.0f, -110.0f, 110.0f);
+    }
 
     // Outer standard blocks: inner street, cross streets and outer lane.
     addX(-202.0f, 6.0f, -280.0f, 280.0f);
@@ -224,13 +502,13 @@ void addInfillBuildings(CityLayout& layout, int& buildingIndex,
     // Regular grid sweep + deterministic jitter fills open lots cleanly
     // without clumping or leaving bare desert voids inside the city.
     int added = 0;
-    const float step = 28.0f;
+    const float step = 24.0f;
     for (float gz = -bound; gz <= bound && added < targetAdded; gz += step) {
         for (float gx = -bound; gx <= bound && added < targetAdded; gx += step) {
             const uint32_t s = hash32(
                 seed ^ static_cast<uint32_t>(std::lround(gx + 2000.0f) * 73) ^
                 static_cast<uint32_t>(std::lround(gz + 2000.0f) * 977));
-            if (randFromSeed(s, 0.0f, 1.0f) > 0.58f) continue;
+            if (randFromSeed(s, 0.0f, 1.0f) > 0.68f) continue;
 
             BuildingSpec spec;
             spec.position = Vector3{gx + randFromSeed(s ^ 0x11u, -5.0f, 5.0f), 0.0f,
@@ -246,7 +524,11 @@ void addInfillBuildings(CityLayout& layout, int& buildingIndex,
             spec.floorsOverride = 2 + static_cast<int>((s >> 11) % 5u);
 
             if (buildingOverlapsHighway(spec, highway, 4.0f)) continue;
-            if (buildingOverlapsRoads(spec, layout.roads, 3.8f)) continue;
+            if (layout.railway.enabled &&
+                buildingIntersectsRaisedRailway(spec, layout.railway, 3.5f)) {
+                continue;
+            }
+            if (buildingOverlapsRoads(spec, layout.roads, 3.8f, &layout.circularRoad)) continue;
             if (buildingOverlapsOthers(spec, layout.buildings, 5.5f)) continue;
 
             layout.buildings.push_back(spec);
@@ -256,7 +538,152 @@ void addInfillBuildings(CityLayout& layout, int& buildingIndex,
     }
 }
 
+/**
+ * Populate validated support pier X coordinates along the south East-to-West
+ * raised railway viaduct so no pier stands in a city road, highway deck/ramp,
+ * or building footprint.
+ */
+void computeRailwayPierPositions(RaisedRailwaySpec& railway,
+                                 const CityLayout& layout) {
+    railway.pierXs.clear();
+    if (!railway.enabled) return;
+
+    const auto pierClear = [&](float px) {
+        const Vector3 p{px, 0.0f, railway.z};
+        // Avoid roads (stay clear of asphalt carriageways).
+        for (const CityRoad& rd : layout.roads) {
+            if (geom::pointNearObbXz(p, 3.4f, rd.center, rd.half, rd.yaw)) {
+                return false;
+            }
+        }
+        // Avoid the oval highway deck and ramps (let long spans bridge cleanly over it).
+        const float rx = std::max(1.0f, layout.highway.radiusX);
+        const float rz = std::max(1.0f, layout.highway.radiusZ);
+        const int samples = std::max(96, layout.highway.segmentCount * 2);
+        const float step = 2.0f * PI / static_cast<float>(samples);
+        const float hwClear = layout.highway.deckWidth * 0.5f + 4.5f;
+        const float hwClearSq = hwClear * hwClear;
+        for (int i = 0; i < samples; ++i) {
+            const float th = step * static_cast<float>(i);
+            const float hx = layout.highway.center.x + rx * std::cos(th);
+            const float hz = layout.highway.center.z + rz * std::sin(th);
+            const float dx = px - hx;
+            const float dz = railway.z - hz;
+            if (dx * dx + dz * dz < hwClearSq) return false;
+        }
+        for (const HighwayRampSpec& ramp : layout.highway.ramps) {
+            const float rClear = ramp.width * 0.5f + 4.0f;
+            const float rClearSq = rClear * rClear;
+            const int steps = std::max(8, ramp.segments);
+            for (int k = 0; k <= steps; ++k) {
+                const HighwayRampPoint pt = sampleHighwayRamp(
+                    layout.highway, ramp,
+                    static_cast<float>(k) / static_cast<float>(steps));
+                const float dx = px - pt.x;
+                const float dz = railway.z - pt.z;
+                if (dx * dx + dz * dz < rClearSq) return false;
+            }
+        }
+        // Avoid standing building footprints.
+        for (const BuildingSpec& b : layout.buildings) {
+            const float bRad = buildingFootprintRadius(b) + 3.2f;
+            const float dx = px - b.position.x;
+            const float dz = railway.z - b.position.z;
+            if (dx * dx + dz * dz < bRad * bRad) return false;
+        }
+        return true;
+    };
+
+    const float spacing = std::max(24.0f, railway.pierSpacing);
+    for (float baseX = railway.xMin + 24.0f; baseX <= railway.xMax - 24.0f;
+         baseX += spacing) {
+        static constexpr float kNudges[7] = {0.0f, 6.0f, -6.0f, 12.0f, -12.0f, 18.0f, -18.0f};
+        for (float off : kNudges) {
+            const float cx = baseX + off;
+            if (cx < railway.xMin + 14.0f || cx > railway.xMax - 14.0f) continue;
+            if (!railway.pierXs.empty() && std::fabs(cx - railway.pierXs.back()) < 22.0f) {
+                continue;
+            }
+            if (pierClear(cx)) {
+                railway.pierXs.push_back(cx);
+                break;
+            }
+        }
+    }
+}
+
 }  // namespace
+
+HighwayRampPoint sampleHighwayRamp(const HighwaySpec& highway,
+                                   const HighwayRampSpec& ramp,
+                                   float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float cx = highway.center.x;
+    const float cz = highway.center.z;
+    const float rx = std::max(1.0f, highway.radiusX);
+    const float rz = std::max(1.0f, highway.radiusZ);
+    const float sideSign = ramp.side >= 0 ? 1.0f : -1.0f;
+
+    const float sinM = std::sin(ramp.angle);
+    const float cosM = std::cos(ramp.angle);
+    float localRadius = std::sqrt((rx * sinM) * (rx * sinM) + (rz * cosM) * (rz * cosM));
+    if (localRadius < 1.0e-3f) localRadius = 1.0f;
+    const float deltaTheta = ramp.arcLength / localRadius;
+    const float thetaBase = ramp.angle - deltaTheta;
+    const float theta = thetaBase + deltaTheta * t;
+
+    const float nx = rz * std::cos(theta);
+    const float nz = rx * std::sin(theta);
+    const float nLen = std::sqrt(nx * nx + nz * nz);
+    const float outX = (nLen > 1.0e-5f) ? (nx / nLen) : 1.0f;
+    const float outZ = (nLen > 1.0e-5f) ? (nz / nLen) : 0.0f;
+
+    // Two-stage curved merge:
+    //  - t in [0, split]: climb at a steady, AI-navigable linear grade from
+    //    ground to deckTop (peak cell rise ~0.34u < TacticalMap::kNavMaxStep)
+    //    while easing smoothly from startLateral to approachLateral.
+    //  - t in [split, 1]: at full deckTop elevation, curve smoothly inward so
+    //    the ramp's outer edge joins the 4-lane highway flush with zero step!
+    const float split = std::clamp(ramp.curveSplitT, 0.45f, 0.95f);
+    float h = 0.0f;
+    float latMag = ramp.startLateral;
+    if (t <= split) {
+        const float u = std::clamp(t / split, 0.0f, 1.0f);
+        const float sLat = smoothstep01(u);
+        // Gentle ease-in at ground touchdown + steady mid-grade (diagonal cell
+        // rise <= 0.40u < TacticalMap::kNavMaxStep) + smooth crest into merge.
+        h = highway.deckTop * (0.35f * sLat + 0.65f * u);
+        latMag = ramp.startLateral + (ramp.approachLateral - ramp.startLateral) * sLat;
+    } else {
+        const float u = smoothstep01((t - split) / (1.0f - split));
+        h = highway.deckTop;
+        latMag = ramp.approachLateral + (ramp.mergeLateral - ramp.approachLateral) * u;
+    }
+
+    const float lateral = sideSign * latMag;
+    HighwayRampPoint out;
+    out.x = cx + rx * std::cos(theta) + outX * lateral;
+    out.z = cz + rz * std::sin(theta) + outZ * lateral;
+    out.h = h;
+    out.theta = theta;
+    out.lateral = lateral;
+    return out;
+}
+
+bool buildingIntersectsRaisedRailway(const BuildingSpec& spec,
+                                     const RaisedRailwaySpec& railway,
+                                     float margin) {
+    if (!railway.enabled) return false;
+    const float bRad = buildingFootprintRadius(spec);
+    if (spec.position.x + bRad < railway.xMin || spec.position.x - bRad > railway.xMax) {
+        return false;
+    }
+    const float corrHalf = railway.width * 0.5f + bRad + margin;
+    if (std::fabs(spec.position.z - railway.z) >= corrHalf) return false;
+    // Allow very short low-rise ruins well below the viaduct underside only if
+    // strictly below deckBottom - 4.0u; reject/nudge any taller building!
+    return estimatedBuildingRoofHeight(spec) >= railway.deckBottom - 2.0f;
+}
 
 bool buildingOverlapsHighway(const BuildingSpec& spec, const HighwaySpec& highway,
                              float margin) {
@@ -271,7 +698,7 @@ bool buildingOverlapsHighway(const BuildingSpec& spec, const HighwaySpec& highwa
     const float rx = highway.radiusX;
     const float rz = highway.radiusZ;
 
-    // 1. Check elliptical overhead deck corridor.
+    // 1. Check elliptical overhead 4-lane deck corridor.
     for (int i = 0; i < samples; ++i) {
         const float theta = step * static_cast<float>(i);
         const float hx = cx + rx * std::cos(theta);
@@ -281,36 +708,23 @@ bool buildingOverlapsHighway(const BuildingSpec& spec, const HighwaySpec& highwa
         if (dx * dx + dz * dz < deckClearSq) return true;
     }
 
-    // 2. Check all diagonal on/off ramp arcs.
-    const auto outwardNormal = [&](float angle) {
-        const float nx = rz * std::cos(angle);
-        const float nz = rx * std::sin(angle);
-        const float len = std::sqrt(nx * nx + nz * nz);
-        if (len < 1.0e-5f) return Vector3{1.0f, 0.0f, 0.0f};
-        return Vector3{nx / len, 0.0f, nz / len};
-    };
+    // 1b. Check East-West central highway cross-branch corridor along z = cz.
+    if (highway.hasCentralCrossBranch &&
+        std::fabs(spec.position.x - cx) <= rx + bRad &&
+        std::fabs(spec.position.z - cz) < highway.crossBranchWidth * 0.5f + bRad + margin) {
+        return true;
+    }
+
+    // 2. Check all curved on/off ramp arcs.
     for (const HighwayRampSpec& ramp : highway.ramps) {
         const float rampClear = ramp.width * 0.5f + bRad + margin;
         const float rampClearSq = rampClear * rampClear;
-        const float sideSign = ramp.side >= 0 ? 1.0f : -1.0f;
-        const float sinM = std::sin(ramp.angle);
-        const float cosM = std::cos(ramp.angle);
-        float localRadius = std::sqrt((rx * sinM) * (rx * sinM) + (rz * cosM) * (rz * cosM));
-        if (localRadius < 1.0e-3f) localRadius = 1.0f;
-        const float deltaTheta = ramp.arcLength / localRadius;
-        const float thetaBase = ramp.angle - deltaTheta;
-        const int steps = std::max(8, ramp.segments);
+        const int steps = std::max(10, ramp.segments);
         for (int k = 0; k <= steps; ++k) {
             const float t = static_cast<float>(k) / static_cast<float>(steps);
-            const float s = smoothstep01(t);
-            const float theta = thetaBase + deltaTheta * t;
-            const Vector3 n = outwardNormal(theta);
-            const float lateral =
-                sideSign * (ramp.startLateral + (ramp.mergeLateral - ramp.startLateral) * s);
-            const float px = cx + rx * std::cos(theta) + n.x * lateral;
-            const float pz = cz + rz * std::sin(theta) + n.z * lateral;
-            const float dx = spec.position.x - px;
-            const float dz = spec.position.z - pz;
+            const HighwayRampPoint pt = sampleHighwayRamp(highway, ramp, t);
+            const float dx = spec.position.x - pt.x;
+            const float dz = spec.position.z - pt.z;
             if (dx * dx + dz * dz < rampClearSq) return true;
         }
     }
@@ -636,15 +1050,15 @@ void addMidMapFuturisticRuins(CityLayout& layout, int& buildingIndex,
         const float x = std::cos(angle) * radius;
         const float z = std::sin(angle) * radius;
 
-        // Keep central landmark plaza, basement ramp mouth, North/South repair
-        // bays, NE highway ramp approach, and main spawn sightlines strictly clear.
-        if (std::fabs(x) < 48.0f && std::fabs(z) < 44.0f) continue;
-        if (x >= 34.0f && x <= 100.0f && std::fabs(z) <= 20.0f) continue;
-        if (std::fabs(x - 26.0f) <= 22.0f &&
-            (std::fabs(z - 118.0f) <= 22.0f || std::fabs(z + 118.0f) <= 22.0f)) {
+        // Keep enlarged central circular plaza, shifted South basement ramp mouth,
+        // North/South repair bays, NE highway ramp approach, and spawn sightlines clear.
+        if (x * x + z * z < 108.0f * 108.0f) continue;
+        if (z <= -88.0f && z >= -184.0f && std::fabs(x) <= 26.0f) continue;
+        if (std::fabs(x - 28.0f) <= 24.0f &&
+            (std::fabs(z - 128.0f) <= 24.0f || std::fabs(z + 130.0f) <= 24.0f)) {
             continue;
         }
-        if (std::fabs(x + 38.0f) <= 18.0f && z >= -50.0f && z <= 70.0f) continue;
+        if (std::fabs(x + 84.0f) <= 18.0f && z >= -50.0f && z <= 70.0f) continue;
         if (x >= 155.0f && x <= 250.0f && z >= 50.0f && z <= 140.0f) continue;
 
         bool onHill = false;
@@ -673,7 +1087,11 @@ void addMidMapFuturisticRuins(CityLayout& layout, int& buildingIndex,
         spec.footprintScaleZ = 1.0f + randFromSeed(s ^ 0x33u, 0.0f, 0.30f);
 
         if (buildingOverlapsHighway(spec, highway, 5.0f)) continue;
-        if (buildingOverlapsRoads(spec, layout.roads, 3.2f)) continue;
+        if (layout.railway.enabled &&
+            buildingIntersectsRaisedRailway(spec, layout.railway, 4.0f)) {
+            continue;
+        }
+        if (buildingOverlapsRoads(spec, layout.roads, 3.2f, &layout.circularRoad)) continue;
         if (buildingOverlapsOthers(spec, layout.buildings, 5.0f)) continue;
 
         layout.buildings.push_back(spec);
@@ -706,58 +1124,89 @@ BasementSpec makeCentralBasementSpec() {
     BasementSpec b;
     b.enabled = true;
     b.center = Vector3{0.0f, 0.0f, 0.0f};
-    b.halfX = 100.0f;                 // 200u x 200u square underground hall (40,000 u^2)
-    b.halfZ = 100.0f;
-    b.floorY = -kFloorHeight * 4.0f * 1.2f;  // -14.4u (+20% taller than 12u)
+    b.halfX = 100.0f;                 // 200u x 344u deep underground hall
+    b.halfZ = 172.0f;                 // 6u clear past shifted South ramp mouth (-166)
+    b.floorY = -24.0f;                // deep cavern (~23.2u clear headroom underground)
     b.ceilingY = -0.8f;
-    b.rampTopX = 84.0f;               // smooth street entrance inside split East Avenue median
-    b.rampBottomX = 46.0f;            // 38u ramp down to -14.4u floor
-    b.rampZ = 0.0f;
-    b.rampHalfWidth = 5.0f;
-    b.pillarSize = 2.4f;
+    b.rampTopZ = -166.0f;             // smooth street entrance south of the larger circular ring road
+    b.rampBottomZ = -100.0f;          // 66u extended run -> ~20 deg smooth slope down to -24.0u
+    b.rampX = 0.0f;
+    b.rampHalfWidth = 8.5f;           // enlarged 17u-wide ramp carriageway
+    b.hasGate = true;
+    b.gateClearHeight = 16.5f;
+    b.hasSideRoom = true;
+    b.hasSmallRobotFactory = true;
+    b.factorySpawnPos = Vector3{0.0f, b.floorY, 208.0f};
+    b.sideRoomMinX = -44.0f;
+    b.sideRoomMaxX = 44.0f;
+    b.sideRoomMinZ = 172.0f;
+    b.sideRoomMaxZ = 236.0f;
+    b.sideDoorHalfW = 12.0f;          // 24u wide fortified archway into North side room
+    b.pillarSize = 2.6f;
 
-    // Evenly spaced 6x6 support pillars across the 200x200 square hall
-    // (keeping clear lanes for the ramp landing and west-side repair bay).
-    static constexpr float kPillarCoords[6] = {
+    // Evenly spaced concrete support pillars across the deeper main hall
+    // (keeping clear lanes for the South ramp, blast gate, side-room arch, and repair bay).
+    static constexpr float kPillarXs[6] = {
         -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f};
-    for (float px : kPillarCoords) {
-        for (float pz : kPillarCoords) {
-            // Keep the ramp trench and landing corridor wide open.
-            if (px >= 36.0f && px <= 94.0f && std::fabs(pz - b.rampZ) < 18.0f) continue;
+    static constexpr float kPillarZs[9] = {
+        -140.0f, -104.0f, -72.0f, -40.0f, -8.0f, 24.0f, 64.0f, 102.0f, 138.0f};
+    for (float px : kPillarXs) {
+        for (float pz : kPillarZs) {
+            // Keep the shifted South ramp trench and blast gate landing corridor wide open.
+            if (pz >= b.rampTopZ - 6.0f && pz <= b.rampBottomZ + 20.0f &&
+                std::fabs(px - b.rampX) < 22.0f) {
+                continue;
+            }
             // Keep the west-side basement repair bay (-76, -36) and portals clear.
             if (px <= -58.0f && pz >= -58.0f && pz <= -14.0f) continue;
+            // Keep the North side-room archway approach clear.
+            if (std::fabs(px) < 20.0f && pz > 128.0f) continue;
             b.pillars.push_back(Vector3{px, 0.0f, pz});
         }
     }
 
-    // Overhead industrial lights illuminating the 200x200 square basement chamber.
-    static constexpr float kLightCoords[5] = {-76.0f, -38.0f, 0.0f, 38.0f, 76.0f};
-    for (float lx : kLightCoords) {
-        for (float lz : kLightCoords) {
-            // Avoid floating inside the ramp cutout opening.
-            if (lx >= b.rampBottomX - 2.0f && lx <= b.rampTopX + 2.0f &&
-                std::fabs(lz - b.rampZ) <= b.rampHalfWidth + 3.0f) {
+    // 4 heavy support pillars inside the excavated North side room (88u x 64u).
+    b.sideRoomPillars = {
+        Vector3{-24.0f, 0.0f, 194.0f},
+        Vector3{ 24.0f, 0.0f, 194.0f},
+        Vector3{-24.0f, 0.0f, 220.0f},
+        Vector3{ 24.0f, 0.0f, 220.0f},
+    };
+
+    // Overhead industrial lights illuminating main hall, South ramp, and North side room.
+    static constexpr float kLightXs[5] = {-76.0f, -38.0f, 0.0f, 38.0f, 76.0f};
+    static constexpr float kLightZs[7] = {-136.0f, -96.0f, -48.0f, 0.0f, 48.0f, 96.0f, 136.0f};
+    for (float lx : kLightXs) {
+        for (float lz : kLightZs) {
+            if (lz >= b.rampTopZ - 2.0f && lz <= b.rampBottomZ + 4.0f &&
+                std::fabs(lx - b.rampX) <= b.rampHalfWidth + 4.0f) {
                 continue;
             }
             b.lights.push_back(Vector3{lx, b.ceilingY - 0.35f, lz});
         }
     }
-    // Ramp approach beacons & wall-mounted descent sconce lights along the trench.
-    b.lights.push_back(Vector3{84.4f, 2.0f, b.rampZ - b.rampHalfWidth - 0.6f});
-    b.lights.push_back(Vector3{84.4f, 2.0f, b.rampZ + b.rampHalfWidth + 0.6f});
-    b.lights.push_back(Vector3{71.0f, -2.6f, b.rampZ - b.rampHalfWidth + 0.14f});
-    b.lights.push_back(Vector3{71.0f, -2.6f, b.rampZ + b.rampHalfWidth - 0.14f});
-    b.lights.push_back(Vector3{56.0f, -8.2f, b.rampZ - b.rampHalfWidth + 0.14f});
-    b.lights.push_back(Vector3{56.0f, -8.2f, b.rampZ + b.rampHalfWidth - 0.14f});
+    // Side room & Small Robot Factory overhead ceiling strip lights.
+    b.lights.push_back(Vector3{-18.0f, b.ceilingY - 0.35f, 204.0f});
+    b.lights.push_back(Vector3{ 18.0f, b.ceilingY - 0.35f, 204.0f});
+    b.lights.push_back(Vector3{  0.0f, b.ceilingY - 0.35f, 214.0f});
+    // South ramp approach beacons & wall-mounted descent sconce lights along the shifted trench.
+    b.lights.push_back(Vector3{b.rampX - b.rampHalfWidth - 0.6f, 2.0f, b.rampTopZ - 0.5f});
+    b.lights.push_back(Vector3{b.rampX + b.rampHalfWidth + 0.6f, 2.0f, b.rampTopZ - 0.5f});
+    b.lights.push_back(Vector3{b.rampX - b.rampHalfWidth + 0.14f, -4.8f, b.rampTopZ + 20.0f});
+    b.lights.push_back(Vector3{b.rampX + b.rampHalfWidth - 0.14f, -4.8f, b.rampTopZ + 20.0f});
+    b.lights.push_back(Vector3{b.rampX - b.rampHalfWidth + 0.14f, -12.6f, b.rampTopZ + 44.0f});
+    b.lights.push_back(Vector3{b.rampX + b.rampHalfWidth - 0.14f, -12.6f, b.rampTopZ + 44.0f});
+    b.lights.push_back(Vector3{b.rampX - b.rampHalfWidth + 0.14f, -19.2f, b.rampBottomZ - 4.0f});
+    b.lights.push_back(Vector3{b.rampX + b.rampHalfWidth - 0.14f, -19.2f, b.rampBottomZ - 4.0f});
     return b;
 }
 
 std::vector<RepairBaySpec> makeCityRepairBays(const BasementSpec& basement,
                                               bool initiallyDamaged) {
     return {
-        RepairBaySpec{Vector3{26.0f, 0.0f, 118.0f}, PI * 0.5f, initiallyDamaged,
+        RepairBaySpec{Vector3{26.0f, 0.0f, 128.0f}, PI * 0.5f, initiallyDamaged,
                       "North Repair Bay"},
-        RepairBaySpec{Vector3{26.0f, 0.0f, -118.0f}, PI * 0.5f, initiallyDamaged,
+        RepairBaySpec{Vector3{32.0f, 0.0f, -130.0f}, PI * 0.5f, initiallyDamaged,
                       "South Repair Bay"},
         RepairBaySpec{Vector3{-76.0f, basement.floorY, -36.0f}, 0.0f, initiallyDamaged,
                       "Basement Repair Bay"},
@@ -787,12 +1236,12 @@ HighwaySpec makeOvalHighwaySpec() {
     spec.center = Vector3{0.0f, 0.0f, 0.0f};
     spec.radiusX = 252.0f;
     spec.radiusZ = 160.0f;
-    spec.deckWidth = 12.0f;
+    spec.deckWidth = 24.0f;   // 2x previous width -> full 4-lane highway
     spec.deckTop = 9.6f;
     spec.deckThickness = 1.0f;
-    spec.railHeight = 0.8f;
-    spec.railThickness = 0.7f;
-    spec.pillarSize = 1.5f;
+    spec.railHeight = 1.05f;
+    spec.railThickness = 0.8f;
+    spec.pillarSize = 1.8f;
     spec.segmentCount = 96;
     spec.destroyedSegments = makeHighwayDestroyedSegments(spec.segmentCount);
 
@@ -802,30 +1251,44 @@ HighwaySpec makeOvalHighwaySpec() {
         HighwayRampSpec{PI * 0.75f, -1},
         HighwayRampSpec{PI * 1.75f, -1},
     };
+    for (HighwayRampSpec& r : spec.ramps) {
+        r.arcLength = 74.0f;
+        r.curveSplitT = 0.80f;
+    }
     return spec;
 }
 
 CityLayout makeCityLayout() {
     CityLayout layout;
 
-    // Build highway & road network FIRST so every building respects both.
+    // Build 4-lane highway, south E-W raised railway & road network FIRST so
+    // every building respects all corridors and shifts cleanly out of the way.
     layout.highway = makeOvalHighwaySpec();
+    layout.railway.enabled = true;
+    layout.railway.z = -188.0f;
+    layout.railway.xMin = -layout.arenaSize * 0.5f + 2.0f;
+    layout.railway.xMax = layout.arenaSize * 0.5f - 2.0f;
+    layout.railway.deckTop = 22.8f;
+    layout.railway.deckBottom = 20.4f;
+    layout.railway.width = 14.0f;
+    layout.railway.pierSpacing = 44.0f;
+
     buildRoads(layout, /*withCentralPlaza=*/true);
+    connectHighwayRampsToRoads(layout);
 
-    // --- Single colossal 10-story double-height landmark at map center -------
+    // --- Single Expanded 6-story Central Complex at (0, 0, 0) ---
     int buildingIndex = 0;
+    layout.centralTower = makeCentralTowerSpec();
     layout.buildings.reserve(160);
-    layout.buildings.push_back(makeCentralLandmarkSpec());
-    ++buildingIndex;
 
-    // --- Inner & outer city blocks (cleared of overhead highway & plaza) -----
-    const float blockCenters[4][2] = {{-110.0f, -34.0f},
-                                      {110.0f, -34.0f},
-                                      {-110.0f, 34.0f},
-                                      {110.0f, 34.0f}};
+    // --- Inner & outer city blocks (shifted cleanly outward around larger ring road) --
+    const float blockCenters[4][2] = {{-152.0f, -64.0f},
+                                      { 152.0f, -64.0f},
+                                      {-152.0f,  64.0f},
+                                      { 152.0f,  64.0f}};
     for (int b = 0; b < 4; ++b) {
         addBlock(layout, blockCenters[b][0], blockCenters[b][1], b, buildingIndex,
-                 &layout.highway);
+                 &layout.highway, &layout.railway);
     }
     const float outerCenters[4][2] = {{-175.0f, -230.0f},
                                       {175.0f, -230.0f},
@@ -833,11 +1296,11 @@ CityLayout makeCityLayout() {
                                       {175.0f, 230.0f}};
     for (int b = 0; b < 4; ++b) {
         addBlock(layout, outerCenters[b][0], outerCenters[b][1], 4 + b, buildingIndex,
-                 &layout.highway);
+                 &layout.highway, &layout.railway);
     }
 
     // --- Fill in open bands between inner blocks, outer blocks & perimeter ---
-    addInfillBuildings(layout, buildingIndex, layout.highway, 0xA417u, 52);
+    addInfillBuildings(layout, buildingIndex, layout.highway, 0xA417u, 85);
 
     // --- No green grass patches (open terrain is brownish sand) --------------
     layout.grass.clear();
@@ -851,50 +1314,53 @@ CityLayout makeCityLayout() {
         buildDistrictProps(layout.roads, layout.buildings, Vector3{0.0f, 0.0f, 0.0f},
                            0xC1F0u, layout.arenaSize, layout.hills));
 
-    // --- Futuristic half-destroyed buildings in remaining open mid-map areas -
-    addMidMapFuturisticRuins(layout, buildingIndex, layout.highway, 0xF711u,
-                             58.0f, 155.0f, 14);
+    // --- Futuristic half-destroyed sleek skyscrapers around larger circular plaza (<= 14 floors) -
+    styleAndPopulateCentralSkyscrapers(layout, buildingIndex, layout.highway, 0xF711u,
+                                       215.0f, 16);
 
     // --- Expanded central basement + 3 walk-through repair bays --------------
     layout.basement = makeCentralBasementSpec();
     layout.repairBays = makeCityRepairBays(layout.basement, /*initiallyDamaged=*/true);
     removeBuildingsNearRepairBays(layout.buildings, layout.repairBays);
+    computeRailwayPierPositions(layout.railway, layout);
 
     // --- Spawns --------------------------------------------------------------
-    // Duel spawns sit on the wide West Plaza Boulevard beside the central
-    // 10-story landmark, 70 m apart with an unobstructed sightline inside the
-    // AI's 75 m sensor range so the duel engages immediately.
-    layout.duelPlayerSpawn = Vector3{-38.0f, 0.0f, -35.0f};
-    layout.duelOpponentSpawn = Vector3{-38.0f, 0.0f, 35.0f};
-    layout.duelOpponentSpawn2 = Vector3{-38.0f, 0.0f, 55.0f};
-    layout.duelLargeSpawn1 = Vector3{120.0f, 0.0f, 0.0f};
-    layout.duelLargeSpawn2 = Vector3{0.0f, 0.0f, 120.0f};
+    // Duel spawns sit along the wide open North Cardinal Avenue just outside the
+    // enlarged circular ring road, 66 m apart with an unobstructed sightline
+    // inside the AI's 75 m sensor range so the duel engages immediately.
+    layout.duelPlayerSpawn = Vector3{0.0f, 0.0f, 102.0f};
+    layout.duelOpponentSpawn = Vector3{0.0f, 0.0f, 168.0f};
+    layout.duelOpponentSpawn2 = Vector3{0.0f, 0.0f, 188.0f};
+    layout.duelLargeSpawn1 = Vector3{145.0f, 0.0f, 0.0f};
+    layout.duelLargeSpawn2 = Vector3{0.0f, 0.0f, 145.0f};
 
-    static constexpr float kOffsets[7] = {0.0f, -20.0f, 20.0f, -40.0f,
-                                          40.0f, -60.0f, 60.0f};
+    static constexpr float kOffsets[7] = {24.0f, -24.0f, 40.0f, -40.0f,
+                                          56.0f, -56.0f, 72.0f};
     for (float offset : kOffsets) {
-        layout.teamSouthSpawns.push_back(Vector3{offset, 0.0f, -110.0f});
-        layout.teamNorthSpawns.push_back(Vector3{offset, 0.0f, 110.0f});
+        layout.teamSouthSpawns.push_back(Vector3{offset, 0.0f, -146.0f});
+        layout.teamNorthSpawns.push_back(Vector3{offset, 0.0f, 146.0f});
     }
 
     layout.ffaSpawns = {
-        Vector3{0.0f, 0.0f, -120.0f},   Vector3{85.0f, 0.0f, -85.0f},
-        Vector3{120.0f, 0.0f, 0.0f},    Vector3{85.0f, 0.0f, 85.0f},
-        Vector3{0.0f, 0.0f, 120.0f},    Vector3{-85.0f, 0.0f, 85.0f},
-        Vector3{-120.0f, 0.0f, 0.0f},   Vector3{-85.0f, 0.0f, -85.0f},
+        Vector3{0.0f, 0.0f, -144.0f},   Vector3{105.0f, 0.0f, -105.0f},
+        Vector3{145.0f, 0.0f, 0.0f},    Vector3{105.0f, 0.0f, 105.0f},
+        Vector3{0.0f, 0.0f, 145.0f},    Vector3{-105.0f, 0.0f, 105.0f},
+        Vector3{-145.0f, 0.0f, 0.0f},   Vector3{-105.0f, 0.0f, -105.0f},
     };
 
-    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -44.0f};
+    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -88.0f};
 
     return layout;
 }
 
-CityLayout makeSurvivalCityLayout() {
+CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     CityLayout layout;
     layout.arenaSize = CityLayout::kSurvivalArenaSize;
+    layout.northExtension = CityLayout::kSurvivalNorthExtension;
+    layout.southExtension = CityLayout::kSurvivalSouthExtension;
 
-    // 1. Scaled oval highway FIRST so every building across all four districts
-    //    is strictly cleared from the overhead highway & ramp paths.
+    // 1. Scaled 4-lane oval highway + South E-W raised railway + North Frontier
+    //    canyon/bridge/mountains FIRST so every building respects all corridors.
     layout.highway = makeOvalHighwaySpec();
     layout.highway.radiusX *= 2.0f;
     layout.highway.radiusZ *= 2.0f;
@@ -905,6 +1371,27 @@ CityLayout makeSurvivalCityLayout() {
         ramp.arcLength *= 2.0f;
         ramp.segments *= 2;
     }
+
+    layout.railway.enabled = true;
+    layout.railway.z = -265.0f;
+    layout.railway.xMin = -layout.arenaSize * 0.5f + 2.0f;
+    layout.railway.xMax = layout.arenaSize * 0.5f - 2.0f;
+    layout.railway.deckTop = 22.8f;
+    layout.railway.deckBottom = 20.4f;
+    layout.railway.width = 14.0f;
+    layout.railway.pierSpacing = 48.0f;
+
+    layout.northFrontier.enabled = true;
+    layout.northFrontier.southRimZ = 632.0f;
+    layout.northFrontier.northRimZ = 768.0f;
+    layout.northFrontier.canyonFloorY = -42.0f;
+    layout.northFrontier.bridgeHalfWidth = 14.0f;
+    layout.northFrontier.mountainStartZ = 824.0f;
+    layout.northFrontier.northLimitZ =
+        layout.arenaSize * 0.5f + layout.northExtension;
+    layout.northFrontier.tunnelPortalZ = 828.0f;
+    layout.northFrontier.tunnelHalfWidth = 12.0f;
+    layout.northFrontier.tunnelHeight = 18.0f;
 
     // 2. Build base quadrant template (without central landmark — only ONE
     //    colossal 10-story tower stands at the true center (0, 0) of the map).
@@ -926,7 +1413,9 @@ CityLayout makeSurvivalCityLayout() {
         addBlock(district, outerCenters[b][0], outerCenters[b][1], 4 + b, distIdx);
     }
 
-    // 3. Central plaza ring roads at (0, 0) + tiled quadrant road networks.
+    // 3. Larger circular ring road (r = 88u, [81..95]) around the expanded Central Complex
+    //    + 4 cardinal N/E/S/W avenues + split bypass lanes around the shifted SOUTH basement ramp (z in [-166, -100]).
+    layout.circularRoad = makeCentralCircularRoadSpec();
     const auto addRoad = [&](float cx, float cz, float hx, float hz) {
         CityRoad r;
         r.center = Vector3{cx, 0.02f, cz};
@@ -934,60 +1423,75 @@ CityLayout makeSurvivalCityLayout() {
         r.yaw = 0.0f;
         layout.roads.push_back(r);
     };
-    addRoad(0.0f, -31.0f, 45.0f, 6.5f);
-    addRoad(0.0f, 31.0f, 45.0f, 6.5f);
-    addRoad(-38.0f, 0.0f, 6.5f, 37.5f);
-    addRoad(38.0f, 0.0f, 6.5f, 37.5f);
-    addRoad(0.0f, -315.0f, 8.0f, 285.0f);
-    addRoad(0.0f, 315.0f, 8.0f, 285.0f);
-    addRoad(-319.0f, 0.0f, 281.0f, 8.0f);
-    // Split East Central Avenue cleanly into North & South bypass lanes around
-    // the basement ramp island (x in [46, 84], z in [-5, +5]), merging back at x = 94.
-    addRoad(68.0f, 12.8f, 30.0f, 4.4f);   // North bypass lane alongside ramp
-    addRoad(68.0f, -12.8f, 30.0f, 4.4f);  // South bypass lane alongside ramp
-    addRoad(94.0f, 0.0f, 5.5f, 17.2f);    // East merge connector past ramp mouth
-    addRoad(89.0f, 0.0f, 5.0f, 5.0f);     // Paved entry apron to ramp mouth
-    addRoad(347.0f, 0.0f, 253.0f, 8.0f);  // East avenue continuing from x=94 to +600
+    addRoad(0.0f,   344.0f, 8.0f, 256.0f);  // North cardinal avenue (+88 .. +600)
+    addRoad(-344.0f,  0.0f, 256.0f, 8.0f);  // East cardinal avenue  (-88 .. -600)
+    addRoad( 344.0f,  0.0f, 256.0f, 8.0f);  // West cardinal avenue  (+88 .. +600)
+    // Split South (-Z) cardinal avenue cleanly into East & West bypass lanes around
+    // the shifted South basement ramp trench (z in [-166, -100], x in [-8.5, +8.5]).
+    addRoad(-15.8f, -132.0f, 4.4f, 44.0f);  // East bypass lane alongside South ramp (-176..-88)
+    addRoad( 15.8f, -132.0f, 4.4f, 44.0f);  // West bypass lane alongside South ramp (-176..-88)
+    addRoad(  0.0f, -174.0f, 20.2f, 5.5f);  // South merge connector past ramp mouth
+    addRoad(  0.0f, -170.0f, 8.5f, 4.0f);   // Paved entry apron flush with ramp mouth (-174..-166)
+    addRoad(  0.0f, -387.0f, 8.0f, 213.0f); // South avenue continuing from z=-174 to -600
 
     for (const float offsetZ : {-300.0f, 300.0f}) {
         for (const float offsetX : {-300.0f, 300.0f}) {
             const Vector3 offset{offsetX, 0.0f, offsetZ};
             for (CityRoad road : district.roads) {
-                // Skip the quadrant's inner-seam perimeter strips (which would
-                // land at world x = +/-8 or z = +/-8 right on top of the
-                // central avenues and the split basement ramp median).
                 const float wx = road.center.x + offsetX;
                 const float wz = road.center.z + offsetZ;
                 if (road.half.x > 100.0f && std::fabs(wz) < 12.0f) continue;
                 if (road.half.z > 100.0f && std::fabs(wx) < 12.0f) continue;
                 road.center = Vector3Add(road.center, offset);
-                // Trim north-south cross streets (e.g. x = +48) cleanly at the
-                // North/South split bypass lanes (z = +/-8.4) so they never
-                // poke into the basement ramp island [42..86] x [-8.4..+8.4].
-                if (road.center.x + road.half.x > 42.0f &&
-                    road.center.x - road.half.x < 86.0f) {
+                // Trim east-west cross streets cleanly at the widened bypass lanes
+                // around the shifted South basement ramp island [-12.0..+12.0] x [-180..-88].
+                if (road.center.z + road.half.z > -180.0f &&
+                    road.center.z - road.half.z < -88.0f) {
+                    float xMin = road.center.x - road.half.x;
+                    float xMax = road.center.x + road.half.x;
+                    if (offsetX < 0.0f && xMax > -11.4f) {
+                        xMax = -11.4f;
+                    } else if (offsetX > 0.0f && xMin < 11.4f) {
+                        xMin = 11.4f;
+                    }
+                    if (xMax - xMin < 2.0f) continue;
+                    road.center.x = (xMin + xMax) * 0.5f;
+                    road.half.x = (xMax - xMin) * 0.5f;
+                }
+                // Trim any quadrant cross street that would poke inside the enlarged circular ring road (r <= 95).
+                if (std::fabs(road.center.x) < 96.0f && road.half.z > road.half.x) {
                     float zMin = road.center.z - road.half.z;
                     float zMax = road.center.z + road.half.z;
-                    if (offsetZ < 0.0f && zMax > -8.4f) {
-                        zMax = -8.4f;
-                    } else if (offsetZ > 0.0f && zMin < 8.4f) {
-                        zMin = 8.4f;
-                    }
+                    const float ringCut = std::sqrt(std::max(0.0f, 96.0f * 96.0f - road.center.x * road.center.x));
+                    if (offsetZ < 0.0f && zMax > -ringCut) zMax = -ringCut;
+                    if (offsetZ > 0.0f && zMin <  ringCut) zMin =  ringCut;
                     if (zMax - zMin < 2.0f) continue;
                     road.center.z = (zMin + zMax) * 0.5f;
                     road.half.z = (zMax - zMin) * 0.5f;
+                }
+                if (std::fabs(road.center.z) < 96.0f && road.half.x > road.half.z) {
+                    float xMin = road.center.x - road.half.x;
+                    float xMax = road.center.x + road.half.x;
+                    const float ringCut = std::sqrt(std::max(0.0f, 96.0f * 96.0f - road.center.z * road.center.z));
+                    if (offsetX < 0.0f && xMax > -ringCut) xMax = -ringCut;
+                    if (offsetX > 0.0f && xMin <  ringCut) xMin =  ringCut;
+                    if (xMax - xMin < 2.0f) continue;
+                    road.center.x = (xMin + xMax) * 0.5f;
+                    road.half.x = (xMax - xMin) * 0.5f;
                 }
                 layout.roads.push_back(road);
             }
         }
     }
+    // Connect every highway on/off ramp base cleanly onto the city road grid.
+    connectHighwayRampsToRoads(layout);
 
-    // 4. Single central 10-story double-height landmark tower at (0, 0, 0).
+    // 4. Single 6-story factory-height Central Landmark Tower at (0, 0, 0).
+    layout.centralTower = makeCentralTowerSpec();
     layout.buildings.reserve(460);
-    layout.buildings.push_back(makeCentralLandmarkSpec());
 
-    // 5. Place quadrant buildings, filtering out anything intersecting the
-    //    overhead highway, roads, or central landmark plaza.
+    // 5. Place quadrant buildings, nudging any building overlapping the widened
+    //    4-lane highway or south raised railway cleanly out of the way!
     int districtIndex = 0;
     for (const float offsetZ : {-300.0f, 300.0f}) {
         for (const float offsetX : {-300.0f, 300.0f}) {
@@ -995,9 +1499,10 @@ CityLayout makeSurvivalCityLayout() {
             for (BuildingSpec building : district.buildings) {
                 building.position = Vector3Add(building.position, offset);
                 building.seed += districtIndex * 100003;
-                if (buildingOverlapsHighway(building, layout.highway, 4.0f)) continue;
-                if (buildingOverlapsRoads(building, layout.roads, 2.5f)) continue;
-                if (buildingOverlapsOthers(building, layout.buildings, 2.5f)) continue;
+                if (!tryPlaceBuildingClear(building, layout, &layout.highway,
+                                           &layout.railway, 4.0f, 2.5f, 2.5f)) {
+                    continue;
+                }
                 layout.buildings.push_back(building);
             }
             ++districtIndex;
@@ -1010,10 +1515,12 @@ CityLayout makeSurvivalCityLayout() {
     int infillIdx = static_cast<int>(layout.buildings.size());
     addInfillBuildings(layout, infillIdx, layout.highway, 0xB913u, 140);
 
-    // 6b. Populate remaining open pockets around the middle sections of the
-    //     map with futuristic half-destroyed buildings (TopHalfLost + alloy/neon).
-    addMidMapFuturisticRuins(layout, infillIdx, layout.highway, 0xF823u,
-                             62.0f, 275.0f, 28);
+    // 6b. Make buildings around the enlarged central circular plaza futuristic
+    //     half-destroyed sleek skyscrapers (<= 14 floors) and fill mid-map pockets!
+    styleAndPopulateCentralSkyscrapers(layout, infillIdx, layout.highway, 0xF823u,
+                                       245.0f, 26);
+    addMidMapFuturisticRuins(layout, infillIdx, layout.highway, 0xF899u,
+                             235.0f, 320.0f, 16);
 
     // 7. Smooth brownish sand dunes (before props, which avoid hills).
     layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,
@@ -1085,9 +1592,42 @@ CityLayout makeSurvivalCityLayout() {
         }
 
         // Add dedicated military approach apron connecting North Avenue cleanly
-        // into the Front Gate and a rear perimeter tactical road behind the Rear Gate.
+        // into the Front Gate, a rear perimeter tactical road behind the Rear Gate,
+        // and the North Highway leading straight out of the North-facing fortified
+        // exit gates across the canyon bridge to the blocked mountain tunnel!
         addRoad(0.0f, mb.center.z - mb.halfZ - 10.0f, 14.0f, 16.0f);
         addRoad(0.0f, mb.center.z + mb.halfZ + 11.0f, mb.halfX + 18.0f, 8.5f);
+        if (layout.northFrontier.enabled) {
+            const float northGateZ = mb.center.z + mb.halfZ;
+            const float southRimZ = layout.northFrontier.southRimZ;
+            const float northRimZ = layout.northFrontier.northRimZ;
+            const float tunnelZ = layout.northFrontier.tunnelPortalZ;
+            // Road from North Gate (+578) straight north to South Canyon Bridgehead (+632).
+            addRoad(0.0f, (northGateZ + southRimZ) * 0.5f, 11.0f,
+                    (southRimZ - northGateZ) * 0.5f + 2.0f);
+            // Road from North Canyon Bridgehead (+768) straight north to Blocked Tunnel (+828).
+            addRoad(0.0f, (northRimZ + tunnelZ) * 0.5f, 11.0f,
+                    (tunnelZ - northRimZ) * 0.5f + 2.0f);
+        }
+    }
+
+    // 9b2. Exact copy of the North Robot Base placed in the South map extension
+    //      (320u x 220u walled compound spanning x in [-160, +160], z in [-830, -610],
+    //      mirrored along Z so its Front Gate faces North toward South Central Avenue).
+    //      In New Game (Survival) it is half-destroyed with no functioning buildings
+    //      or turrets; in Skirmish (Team / FFA) it is fully functional.
+    layout.southMilitaryBase = MilitaryBaseSpec{};
+    layout.southMilitaryBase.enabled = true;
+    layout.southMilitaryBase.center = Vector3{0.0f, 0.0f, -720.0f};
+    layout.southMilitaryBase.mirrorZ = true;
+    layout.southMilitaryBase.ruined = southBaseRuined;
+    layout.southMilitaryBase.teamId = southBaseRuined ? 1 : 0;
+    {
+        const MilitaryBaseSpec& smb = layout.southMilitaryBase;
+        // Approach road connecting South Central Avenue (-600) straight into
+        // the South Base North-facing Front Gate (-610), plus rear perimeter road.
+        addRoad(0.0f, smb.center.z + smb.halfZ + 10.0f, 14.0f, 16.0f);
+        addRoad(0.0f, smb.center.z - smb.halfZ - 11.0f, smb.halfX + 18.0f, 8.5f);
     }
 
     // 9c. Run-down East Weapons Factory Compound (180u x 240u half-collapsed
@@ -1136,16 +1676,30 @@ CityLayout makeSurvivalCityLayout() {
         }
     }
 
-    // 10. Survival spawns: 40 hostile AI robots total — 31 distributed around
-    //     the city ring (nudged clear of the North Military Base & East Weapons
-    //     Factory compound) + 9 dedicated Small & Medium patrol robots inside
-    //     the 3 East Weapons Factory buildings!
-    layout.survivalPlayerSpawn = Vector3{0.0f, 0.0f, -44.0f};
+    // Finalize non-overlapping support pier locations for the south raised railway.
+    computeRailwayPierPositions(layout.railway, layout);
+
+    // 10. Survival spawns: player starts inside the Basement Side Room's Small
+    //     Robot Factory (0, -24.0, 168) facing South out toward the main hall!
+    layout.survivalPlayerSpawn = layout.basement.factorySpawnPos;
     layout.survivalAiSpawns.reserve(kMaxSurvivalAiRobots);
     const MilitaryBaseSpec& mb = layout.militaryBase;
     const WeaponsFactorySpec& wf = layout.weaponsFactory;
     constexpr int kFactoryPatrolCount = 9;
-    const int ringCount = kMaxSurvivalAiRobots - kFactoryPatrolCount;  // 31
+    const int ringCount = kMaxSurvivalAiRobots - kFactoryPatrolCount;  // 36
+    const auto inBaseOrFactory = [&](const Vector3& p) {
+        const bool inMb =
+            p.x >= mb.center.x - mb.halfX - 14.0f &&
+            p.x <= mb.center.x + mb.halfX + 14.0f &&
+            p.z >= mb.center.z - mb.halfZ - 14.0f &&
+            p.z <= mb.center.z + mb.halfZ + 14.0f;
+        const bool inWf =
+            p.x >= wf.center.x - wf.halfX - 14.0f &&
+            p.x <= wf.center.x + wf.halfX + 14.0f &&
+            p.z >= wf.center.z - wf.halfZ - 14.0f &&
+            p.z <= wf.center.z + wf.halfZ + 14.0f;
+        return inMb || inWf;
+    };
     for (int i = 0; i < ringCount; ++i) {
         const float angle = (2.0f * PI * static_cast<float>(i)) /
                             static_cast<float>(ringCount);
@@ -1169,22 +1723,63 @@ CityLayout makeSurvivalCityLayout() {
             sp.z <= wf.center.z + wf.halfZ + 14.0f) {
             sp.x = wf.center.x - wf.halfX - 28.0f;
         }
+        // Guarantee >= 30u separation from all previously placed ring spawns
+        // even when multiple rays get clamped onto a base/compound exterior edge.
+        for (int tries = 0; tries < 16; ++tries) {
+            bool tooClose = false;
+            for (const Vector3& prev : layout.survivalAiSpawns) {
+                const float dx = sp.x - prev.x;
+                const float dz = sp.z - prev.z;
+                if (dx * dx + dz * dz < 30.0f * 30.0f) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose && !inBaseOrFactory(sp)) break;
+            const float nudgeAng = angle + static_cast<float>(tries + 1) * 0.085f;
+            const float nudgeR = 450.0f + static_cast<float>(((i + tries) * 29) % 90);
+            sp = Vector3{std::sin(nudgeAng) * nudgeR, 0.0f, std::cos(nudgeAng) * nudgeR};
+            sp.x = std::clamp(sp.x, -560.0f, 560.0f);
+            sp.z = std::clamp(sp.z, -560.0f, 560.0f);
+        }
         layout.survivalAiSpawns.push_back(sp);
     }
-    // 9 East Weapons Factory patrol spawns (3 per building, > 25u apart):
+    // 9 East Weapons Factory patrol spawns (3 per expanded building, > 25u apart):
     const Vector3 factorySpawns[kFactoryPatrolCount] = {
-        Vector3{-286.0f, 0.0f, -44.0f},   // Handgun Plant (Small)
-        Vector3{-286.0f, 0.0f, -87.0f},   // Handgun Plant (Small)
-        Vector3{-315.8f, 0.0f, -87.0f},   // Handgun Plant (Medium)
-        Vector3{-288.0f, 0.0f,  34.0f},   // Rifle Arsenal (Medium)
-        Vector3{-288.0f, 0.0f,  92.0f},   // Rifle Arsenal (Small)
-        Vector3{-323.8f, 0.0f,  34.0f},   // Rifle Arsenal (Medium)
-        Vector3{-370.0f, 0.0f,   8.0f},   // Rocket Foundry (Small)
-        Vector3{-370.0f, 0.0f, -76.0f},   // Rocket Foundry (Medium)
-        Vector3{-421.6f, 0.0f, -76.0f},   // Rocket Foundry (Small)
+        Vector3{-230.0f, 0.0f,  -56.0f},   // Handgun Plant (Small)
+        Vector3{-230.0f, 0.0f, -122.0f},   // Handgun Plant (Small)
+        Vector3{-261.5f, 0.0f, -122.0f},   // Handgun Plant (Medium)
+        Vector3{-232.0f, 0.0f,   38.0f},   // Rifle Arsenal (Medium)
+        Vector3{-232.0f, 0.0f,  120.0f},   // Rifle Arsenal (Small)
+        Vector3{-265.5f, 0.0f,   38.0f},   // Rifle Arsenal (Medium)
+        Vector3{-332.0f, 0.0f,   18.0f},   // Rocket Foundry (Small)
+        Vector3{-332.0f, 0.0f, -116.0f},   // Rocket Foundry (Medium)
+        Vector3{-371.5f, 0.0f, -116.0f},   // Rocket Foundry (Small)
     };
     for (int i = 0; i < kFactoryPatrolCount; ++i) {
         layout.survivalAiSpawns.push_back(factorySpawns[i]);
     }
+
+    // 11. Skirmish Team & FFA spawns on the full 1200x1200 + dual-base map.
+    //     Team South rallies right outside the South Robot Base Front Gate (-610);
+    //     Team North rallies right outside the North Robot Base Front Gate (+358).
+    static constexpr float kTeamOffsets[7] = {0.0f, -14.0f, 14.0f, -28.0f,
+                                              28.0f, -42.0f, 42.0f};
+    for (int i = 0; i < 7; ++i) {
+        const float ox = kTeamOffsets[i];
+        const float rowOff = (i >= 3) ? 18.0f : 0.0f;
+        layout.teamSouthSpawns.push_back(Vector3{ox, 0.0f, -576.0f + rowOff});
+        layout.teamNorthSpawns.push_back(Vector3{ox, 0.0f, 330.0f - rowOff});
+    }
+    layout.ffaSpawns = {
+        Vector3{0.0f, 0.0f, -44.0f},
+        Vector3{0.0f, 0.0f, -340.0f},
+        Vector3{260.0f, 0.0f, -180.0f},
+        Vector3{320.0f, 0.0f, 0.0f},
+        Vector3{260.0f, 0.0f, 220.0f},
+        Vector3{0.0f, 0.0f, 315.0f},
+        Vector3{-180.0f, 0.0f, 220.0f},
+        Vector3{-180.0f, 0.0f, -200.0f},
+    };
     return layout;
 }

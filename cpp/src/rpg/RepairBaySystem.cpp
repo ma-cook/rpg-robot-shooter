@@ -1,5 +1,7 @@
 #include "rpg/RepairBaySystem.hpp"
 
+#include "core/Input.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -391,6 +393,8 @@ void RepairBaySystem::update(float dt, PlayerRobot& player, CameraController& ca
 
     if (cycleState_ == CycleState::WalkingOut) {
         walkOutTimer_ += dt;
+        const float prevX = player.position.x;
+        const float prevZ = player.position.z;
         const float walkSpeed = kRobotBaseSpeed * 0.65f;
         player.position.x += exitDir.x * walkSpeed * dt;
         player.position.z += exitDir.z * walkSpeed * dt;
@@ -398,12 +402,21 @@ void RepairBaySystem::update(float dt, PlayerRobot& player, CameraController& ca
         collide(player.position, kRobotRadius);
         player.position.y = bay.position.y;
 
+        const float distXZ =
+            std::hypot(player.position.x - prevX, player.position.z - prevZ);
         player.yaw = exitYaw;
         player.rig.position = player.position;
         player.rig.yaw = exitYaw;
         player.rig.pelvisYaw = exitYaw;
-        walkOutPhase_ += dt * 7.8f;
-        player.rig.poseWalk(walkOutPhase_, dt, 0.0f, 1.0f, 0.0f);
+        if (distXZ > 1.0e-4f && dt > 0.0f) {
+            const float strideScale =
+                RobotRig::walkStrideScale(distXZ / dt, player.rig.build().speed);
+            walkOutPhase_ +=
+                player.rig.walkPhaseDelta(distXZ, 0.0f, 1.0f, 0.0f, strideScale);
+            player.rig.poseWalk(walkOutPhase_, dt, 0.0f, 1.0f, 0.0f, strideScale);
+        } else {
+            player.rig.settleWalk(dt);
+        }
         player.rig.aimArms(0.0f, 0.0f);
         camera.yaw = lerpAngle(camera.yaw, exitYaw, std::min(1.0f, dt * 8.0f));
 
@@ -586,7 +599,7 @@ void RepairBaySystem::updateUi(PlayerRobot& player, Inventory& inventory,
                                LightingSystem* lighting) {
     if (uiMode_ == UiMode::None) return;
 
-    if (IsKeyPressed(KEY_ESCAPE)) {
+    if (InputManager::uiBackPressed()) {
         closeModal();
         return;
     }
@@ -609,7 +622,7 @@ void RepairBaySystem::updateUi(PlayerRobot& player, Inventory& inventory,
         const Rectangle repairBtn{btnX, py + 118.0f, kBtnW, kBtnH};
         const Rectangle exitBtn{btnX, py + 176.0f, kBtnW, kBtnH};
 
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+        if (InputManager::uiConfirmReleased()) {
             if (isHovered(repairBtn)) {
                 repairDamagedBay(activeBayIndex_, inventory, lighting);
                 return;
@@ -634,13 +647,13 @@ void RepairBaySystem::updateUi(PlayerRobot& player, Inventory& inventory,
                                  track.width + 20.0f, track.height + 28.0f};
 
         const Vector2 mouse = GetMousePosition();
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hitTrack)) {
+        if (InputManager::uiConfirmPressed() && CheckCollisionPointRec(mouse, hitTrack)) {
             draggingSlider_ = true;
         }
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+        if (InputManager::uiConfirmReleased()) {
             draggingSlider_ = false;
         }
-        if (draggingSlider_ && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        if (draggingSlider_ && InputManager::uiConfirmDown()) {
             const float raw = (mouse.x - track.x) / std::max(1.0f, track.width);
             sliderFrac_ = std::round(std::clamp(raw, 0.0f, 1.0f) * 100.0f) / 100.0f;
         }
@@ -649,7 +662,7 @@ void RepairBaySystem::updateUi(PlayerRobot& player, Inventory& inventory,
         const Rectangle exitBtn{px + kPanelW - 28.0f - 212.0f, py + kPanelH - 64.0f,
                                 212.0f, 44.0f};
 
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+        if (InputManager::uiConfirmReleased()) {
             if (isHovered(acceptBtn)) {
                 startRobotRepair(activeBayIndex_, sliderFrac_, player, inventory);
                 return;

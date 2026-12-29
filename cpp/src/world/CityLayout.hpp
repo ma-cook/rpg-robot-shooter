@@ -32,67 +32,179 @@ struct HillSpec {
     float height = 2.6f;
 };
 
+/** Circular central ring road encircling the central landmark building. */
+struct CircularRoadSpec {
+    bool enabled = false;
+    Vector3 center{0.0f, 0.0f, 0.0f};
+    float radius = 48.0f;         // centerline radius around (0, 0)
+    float halfWidth = 6.5f;       // 13u roadway width (r in [41.5, 54.5])
+};
+
 /**
- * Cavernous underground basement level beneath the center of the map:
- * sized to ~4 city blocks (160u x 120u), 4x normal floor height (12.0u deep),
- * with spaced concrete support pillars and 1 smooth ramp access from street
- * level down to the basement floor.
+ * 6-story Central Landmark Tower above the underground basement:
+ *   - Exact same 13.0u floor height as the East Weapons Factory buildings
+ *   - 3 distinct ground-floor rooms & 2 distinct second-floor rooms
+ *   - Wide unobstructed internal switchback ramps connecting all 6 levels
+ *   - Intersected along Z = 0 by the East-West raised highway cross-branch
+ */
+/**
+ * Expanded 6-story Futuristic Central Landmark Complex in the middle of the map
+ * (above the underground basement), intersected by the East-West raised highway:
+ *   - Exact same 13.0u floor height as the East Weapons Factory buildings
+ *   - 3 bottom-floor rooms, EACH the size of the original 60u x 48u footprint
+ *     (South Hall [-72..-24], Center Highway Hall [-24..+24], North Tower Lobby [+24..+72])
+ *   - 2 second-floor rooms, EACH 60u x 48u:
+ *       * Center Highway Room ([-24..+24]): East-West raised highway passes straight through it
+ *       * North Ramp Room ([+24..+72]): houses the wide internal ramps between floors
+ *   - Upper Tower (Floors 2..5 + sky crown) rises directly above the North Ramp Room
+ */
+struct CentralTowerSpec {
+    bool enabled = false;
+    Vector3 center{0.0f, 0.0f, 0.0f};
+    float halfX = 30.0f;          // 60u wide (x in [-30, +30]) — each room width
+    float halfZ = 72.0f;          // 144u deep (3 rooms x 48u along Z: [-72, +72])
+    float roomDepth = 48.0f;      // 48u deep per room (exact 60u x 48u original footprint)
+    float towerCenterZ = 48.0f;   // North Ramp Room & upper tower centered at z = +48
+    int floors = 6;               // 6 stories x 13.0u = 78.0u tall (+ spire)
+    float floorHeight = 13.0f;    // matches WeaponsFactorySystem::kFloorHeight
+    float highwayDeckTop = 9.6f;  // height where E-W raised highway passes through
+    float highwayHalfWidth = 9.0f;
+};
+
+/**
+ * Deep cavernous underground basement level beneath the center of the map:
+ *   - Deeper sub-level (-24.0u floor -> 23.2u clear height)
+ *   - Enlarged, extended ramp (17u wide, 66u run) with a fortified animated
+ *     twin-leaf blast gate at the bottom that opens & closes for robots
+ *   - Excavated armored side room branching off the north wall (+Z)
  */
 struct BasementSpec {
     bool enabled = false;
     Vector3 center{0.0f, 0.0f, 0.0f};
-    float halfX = 80.0f;          // 160u wide
-    float halfZ = 60.0f;          // 120u deep (~4 city blocks area = 19,200 u^2)
-    float floorY = -12.0f;        // 4 * kFloorHeight (3.0u) below street level
+    float halfX = 100.0f;         // 200u wide
+    float halfZ = 172.0f;         // 344u deep (6u clear past rampTopZ = -166)
+    float floorY = -24.0f;        // deep underground hall (~23.2u clear headroom)
     float ceilingY = -0.8f;       // concrete roof slab underside (0.8u thick slab)
-    // Single ramp descending along -X from street level (rampTopX, y=0) down
-    // to basement floor (rampBottomX, y=floorY), centered on rampZ.
-    float rampTopX = 82.0f;       // street-level entry mouth (east avenue)
-    float rampBottomX = 46.0f;    // meets basement floor at x = +46
-    float rampZ = 0.0f;           // centered along east central avenue
-    float rampHalfWidth = 5.0f;   // 10u wide ramp carriageway
-    float pillarSize = 2.4f;
-    std::vector<Vector3> pillars; // pillar centers at (x, 0, z)
-    std::vector<Vector3> lights;  // underground ceiling/ramp light positions
+    // Enlarged, extended ramp on the SOUTH (-Z) side of the larger Central Ring Road:
+    // descends going North (+Z) from street level (rampTopZ = -166, y = 0) down
+    // to basement floor (rampBottomZ = -100, y = floorY), centered on rampX = 0.
+    float rampTopZ = -166.0f;     // street-level entry mouth (south avenue)
+    float rampBottomZ = -100.0f;  // 66u run -> ~20 deg smooth slope down to -24.0u
+    float rampX = 0.0f;           // centered along south central avenue
+    float rampHalfWidth = 8.5f;   // 17u wide ramp carriageway
+    // Fortified animated blast gate at the bottom of the ramp (z = rampBottomZ).
+    bool hasGate = true;
+    float gateClearHeight = 16.5f;
+    // Excavated fortified side room off the north wall (z in [halfZ, sideRoomMaxZ])
+    // housing the player's Small Robot Factory (starting spawn & respawn bay).
+    bool hasSideRoom = true;
+    bool hasSmallRobotFactory = true;
+    Vector3 factorySpawnPos{0.0f, -24.0f, 208.0f};
+    float sideRoomMinX = -44.0f;
+    float sideRoomMaxX = 44.0f;
+    float sideRoomMinZ = 172.0f;
+    float sideRoomMaxZ = 236.0f;
+    float sideDoorHalfW = 12.0f;  // 24u wide reinforced archway into the side room
+    float pillarSize = 2.6f;
+    std::vector<Vector3> pillars;          // main hall pillar centers at (x, 0, z)
+    std::vector<Vector3> sideRoomPillars;  // side room pillar centers at (x, 0, z)
+    std::vector<Vector3> lights;           // underground ceiling/ramp/side-room lights
 };
 
 /** One on/off ramp attached to the oval highway. */
 struct HighwayRampSpec {
-    /** Angle on the oval where the ramp merges with the deck (radians). */
+    /** Angle on the oval where the ramp merges flush into the deck (radians). */
     float angle = 0.0f;
     /** +1 = outer side of the oval, -1 = inner side. */
     int side = 1;
-    float width = 7.5f;
-    /** Lateral offset from the oval centerline at the ground base. */
-    float startLateral = 12.75f;
+    float width = 8.4f;
+    /** Lateral offset from the oval centerline at the ground road touchdown. */
+    float startLateral = 23.0f;
     /**
-     * Lateral offset at the deck merge. 9.75 puts the slab's inner edge
-     * exactly on the deck edge (12.75 - 3 * smoothstep - 3.75 >= 6.0 for all
-     * t), so the ramp rises BESIDE the deck — like the legacy straight
-     * highway's T-junction ramps — and never underlaps it (an underlapping
-     * ramp breaks the nav grid: its cells sit below the deck surface).
+     * Lateral offset at the top of the incline (curveSplitT), staying clear of
+     * the 24u deck's 12.0u edge (16.4 - 4.2 = 12.2 > 12.0) while climbing so
+     * ramp cells never underlap the deck.
      */
-    float mergeLateral = 9.75f;
-    /** Arc length along the oval centerline from ground to deck. */
-    float arcLength = 60.0f;
+    float approachLateral = 16.4f;
+    /**
+     * Lateral offset at t = 1.0 after curving smoothly inward at full deck
+     * elevation so the ramp's outer edge (7.8 + 4.2 = 12.0) meets the 4-lane
+     * highway deck flush with zero gap or abrupt stop.
+     */
+    float mergeLateral = 7.8f;
+    /** Fraction of arc spent rising from ground to deckTop before curving in. */
+    float curveSplitT = 0.78f;
+    /** Arc length along the oval centerline from ground to curved deck merge. */
+    float arcLength = 68.0f;
     int segments = 16;
 };
 
-/** Oval highway specification. */
+/** Oval 4-lane raised highway specification. */
 struct HighwaySpec {
     Vector3 center{};
     float radiusX = 252.0f;
     float radiusZ = 160.0f;
-    float deckWidth = 12.0f;
+    float deckWidth = 24.0f;      // 2x width: full 4-lane highway + center median
     float deckTop = 9.6f;
     float deckThickness = 1.0f;
-    float railHeight = 0.8f;
-    float railThickness = 0.7f;
-    float pillarSize = 1.5f;
+    float railHeight = 1.05f;
+    float railThickness = 0.8f;
+    float pillarSize = 1.8f;
     int segmentCount = 96;
     /** Indices of destroyed deck segments (rubble gaps). */
     std::vector<int> destroyedSegments;
     std::vector<HighwayRampSpec> ramps;
+    /** East-West elevated cross-branch meeting in the middle & intersecting the central tower. */
+    bool hasCentralCrossBranch = true;
+    float crossBranchWidth = 18.0f;
+    /** Skip outer guardrails across the central building interior (|x| < centralClearHalfX). */
+    float centralClearHalfX = 30.0f;
+};
+
+/** Sampled point along a curved highway on/off ramp (shared by layout, 3D mesh, and map). */
+struct HighwayRampPoint {
+    float x = 0.0f;
+    float z = 0.0f;
+    float h = 0.0f;
+    float theta = 0.0f;
+    float lateral = 0.0f;
+};
+
+/**
+ * South East-to-West elevated double-track steel-truss railway viaduct,
+ * routed higher than the raised highway and clear of taller buildings.
+ */
+struct RaisedRailwaySpec {
+    bool enabled = false;
+    float z = -265.0f;          // south E-W corridor (-148 on 600u map)
+    float xMin = -598.0f;
+    float xMax = 598.0f;
+    float deckTop = 22.8f;      // > 2.3x raised highway deckTop (9.6u)
+    float deckBottom = 20.4f;   // clears highway overhead gantries (~16.8u)
+    float width = 14.0f;        // twin-track viaduct width
+    float pierSpacing = 48.0f;
+    std::vector<float> pierXs;  // validated pier X coordinates clear of roads/highway
+};
+
+/**
+ * Northern map extension past the North Military Base:
+ *   - Paved military road extending north from the base's north fortified gates
+ *   - Deep East-to-West canyon (-42u deep, 136u wide across full map width)
+ *   - Futuristic industrial twin-pylon truss bridge carrying the road across
+ *   - Towering northern mountain range sealing off the north boundary
+ *   - Fortified concrete/steel tunnel portal blocked off by blast doors & rockfall
+ */
+struct NorthFrontierSpec {
+    bool enabled = false;
+    float southRimZ = 632.0f;      // canyon south cliff edge past base north road
+    float northRimZ = 768.0f;      // canyon north cliff edge (136u gorge span)
+    float canyonFloorY = -42.0f;   // deep rocky canyon floor elevation
+    float bridgeHalfWidth = 14.0f; // 28u-wide futuristic bridge deck centered at x=0
+    float mountainStartZ = 824.0f; // front foothills of the northern mountain range
+    float northLimitZ = 960.0f;    // extended northern map boundary (+360u)
+    float tunnelPortalZ = 828.0f;  // blocked mountain tunnel portal at x=0
+    float tunnelHalfWidth = 12.0f;
+    float tunnelHeight = 18.0f;
 };
 
 /** Walk-through robot repair bay placement (surface or underground basement). */
@@ -119,6 +231,12 @@ struct MilitaryBaseSpec {
     float wallThickness = 4.5f;
     float gateOpeningHalfW = 9.0f;  // 18u clear gate opening (> 2x Large Titan width)
     float gateClearHeight = 18.5f;  // clears 14.8u-tall Large Titans comfortably
+    /** Mirror internal Z layout around center.z (Front Gate faces +Z toward city). */
+    bool mirrorZ = false;
+    /** Half-destroyed non-functional state (New Game South Base: no active buildings or turrets). */
+    bool ruined = false;
+    /** Owning team ID for operational turrets & factory replacements (0 = Player/South, 1 = Enemy/North). */
+    int teamId = 1;
 };
 
 /**
@@ -129,9 +247,9 @@ struct MilitaryBaseSpec {
  */
 struct WeaponsFactorySpec {
     bool enabled = false;
-    Vector3 center{-350.0f, 0.0f, 0.0f};  // East side of 1200x1200 map (-X = East)
-    float halfX = 90.0f;                  // 180u wide (x in [-440, -260])
-    float halfZ = 120.0f;                 // 240u deep (z in [-120, +120])
+    Vector3 center{-312.0f, 0.0f, 0.0f};  // Expanded East compound (-X = East)
+    float halfX = 110.0f;                 // 220u wide (x in [-422, -202])
+    float halfZ = 146.0f;                 // 292u deep (z in [-146, +146])
     float wallHeight = 11.0f;
     float wallThickness = 3.5f;
 };
@@ -140,13 +258,27 @@ struct WeaponsFactorySpec {
 struct CityLayout {
     static constexpr float kDefaultArenaSize = 600.0f;
     static constexpr float kSurvivalArenaSize = 1200.0f;
+    static constexpr float kSurvivalNorthExtension = 360.0f;
+    static constexpr float kSurvivalSouthExtension = 280.0f;
 
     float arenaSize = kDefaultArenaSize;
+    /** Asymmetric north (+Z) extension beyond +arenaSize/2 (360u in Survival/Skirmish). */
+    float northExtension = 0.0f;
+    /** Asymmetric south (-Z) extension beyond -arenaSize/2 (280u for South Robot Base). */
+    float southExtension = 0.0f;
 
     std::vector<BuildingSpec> buildings;
     std::vector<CityRoad> roads;
+    /** Smooth circular central plaza ring road around the central building. */
+    CircularRoadSpec circularRoad;
+    /** 6-story factory-scale ramped central tower intersected by the E-W highway branch. */
+    CentralTowerSpec centralTower;
     std::vector<CityGrassPatch> grass;
     HighwaySpec highway;
+    /** South East-to-West raised double-track railway viaduct. */
+    RaisedRailwaySpec railway;
+    /** North canyon, futuristic bridge, mountain range, and blocked tunnel. */
+    NorthFrontierSpec northFrontier;
     /**
      * Street props per district (footpaths, road markings, craters, rocks,
      * dead trees, wrecked cars). One group per district — each group bakes
@@ -159,9 +291,11 @@ struct CityLayout {
     BasementSpec basement;
     /** Walk-through robot repair bays (North, South, and Basement side). */
     std::vector<RepairBaySpec> repairBays;
-    /** Fortified North AI Robot Military Base (New Game / Survival). */
+    /** Fortified North AI Robot Military Base (New Game / Skirmish). */
     MilitaryBaseSpec militaryBase;
-    /** Run-down East Weapons Factory Compound (New Game / Survival). */
+    /** Exact copy of the Robot Base in the South (ruined in New Game, functional in Skirmish). */
+    MilitaryBaseSpec southMilitaryBase;
+    /** Run-down East Weapons Factory Compound (New Game / Skirmish). */
     WeaponsFactorySpec weaponsFactory;
 
     Vector3 duelPlayerSpawn{};
@@ -191,6 +325,11 @@ HighwaySpec makeOvalHighwaySpec();
 /** Central 4-block underground basement specification (12u tall, 1 ramp). */
 BasementSpec makeCentralBasementSpec();
 
+/** Evaluate a curved highway on/off ramp at normalized parameter t in [0, 1]. */
+[[nodiscard]] HighwayRampPoint sampleHighwayRamp(const HighwaySpec& highway,
+                                                 const HighwayRampSpec& ramp,
+                                                 float t);
+
 /**
  * True when a building's footprint (plus `margin`) intersects the overhead
  * highway deck ellipse or any of its on/off ramps.
@@ -199,10 +338,18 @@ BasementSpec makeCentralBasementSpec();
                                            const HighwaySpec& highway,
                                            float margin = 3.5f);
 
+/**
+ * True when a building taller than the raised railway intersects its viaduct
+ * corridor (plus `margin`).
+ */
+[[nodiscard]] bool buildingIntersectsRaisedRailway(const BuildingSpec& spec,
+                                                   const RaisedRailwaySpec& railway,
+                                                   float margin = 3.0f);
+
 /** Build the full deterministic city layout. */
 CityLayout makeCityLayout();
-/** New Game survival city: 1200x1200 with approximately four times the buildings. */
-CityLayout makeSurvivalCityLayout();
+/** New Game / Skirmish city: 1200x1200 + North Frontier + South Robot Base extension. */
+CityLayout makeSurvivalCityLayout(bool southBaseRuined = true);
 
 /** Deterministic street-prop placement for one district (positions local to
  *  `offset`; the caller re-seeds per district for variation). */

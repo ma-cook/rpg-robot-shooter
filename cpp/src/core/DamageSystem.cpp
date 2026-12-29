@@ -16,11 +16,20 @@ void DamageSystem::registerEntity(Damageable& entity) {
 }
 
 void DamageSystem::unregister(Damageable& entity) {
+    if (!entity.registered) return;
     entity.registered = false;
     registered_.erase(&entity);
-    std::erase(entities_, &entity);
-    std::erase(shieldedEntities_, &entity);
-    std::erase(raycastEntities_, &entity);
+    auto swapErase = [](std::vector<Damageable*>& vec, Damageable* target) {
+        for (size_t i = vec.size(); i-- > 0;) {
+            if (vec[i] == target) {
+                vec[i] = vec.back();
+                vec.pop_back();
+                return;
+            }
+        }
+    };
+    swapErase(entities_, &entity);
+    if (entity.maxShield > 0.0f) swapErase(shieldedEntities_, &entity);
     raycastEntitiesDirty_ = true;
 }
 
@@ -32,15 +41,27 @@ void DamageSystem::markRaySpatiallyIndexed(Damageable& entity) {
 const std::vector<Damageable*>& DamageSystem::raycastEntities() const {
     if (raycastEntitiesDirty_) {
         raycastEntities_.clear();
-        raycastEntities_.reserve(entities_.size());
+        raycastCombatEntities_.clear();
+        raycastEntities_.reserve(256);
+        raycastCombatEntities_.reserve(64);
         for (Damageable* entity : entities_) {
             if (entity != nullptr && !entity->raySpatiallyIndexed) {
                 raycastEntities_.push_back(entity);
+                if (!entity->isDebris) {
+                    raycastCombatEntities_.push_back(entity);
+                }
             }
         }
         raycastEntitiesDirty_ = false;
     }
     return raycastEntities_;
+}
+
+const std::vector<Damageable*>& DamageSystem::raycastCombatEntities() const {
+    if (raycastEntitiesDirty_) {
+        (void)raycastEntities();
+    }
+    return raycastCombatEntities_;
 }
 
 bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& hitPoint,

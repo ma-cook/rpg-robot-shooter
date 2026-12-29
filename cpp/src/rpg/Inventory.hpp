@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <string>
 
 #include "common.hpp"
 
@@ -56,8 +57,27 @@ public:
     static constexpr float kHeadKillScrapTons = 0.5f;
     /** Scrap recovered from the scattered metal of a destroyed building (1 ton). */
     static constexpr float kBuildingScrapTons = 1.0f;
+    /** Scrap recovered when scrapping a weapon or part from the inventory dropdown menu. */
+    static constexpr float kScrapItemYieldTons = 0.2f;
+
+    enum class ContextAction {
+        None = 0,
+        Consumed,
+        Equip,
+        Scrap,
+    };
+
+    struct ContextMenuLayout {
+        Rectangle panel{};
+        Rectangle equipBtn{};
+        Rectangle scrapBtn{};
+    };
 
     [[nodiscard]] static const ItemDef& itemDef(ItemId id);
+    /** True for any equippable/scrappable weapon or mech part (excludes raw ScrapMetal). */
+    [[nodiscard]] static bool isActionableItem(ItemId id) {
+        return id != ItemId::None && id != ItemId::ScrapMetal;
+    }
 
     /** Current combined weight across all slots (tons). */
     [[nodiscard]] float totalWeightTons() const;
@@ -90,7 +110,14 @@ public:
     void clearSlot(int index) {
         if (index < 0 || index >= kSlotCount) return;
         slots_[static_cast<size_t>(index)] = InventorySlot{};
+        if (contextOpen_ && contextSlot_ == index) closeContextMenu();
     }
+
+    /**
+     * Destroy the weapon/part in `index` and add kScrapItemYieldTons (0.2t) of
+     * Scrap Metal to the player's inventory. Returns true on success.
+     */
+    bool scrapSlot(int index, std::string* messageOut = nullptr);
 
     /** Restore exact slot contents when loading a saved game. */
     void setSlot(int index, ItemId id, float weightTons) {
@@ -103,13 +130,31 @@ public:
     [[nodiscard]] Rectangle overlaySlotRect(int index) const;
     [[nodiscard]] int hitTestSlot(Vector2 mousePos) const;
 
+    /** Right-click dropdown item context menu (Equip / Scrap +0.2t). */
+    bool openContextMenu(int slotIndex, Vector2 anchor);
+    void closeContextMenu() {
+        contextOpen_ = false;
+        contextSlot_ = -1;
+    }
+    [[nodiscard]] bool isContextMenuOpen() const { return open_ && contextOpen_; }
+    [[nodiscard]] int contextMenuSlot() const { return contextSlot_; }
+    [[nodiscard]] ContextMenuLayout computeContextMenuLayout() const;
+    ContextAction handleContextMenuInput(int* outSlotIndex = nullptr);
+    void drawContextMenu(const char* equipLabel = "EQUIP") const;
+
     [[nodiscard]] const std::array<InventorySlot, kSlotCount>& slots() const {
         return slots_;
     }
 
     /** Toggle / query the right-hand-side 2D inventory overlay (`I` key). */
-    void toggleOpen() { open_ = !open_; }
-    void setOpen(bool open) { open_ = open; }
+    void toggleOpen() {
+        open_ = !open_;
+        if (!open_) closeContextMenu();
+    }
+    void setOpen(bool open) {
+        open_ = open;
+        if (!open_) closeContextMenu();
+    }
     [[nodiscard]] bool isOpen() const { return open_; }
 
     /** Draw the 2D right-hand-side inventory overlay when open. */
@@ -118,4 +163,7 @@ public:
 private:
     std::array<InventorySlot, kSlotCount> slots_{};
     bool open_ = false;
+    bool contextOpen_ = false;
+    int contextSlot_ = -1;
+    Vector2 contextAnchor_{};
 };

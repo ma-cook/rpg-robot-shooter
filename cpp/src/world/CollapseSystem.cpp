@@ -121,7 +121,10 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
     building.collapsedFloors[index] = 1;
     damageSystem_.notifyNavigationChanged();
     building.triggerCollapse(floor);
-    activeDirty_ = true;  // newly falling pieces must join the work list
+    if (highway_ == nullptr || &building != &highway_->building) {
+        building.schedulePillarCollapse(floor, kPillarCollapseDelay);
+    }
+    activeDirty_ = true;  // newly falling pieces & delayed pillars must join the work list
 
     // Ground-floor collapse (or collapse of a low-rise building) destroys the
     // building and flings out its 1 ton of salvageable scrap metal once.
@@ -167,7 +170,11 @@ void CollapseSystem::damageRobotsUnder(BuildingPiece& piece,
         if (bottom > robot.position->y + robot.height || top < robot.position->y) continue;
 
         piece.hasHitRobot = true;
-        damageSystem_.applyDamage(*robot.entity, fallDamage(piece), piece.center,
+        float dmg = fallDamage(piece);
+        if (robot.isTitan) {
+            dmg *= kTitanFallDamageMultiplier;
+        }
+        damageSystem_.applyDamage(*robot.entity, dmg, piece.center,
                                   RobotPart::None);
         return;
     }
@@ -191,7 +198,8 @@ void CollapseSystem::rebuildActivePieces() {
     activePieces_.clear();
     const auto collect = [this](Building& building) {
         for (auto& piece : building.pieces) {
-            if (piece && piece->health > 0.0f && piece->state != PieceState::Standing) {
+            if (piece && piece->health > 0.0f &&
+                (piece->state != PieceState::Standing || piece->pillarCollapsePending)) {
                 activePieces_.push_back(piece.get());
             }
         }
@@ -250,6 +258,34 @@ void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
                         owner->markPieceLost(piece);
                     }
                     keep = false;
+                }
+            }
+        } else if (piece.state == PieceState::Standing && piece.pillarCollapsePending) {
+            if (piece.pillarCollapseDelay > 0.0f) {
+                piece.pillarCollapseDelay = std::max(0.0f, piece.pillarCollapseDelay - dt);
+            } else {
+                const float bottomY = piece.center.y - piece.half.y;
+                const float curTopY = piece.center.y + piece.half.y;
+                piece.pillarCollapseVel += kGravity * dt;
+                const float nextTopY =
+                    std::max(piece.pillarTargetTopY, curTopY - piece.pillarCollapseVel * dt);
+                constexpr float kMinPillarStubH = 0.28f;
+                const float nextH = std::max(kMinPillarStubH, nextTopY - bottomY);
+                piece.half.y = nextH * 0.5f;
+                piece.center.y = bottomY + piece.half.y;
+                if (piece.ownerCacheDirty != nullptr) *piece.ownerCacheDirty = true;
+
+                if (nextTopY <= piece.pillarTargetTopY + 1e-3f) {
+                    piece.pillarCollapsePending = false;
+                    piece.pillarCollapseVel = 0.0f;
+                    // Ground-floor collapse drops pillars all the way to foundation rubble;
+                    // upper-floor collapse leaves intact standing pillars flush with that floor.
+                    if (piece.pillarTargetTopY <= bottomY + kMinPillarStubH + 0.05f) {
+                        piece.state = PieceState::Fallen;
+                    } else {
+                        keep = false;
+                    }
+                    damageSystem_.notifyNavigationChanged();
                 }
             }
         } else if (piece.state == PieceState::Fallen) {

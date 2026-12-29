@@ -77,12 +77,24 @@ public:
     /** True when the segment between the two world points is unobstructed. */
     [[nodiscard]] bool lineOfSight(const Vector3& from, const Vector3& to) const;
 
-    /** A* path in world space. Returns false when no route exists. */
+    /** A* path in world space. Returns false when no route exists or frame budget is spent. */
     bool findPath(const Vector3& from, const Vector3& to,
-                  std::vector<Vector3>& pathOut) const;
+                  std::vector<Vector3>& pathOut, int maxExpansions = 0) const;
+
+    /** Reset the per-frame A* search budget (negative = unlimited, for tests). */
+    void beginFrame(int maxAStarSearches = 4) { framePathBudget_ = maxAStarSearches; }
+
+    /** Fast direct walkability check along the ground segment [a, b]. */
+    [[nodiscard]] bool isWalkableLine(const Vector3& a, const Vector3& b) const {
+        return ready_ && walkableLine(a, b);
+    }
 
     /** Candidate positions just outside building edges, with durability scores. */
     [[nodiscard]] const std::vector<CoverPoint>& coverPoints() const { return coverPoints_; }
+
+    /** Spatially indexed query of cover points within `radius` XZ of `center`. */
+    void queryCoverPoints(const Vector3& center, float radius,
+                          std::vector<CoverPoint>& out) const;
 
     /**
      * Find a nearby exposed point around `cover` with a clear line of sight to
@@ -111,6 +123,7 @@ private:
     /** Rasterize the highway deck/ramp surfaces into the elevated layer. */
     void rebuildElevatedLayer();
     void rebuildCoverPoints();
+    void rebuildCoverIndex();
     /** Per-building cover sampling shared by the full and incremental paths. */
     void appendCoverPoints(const Building& building, std::vector<CoverPoint>& out);
     /** Advance the in-progress incremental rebuild by one budgeted step. */
@@ -119,6 +132,8 @@ private:
     const std::vector<Building>* buildings_ = nullptr;
     const Highway* highway_ = nullptr;
     float navHalfExtent_ = 300.0f;
+    float navMinZ_ = -300.0f;
+    float navMaxZ_ = 300.0f;
     float cellSize_ = kCellSize;
     uint64_t navigationRevision_ = 0;
 
@@ -146,6 +161,10 @@ private:
     std::vector<int> elevatedCells_;
     bool hasElevated_ = false;
     std::vector<CoverPoint> coverPoints_;
+    static constexpr float kCoverCellSize = 60.0f;
+    int coverGridDim_ = 0;
+    std::vector<std::vector<uint32_t>> coverGrid_;
+    mutable int framePathBudget_ = -1;  // -1 = unlimited (tests); set per frame via beginFrame()
     // Reused A* work buffers avoid allocating several map-sized arrays for
     // each AI route request. Searches are serialized on the game thread.
     mutable std::vector<float> pathGScore_;

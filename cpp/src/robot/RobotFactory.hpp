@@ -96,11 +96,11 @@ constexpr float kRobotShield = 100.0f;
  * state machines with these numbers (player parity).
  */
 namespace robotMove {
-constexpr float kDashSpeedScale = 2.5f;    // dash speed multiplier (half the old 5x)
-constexpr float kDashDuration = 1.0f;      // seconds of dash motion
-constexpr float kDashFuelMax = 1.0f;       // single dash charge
-constexpr float kDashFuelCost = 1.0f;      // charges spent per dash
-constexpr float kDashCooldown = 3.0f;      // seconds to refill the charge after a dash
+constexpr float kDashSpeedScale = 2.5f;    // dash speed multiplier
+constexpr float kDashDuration = 0.70f;     // seconds of dash motion (-30% dash distance: 21u vs 30u)
+constexpr float kDashFuelMax = 1.0f;       // full dash energy bar
+constexpr float kDashFuelCost = 0.30f;     // 30% of dash bar per single dash
+constexpr float kDashCooldown = 3.9f;      // seconds to refill full bar (+30% over 3.0s)
 constexpr float kJumpHeight = 1.45f;       // healthy jump apex (world units)
 constexpr float kJumpGravity = 22.0f;      // ballistic gravity
 constexpr float kJumpTerminalFall = 30.0f; // max fall speed
@@ -124,8 +124,8 @@ constexpr float kRamDamagePerSpeedSecond = 3.0f;
 
 /** Rig colors passed to buildRobot (JS: { color, accentColor }). */
 struct RobotColors {
-    unsigned int body = 0x9aa3b2;
-    unsigned int accent = 0x4da3ff;
+    unsigned int body = 0x222b38;    // deep polished dark gunmetal-cobalt steel
+    unsigned int accent = 0x3ba4ff;  // electric cyan-blue trim
 };
 
 /** Sectional health values shared by both robots (+25% across all classes). */
@@ -135,31 +135,91 @@ constexpr float kArmHealth = 50.0f;   // +25% (was 40)
 constexpr float kLegHealth = 62.5f;   // +25% (was 50)
 }  // namespace robotVitals
 
-/** Robot classes: small standard mech, medium heavy bird mech, large siege mech, and colossal Titan boss. */
+/** Robot classes: SR2 small standard mech, medium heavy bird mech, large siege mech, colossal Titan boss, and SR1 agile recon small mech. */
 enum class RobotClass {
-    Standard,
-    Heavy,
-    Large,
-    Titan,
+    Standard,  // SR2 — original small mech (dual handguns)
+    Heavy,     // Medium mech (two-handed rifle + right shoulder rocket)
+    Large,     // Large siege mech (dual rifles + quad lasers + dual rockets)
+    Titan,     // Titan boss mech (dual 100/s gatlings + artillery + shoulder turret)
+    ScoutSR1,  // SR1 — thinner, faster recon small mech (single two-handed handgun)
 };
+
+/** Short class designation for UI, loadouts, and telemetry. */
+[[nodiscard]] inline const char* robotClassDesignation(RobotClass cls) {
+    switch (cls) {
+        case RobotClass::ScoutSR1: return "SR1";
+        case RobotClass::Standard: return "SR2";
+        case RobotClass::Heavy:    return "MEDIUM";
+        case RobotClass::Large:    return "LARGE";
+        case RobotClass::Titan:    return "TITAN";
+    }
+    return "SR2";
+}
+
+/** Named chassis & propulsion parts for a robot class.
+ *  SR1 and SR2 have distinct named chassis/limb/jumpjet parts, while sharing
+ *  the same engine/reactor (`MK-I FUSION CORE`) since their energy pools match. */
+struct ChassisPartNames {
+    const char* designation = "SR2";
+    const char* head = "SR2-V2 TACTICAL HEAD";
+    const char* torso = "SR2-C2 ARMORED CORE";
+    const char* leftArm = "SR2-A2 SERVO ARM";
+    const char* rightArm = "SR2-A2 SERVO ARM";
+    const char* leftLeg = "SR2-L2 STRIDE LEG";
+    const char* rightLeg = "SR2-L2 STRIDE LEG";
+    const char* reactor = "MK-I FUSION CORE";
+    const char* jumpJets = "SR2-J2 THRUST PACK";
+};
+
+[[nodiscard]] inline ChassisPartNames chassisPartNamesFor(RobotClass cls) {
+    switch (cls) {
+        case RobotClass::ScoutSR1:
+            return ChassisPartNames{
+                "SR1",
+                "SR1-R1 RECON HEAD",
+                "SR1-C1 AERO FRAME",
+                "SR1-A1 LIGHT ARM",
+                "SR1-A1 LIGHT ARM",
+                "SR1-L1 SPRINT LEG",
+                "SR1-L1 SPRINT LEG",
+                "MK-I FUSION CORE",   // Shared engine/reactor with SR2
+                "SR1-J1 VECTOR JETS",
+            };
+        case RobotClass::Standard:
+        default:
+            return ChassisPartNames{
+                "SR2",
+                "SR2-V2 TACTICAL HEAD",
+                "SR2-C2 ARMORED CORE",
+                "SR2-A2 SERVO ARM",
+                "SR2-A2 SERVO ARM",
+                "SR2-L2 STRIDE LEG",
+                "SR2-L2 STRIDE LEG",
+                "MK-I FUSION CORE",   // Shared engine/reactor with SR1
+                "SR2-J2 THRUST PACK",
+            };
+    }
+}
 
 /** Handheld weapon loadout carried by each robot class. */
 enum class WeaponLoadout {
-    DualPistols = 0,  // Small (Standard): mechanical hands holding pistols in both hands (200u, 5 dmg)
+    DualPistols = 0,  // SR2 Small (Standard): mechanical hands holding pistols in both hands (200u, 5 dmg)
     TwoHandedRifle,   // Medium (Heavy): two-handed rifle at hip (walk/idle) or shoulder (aim) (350u, 8 dmg)
     DualRifles,       // Large: heavy rifles held in both hands + 2 dorsal cannons (350u, 8 dmg)
     DualGatlings,     // Titan: heavy rotary 6-barrel laser gatling guns held in both hands (300u, 100/s)
+    TwoHandedPistol,  // SR1 Small Scout: single tactical handgun gripped with both hands (200u, 5 dmg)
 };
 
 /**
  * Full skeleton + stat profile for one robot class. Every mesh and hit box in
  * the rig is generated from these numbers, so a class change rescales the
- * whole body. Default construction yields the standard humanoid build.
+ * whole body. Default construction yields the standard SR2 humanoid build.
  */
 struct RobotBuild {
     RobotClass robotClass = RobotClass::Standard;
     WeaponLoadout weaponLoadout = WeaponLoadout::DualPistols;
     RobotColors colors{};
+    ChassisPartNames partNames{};
 
     // -- Stats --
     float speed = kRobotBaseSpeed;
@@ -170,6 +230,8 @@ struct RobotBuild {
     float shield = kRobotShield;
     float maxEnergy = kLaserEnergyMax;
     float energyRegen = kLaserEnergyRegen;
+    float maxDashFuel = robotMove::kDashFuelMax;
+    float maxJumpjetFuel = robotMove::kJumpjetFuelMax;
     float weaponRange = 200.0f;       // 200u pistol, 350u rifle
     float weaponDamage = 5.0f;        // 5 pistol, 8 (+3) rifle
     bool shoulderLasers = false;      // true on 4-laser Large robots
@@ -217,8 +279,12 @@ struct RobotBuild {
     float headY = kRobotEyeHeight;
 };
 
-/** Standard humanoid skeleton + stats. */
+/** Standard SR2 humanoid skeleton + stats. */
 [[nodiscard]] RobotBuild standardBuild();
+
+/** Thinner, agile SR1 scout small robot (-30% HP/shield, +30% speed/dash/jumpjet,
+ *  same energy pool, single handgun held with both hands, distinct aero head & visor). */
+[[nodiscard]] RobotBuild scoutSR1Build();
 
 /** Heavy squat bird skeleton + stats (1.3x bulk, squashed, -30% speed). */
 [[nodiscard]] RobotBuild heavyBuild();
@@ -233,6 +299,7 @@ struct RobotBuild {
 /** Build profile for a robot class. */
 [[nodiscard]] inline RobotBuild buildForClass(RobotClass robotClass) {
     switch (robotClass) {
+        case RobotClass::ScoutSR1: return scoutSR1Build();
         case RobotClass::Heavy: return heavyBuild();
         case RobotClass::Large: return largeBuild();
         case RobotClass::Titan: return titanBuild();
@@ -265,8 +332,16 @@ constexpr float kRigLodFarDistance = 150.0f;  // core detail below this, box abo
 
 class RobotRig {
 public:
-    /** Clamp for the arm aim pitch (positive = up), so arms never fold in. */
+    /** Clamp for upward arm aim pitch (positive = up, ~72 deg). */
     static constexpr float kMaxArmPitch = 1.25f;
+    /** Clamp for downward arm aim pitch (~68 deg down). */
+    static constexpr float kMaxArmDownPitch = 1.18f;
+    /** Realistic shoulder horizontal ROM: outward swing (~75 deg) & inward cross-chest (~28 deg). */
+    static constexpr float kArmMaxOutwardYaw = 1.31f;
+    static constexpr float kArmMaxInwardYaw = 0.49f;
+    /** Realistic two-handed weapon horizontal sweep ROM (~45 deg rifle, ~52 deg pistol). */
+    static constexpr float kTwoHandRifleMaxYaw = 0.78f;
+    static constexpr float kTwoHandPistolMaxYaw = 0.91f;
 
     explicit RobotRig(const RobotBuild& build = standardBuild());
     ~RobotRig();
@@ -370,6 +445,11 @@ public:
             build_.weaponLoadout = WeaponLoadout::TwoHandedRifle;
             build_.weaponRange = 350.0f;
             build_.weaponDamage = 8.0f;
+        } else if (build_.robotClass == RobotClass::ScoutSR1 &&
+                   (rightArmWeapon != leftArmWeapon)) {
+            build_.weaponLoadout = WeaponLoadout::TwoHandedPistol;
+            build_.weaponRange = 200.0f;
+            build_.weaponDamage = 5.0f;
         } else {
             build_.weaponLoadout = build_.robotClass == RobotClass::Large
                                        ? WeaponLoadout::DualRifles
@@ -436,14 +516,38 @@ public:
     void drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const;
 
     /**
-     * Shared walk animation helpers (used by PlayerRobot and AIRobot).
+     * Compute the walk-cycle phase advance (radians) that locks the planted
+     * foot's ground travel to the robot's actual horizontal displacement
+     * `distXZ`, accounting for leg length, crouch geometry, aiming stride
+     * tightening, forward vs lateral strafe gait, and speed-matched stride
+     * scaling.
+     */
+    [[nodiscard]] float walkPhaseDelta(float distXZ, float aimBlend = 0.0f,
+                                       float forwardWeight = 1.0f,
+                                       float strafeWeight = 0.0f,
+                                       float strideScale = 1.0f) const;
+
+    /**
+     * Compute a natural stride-amplitude scale from the robot's actual
+     * horizontal speed relative to its reference full-input speed for the
+     * current stance (1.0 at normal full speed, shorter steps when creeping
+     * slowly or limping, modestly longer steps up to 1.18x when speed-boosted).
+     */
+    [[nodiscard]] static float walkStrideScale(float actualSpeed, float refStanceSpeed);
+
+    /**
+     * Shared walk animation helpers (used by PlayerRobot, AIRobot, and
+     * RepairBaySystem).
      * `aimBlend` 0 = hip-fire walk swagger, 1 = shoulder-aim steady upper body.
      * `forwardWeight` (-1..1) drives forward/backward leg stride in pelvis
      * space, while `strafeWeight` (-1..1) drives the lateral side-step shuffle
      * (so aiming + walking forward walks forward instead of side-stepping).
+     * `strideScale` scales step amplitude (pass the same value to walkPhaseDelta
+     * so feet remain locked to actual ground travel).
      */
     void poseWalk(float phase, float dt, float aimBlend = 0.0f,
-                  float forwardWeight = 1.0f, float strafeWeight = 0.0f);
+                  float forwardWeight = 1.0f, float strafeWeight = 0.0f,
+                  float strideScale = 1.0f);
     void settleWalk(float dt);
 
     /** Jump/jet animation state. */
@@ -459,8 +563,21 @@ public:
     /** Add the active crouch/air/jet offsets on top of the current walk pose. */
     void poseJump();
 
-    /** Set the arm aim elevation and raise blend (clamped). */
+    /** Set the arm aim elevation and raise blend (clamped, torso-aligned neutral yaw). */
     void aimArms(float aimPitch, float raiseBlend);
+
+    /**
+     * Aim each arm (and two-handed weapon, if equipped) independently of the
+     * torso facing toward the exact 3D world-space `targetWorld` point, clamped
+     * to realistic biomechanical/mech shoulder articulation limits.
+     */
+    void aimArmsAt(const Vector3& targetWorld, float raiseBlend);
+
+    /** Current solved body-local yaw (rad) and pitch (rad) for `left` (-X) or right (+X) arm. */
+    [[nodiscard]] float armAimYaw(bool left) const { return armAimYaw_[left ? 0 : 1]; }
+    [[nodiscard]] float armAimPitchFor(bool left) const { return armAimPitchPerArm_[left ? 0 : 1]; }
+    /** Unit world-space direction the forearm/weapon of `left`/right arm is pointing. */
+    [[nodiscard]] Vector3 armForwardWorld(bool left) const;
 
     /** World-space muzzle tip for `left` (true) or right arm (body rig). */
     [[nodiscard]] Vector3 muzzleWorld(bool left) const;
@@ -582,6 +699,8 @@ private:
     void unload();
 
     [[nodiscard]] Vector3 localToWorld(const Vector3& local) const;
+    /** Inverse of localToWorld(): converts a world-space point into upper-body local space. */
+    [[nodiscard]] Vector3 worldToLocal(const Vector3& world) const;
     /** Pelvis-space variant: rotates around Y by pelvisYaw instead of yaw. */
     [[nodiscard]] Vector3 localToWorldPelvis(const Vector3& local) const;
     [[nodiscard]] Vector3 shoulderRocketPivot(bool rightSide) const;
@@ -602,6 +721,7 @@ private:
     };
 
     [[nodiscard]] RiflePose riflePose() const;
+    [[nodiscard]] RiflePose pistolTwoHandPose() const;
     [[nodiscard]] ArmPose armPose(bool left) const;
     void applyMaterialColors() const;
 
@@ -631,7 +751,7 @@ private:
     static constexpr float kSwaggerAimYaw = 0.03f;     // aim-sway yaw (rad)
     static constexpr float kSwaggerAimPitch = 0.015f;  // aim-sway pitch (rad)
     // Side-step shuffle (aiming gait): lateral leg abduction + step knee lift.
-    static constexpr float kSideStepAbduction = 0.25f;  // rad
+    static constexpr float kSideStepAbduction = 0.40f;  // rad
     static constexpr float kSideStepKneeLift = 0.45f;   // rad
 
     // Jump/jet pose tuning.
@@ -665,6 +785,14 @@ private:
     float poseThighOffset_ = 0.0f;
     float poseKneeOffset_ = 0.0f;
 
+    // Independent per-arm 3D target tracking (body-local space, clamped to realistic ROM).
+    bool hasIndependentAim_ = false;
+    Vector3 aimTargetLocal_{0.0f, 2.4f, 40.0f};
+    float armAimYaw_[2] = {0.0f, 0.0f};
+    float armAimPitchPerArm_[2] = {0.0f, 0.0f};
+    float twoHandAimYaw_ = 0.0f;
+    float twoHandAimPitch_ = 0.0f;
+
     /**
      * Outward arm slope for the world rig: scene robots' arm chains (and
      * their drawn meshes) yaw away from the body center by this angle.
@@ -679,6 +807,7 @@ private:
     Material accentMaterial_{};
     Material visorMaterial_{};   // visor/eye glow (setVisorColor)
     Material detailMaterial_{};  // dark gunmetal mechanical armor trim (cached once)
+    int useVertexColorLoc_ = -1; // cached location of `useVertexColor` in lighting shader
 
     /**
      * Shared composite meshes per robot class (Standard / Heavy): uploaded

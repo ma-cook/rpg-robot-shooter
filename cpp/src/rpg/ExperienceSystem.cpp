@@ -4,6 +4,7 @@
 
 int ExperienceSystem::expForRobotClass(RobotClass robotClass) {
     switch (robotClass) {
+        case RobotClass::ScoutSR1: return kSmallRobotExp;
         case RobotClass::Standard: return kSmallRobotExp;
         case RobotClass::Heavy:    return kMediumRobotExp;
         case RobotClass::Large:    return kLargeRobotExp;
@@ -54,6 +55,18 @@ ExperienceSystem::GainResult ExperienceSystem::awardExp(int amount) {
 
 ExperienceSystem::GainResult ExperienceSystem::awardForRobotKill(RobotClass robotClass) {
     return awardExp(expForRobotClass(robotClass));
+}
+
+int ExperienceSystem::applyDeathPenalty(float fraction) {
+    if (fraction <= 0.0f || currentExp_ <= 0 || level_ >= kMaxLevel) return 0;
+    const float clampedFrac = std::clamp(fraction, 0.0f, 1.0f);
+    const int penalty = std::min(
+        currentExp_,
+        static_cast<int>(std::lround(static_cast<float>(currentExp_) * clampedFrac)));
+    if (penalty <= 0) return 0;
+    currentExp_ = std::max(0, currentExp_ - penalty);
+    totalExp_ = std::max(0, totalExp_ - penalty);
+    return penalty;
 }
 
 void ExperienceSystem::reset() {

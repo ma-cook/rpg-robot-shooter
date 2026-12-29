@@ -330,9 +330,10 @@ void HUD::drawMinimap() {
              kMinimapBorder);
 }
 
-void HUD::showGameOver(const char* winnerText) {
+void HUD::showGameOver(const char* winnerText, bool allowRespawn) {
     if (gameOver_) return;
     gameOver_ = true;
+    allowRespawn_ = allowRespawn;
     winnerText_ = winnerText;
     gameOverAction_ = HudGameOverAction::None;
 }
@@ -487,8 +488,14 @@ void HUD::draw() {
         const float x = static_cast<float>(GetScreenWidth()) - panelWidth -
                         static_cast<float>(kBarMargin);
         const float y = static_cast<float>(kBarMargin);
-        const char* label = target_.ally ? TextFormat("ALLY %d", target_.number)
-                                         : TextFormat("ENEMY %d", target_.number);
+        const char* label =
+            target_.ally
+                ? (target_.classTag != nullptr
+                       ? TextFormat("ALLY %s #%d", target_.classTag, target_.number)
+                       : TextFormat("ALLY %d", target_.number))
+                : (target_.classTag != nullptr
+                       ? TextFormat("%s #%d", target_.classTag, target_.number)
+                       : TextFormat("ENEMY %d", target_.number));
         const Color shieldColor = target_.ally ? kAllyShield : kEnemyShield;
         DrawText(label, static_cast<int>(x) + 12, static_cast<int>(y), kLabelFontSize,
                  kLabelText);
@@ -578,13 +585,19 @@ void HUD::draw() {
     if (gameOver_) {
         const int fontSize = 36;
         const int textWidth = MeasureText(winnerText_, fontSize);
+        const char* penaltyText =
+            allowRespawn_ ? "Lose 20% level XP & inventory  |  Respawn at Basement Factory" : "";
+        const int penaltyFontSize = 15;
+        const int penaltyWidth = allowRespawn_ ? MeasureText(penaltyText, penaltyFontSize) : 0;
         const int btnFontSize = 18;
-        const float btnW = 170.0f;
+        const float btnW = 176.0f;
         const float btnH = 44.0f;
         const float gap = 14.0f;
         const float totalW = btnW * 2.0f + gap;
-        const float w = std::max(static_cast<float>(textWidth + 96), totalW + 32.0f);
-        const float h = 178.0f;
+        const float contentW = std::max(static_cast<float>(textWidth + 96),
+                                        static_cast<float>(penaltyWidth + 48));
+        const float w = std::max(contentW, totalW + 40.0f);
+        const float h = allowRespawn_ ? 204.0f : 178.0f;
         const float x = static_cast<float>(GetScreenWidth()) * 0.5f - w * 0.5f;
         const float y = static_cast<float>(GetScreenHeight()) * 0.5f - h * 0.5f;
         const Rectangle box{x, y, w, h};
@@ -592,27 +605,33 @@ void HUD::draw() {
         DrawRectangleLinesEx(box, 2.0f, kOverlayBorder);
         DrawText(winnerText_, static_cast<int>(x + (w - textWidth) * 0.5f),
                  static_cast<int>(y + 24.0f), fontSize, kLabelText);
+        if (allowRespawn_) {
+            DrawText(penaltyText, static_cast<int>(x + (w - penaltyWidth) * 0.5f),
+                     static_cast<int>(y + 72.0f), penaltyFontSize, Color{255, 184, 96, 240});
+        }
 
         const float btnY = y + h - btnH - 18.0f;
-        const Rectangle restartRect{x + (w - totalW) * 0.5f, btnY, btnW, btnH};
-        const Rectangle menuRect{restartRect.x + btnW + gap, btnY, btnW, btnH};
+        const Rectangle primaryRect{x + (w - totalW) * 0.5f, btnY, btnW, btnH};
+        const Rectangle menuRect{primaryRect.x + btnW + gap, btnY, btnW, btnH};
         const Vector2 mouse = GetMousePosition();
-        const bool restartHot = CheckCollisionPointRec(mouse, restartRect);
+        const bool primaryHot = CheckCollisionPointRec(mouse, primaryRect);
         const bool menuHot = CheckCollisionPointRec(mouse, menuRect);
 
-        DrawRectangleRec(restartRect, restartHot ? Color{80, 180, 80, 230}
-                                                  : Color{60, 160, 60, 230});
-        DrawRectangleLinesEx(restartRect, 2.0f, kLabelText);
+        DrawRectangleRec(primaryRect,
+                         allowRespawn_
+                             ? (primaryHot ? Color{64, 182, 224, 235} : Color{44, 146, 188, 230})
+                             : (primaryHot ? Color{80, 180, 80, 230} : Color{60, 160, 60, 230}));
+        DrawRectangleLinesEx(primaryRect, 2.0f, kLabelText);
         DrawRectangleRec(menuRect, menuHot ? Color{70, 100, 150, 230}
                                             : Color{45, 65, 95, 230});
         DrawRectangleLinesEx(menuRect, 2.0f, kLabelText);
 
-        const char* restartText = "RESTART";
+        const char* primaryText = allowRespawn_ ? "RESPAWN" : "RESTART";
         const char* menuText = "MAIN MENU";
-        const int restartW = MeasureText(restartText, btnFontSize);
+        const int primaryW = MeasureText(primaryText, btnFontSize);
         const int menuW = MeasureText(menuText, btnFontSize);
-        DrawText(restartText,
-                 static_cast<int>(restartRect.x + (btnW - restartW) * 0.5f),
+        DrawText(primaryText,
+                 static_cast<int>(primaryRect.x + (btnW - primaryW) * 0.5f),
                  static_cast<int>(btnY + (btnH - btnFontSize) * 0.5f), btnFontSize,
                  kLabelText);
         DrawText(menuText,
@@ -621,8 +640,12 @@ void HUD::draw() {
                  kLabelText);
 
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
-            if (restartHot) gameOverAction_ = HudGameOverAction::Restart;
-            else if (menuHot) gameOverAction_ = HudGameOverAction::MainMenu;
+            if (primaryHot) {
+                gameOverAction_ =
+                    allowRespawn_ ? HudGameOverAction::Respawn : HudGameOverAction::Restart;
+            } else if (menuHot) {
+                gameOverAction_ = HudGameOverAction::MainMenu;
+            }
         }
     }
 }

@@ -1,5 +1,7 @@
 #include "ui/SkirmishMenu.hpp"
 
+#include "core/Input.hpp"
+
 #include <algorithm>
 
 namespace {
@@ -85,7 +87,7 @@ bool SkirmishMenu::hovered(const Rectangle& rect) const {
 }
 
 bool SkirmishMenu::clicked(const Rectangle& rect) const {
-    return hovered(rect) && IsMouseButtonReleased(MOUSE_BUTTON_LEFT);
+    return hovered(rect) && InputManager::uiConfirmReleased();
 }
 
 int SkirmishMenu::maxAlliedAi() const {
@@ -116,7 +118,7 @@ SkirmishAction SkirmishMenu::update() {
     }
 
     if (clicked(start_)) return SkirmishAction::Start;
-    if (clicked(back_) || IsKeyPressed(KEY_ESCAPE)) return SkirmishAction::Back;
+    if (clicked(back_) || InputManager::uiBackPressed()) return SkirmishAction::Back;
     return SkirmishAction::None;
 }
 

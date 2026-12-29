@@ -38,10 +38,10 @@ void BillboardSystem::shutdown() {
         atlasTexture_ = Texture2D{};
     }
     atlasReady_ = false;
-    if (frameMesh_.vertexCount > 0) {
-        UnloadMesh(frameMesh_);
-        frameMesh_ = Mesh{};
+    for (FrameCell& fc : frameCells_) {
+        if (fc.mesh.vertexCount > 0) UnloadMesh(fc.mesh);
     }
+    frameCells_.clear();
     boards_.clear();
     frameBoxes_.clear();
     buildingCount_ = 0;
@@ -205,20 +205,49 @@ void BillboardSystem::buildAtlasTexture() {
 }
 
 void BillboardSystem::bakeFrameMesh() {
-    if (frameMesh_.vertexCount > 0) {
-        UnloadMesh(frameMesh_);
-        frameMesh_ = Mesh{};
+    for (FrameCell& fc : frameCells_) {
+        if (fc.mesh.vertexCount > 0) UnloadMesh(fc.mesh);
     }
+    frameCells_.clear();
     if (frameBoxes_.empty()) return;
 
-    std::vector<float> pos, nrm, uv;
-    std::vector<unsigned char> col;
-    std::vector<unsigned short> idx;
+    struct CellAcc {
+        std::vector<float> pos, nrm, uv;
+        std::vector<unsigned char> col;
+        std::vector<unsigned short> idx;
+        Vector3 bMin{1e30f, 1e30f, 1e30f};
+        Vector3 bMax{-1e30f, -1e30f, -1e30f};
+        bool any = false;
+    };
+    constexpr float kCellSize = 300.0f;
+    std::unordered_map<int64_t, CellAcc> cells;
+    const auto cellKey = [](float x, float z) -> int64_t {
+        const int cx = static_cast<int>(std::floor(x / kCellSize));
+        const int cz = static_cast<int>(std::floor(z / kCellSize));
+        return (static_cast<int64_t>(cx) << 32) ^
+               static_cast<int64_t>(static_cast<uint32_t>(cz));
+    };
     const float tileSize = LightingSystem::tileSizeFor(SurfaceKind::Metal);
 
     for (const FrameBox& fb : frameBoxes_) {
+        CellAcc& c = cells[cellKey(fb.center.x, fb.center.z)];
+        auto& pos = c.pos;
+        auto& nrm = c.nrm;
+        auto& uv = c.uv;
+        auto& col = c.col;
+        auto& idx = c.idx;
         const size_t curVerts = pos.size() / 3;
-        if (curVerts + (fb.isPrism ? 48u : 24u) >= 65500u) break;
+        if (curVerts + (fb.isPrism ? 48u : 24u) >= 65500u) continue;
+
+        const auto growBounds = [&](const Vector3& pt) {
+            c.bMin.x = std::min(c.bMin.x, pt.x);
+            c.bMin.y = std::min(c.bMin.y, pt.y);
+            c.bMin.z = std::min(c.bMin.z, pt.z);
+            c.bMax.x = std::max(c.bMax.x, pt.x);
+            c.bMax.y = std::max(c.bMax.y, pt.y);
+            c.bMax.z = std::max(c.bMax.z, pt.z);
+            c.any = true;
+        };
 
         if (fb.isPrism) {
             const float rx = fb.size.x * 0.5f;
@@ -243,6 +272,7 @@ void BillboardSystem::bakeFrameMesh() {
                 col.push_back(static_cast<unsigned char>(std::clamp(fb.color.g * ao, 0.0f, 255.0f)));
                 col.push_back(static_cast<unsigned char>(std::clamp(fb.color.b * ao, 0.0f, 255.0f)));
                 col.push_back(255);
+                growBounds(p);
             };
             for (int k = 0; k < kSides; ++k) {
                 const int kn = (k + 1) % kSides;
@@ -275,6 +305,7 @@ void BillboardSystem::bakeFrameMesh() {
             col.push_back(static_cast<unsigned char>(std::clamp(fb.color.g * ao, 0.0f, 255.0f)));
             col.push_back(static_cast<unsigned char>(std::clamp(fb.color.b * ao, 0.0f, 255.0f)));
             col.push_back(255);
+            growBounds(vp[i]);
         }
         const int faceCount = vCount / 4;
         for (int f = 0; f < faceCount; ++f) {
@@ -286,20 +317,30 @@ void BillboardSystem::bakeFrameMesh() {
         }
     }
 
-    if (pos.empty() || idx.empty()) return;
-    frameMesh_.vertexCount = static_cast<int>(pos.size() / 3);
-    frameMesh_.triangleCount = static_cast<int>(idx.size() / 3);
-    frameMesh_.vertices = static_cast<float*>(RL_MALLOC(pos.size() * sizeof(float)));
-    frameMesh_.normals = static_cast<float*>(RL_MALLOC(nrm.size() * sizeof(float)));
-    frameMesh_.texcoords = static_cast<float*>(RL_MALLOC(uv.size() * sizeof(float)));
-    frameMesh_.colors = static_cast<unsigned char*>(RL_MALLOC(col.size()));
-    frameMesh_.indices = static_cast<unsigned short*>(RL_MALLOC(idx.size() * sizeof(unsigned short)));
-    std::memcpy(frameMesh_.vertices, pos.data(), pos.size() * sizeof(float));
-    std::memcpy(frameMesh_.normals, nrm.data(), nrm.size() * sizeof(float));
-    std::memcpy(frameMesh_.texcoords, uv.data(), uv.size() * sizeof(float));
-    std::memcpy(frameMesh_.colors, col.data(), col.size());
-    std::memcpy(frameMesh_.indices, idx.data(), idx.size() * sizeof(unsigned short));
-    UploadMesh(&frameMesh_, false);
+    frameCells_.reserve(cells.size());
+    for (auto& kv : cells) {
+        const CellAcc& c = kv.second;
+        if (!c.any || c.pos.empty() || c.idx.empty()) continue;
+        FrameCell fc;
+        fc.boundsMin = c.bMin;
+        fc.boundsMax = c.bMax;
+        fc.boundsCenter = Vector3Scale(Vector3Add(c.bMin, c.bMax), 0.5f);
+        fc.boundsRadius = Vector3Length(Vector3Scale(Vector3Subtract(c.bMax, c.bMin), 0.5f));
+        fc.mesh.vertexCount = static_cast<int>(c.pos.size() / 3);
+        fc.mesh.triangleCount = static_cast<int>(c.idx.size() / 3);
+        fc.mesh.vertices = static_cast<float*>(RL_MALLOC(c.pos.size() * sizeof(float)));
+        fc.mesh.normals = static_cast<float*>(RL_MALLOC(c.nrm.size() * sizeof(float)));
+        fc.mesh.texcoords = static_cast<float*>(RL_MALLOC(c.uv.size() * sizeof(float)));
+        fc.mesh.colors = static_cast<unsigned char*>(RL_MALLOC(c.col.size()));
+        fc.mesh.indices = static_cast<unsigned short*>(RL_MALLOC(c.idx.size() * sizeof(unsigned short)));
+        std::memcpy(fc.mesh.vertices, c.pos.data(), c.pos.size() * sizeof(float));
+        std::memcpy(fc.mesh.normals, c.nrm.data(), c.nrm.size() * sizeof(float));
+        std::memcpy(fc.mesh.texcoords, c.uv.data(), c.uv.size() * sizeof(float));
+        std::memcpy(fc.mesh.colors, c.col.data(), c.col.size());
+        std::memcpy(fc.mesh.indices, c.idx.data(), c.idx.size() * sizeof(unsigned short));
+        UploadMesh(&fc.mesh, false);
+        frameCells_.push_back(fc);
+    }
 }
 
 void BillboardSystem::configure(const CityLayout& layout, const Arena& arena,
@@ -517,9 +558,26 @@ void BillboardSystem::configure(const CityLayout& layout, const Arena& arena,
              boards_.size(), buildingCount_, roadsideCount_, flickeringCount_);
 }
 
-void BillboardSystem::queueFrames(const LightingSystem& lighting) const {
-    if (frameMesh_.vertexCount > 0) {
-        lighting.queueStaticCubeMesh(frameMesh_, SurfaceKind::Metal);
+void BillboardSystem::queueFrames(const LightingSystem& lighting,
+                                  const geom::Frustum* frustum,
+                                  const Vector3* cameraPos) const {
+    const float fogMax = LightingSystem::kFogEnd + 16.0f;
+    const float fogSq = fogMax * fogMax;
+    for (const FrameCell& fc : frameCells_) {
+        if (fc.mesh.vertexCount == 0) continue;
+        if (cameraPos != nullptr) {
+            const Vector3 clamped{
+                std::clamp(cameraPos->x, fc.boundsMin.x, fc.boundsMax.x),
+                std::clamp(cameraPos->y, fc.boundsMin.y, fc.boundsMax.y),
+                std::clamp(cameraPos->z, fc.boundsMin.z, fc.boundsMax.z),
+            };
+            if (Vector3DistanceSqr(*cameraPos, clamped) > fogSq) continue;
+        }
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(fc.boundsCenter, fc.boundsRadius)) {
+            continue;
+        }
+        lighting.queueStaticCubeMesh(fc.mesh, SurfaceKind::Metal);
     }
 }
 
@@ -531,11 +589,7 @@ void BillboardSystem::drawFaces(const LightingSystem& lighting,
 
     const float maxRange = LightingSystem::kFogEnd * 1.85f;
     const float maxRangeSq = maxRange * maxRange;
-
-    rlDrawRenderBatchActive();
-    rlActiveTextureSlot(0);
-    rlSetTexture(atlasTexture_.id);
-    rlBegin(RL_QUADS);
+    bool startedBatch = false;
 
     for (const BoardSign& b : boards_) {
         const float distSq = Vector3DistanceSqr(cameraPos, b.center);
@@ -543,10 +597,19 @@ void BillboardSystem::drawFaces(const LightingSystem& lighting,
         const float boundR = std::hypot(b.halfW, b.halfH) + 1.0f;
         if (frustum != nullptr && !frustum->intersectsSphere(b.center, boundR)) continue;
 
+        if (!startedBatch) {
+            rlDrawRenderBatchActive();
+            lighting.clearNormalMap();
+            rlActiveTextureSlot(0);
+            rlSetTexture(atlasTexture_.id);
+            rlCheckRenderBatchLimit(static_cast<int>(boards_.size()) * 8);
+            rlBegin(RL_QUADS);
+            startedBatch = true;
+        }
+
         float brightness = 1.0f;
         if (b.flickers) {
             brightness = LightingSystem::flickerLevel(b.flickerSeed, timeSec);
-            // Add occasional deep brownout sputter so flickering boards feel genuinely faulty
             if (brightness < 0.6f) brightness *= 0.45f;
         }
         const unsigned char r = static_cast<unsigned char>(
@@ -565,8 +628,6 @@ void BillboardSystem::drawFaces(const LightingSystem& lighting,
         const Vector3 uy = Vector3Scale(b.up, b.halfH);
 
         const auto emitSide = [&](const Vector3& c, const Vector3& n, const Vector3& rVec) {
-            rlCheckRenderBatchLimit(4);
-            // Alpha = 0 marks emissive unlit geometry in lighting.fs (glows at night + fog fades)
             rlColor4ub(r, g, bl, 0);
             rlNormal3f(n.x, n.y, n.z);
 
@@ -575,7 +636,6 @@ void BillboardSystem::drawFaces(const LightingSystem& lighting,
             const Vector3 trP = Vector3Add(Vector3Add(c, rVec), uy);
             const Vector3 tlP = Vector3Add(Vector3Subtract(c, rVec), uy);
 
-            // CCW facing +n
             rlTexCoord2f(u0, v1); rlVertex3f(blP.x, blP.y, blP.z);
             rlTexCoord2f(u1, v1); rlVertex3f(brP.x, brP.y, brP.z);
             rlTexCoord2f(u1, v0); rlVertex3f(trP.x, trP.y, trP.z);
@@ -589,8 +649,10 @@ void BillboardSystem::drawFaces(const LightingSystem& lighting,
         }
     }
 
-    rlEnd();
-    rlDrawRenderBatchActive();
-    rlActiveTextureSlot(0);
-    rlSetTexture(rlGetTextureIdDefault());
+    if (startedBatch) {
+        rlEnd();
+        rlDrawRenderBatchActive();
+        rlActiveTextureSlot(0);
+        rlSetTexture(rlGetTextureIdDefault());
+    }
 }

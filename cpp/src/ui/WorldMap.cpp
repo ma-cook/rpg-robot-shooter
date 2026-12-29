@@ -1,5 +1,7 @@
 #include "ui/WorldMap.hpp"
 
+#include "core/MatchConfig.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -78,11 +80,19 @@ void WorldMap::unloadResources() {
 
 void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& buildings) {
     arenaSize_ = std::max(100.0f, layout.arenaSize);
+    northExtension_ = std::max(0.0f, layout.northExtension);
+    southExtension_ = std::max(0.0f, layout.southExtension);
     roads_ = layout.roads;
+    circularRoad_ = layout.circularRoad;
+    centralTower_ = layout.centralTower;
     highway_ = layout.highway;
+    railway_ = layout.railway;
+    northFrontier_ = layout.northFrontier;
     basement_ = layout.basement;
     militaryBase_ = layout.militaryBase;
     baseFacilities_.clear();
+    southMilitaryBase_ = layout.southMilitaryBase;
+    southBaseFacilities_.clear();
     weaponsFactory_ = layout.weaponsFactory;
     factoryFacilities_.clear();
 
@@ -109,26 +119,31 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
     if (exploredMask_.empty()) return;
 
     const float half = arenaSize_ * 0.5f;
-    const float invSize = 1.0f / arenaSize_;
-    const float cellWorld = arenaSize_ / static_cast<float>(kFogGridSize);
+    const float totalZ = arenaSize_ + northExtension_ + southExtension_;
+    const float zMax = half + northExtension_;
+    const float invX = 1.0f / arenaSize_;
+    const float invZ = 1.0f / totalZ;
+    const float cellWorld = std::max(arenaSize_, totalZ) / static_cast<float>(kFogGridSize);
     // Feather 2 cells along the 200u circular rim for a clean antialiased border.
     const float feather = cellWorld * 1.8f;
     const float outerR = kRevealRadius + feather;
 
     // Map coordinates: u = (half - worldX) / arenaSize (-X is East/Right),
-    //                  v = (half - worldZ) / arenaSize (+Z is North/Up).
-    const float centerU = (half - worldX) * invSize;
-    const float centerV = (half - worldZ) * invSize;
-    const float radiusCells = outerR * invSize * static_cast<float>(kFogGridSize);
+    //                  v = (zMax - worldZ) / totalZ (+Z is North/Up).
+    const float centerU = (half - worldX) * invX;
+    const float centerV = (zMax - worldZ) * invZ;
+    const float radiusCellsX = outerR * invX * static_cast<float>(kFogGridSize);
+    const float radiusCellsY = outerR * invZ * static_cast<float>(kFogGridSize);
 
     const int cx = static_cast<int>(std::floor(centerU * static_cast<float>(kFogGridSize)));
     const int cy = static_cast<int>(std::floor(centerV * static_cast<float>(kFogGridSize)));
-    const int pad = static_cast<int>(std::ceil(radiusCells)) + 1;
+    const int padX = static_cast<int>(std::ceil(radiusCellsX)) + 1;
+    const int padY = static_cast<int>(std::ceil(radiusCellsY)) + 1;
 
-    const int minX = std::max(0, cx - pad);
-    const int maxX = std::min(kFogGridSize - 1, cx + pad);
-    const int minY = std::max(0, cy - pad);
-    const int maxY = std::min(kFogGridSize - 1, cy + pad);
+    const int minX = std::max(0, cx - padX);
+    const int maxX = std::min(kFogGridSize - 1, cx + padX);
+    const int minY = std::max(0, cy - padY);
+    const int maxY = std::min(kFogGridSize - 1, cy + padY);
 
     const float innerR = std::max(0.0f, kRevealRadius - feather * 0.5f);
     const float innerRSq = innerR * innerR;
@@ -136,7 +151,7 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
 
     for (int py = minY; py <= maxY; ++py) {
         const float v = (static_cast<float>(py) + 0.5f) / static_cast<float>(kFogGridSize);
-        const float wz = half - v * arenaSize_;
+        const float wz = zMax - v * totalZ;
         const float dz = wz - worldZ;
         const float dzSq = dz * dz;
         const size_t rowOff = static_cast<size_t>(py) * static_cast<size_t>(kFogGridSize);
@@ -198,6 +213,14 @@ void WorldMap::setMilitaryBase(const MilitaryBaseSystem* base) {
     }
 }
 
+void WorldMap::setSouthMilitaryBase(const MilitaryBaseSystem* base) {
+    southBaseFacilities_.clear();
+    if (base != nullptr && base->enabled()) {
+        southMilitaryBase_ = base->spec();
+        southBaseFacilities_ = base->facilityFootprints();
+    }
+}
+
 void WorldMap::setWeaponsFactory(const WeaponsFactorySystem* factory) {
     factoryFacilities_.clear();
     if (factory != nullptr && factory->enabled()) {
@@ -222,8 +245,10 @@ void WorldMap::restoreRevealPoints(const std::vector<Vector2>& points) {
 bool WorldMap::isExplored(float worldX, float worldZ) const {
     if (exploredMask_.empty()) return false;
     const float half = arenaSize_ * 0.5f;
+    const float totalZ = arenaSize_ + northExtension_ + southExtension_;
+    const float zMax = half + northExtension_;
     const float u = (half - worldX) / arenaSize_;
-    const float v = (half - worldZ) / arenaSize_;
+    const float v = (zMax - worldZ) / totalZ;
     const int px = std::clamp(static_cast<int>(u * static_cast<float>(kFogGridSize)),
                               0, kFogGridSize - 1);
     const int py = std::clamp(static_cast<int>(v * static_cast<float>(kFogGridSize)),
@@ -243,8 +268,10 @@ float WorldMap::exploredFraction() const {
 Vector2 WorldMap::worldToMapPixel(float worldX, float worldZ,
                                   const Rectangle& mapRect) const {
     const float half = arenaSize_ * 0.5f;
+    const float totalZ = arenaSize_ + northExtension_ + southExtension_;
+    const float zMax = half + northExtension_;
     const float u = (half - worldX) / arenaSize_;
-    const float v = (half - worldZ) / arenaSize_;
+    const float v = (zMax - worldZ) / totalZ;
     return Vector2{
         mapRect.x + u * mapRect.width,
         mapRect.y + v * mapRect.height,
@@ -328,9 +355,12 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     DrawText(closeHint, static_cast<int>(px + panelW - kPad - static_cast<float>(closeW)),
              static_cast<int>(py + 15.0f), 12, kTitleColor);
 
-    // Map canvas rectangle.
-    const Rectangle mapRect{px + kPad, py + kHeaderH + kPad, mapSide, mapSide};
-    const float scale = mapSide / arenaSize_;
+    // Map canvas rectangle (preserves exact world aspect ratio with north & south extensions).
+    const float totalZ = arenaSize_ + northExtension_ + southExtension_;
+    const float mapH = mapSide;
+    const float mapW = mapH * (arenaSize_ / totalZ);
+    const Rectangle mapRect{px + (panelW - mapW) * 0.5f, py + kHeaderH + kPad, mapW, mapH};
+    const float scale = mapW / arenaSize_;
 
     BeginScissorMode(static_cast<int>(mapRect.x), static_cast<int>(mapRect.y),
                      static_cast<int>(mapRect.width), static_cast<int>(mapRect.height));
@@ -338,25 +368,76 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     // 1. Wasteland base ground + 100-unit coordinate grid.
     DrawRectangleRec(mapRect, kGroundSand);
     const float half = arenaSize_ * 0.5f;
-    for (float coord = -half + 100.0f; coord < half; coord += 100.0f) {
+    const float zMin = -half - southExtension_;
+    const float zMax = half + northExtension_;
+    for (float coord = std::ceil(zMin / 100.0f) * 100.0f; coord < zMax; coord += 100.0f) {
         const Vector2 h0 = worldToMapPixel(-half, coord, mapRect);
         const Vector2 h1 = worldToMapPixel(half, coord, mapRect);
         DrawLineEx(h0, h1, 1.0f, kGridLine);
-        const Vector2 v0 = worldToMapPixel(coord, -half, mapRect);
-        const Vector2 v1 = worldToMapPixel(coord, half, mapRect);
+    }
+    for (float coord = -half + 100.0f; coord < half; coord += 100.0f) {
+        const Vector2 v0 = worldToMapPixel(coord, zMin, mapRect);
+        const Vector2 v1 = worldToMapPixel(coord, zMax, mapRect);
         DrawLineEx(v0, v1, 1.0f, kGridLine);
     }
 
-    // 2. Central underground basement footprint (subterranean outline).
+    // 1b. Northern Frontier: Deep E-W Canyon chasm, Mountain Range, Bridge & Blocked Tunnel.
+    if (northFrontier_.enabled) {
+        // Deep canyon gorge band.
+        const Vector2 cTL = worldToMapPixel(half, northFrontier_.northRimZ, mapRect);
+        const Vector2 cBR = worldToMapPixel(-half, northFrontier_.southRimZ, mapRect);
+        DrawRectangleRec(Rectangle{cTL.x, cTL.y, cBR.x - cTL.x, cBR.y - cTL.y},
+                         Color{16, 14, 14, 255});
+        DrawLineEx(Vector2{cTL.x, cTL.y}, Vector2{cBR.x, cTL.y}, 1.5f, Color{148, 114, 78, 220});
+        DrawLineEx(Vector2{cTL.x, cBR.y}, Vector2{cBR.x, cBR.y}, 1.5f, Color{148, 114, 78, 220});
+
+        // Northern mountain range massif band.
+        const Vector2 mTL = worldToMapPixel(half, northFrontier_.northLimitZ, mapRect);
+        const Vector2 mBR = worldToMapPixel(-half, northFrontier_.mountainStartZ, mapRect);
+        DrawRectangleRec(Rectangle{mTL.x, mTL.y, mBR.x - mTL.x, mBR.y - mTL.y},
+                         Color{58, 62, 68, 255});
+        DrawLineEx(Vector2{mTL.x, mBR.y}, Vector2{mBR.x, mBR.y}, 1.6f, Color{138, 148, 162, 220});
+
+        // Futuristic industrial canyon bridge spanning the gorge at x = 0.
+        const Vector2 bTL = worldToMapPixel(northFrontier_.bridgeHalfWidth,
+                                            northFrontier_.northRimZ + 4.0f, mapRect);
+        const Vector2 bBR = worldToMapPixel(-northFrontier_.bridgeHalfWidth,
+                                            northFrontier_.southRimZ - 4.0f, mapRect);
+        const Rectangle brRect{bTL.x, bTL.y, std::max(4.0f, bBR.x - bTL.x), bBR.y - bTL.y};
+        DrawRectangleRec(brRect, Color{78, 112, 134, 255});
+        DrawRectangleLinesEx(brRect, 1.4f, Color{96, 228, 255, 240});
+
+        // Blocked-off northern tunnel portal marker.
+        const Vector2 tp = worldToMapPixel(0.0f, northFrontier_.tunnelPortalZ, mapRect);
+        DrawRectangle(static_cast<int>(tp.x - 7.0f), static_cast<int>(tp.y - 4.0f),
+                      14, 8, Color{220, 62, 48, 255});
+    }
+
+    // 2. Central underground basement footprint (+ North side room outline).
     if (basement_.enabled) {
         const Vector2 bTL = worldToMapPixel(basement_.halfX, basement_.halfZ, mapRect);
         const Vector2 bBR = worldToMapPixel(-basement_.halfX, -basement_.halfZ, mapRect);
         const Rectangle bRect{bTL.x, bTL.y, bBR.x - bTL.x, bBR.y - bTL.y};
         DrawRectangleRec(bRect, kBasementFill);
         DrawRectangleLinesEx(bRect, 1.2f, kBasementOutline);
+        if (basement_.hasSideRoom) {
+            const Vector2 sTL = worldToMapPixel(basement_.sideRoomMaxX, basement_.sideRoomMaxZ, mapRect);
+            const Vector2 sBR = worldToMapPixel(basement_.sideRoomMinX, basement_.sideRoomMinZ, mapRect);
+            const Rectangle sRect{sTL.x, sTL.y, sBR.x - sTL.x, sBR.y - sTL.y};
+            DrawRectangleRec(sRect, kBasementFill);
+            DrawRectangleLinesEx(sRect, 1.2f, kBasementOutline);
+            if (basement_.hasSmallRobotFactory) {
+                const Vector2 fp = worldToMapPixel(basement_.factorySpawnPos.x,
+                                                   basement_.factorySpawnPos.z, mapRect);
+                DrawCircle(static_cast<int>(fp.x), static_cast<int>(fp.y), 4.5f,
+                           Color{56, 224, 255, 255});
+                DrawCircleLines(static_cast<int>(fp.x), static_cast<int>(fp.y), 7.0f,
+                                Color{220, 248, 255, 230});
+            }
+        }
     }
 
-    // 3. Roads (asphalt ribbons + subtle center line).
+    // 3. Roads (asphalt ribbons + subtle center line + circular central ring road).
     for (const CityRoad& road : roads_) {
         const Vector2 c = worldToMapPixel(road.center.x, road.center.z, mapRect);
         const float w = std::max(2.0f, road.half.x * 2.0f * scale);
@@ -375,6 +456,14 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                              rotDeg, kRoadStripe);
         }
     }
+    if (circularRoad_.enabled && circularRoad_.radius > 5.0f) {
+        const Vector2 cc = worldToMapPixel(circularRoad_.center.x, circularRoad_.center.z, mapRect);
+        const float rIn = std::max(1.0f, (circularRoad_.radius - circularRoad_.halfWidth) * scale);
+        const float rOut = std::max(rIn + 2.0f, (circularRoad_.radius + circularRoad_.halfWidth) * scale);
+        DrawRing(cc, rIn, rOut, 0.0f, 360.0f, 40, kRoadAsphalt);
+        DrawCircleLines(static_cast<int>(cc.x), static_cast<int>(cc.y),
+                        circularRoad_.radius * scale, kRoadStripe);
+    }
 
     // 4. Raised oval highway loop (segment lines).
     if (highway_.segmentCount >= 8) {
@@ -392,6 +481,38 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
             DrawLineEx(p0, p1, deckPx + 1.4f, kHighwayRail);
             DrawLineEx(p0, p1, deckPx, kHighwayDeck);
         }
+        // East-West highway cross-branch intersecting the Central Tower.
+        if (highway_.hasCentralCrossBranch) {
+            const Vector2 hE = worldToMapPixel(highway_.center.x - highway_.radiusX,
+                                               highway_.center.z, mapRect);
+            const Vector2 hW = worldToMapPixel(highway_.center.x + highway_.radiusX,
+                                               highway_.center.z, mapRect);
+            const float bPx = std::max(2.2f, highway_.crossBranchWidth * scale);
+            DrawLineEx(hE, hW, bPx + 1.4f, kHighwayRail);
+            DrawLineEx(hE, hW, bPx, kHighwayDeck);
+        }
+        // Curved highway on/off ramps.
+        for (const HighwayRampSpec& ramp : highway_.ramps) {
+            const float rampPx = std::max(2.0f, ramp.width * scale);
+            HighwayRampPoint prev = sampleHighwayRamp(highway_, ramp, 0.0f);
+            for (int k = 1; k <= 10; ++k) {
+                const HighwayRampPoint next =
+                    sampleHighwayRamp(highway_, ramp, static_cast<float>(k) / 10.0f);
+                DrawLineEx(worldToMapPixel(prev.x, prev.z, mapRect),
+                           worldToMapPixel(next.x, next.z, mapRect),
+                           rampPx, kHighwayDeck);
+                prev = next;
+            }
+        }
+    }
+
+    // 4b. South East-to-West raised double-track railway line.
+    if (railway_.enabled) {
+        const Vector2 r0 = worldToMapPixel(railway_.xMin, railway_.z, mapRect);
+        const Vector2 r1 = worldToMapPixel(railway_.xMax, railway_.z, mapRect);
+        const float railW = std::max(3.0f, railway_.width * scale);
+        DrawLineEx(r0, r1, railW + 1.5f, Color{192, 166, 98, 225});
+        DrawLineEx(r0, r1, railW * 0.65f, Color{58, 72, 90, 255});
     }
 
     // 5. Buildings (crisp architectural footprints, landmark tower accented).
@@ -408,6 +529,18 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         DrawRectangleRec(rect, b.landmark ? kLandmarkFill : kBuildingFill);
         DrawRectangleLinesEx(rect, b.landmark ? 1.5f : 1.0f,
                              b.landmark ? kLandmarkEdge : kBuildingEdge);
+    }
+    if (centralTower_.enabled) {
+        const Vector2 tl = worldToMapPixel(
+            centralTower_.center.x + centralTower_.halfX,
+            centralTower_.center.z + centralTower_.halfZ, mapRect);
+        const Vector2 br = worldToMapPixel(
+            centralTower_.center.x - centralTower_.halfX,
+            centralTower_.center.z - centralTower_.halfZ, mapRect);
+        const Rectangle cRect{tl.x, tl.y, std::max(4.0f, br.x - tl.x),
+                              std::max(4.0f, br.y - tl.y)};
+        DrawRectangleRec(cRect, kLandmarkFill);
+        DrawRectangleLinesEx(cRect, 1.8f, kLandmarkEdge);
     }
 
     // 5b. Fortified North AI Military Base perimeter & internal facilities.
@@ -430,6 +563,40 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                                std::max(3.0f, fbr.y - ftl.y)};
             DrawRectangleRec(fr, Fade(f.color, 0.72f));
             DrawRectangleLinesEx(fr, 1.2f, f.color);
+        }
+    }
+
+    // 5b2. South Robot Base (half-destroyed ruin in New Game, functional in Skirmish).
+    if (southMilitaryBase_.enabled) {
+        const Vector2 tl = worldToMapPixel(
+            southMilitaryBase_.center.x + southMilitaryBase_.halfX,
+            southMilitaryBase_.center.z + southMilitaryBase_.halfZ, mapRect);
+        const Vector2 br = worldToMapPixel(
+            southMilitaryBase_.center.x - southMilitaryBase_.halfX,
+            southMilitaryBase_.center.z - southMilitaryBase_.halfZ, mapRect);
+        const Rectangle baseRect{tl.x, tl.y, std::max(4.0f, br.x - tl.x),
+                                 std::max(4.0f, br.y - tl.y)};
+        const bool isRuined = southMilitaryBase_.ruined;
+        const bool isAllied = !isRuined && southMilitaryBase_.teamId == kPlayerTeam;
+        const Color fillCol = isRuined
+                                  ? Color{44, 40, 36, 175}
+                                  : (isAllied ? Color{24, 42, 64, 180}
+                                              : Color{48, 28, 30, 175});
+        const Color edgeCol = isRuined
+                                  ? Color{150, 134, 114, 215}
+                                  : (isAllied ? Color{76, 192, 255, 240}
+                                              : Color{235, 76, 66, 235});
+        DrawRectangleRec(baseRect, fillCol);
+        DrawRectangleLinesEx(baseRect, 2.2f, edgeCol);
+
+        for (const auto& f : southBaseFacilities_) {
+            const Vector2 ftl = worldToMapPixel(f.maxXZ.x, f.maxXZ.y, mapRect);
+            const Vector2 fbr = worldToMapPixel(f.minXZ.x, f.minXZ.y, mapRect);
+            const Rectangle fr{ftl.x, ftl.y, std::max(3.0f, fbr.x - ftl.x),
+                               std::max(3.0f, fbr.y - ftl.y)};
+            const Color fCol = isRuined ? Color{112, 106, 98, 200} : f.color;
+            DrawRectangleRec(fr, Fade(fCol, 0.72f));
+            DrawRectangleLinesEx(fr, 1.2f, fCol);
         }
     }
 

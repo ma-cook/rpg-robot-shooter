@@ -1,5 +1,7 @@
 #include "rpg/Inventory.hpp"
 
+#include "core/Input.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -159,6 +161,174 @@ void Inventory::clear() {
     for (InventorySlot& slot : slots_) {
         slot = InventorySlot{};
     }
+    closeContextMenu();
+}
+
+bool Inventory::scrapSlot(int index, std::string* messageOut) {
+    if (index < 0 || index >= kSlotCount) return false;
+    const InventorySlot src = slots_[static_cast<size_t>(index)];
+    if (src.empty() || !isActionableItem(src.id)) return false;
+
+    const char* itemName = itemDef(src.id).name;
+    // Destroy the item first so its freed slot & weight guarantee space for the
+    // +0.2t of Scrap Metal even if the cargo bay was completely full.
+    slots_[static_cast<size_t>(index)] = InventorySlot{};
+    if (contextOpen_ && contextSlot_ == index) closeContextMenu();
+
+    const float added = addItem(ItemId::ScrapMetal, kScrapItemYieldTons);
+    if (messageOut != nullptr) {
+        *messageOut = TextFormat("SCRAPPED %s (+%.1ft SCRAP)", itemName, added);
+    }
+    return true;
+}
+
+bool Inventory::openContextMenu(int slotIndex, Vector2 anchor) {
+    if (!open_ || slotIndex < 0 || slotIndex >= kSlotCount) return false;
+    const InventorySlot& slot = slots_[static_cast<size_t>(slotIndex)];
+    if (slot.empty() || !isActionableItem(slot.id)) {
+        closeContextMenu();
+        return false;
+    }
+    contextOpen_ = true;
+    contextSlot_ = slotIndex;
+    contextAnchor_ = anchor;
+    return true;
+}
+
+Inventory::ContextMenuLayout Inventory::computeContextMenuLayout() const {
+    ContextMenuLayout lay{};
+    constexpr float kMenuW = 216.0f;
+    constexpr float kHeaderH = 26.0f;
+    constexpr float kBtnH = 30.0f;
+    constexpr float kPad = 8.0f;
+    constexpr float kGap = 6.0f;
+    const float menuH = kHeaderH + kPad + kBtnH * 2.0f + kGap + kPad;
+
+    const float sw = static_cast<float>(std::max(1, GetScreenWidth()));
+    const float sh = static_cast<float>(std::max(1, GetScreenHeight()));
+    float x = contextAnchor_.x;
+    float y = contextAnchor_.y;
+    // If opening near the right edge (inventory sits on right side), shift left
+    // of the cursor so the entire dropdown stays comfortably on screen.
+    if (x + kMenuW > sw - 10.0f) {
+        x = std::max(10.0f, contextAnchor_.x - kMenuW);
+    }
+    if (y + menuH > sh - 10.0f) {
+        y = std::max(10.0f, sh - 10.0f - menuH);
+    }
+    lay.panel = Rectangle{x, y, kMenuW, menuH};
+    lay.equipBtn = Rectangle{x + kPad, y + kHeaderH + kPad * 0.7f,
+                             kMenuW - kPad * 2.0f, kBtnH};
+    lay.scrapBtn = Rectangle{x + kPad, lay.equipBtn.y + kBtnH + kGap,
+                             kMenuW - kPad * 2.0f, kBtnH};
+    return lay;
+}
+
+Inventory::ContextAction Inventory::handleContextMenuInput(int* outSlotIndex) {
+    if (!open_) {
+        closeContextMenu();
+        return ContextAction::None;
+    }
+    // Auto-close if the referenced slot was emptied or changed externally.
+    if (contextOpen_) {
+        if (contextSlot_ < 0 || contextSlot_ >= kSlotCount ||
+            slots_[static_cast<size_t>(contextSlot_)].empty() ||
+            !isActionableItem(slots_[static_cast<size_t>(contextSlot_)].id)) {
+            closeContextMenu();
+        }
+    }
+
+    const Vector2 mouse = GetMousePosition();
+
+    // Right-click (or Xbox X) on any weapon or part slot opens the dropdown.
+    if (InputManager::uiSecondaryPressed()) {
+        const int hit = hitTestSlot(mouse);
+        if (hit >= 0) {
+            const InventorySlot& slot = slots_[static_cast<size_t>(hit)];
+            if (!slot.empty() && isActionableItem(slot.id)) {
+                openContextMenu(hit, mouse);
+                if (outSlotIndex != nullptr) *outSlotIndex = hit;
+                return ContextAction::Consumed;
+            }
+        }
+        if (contextOpen_) {
+            closeContextMenu();
+            return ContextAction::Consumed;
+        }
+        return ContextAction::None;
+    }
+
+    // Left-click (or Xbox A) while dropdown is open: trigger Equip / Scrap or dismiss.
+    if (contextOpen_ && InputManager::uiConfirmPressed()) {
+        const ContextMenuLayout lay = computeContextMenuLayout();
+        const int targetSlot = contextSlot_;
+        if (CheckCollisionPointRec(mouse, lay.equipBtn)) {
+            closeContextMenu();
+            if (outSlotIndex != nullptr) *outSlotIndex = targetSlot;
+            return ContextAction::Equip;
+        }
+        if (CheckCollisionPointRec(mouse, lay.scrapBtn)) {
+            closeContextMenu();
+            if (outSlotIndex != nullptr) *outSlotIndex = targetSlot;
+            return ContextAction::Scrap;
+        }
+        closeContextMenu();
+        return ContextAction::Consumed;
+    }
+
+    return ContextAction::None;
+}
+
+void Inventory::drawContextMenu(const char* equipLabel) const {
+    if (!open_ || !contextOpen_) return;
+    if (contextSlot_ < 0 || contextSlot_ >= kSlotCount) return;
+    const InventorySlot& slot = slots_[static_cast<size_t>(contextSlot_)];
+    if (slot.empty() || !isActionableItem(slot.id)) return;
+
+    const ItemDef& def = itemDef(slot.id);
+    const ContextMenuLayout lay = computeContextMenuLayout();
+    const Vector2 mouse = GetMousePosition();
+    const bool hoverEquip = CheckCollisionPointRec(mouse, lay.equipBtn);
+    const bool hoverScrap = CheckCollisionPointRec(mouse, lay.scrapBtn);
+
+    // Subtle drop shadow + sleek sci-fi frame.
+    DrawRectangleRec(Rectangle{lay.panel.x + 3.0f, lay.panel.y + 4.0f,
+                               lay.panel.width, lay.panel.height},
+                     Color{0, 0, 0, 145});
+    DrawRectangleRec(lay.panel, Color{12, 18, 28, 248});
+    DrawRectangleLinesEx(lay.panel, 1.5f, Color{110, 210, 255, 225});
+
+    // Item header bar.
+    DrawRectangleRec(Rectangle{lay.panel.x + 1.0f, lay.panel.y + 1.0f,
+                               lay.panel.width - 2.0f, 24.0f},
+                     Color{20, 30, 44, 248});
+    DrawLineEx(Vector2{lay.panel.x, lay.panel.y + 25.0f},
+               Vector2{lay.panel.x + lay.panel.width, lay.panel.y + 25.0f},
+               1.0f, Color{90, 175, 225, 110});
+    DrawText(def.name, static_cast<int>(lay.panel.x + 10.0f),
+             static_cast<int>(lay.panel.y + 7.0f), 12, def.accent);
+
+    // 1. EQUIP button.
+    DrawRectangleRec(lay.equipBtn,
+                     hoverEquip ? Color{36, 78, 112, 245} : Color{22, 36, 52, 235});
+    DrawRectangleLinesEx(lay.equipBtn, 1.2f,
+                         hoverEquip ? Color{102, 242, 178, 255}
+                                    : Color{88, 178, 235, 180});
+    const char* eqText = (equipLabel != nullptr && equipLabel[0] != '\0') ? equipLabel : "EQUIP";
+    DrawText(eqText, static_cast<int>(lay.equipBtn.x + 10.0f),
+             static_cast<int>(lay.equipBtn.y + 9.0f), 12,
+             hoverEquip ? Color{185, 255, 220, 255} : kBodyText);
+
+    // 2. SCRAP (+0.2t) button with procedural scrap icon.
+    DrawRectangleRec(lay.scrapBtn,
+                     hoverScrap ? Color{96, 44, 34, 245} : Color{42, 24, 24, 235});
+    DrawRectangleLinesEx(lay.scrapBtn, 1.2f,
+                         hoverScrap ? Color{255, 168, 92, 255}
+                                    : Color{218, 112, 74, 185});
+    ui::drawScrapMetalIcon(lay.scrapBtn.x + 8.0f, lay.scrapBtn.y + 5.0f, 20.0f);
+    DrawText("SCRAP (+0.2t)", static_cast<int>(lay.scrapBtn.x + 34.0f),
+             static_cast<int>(lay.scrapBtn.y + 9.0f), 12,
+             hoverScrap ? Color{255, 220, 160, 255} : Color{242, 176, 118, 245});
 }
 
 Rectangle Inventory::overlayPanelRect() const {
@@ -267,12 +437,16 @@ void Inventory::drawOverlay() const {
         const float slotW = rect.width;
         const InventorySlot& slot = slots_[static_cast<size_t>(i)];
         const bool filled = !slot.empty();
+        const bool selected = contextOpen_ && contextSlot_ == i;
 
-        DrawRectangleRec(rect, filled ? kSlotFilledBg : kSlotBg);
-        DrawRectangleLinesEx(rect, 1.0f,
-                             filled ? (itemDef(slot.id).isWeapon ? Fade(itemDef(slot.id).accent, 0.85f)
-                                                                 : kSlotFilledBorder)
-                                    : kSlotBorder);
+        DrawRectangleRec(rect, selected ? Color{38, 52, 72, 245}
+                                        : (filled ? kSlotFilledBg : kSlotBg));
+        DrawRectangleLinesEx(
+            rect, selected ? 2.0f : 1.0f,
+            selected ? Color{110, 235, 255, 255}
+                     : (filled ? (itemDef(slot.id).isWeapon ? Fade(itemDef(slot.id).accent, 0.85f)
+                                                            : kSlotFilledBorder)
+                               : kSlotBorder));
 
         // Slot number badge.
         DrawText(TextFormat("%02d", i + 1), static_cast<int>(sx + 6.0f),
@@ -329,7 +503,7 @@ void Inventory::drawOverlay() const {
                Vector2{panelX + kPanelW - kPad, footerY - 5.0f}, 1.0f, kSlotBorder);
     DrawText(TextFormat("SLOTS %d/%d", usedSlotCount(), kSlotCount),
              static_cast<int>(panelX + kPad), static_cast<int>(footerY), 11, kMutedText);
-    const char* footerHint = "[E] EXAMINE WRECKAGE";
+    const char* footerHint = "[RMB] EQUIP / SCRAP";
     const int fhW = MeasureText(footerHint, 11);
     DrawText(footerHint, static_cast<int>(panelX + kPanelW - kPad - fhW),
              static_cast<int>(footerY), 11, kTitleText);

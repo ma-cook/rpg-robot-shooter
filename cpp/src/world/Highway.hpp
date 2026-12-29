@@ -77,8 +77,31 @@ public:
     /** Deck top height for this highway (world units). */
     [[nodiscard]] float deckTop() const { return deckTop_; }
 
+    /**
+     * Draw the highway using 8 frustum/fog-culled angular sector caches when
+     * intact (falling back cleanly to Building::draw during active collapse).
+     */
+    void draw(const LightingSystem* lighting, const geom::Frustum* frustum,
+              const Vector3* cameraPos) const;
+
 private:
+    struct SectorCache {
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        Vector3 boundsCenter{};
+        float boundsRadius = 0.0f;
+        std::unique_ptr<StaticCubeMeshCache> cache;
+        std::unique_ptr<bool> dirtyFlag;
+        double lastBakeTime = -10.0;
+        int aliveCount = 0;
+        bool built = false;
+    };
+    static constexpr int kSectorCount = 8;
+
     [[nodiscard]] bool nearHighwayFootprint(const Vector3& pos) const;
+    [[nodiscard]] int sectorIndexFor(const Vector3& pt) const;
+    void initSectorCaches() const;
+    void bakeSector(int sectorIdx) const;
 
     std::vector<RampSurface> ramps_;
     std::vector<const BuildingPiece*> surfacePieces_;  // pre-filtered HighwayDeck + HighwayRail
@@ -86,10 +109,14 @@ private:
     float deckTop_ = 9.6f;
     // Fast oval-ring / AABB early-out parameters.
     bool isOval_ = false;
+    bool hasCrossBranch_ = false;
+    float crossBranchHalfW_ = 9.0f;
     Vector3 ringCenter_{};
     float ringRadiusX_ = 0.0f;
     float ringRadiusZ_ = 0.0f;
     float ringBandPad_ = 32.0f;
+    mutable std::vector<SectorCache> sectorCaches_;
+    mutable bool sectorCachesBuilt_ = false;
 
     friend Highway createHighway(const Vector3& center, float halfLength,
                                  DamageSystem& damageSystem);

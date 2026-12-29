@@ -170,4 +170,17 @@ private:
     bool seekingHighGround_ = false;     // pathing to the highway deck
     float highGroundTimer_ = 0.0f;       // opportunism cooldown
     Vector3 highGroundTarget_{};
+
+    // Short-lived LOS cache for the locked target + reusable scratch buffers
+    // to eliminate per-think heap allocations during heavy firefights.
+    const Damageable* cachedLosEntity_ = nullptr;
+    bool cachedLosResult_ = false;
+    float cachedLosTimer_ = 0.0f;
+    struct CoverCandidate {
+        Vector3 point;
+        float score;
+    };
+    mutable std::vector<TacticalMap::CoverPoint> coverQueryScratch_;
+    mutable std::vector<CoverCandidate> coverCandidatesScratch_;
+    mutable std::vector<Vector3> testPathScratch_;
 };

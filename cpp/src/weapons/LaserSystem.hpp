@@ -35,13 +35,17 @@
 #include "world/Arena.hpp"
 
 class LightingSystem;
+class SoundSystem;
 
 class LaserSystem {
 public:
-    /** Bolt flight speed (units/second). */
-    static constexpr float kBoltSpeed = 100.0f;
-    /** Visible length of the glowing bolt slug. */
-    static constexpr float kBoltLength = 1.2f;
+    /** Bolt flight speed (units/second; +20% faster than original 100 u/s). */
+    static constexpr float kBoltSpeed = 120.0f;
+    /** Default / per-weapon visible lengths of the glowing bolt slug. */
+    static constexpr float kBoltLength = 1.25f;
+    static constexpr float kHandgunBoltLength = 0.90f;
+    static constexpr float kGatlingBoltLength = 0.96f;
+    static constexpr float kRifleBoltLength = 1.48f;
     /** Damage dealt per pistol laser bolt. */
     static constexpr float kBeamDamage = 5.0f;
     static constexpr float kPistolDamage = kBeamDamage;
@@ -51,15 +55,43 @@ public:
     static constexpr float kPistolRange = 200.0f;
     static constexpr float kRifleRange = 350.0f;
     static constexpr float kBeamRange = kPistolRange;
-    /** Bolt visuals: outer coloured glow and its bright inner core. */
+    /** Bolt visuals: per-weapon outer coloured glow and bright inner core radii. */
     static constexpr float kBoltGlowRadius = 0.075f;
     static constexpr float kBoltCoreRadius = 0.026f;
+    static constexpr float kHandgunGlowRadius = 0.054f;
+    static constexpr float kHandgunCoreRadius = 0.019f;
+    static constexpr float kGatlingGlowRadius = 0.060f;
+    static constexpr float kGatlingCoreRadius = 0.021f;
+    static constexpr float kRifleGlowRadius = 0.084f;
+    static constexpr float kRifleCoreRadius = 0.029f;
     /** Impact burst where a bolt is consumed. */
-    static constexpr float kImpactLifetime = 0.20f;
-    static constexpr float kImpactRadius = 0.55f;
+    static constexpr float kImpactLifetime = 0.22f;
+    static constexpr float kImpactRadius = 0.68f;
     /** Brief flash at the barrel tip when a bolt leaves. */
-    static constexpr float kMuzzleFlashLifetime = 0.07f;
-    static constexpr float kMuzzleFlashRadius = 0.20f;
+    static constexpr float kMuzzleFlashLifetime = 0.075f;
+    static constexpr float kMuzzleFlashRadius = 0.26f;
+
+    struct BoltDimensions {
+        float length = kBoltLength;
+        float coreRadius = kBoltCoreRadius;
+        float glowRadius = kBoltGlowRadius;
+        float flashScale = 1.0f;
+    };
+
+    [[nodiscard]] static BoltDimensions dimensionsFor(LaserWeaponKind kind) {
+        switch (kind) {
+            case LaserWeaponKind::Handgun:
+                return BoltDimensions{kHandgunBoltLength, kHandgunCoreRadius,
+                                      kHandgunGlowRadius, 0.78f};
+            case LaserWeaponKind::Gatling:
+                return BoltDimensions{kGatlingBoltLength, kGatlingCoreRadius,
+                                      kGatlingGlowRadius, 0.84f};
+            case LaserWeaponKind::Rifle:
+                return BoltDimensions{kRifleBoltLength, kRifleCoreRadius,
+                                      kRifleGlowRadius, 1.14f};
+        }
+        return BoltDimensions{};
+    }
 
     LaserSystem(DamageSystem& damageSystem, const Arena* arena,
                 LightingSystem* lighting = nullptr);
@@ -67,6 +99,8 @@ public:
 
     LaserSystem(const LaserSystem&) = delete;
     LaserSystem& operator=(const LaserSystem&) = delete;
+
+    void setSoundSystem(SoundSystem* sound) { sound_ = sound; }
 
     /** Result of the authoritative muzzle -> aim raycast used by fire(). */
     struct BeamTrace {
@@ -84,7 +118,8 @@ public:
      */
     [[nodiscard]] BeamTrace traceBeam(const Vector3& muzzle, const Vector3& aimPoint,
                                       const Damageable* source,
-                                      float rangeOverride = -1.0f) const;
+                                      float rangeOverride = -1.0f,
+                                      bool includeDebris = true) const;
 
     /**
      * True when either firing arm's authoritative trace would hit a live
@@ -117,8 +152,8 @@ public:
     /** Live bolt count (diagnostics/tests). */
     [[nodiscard]] int boltCount() const { return static_cast<int>(bolts_.size()); }
 
-    /** Draw live bolts and flashes (call inside BeginMode3D, after scene geometry). */
-    void draw() const;
+    /** Draw live bolts and flashes (call inside BeginMode3D, after lighting.endLighting()). */
+    void draw(const Vector3& cameraPos = Vector3{0.0f, 5.0f, -10.0f}) const;
 
 private:
     struct Bolt {
@@ -132,14 +167,16 @@ private:
         bool projectile = false; // true = physical bolt: hit-tests per frame in flight
         float damage = kBeamDamage;
         const Damageable* source = nullptr;
+        LaserWeaponKind weaponKind = LaserWeaponKind::Handgun;
     };
 
-    /** Expanding sphere burst; `muzzle` variants are the small barrel pop. */
+    /** Expanding radial bloom burst; `muzzle` variants are the crisp barrel pop. */
     struct Flash {
         Vector3 position{};
         bool friendly = false;
         bool muzzle = false;
         float age = 0.0f;
+        LaserWeaponKind weaponKind = LaserWeaponKind::Handgun;
     };
 
     /**
@@ -149,20 +186,31 @@ private:
      */
     float fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
                    const Damageable* source, float range = kBeamRange,
-                   float damage = kBeamDamage);
+                   float damage = kBeamDamage,
+                   LaserWeaponKind weaponKind = LaserWeaponKind::Handgun);
     void spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimPoint,
                              const Damageable* source, float range = kBeamRange,
-                             float damage = kBeamDamage);
+                             float damage = kBeamDamage,
+                             LaserWeaponKind weaponKind = LaserWeaponKind::Handgun);
+    void playImpactSound(const Damageable& target, RobotPart part, bool hadShield,
+                         LaserWeaponKind weaponKind, const Vector3& impactPoint) const;
 
     /** Draw one glowing cylinder from `tail` to `head` with the given radius. */
     void drawSlug(const Vector3& tail, const Vector3& head, float length, float radius,
                   const Material& material) const;
-    /** Draw an additive sphere flash with a per-draw color. */
-    void drawSphereFlash(const Vector3& position, float radius, const Color& color) const;
+    /** Emit a camera-aligned soft glow ribbon stretched from `tail` to `head`. */
+    static void emitBeamRibbon(const Vector3& tail, const Vector3& head,
+                               const Vector3& cameraPos, float halfWidth,
+                               const Color& color);
+    /** Emit a camera-facing soft radial bloom quad centered at `position`. */
+    static void emitBillboardQuad(const Vector3& position, const Vector3& right,
+                                  const Vector3& up, float halfW, float halfH,
+                                  const Color& color);
 
     DamageSystem& damageSystem_;
     const Arena* arena_;
     LightingSystem* lighting_ = nullptr;  // muzzle/impact flash lights (may be null)
+    SoundSystem* sound_ = nullptr;        // shield/robot impact SFX (may be null)
     float beamRange_ = kBeamRange;
     float muzzleFlashLightCooldown_ = 0.0f;
     float impactFlashLightCooldown_ = 0.0f;
@@ -171,12 +219,14 @@ private:
 
     /** Shared +Y unit cylinder stretched per bolt (radius scale x/z, length y). */
     Mesh cylinder_{};
-    /** Shared unit sphere scaled per flash. */
-    Mesh sphere_{};
-    Material playerGlowMaterial_{};
-    Material aiGlowMaterial_{};
+    /** Procedural soft radial bloom sprite (head flares, muzzle & impact halos). */
+    Texture2D radialGlowTex_{};
+    /** Procedural soft volumetric plasma-streak sprite (outer beam aura ribbon). */
+    Texture2D beamGlowTex_{};
+    Material playerOuterMaterial_{};
+    Material aiOuterMaterial_{};
+    Material playerMidMaterial_{};
+    Material aiMidMaterial_{};
     Material playerCoreMaterial_{};
     Material aiCoreMaterial_{};
-    /** Diffuse color mutated per flash draw (draw() is const). */
-    mutable Material flashMaterial_{};
 };

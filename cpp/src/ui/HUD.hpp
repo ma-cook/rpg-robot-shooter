@@ -12,6 +12,7 @@ struct HudTarget {
     bool visible = false;
     bool ally = false;
     int number = 1;
+    const char* classTag = nullptr;
 };
 
 /** World-space XZ rectangle shown on the minimap (building, deck strip...). */
@@ -28,6 +29,7 @@ struct MinimapBlip {
 
 enum class HudGameOverAction {
     None,
+    Respawn,
     Restart,
     MainMenu,
 };
@@ -72,7 +74,13 @@ public:
                        const std::vector<MinimapBlip>& blips);
 
     void setPointerLocked(bool locked);
-    void showGameOver(const char* winnerText);
+    void showGameOver(const char* winnerText, bool allowRespawn = false);
+    void clearGameOver() {
+        gameOver_ = false;
+        allowRespawn_ = false;
+        gameOverAction_ = HudGameOverAction::None;
+    }
+    [[nodiscard]] bool isRespawnAvailable() const { return gameOver_ && allowRespawn_; }
 
     void draw();
 
@@ -110,6 +118,7 @@ private:
     float rocketReady_ = -1.0f;  // < 0 hides the rocket row
     bool pointerLocked_ = false;
     bool gameOver_ = false;
+    bool allowRespawn_ = false;
     const char* winnerText_ = "";
     HudGameOverAction gameOverAction_ = HudGameOverAction::None;
 

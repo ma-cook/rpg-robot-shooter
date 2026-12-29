@@ -11,6 +11,8 @@ enum class SurfaceKind {
     Sidewalk,
     Sand,
     FacadeTrim,
+    IndustrialFloor,  // factory floor: saw-cut slabs, diamond tread plate, drain grates, oil stains
+    IndustrialWall,   // factory wall: corrugated steel cladding, riveted lap seams, rust streaks
     Count,
 };
 
@@ -55,6 +57,10 @@ public:
         return diffuse_[static_cast<int>(SurfaceKind::FacadeTrim)];
     }
     [[nodiscard]] const Texture2D& robotMetalTexture() const { return robotMetal_; }
+    [[nodiscard]] const Texture2D& robotMetalNormalTexture() const {
+        return robotMetalNormal_.id != 0 ? robotMetalNormal_ : flatNormal_;
+    }
+    [[nodiscard]] bool hasRobotMetalNormal() const { return robotMetalNormal_.id != 0; }
     [[nodiscard]] const Texture2D& whiteTexture() const {
         return diffuse_[static_cast<int>(SurfaceKind::Default)];
     }
@@ -63,6 +69,7 @@ private:
     Texture2D diffuse_[kSurfaceKindCount]{};
     Texture2D normal_[kSurfaceKindCount]{};
     Texture2D robotMetal_{};
+    Texture2D robotMetalNormal_{};
     Texture2D flatNormal_{};
     bool ready_ = false;
 };

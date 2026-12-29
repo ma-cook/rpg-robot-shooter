@@ -1,5 +1,7 @@
 #include "ui/MainMenu.hpp"
 
+#include "core/Input.hpp"
+
 namespace {
 constexpr Color kMenuBg{11, 14, 20, 245};         // rgba(11, 14, 20, 0.96)
 constexpr Color kTitle{140, 235, 255, 242};       // rgba(140, 235, 255, 0.95)
@@ -32,7 +34,7 @@ MainMenu::MainMenu() {
                               subtitleW, 20.0f};
 
     static constexpr const char* kLabels[5] = {
-        "New Game (30 AI)", "Load Game", "Skirmish", "Options", "Quit",
+        "New Game", "Load Game", "Skirmish", "Options", "Quit",
     };
     float y = subtitleArea_.y + subtitleArea_.height + 16.0f;
     for (int i = 0; i < 5; i++) {
@@ -46,8 +48,8 @@ MainMenu::MainMenu() {
 MainMenuAction MainMenu::update() {
     if (removed_) return MainMenuAction::None;
 
-    // Click = press + release on a button (the DOM 'click' event).
-    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+    // Click = press + release on a button (or Xbox A on hovered button).
+    if (InputManager::uiConfirmReleased()) {
         if (hovered(buttons_[0])) {
             removed_ = true;  // New Game: the menu removes itself, then starts
             return MainMenuAction::NewGame;

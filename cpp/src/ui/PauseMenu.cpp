@@ -1,5 +1,7 @@
 #include "ui/PauseMenu.hpp"
 
+#include "core/Input.hpp"
+
 #include <algorithm>
 
 namespace {
@@ -75,7 +77,7 @@ PauseMenuResult PauseMenu::update(const std::string& saveDir) {
     const float cy = static_cast<float>(GetScreenHeight()) * 0.5f;
 
     if (page_ == PauseMenuPage::Root) {
-        if (IsKeyPressed(KEY_ESCAPE)) {
+        if (InputManager::uiBackPressed()) {
             close();
             return PauseMenuResult{PauseMenuResultKind::Resume, -1};
         }
@@ -92,7 +94,7 @@ PauseMenuResult PauseMenu::update(const std::string& saveDir) {
         const Rectangle loadRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 3.0f, kBtnW, kBtnH};
         const Rectangle quitRect{cx - kBtnW * 0.5f, startY + (kBtnH + kGap) * 4.0f, kBtnW, kBtnH};
 
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+        if (InputManager::uiConfirmReleased()) {
             if (rectHovered(resumeRect)) {
                 close();
                 return PauseMenuResult{PauseMenuResultKind::Resume, -1};
@@ -121,7 +123,7 @@ PauseMenuResult PauseMenu::update(const std::string& saveDir) {
 
     // SaveSlots or LoadSlots (10 slots in a 2 x 5 grid).
     const bool isSave = page_ == PauseMenuPage::SaveSlots;
-    if (IsKeyPressed(KEY_ESCAPE)) {
+    if (InputManager::uiBackPressed()) {
         if (loadOnlyFromMain_) {
             close();
             return PauseMenuResult{PauseMenuResultKind::BackToMainMenu, -1};
@@ -144,7 +146,7 @@ PauseMenuResult PauseMenu::update(const std::string& saveDir) {
 
     const Rectangle backRect{cx - 105.0f, panelY + kPanelH - 58.0f, 210.0f, 40.0f};
 
-    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+    if (InputManager::uiConfirmReleased()) {
         if (rectHovered(backRect)) {
             if (loadOnlyFromMain_) {
                 close();

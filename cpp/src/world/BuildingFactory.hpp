@@ -172,6 +172,8 @@ struct BuildingPiece : Damageable {
     Color baseColor{};
     /** Running scorch multiplier (darkens a little on every hit). */
     float scorch = 1.0f;
+    /** Scorch value captured when this piece was last baked into a static VBO. */
+    mutable float bakedScorch = 1.0f;
     /**
      * Scorch at creation: weathered rubble is born dark, so damage detection
      * compares against this baseline instead of an absolute value.
@@ -211,6 +213,11 @@ struct BuildingPiece : Damageable {
     float fallRoll = 0.0f;
     /** Staggered start so a collapse cascades instead of moving as one block. */
     float fallDelay = 0.0f;
+    /** Delayed collapse for metal pillars / corner fins (collapses 0.5s after floor collapse). */
+    bool pillarCollapsePending = false;
+    float pillarCollapseDelay = 0.0f;
+    float pillarTargetTopY = 0.0f;
+    float pillarCollapseVel = 0.0f;
     /** A falling piece damages a robot at most once. */
     bool hasHitRobot = false;
     /** Non-owning pointer to the owning Building's heap-stable cache-dirty flag. */
@@ -346,8 +353,12 @@ struct Building {
     [[nodiscard]] bool canUseMidLod() const {
         return allowSilhouette && silhouetteValid && !runtimeDamage && floors > 0;
     }
-    /** Append near-tier Standing pieces + mounts + VisualDecor into `out`. Returns alive count. */
-    int appendNearGeometry(BakedSurfaceBuffers& out) const;
+    /** Append near-tier Standing pieces + mounts + VisualDecor into `out`.
+     *  When `sectorIdx >= 0 && sectorCount > 0`, includes only pieces/decors
+     *  whose XZ angle around `sectorOrigin` falls in that angular sector. */
+    int appendNearGeometry(BakedSurfaceBuffers& out,
+                           int sectorIdx = -1, int sectorCount = 0,
+                           const Vector3& sectorOrigin = Vector3{}) const;
     /** Append 3-4 box textured/normal-mapped Mid-LOD shell into `out`. */
     void appendMidLodGeometry(BakedSurfaceBuffers& out) const;
     /** Merge the intact Standing pieces into renderCache (budgeted caller). */
@@ -407,6 +418,9 @@ struct Building {
 
     /** Mark every alive standing piece above `floor` (plus the roof) as Falling. */
     void triggerCollapse(int floor);
+    /** Schedule standing metal pillars & full-height corner fins to collapse
+     *  down to `floor`'s height `delaySec` seconds after the floor collapses. */
+    void schedulePillarCollapse(int floor, float delaySec = 0.5f);
 };
 
 /**
@@ -418,6 +432,9 @@ struct Building {
  */
 Building createBuilding(const Vector3& position, DamageSystem& damageSystem,
                         int seed = 0, BuildingDecay decay = BuildingDecay::None);
+
+/** Upload accumulated surface buffers into a StaticCubeMeshCache (shared by Highway sectors). */
+void uploadBakedSurfaceBuffers(const BakedSurfaceBuffers& buf, StaticCubeMeshCache& out);
 
 /** Create a building from a full layout spec (shape, yaw, low-rise override). */
 Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem);

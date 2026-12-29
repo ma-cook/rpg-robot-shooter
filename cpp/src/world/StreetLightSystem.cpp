@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
 
 namespace {
 // Lamp-post candidates around the road network; the radius activation picks
@@ -35,14 +36,15 @@ constexpr Color kLensColor = ColorHex(0xffc56a);
 StreetLightSystem::StreetLightSystem(LightingSystem* lighting) : lighting_(lighting) {}
 
 StreetLightSystem::~StreetLightSystem() {
-    poleCache_.reset();
+    poleCells_.clear();
     if (lighting_ == nullptr) return;
     for (int id : lightIds_) lighting_->unregisterPointLight(id);
 }
 
 void StreetLightSystem::init(const std::vector<Arena::RoadSegment>& roads,
                              const Arena* arena) {
-    poleCache_.reset();
+    poleCells_.clear();
+    poleCacheBuilt_ = false;
     generateLights(roads, arena);
     ready_ = true;
     TraceLog(LOG_INFO, "STREETLIGHTS: Generated %zu lamp posts", lights_.size());
@@ -250,24 +252,20 @@ void StreetLightSystem::update(float dt, const Vector3& cameraPos) {
         }
     }
 
-    // Activate in-radius lamps, nearest first.
-    struct Ranked {
-        float distance;
-        StreetLight* lamp;
-    };
-    std::vector<Ranked> candidates;
-    candidates.reserve(lights_.size());
+    // Activate in-radius lamps, nearest first (reusing scratch buffer).
+    candidatesScratch_.clear();
+    candidatesScratch_.reserve(lights_.size());
     for (StreetLight& light : lights_) {
         if (light.lightId >= 0) continue;
         const float dx = light.head.x - cameraPos.x;
         const float dz = light.head.z - cameraPos.z;
         const float dSq = dx * dx + dz * dz;
         if (dSq > radiusSq) continue;
-        candidates.push_back(Ranked{dSq, &light});
+        candidatesScratch_.push_back(RankedLamp{dSq, &light});
     }
-    std::sort(candidates.begin(), candidates.end(),
-              [](const Ranked& a, const Ranked& b) { return a.distance < b.distance; });
-    for (const Ranked& candidate : candidates) {
+    std::sort(candidatesScratch_.begin(), candidatesScratch_.end(),
+              [](const RankedLamp& a, const RankedLamp& b) { return a.distance < b.distance; });
+    for (const RankedLamp& candidate : candidatesScratch_) {
         if (lighting_->managedLightCount() >= lighting_->managedLightBudget()) break;
         candidate.lamp->lightId = registerLamp(*candidate.lamp);
     }
@@ -283,9 +281,10 @@ void StreetLightSystem::update(float dt, const Vector3& cameraPos) {
 }
 
 void StreetLightSystem::ensurePoleCache() const {
-    if (poleCache_ || lights_.empty() || lighting_ == nullptr || !lighting_->isReady()) {
+    if (poleCacheBuilt_ || lights_.empty() || lighting_ == nullptr || !lighting_->isReady()) {
         return;
     }
+    poleCacheBuilt_ = true;
 
     struct Acc {
         std::vector<float> pos;
@@ -294,12 +293,25 @@ void StreetLightSystem::ensurePoleCache() const {
         std::vector<unsigned char> col;
         std::vector<unsigned short> idx;
     };
-    Acc acc[kSurfaceKindCount];
+    struct CellAcc {
+        Acc acc[kSurfaceKindCount];
+        Vector3 bMin{1e30f, 1e30f, 1e30f};
+        Vector3 bMax{-1e30f, -1e30f, -1e30f};
+        bool any = false;
+    };
+    constexpr float kCellSize = 300.0f;
+    std::unordered_map<int64_t, CellAcc> cells;
+    const auto cellKey = [](float x, float z) -> int64_t {
+        const int cx = static_cast<int>(std::floor(x / kCellSize));
+        const int cz = static_cast<int>(std::floor(z / kCellSize));
+        return (static_cast<int64_t>(cx) << 32) ^
+               static_cast<int64_t>(static_cast<uint32_t>(cz));
+    };
 
-    const auto appendCube = [&](SurfaceKind surface, const Vector3& center,
+    const auto appendCube = [&](CellAcc& cell, SurfaceKind surface, const Vector3& center,
                                 const Vector3& size, Color color,
                                 float yaw, float taper) {
-        Acc& a = acc[static_cast<int>(surface)];
+        Acc& a = cell.acc[static_cast<int>(surface)];
         if (a.pos.size() / 3 + LightingSystem::kCubeVertexCount >= 65500) return;
         Vector3 vPos[LightingSystem::kCubeVertexCount];
         Vector3 vNrm[LightingSystem::kCubeVertexCount];
@@ -314,6 +326,13 @@ void StreetLightSystem::ensurePoleCache() const {
             a.uv.push_back(vUv[i].x);   a.uv.push_back(vUv[i].y);
             a.col.push_back(color.r);   a.col.push_back(color.g);
             a.col.push_back(color.b);   a.col.push_back(color.a);
+            cell.bMin.x = std::min(cell.bMin.x, vPos[i].x);
+            cell.bMin.y = std::min(cell.bMin.y, vPos[i].y);
+            cell.bMin.z = std::min(cell.bMin.z, vPos[i].z);
+            cell.bMax.x = std::max(cell.bMax.x, vPos[i].x);
+            cell.bMax.y = std::max(cell.bMax.y, vPos[i].y);
+            cell.bMax.z = std::max(cell.bMax.z, vPos[i].z);
+            cell.any = true;
         }
         for (int face = 0; face < 6; ++face) {
             const unsigned short fb = static_cast<unsigned short>(base + face * 4);
@@ -325,62 +344,98 @@ void StreetLightSystem::ensurePoleCache() const {
     };
 
     for (const StreetLight& light : lights_) {
-        appendCube(SurfaceKind::Concrete,
+        CellAcc& cell = cells[cellKey(light.base.x, light.base.z)];
+        appendCube(cell, SurfaceKind::Concrete,
                    Vector3{light.base.x, 0.24f, light.base.z},
                    Vector3{0.46f, 0.34f, 0.46f}, ColorHex(0x888c92), 0.0f, 0.68f);
-        appendCube(SurfaceKind::Metal,
+        appendCube(cell, SurfaceKind::Metal,
                    Vector3{light.base.x, kPoleHeight * 0.5f, light.base.z},
                    Vector3{kPoleHalfWidth * 2.2f, kPoleHeight, kPoleHalfWidth * 2.2f},
                    ColorHex(0x78808a), 0.0f, 0.62f);
-        appendCube(SurfaceKind::Metal,
+        appendCube(cell, SurfaceKind::Metal,
                    Vector3{light.base.x + light.towardRoad.x * kArmReach * 0.5f,
                            kLampY + 0.14f,
                            light.base.z + light.towardRoad.z * kArmReach * 0.5f},
                    Vector3{0.10f, 0.10f, kArmReach}, ColorHex(0x78808a), light.yaw, 0.85f);
-        appendCube(SurfaceKind::Metal, light.head, Vector3{0.58f, 0.22f, 0.42f},
+        appendCube(cell, SurfaceKind::Metal, light.head, Vector3{0.58f, 0.22f, 0.42f},
                    kHousingColor, light.yaw, 0.72f);
     }
 
-    auto cache = std::make_unique<StaticCubeMeshCache>();
-    for (int s = 0; s < kSurfaceKindCount; ++s) {
-        const Acc& a = acc[s];
-        if (a.pos.empty()) continue;
-        Mesh m{};
-        m.vertexCount = static_cast<int>(a.pos.size() / 3);
-        m.triangleCount = static_cast<int>(a.idx.size() / 3);
-        m.vertices = static_cast<float*>(RL_MALLOC(a.pos.size() * sizeof(float)));
-        m.normals = static_cast<float*>(RL_MALLOC(a.nrm.size() * sizeof(float)));
-        m.texcoords = static_cast<float*>(RL_MALLOC(a.uv.size() * sizeof(float)));
-        m.colors = static_cast<unsigned char*>(RL_MALLOC(a.col.size()));
-        m.indices = static_cast<unsigned short*>(RL_MALLOC(a.idx.size() * sizeof(unsigned short)));
-        std::memcpy(m.vertices, a.pos.data(), a.pos.size() * sizeof(float));
-        std::memcpy(m.normals, a.nrm.data(), a.nrm.size() * sizeof(float));
-        std::memcpy(m.texcoords, a.uv.data(), a.uv.size() * sizeof(float));
-        std::memcpy(m.colors, a.col.data(), a.col.size());
-        std::memcpy(m.indices, a.idx.data(), a.idx.size() * sizeof(unsigned short));
-        UploadMesh(&m, false);
-        cache->meshes[s] = m;
+    poleCells_.clear();
+    poleCells_.reserve(cells.size());
+    for (auto& kv : cells) {
+        const CellAcc& cell = kv.second;
+        if (!cell.any) continue;
+        PoleCell pc;
+        pc.boundsMin = cell.bMin;
+        pc.boundsMax = cell.bMax;
+        pc.boundsCenter = Vector3Scale(Vector3Add(cell.bMin, cell.bMax), 0.5f);
+        pc.boundsRadius =
+            Vector3Length(Vector3Scale(Vector3Subtract(cell.bMax, cell.bMin), 0.5f));
+        auto cache = std::make_unique<StaticCubeMeshCache>();
+        for (int s = 0; s < kSurfaceKindCount; ++s) {
+            const Acc& a = cell.acc[s];
+            if (a.pos.empty()) continue;
+            Mesh m{};
+            m.vertexCount = static_cast<int>(a.pos.size() / 3);
+            m.triangleCount = static_cast<int>(a.idx.size() / 3);
+            m.vertices = static_cast<float*>(RL_MALLOC(a.pos.size() * sizeof(float)));
+            m.normals = static_cast<float*>(RL_MALLOC(a.nrm.size() * sizeof(float)));
+            m.texcoords = static_cast<float*>(RL_MALLOC(a.uv.size() * sizeof(float)));
+            m.colors = static_cast<unsigned char*>(RL_MALLOC(a.col.size()));
+            m.indices = static_cast<unsigned short*>(RL_MALLOC(a.idx.size() * sizeof(unsigned short)));
+            std::memcpy(m.vertices, a.pos.data(), a.pos.size() * sizeof(float));
+            std::memcpy(m.normals, a.nrm.data(), a.nrm.size() * sizeof(float));
+            std::memcpy(m.texcoords, a.uv.data(), a.uv.size() * sizeof(float));
+            std::memcpy(m.colors, a.col.data(), a.col.size());
+            std::memcpy(m.indices, a.idx.data(), a.idx.size() * sizeof(unsigned short));
+            UploadMesh(&m, false);
+            cache->meshes[s] = m;
+        }
+        pc.cache = std::move(cache);
+        poleCells_.push_back(std::move(pc));
     }
-    poleCache_ = std::move(cache);
 }
 
-void StreetLightSystem::draw(const geom::Frustum* frustum) const {
+void StreetLightSystem::draw(const geom::Frustum* frustum,
+                             const Vector3* cameraPos) const {
     if (!ready_ || lighting_ == nullptr) return;
 
-    // Static lamp plinths, poles, arms, and housings draw from one baked
-    // StaticCubeMeshCache (~2 GPU DrawMesh calls instead of ~240 immediate cubes).
+    // Static lamp plinths, poles, arms, and housings draw from frustum/fog-culled
+    // 300u spatial cells queued into the surface-grouped static mesh pass.
     ensurePoleCache();
-    if (poleCache_) {
+    const float fogMax = LightingSystem::kFogEnd + 16.0f;
+    const float fogSq = fogMax * fogMax;
+    for (const PoleCell& pc : poleCells_) {
+        if (!pc.cache) continue;
+        if (cameraPos != nullptr) {
+            const Vector3 clamped{
+                std::clamp(cameraPos->x, pc.boundsMin.x, pc.boundsMax.x),
+                std::clamp(cameraPos->y, pc.boundsMin.y, pc.boundsMax.y),
+                std::clamp(cameraPos->z, pc.boundsMin.z, pc.boundsMax.z),
+            };
+            if (Vector3DistanceSqr(*cameraPos, clamped) > fogSq) continue;
+        }
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(pc.boundsCenter, pc.boundsRadius)) {
+            continue;
+        }
         for (int s = 0; s < kSurfaceKindCount; ++s) {
-            if (poleCache_->meshes[s].vertexCount > 0) {
-                lighting_->queueStaticCubeMesh(poleCache_->meshes[s],
+            if (pc.cache->meshes[s].vertexCount > 0) {
+                lighting_->queueStaticCubeMesh(pc.cache->meshes[s],
                                                static_cast<SurfaceKind>(s));
             }
         }
     }
 
-    // Only the flickering emissive lenses stay dynamic (1 cube per visible lamp).
+    // Only the flickering emissive lenses stay dynamic (frustum + fog culled).
+    const float lensRangeSq =
+        (LightingSystem::kFogEnd * 2.5f) * (LightingSystem::kFogEnd * 2.5f);
     for (const StreetLight& light : lights_) {
+        if (cameraPos != nullptr &&
+            Vector3DistanceSqr(*cameraPos, light.head) > lensRangeSq) {
+            continue;
+        }
         if (frustum != nullptr &&
             !frustum->intersectsSphere(light.head, 1.5f)) {
             continue;

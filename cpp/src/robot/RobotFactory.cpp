@@ -1,8 +1,10 @@
 #include "robot/RobotFactory.hpp"
 
 #include <array>
+#include <unordered_map>
 
 #include "math/Geom.hpp"
+#include "rlgl.h"
 
 namespace {
 
@@ -257,6 +259,95 @@ struct MeshBuilder {
         }
     }
 
+    struct ColoredPart {
+        const MeshBuilder* builder = nullptr;
+        Color color = WHITE;
+        Vector3 offset{0.0f, 0.0f, 0.0f};
+    };
+
+    /**
+     * Merge 1..N MeshBuilders sharing the same bone transform into a SINGLE
+     * vertex-colored Mesh (cutting robot draw calls by ~3x with zero visual
+     * loss; lighting.fs mode useVertexColor=2 multiplies VertexColor*colDiffuse
+     * so damage flash tinting still works seamlessly).
+     */
+    static Mesh uploadMerged(std::initializer_list<ColoredPart> parts) {
+        size_t totalVerts = 0;
+        size_t totalIndices = 0;
+        for (const ColoredPart& p : parts) {
+            if (p.builder == nullptr) continue;
+            totalVerts += p.builder->vertices.size() / 3;
+            totalIndices += p.builder->indices.size();
+        }
+        Mesh mesh{};
+        if (totalVerts == 0 || totalIndices == 0) return mesh;
+        mesh.vertexCount = static_cast<int>(totalVerts);
+        mesh.triangleCount = static_cast<int>(totalIndices / 3);
+        mesh.vertices = static_cast<float*>(RL_MALLOC(totalVerts * 3 * sizeof(float)));
+        mesh.normals = static_cast<float*>(RL_MALLOC(totalVerts * 3 * sizeof(float)));
+        mesh.texcoords = static_cast<float*>(RL_MALLOC(totalVerts * 2 * sizeof(float)));
+        mesh.colors = static_cast<unsigned char*>(RL_MALLOC(totalVerts * 4 * sizeof(unsigned char)));
+        mesh.indices = static_cast<unsigned short*>(RL_MALLOC(totalIndices * sizeof(unsigned short)));
+
+        size_t vOff = 0;
+        size_t iOff = 0;
+        for (const ColoredPart& p : parts) {
+            if (p.builder == nullptr || p.builder->vertices.empty()) continue;
+            const MeshBuilder& b = *p.builder;
+            const size_t vc = b.vertices.size() / 3;
+            for (size_t v = 0; v < vc; ++v) {
+                const size_t dst = vOff + v;
+                mesh.vertices[dst * 3 + 0] = b.vertices[v * 3 + 0] + p.offset.x;
+                mesh.vertices[dst * 3 + 1] = b.vertices[v * 3 + 1] + p.offset.y;
+                mesh.vertices[dst * 3 + 2] = b.vertices[v * 3 + 2] + p.offset.z;
+                mesh.normals[dst * 3 + 0] = b.normals[v * 3 + 0];
+                mesh.normals[dst * 3 + 1] = b.normals[v * 3 + 1];
+                mesh.normals[dst * 3 + 2] = b.normals[v * 3 + 2];
+                mesh.texcoords[dst * 2 + 0] = b.uvs[v * 2 + 0];
+                mesh.texcoords[dst * 2 + 1] = b.uvs[v * 2 + 1];
+                mesh.colors[dst * 4 + 0] = p.color.r;
+                mesh.colors[dst * 4 + 1] = p.color.g;
+                mesh.colors[dst * 4 + 2] = p.color.b;
+                mesh.colors[dst * 4 + 3] = 255;
+            }
+            for (const unsigned short idx : b.indices) {
+                mesh.indices[iOff++] = static_cast<unsigned short>(vOff + idx);
+            }
+            vOff += vc;
+        }
+        UploadMesh(&mesh, false);
+        return mesh;
+    }
+
+    static Mesh makeShieldShellMesh() {
+        MeshBuilder b;
+        constexpr int kRings = 8;
+        constexpr int kSlices = 14;
+        for (int r = 0; r <= kRings; ++r) {
+            const float phi = PI * static_cast<float>(r) / static_cast<float>(kRings);
+            const float y = std::cos(phi);
+            const float sinP = std::sin(phi);
+            for (int s = 0; s <= kSlices; ++s) {
+                const float theta = 2.0f * PI * static_cast<float>(s) / static_cast<float>(kSlices);
+                const Vector3 p{sinP * std::cos(theta), y, sinP * std::sin(theta)};
+                b.pushVertex(p, p, static_cast<float>(s) / static_cast<float>(kSlices),
+                             static_cast<float>(r) / static_cast<float>(kRings));
+            }
+        }
+        const int row = kSlices + 1;
+        for (int r = 0; r < kRings; ++r) {
+            for (int s = 0; s < kSlices; ++s) {
+                const unsigned short i0 = static_cast<unsigned short>(r * row + s);
+                const unsigned short i1 = static_cast<unsigned short>(i0 + 1);
+                const unsigned short i2 = static_cast<unsigned short>(i0 + row);
+                const unsigned short i3 = static_cast<unsigned short>(i2 + 1);
+                b.indices.push_back(i0); b.indices.push_back(i2); b.indices.push_back(i1);
+                b.indices.push_back(i1); b.indices.push_back(i2); b.indices.push_back(i3);
+            }
+        }
+        return b.upload();
+    }
+
     Mesh upload() const {
         Mesh mesh{};
         const int vCount = static_cast<int>(vertices.size() / 3);
@@ -335,28 +426,54 @@ void scaleSkeleton(RobotBuild& build, float k) {
 }  // namespace
 
 struct RobotRig::SharedMeshes {
-    Mesh thighBody{}, thighDetail{};
-    Mesh shinBody{}, shinDetail{};
-    Mesh footAccent{}, footDetail{};
-    Mesh jointAccent{};
-    Mesh torsoBottomBody{}, torsoBottomDetail{};
-    Mesh torsoTopBody{}, torsoTopAccent{}, torsoTopDetail{};
-    Mesh headBody{}, headAccent{}, headDetail{}, visor{};
-    Mesh upperArmBody{}, upperArmDetail{};
-    Mesh lowerArmBody{}, handAccent{}, handDetail{};
-    Mesh gunBody{}, gunAccent{}, gunDetail{};
-    Mesh gatlingBarrelsDetail{}, gatlingBarrelsAccent{};
-    Mesh twoHandRifleBody{}, twoHandRifleAccent{}, twoHandRifleDetail{};
-    Mesh shoulderCannonBody{}, shoulderCannonAccent{}, shoulderCannonDetail{};
-    Mesh shoulderRocketBody{}, shoulderRocketAccent{}, shoulderRocketDetail{};
-    Mesh shoulderRocketWarhead{};
-    Mesh artilleryBody{}, artilleryAccent{}, artilleryDetail{};
-    Mesh turretBaseDetail{};
-    Mesh turretHeadBody{}, turretHeadAccent{}, turretHeadDetail{}, turretOptic{};
+    Mesh thigh{};
+    Mesh shin{};  // includes knee hinge drum at (0, +shinLen*0.5, 0)
+    Mesh foot{};
+    Mesh torsoBottom{};
+    Mesh torsoTop{};
+    Mesh head{}, visor{};
+    Mesh upperArm{};  // includes shoulder hinge drum at (0, 0, -upperArmLen*0.5)
+    Mesh lowerArm{};  // includes elbow drum (-lowerArmLen*0.5) & hand (+lowerArmLen*0.5)
+    Mesh gun{};
+    Mesh gatlingBarrels{};
+    Mesh twoHandRifle{};
+    Mesh shoulderCannon{};
+    Mesh shoulderRocketEmpty{}, shoulderRocketLoaded{};
+    Mesh artillery{};
+    Mesh turretBase{};
+    Mesh turretHead{}, turretOptic{};
+    Mesh shieldShell{};
 
     explicit SharedMeshes(const RobotBuild& b) {
         const bool isLarge = b.robotClass == RobotClass::Large ||
                              b.robotClass == RobotClass::Titan;
+        const bool isStandard = b.robotClass == RobotClass::Standard;
+        const bool isScout = b.robotClass == RobotClass::ScoutSR1;
+        const Color cBody = ColorHex(b.colors.body);
+        const Color cAccent = ColorHex(b.colors.accent);
+        const Color cDetail = b.bird ? ColorHex(0x282018) : ColorHex(0x18202c);
+        // Distinct gleaming metallic weapon alloy palette (bright brushed
+        // chrome-titanium receivers, anodized copper-gold rails/mags, and
+        // blued-cobalt precision barrels) so weapons stand out sharply from
+        // the robot's darker metallic armor and never read like grey concrete.
+        const Color cWeaponBody = ColorHex(0xa8bdd4);
+        const Color cWeaponAccent = ColorHex(0xe2a23c);
+        const Color cWeaponBarrel = ColorHex(0x465c78);
+        const Color cWeaponWarhead = ColorHex(0xe85c30);
+
+        // Build mechanical hinge joint builder first so shin, upperArm, and
+        // lowerArm can embed their co-rotating joint drums in ONE single mesh.
+        MeshBuilder joint;
+        {
+            const float r = b.thighWidth * 0.44f;
+            joint.addHexDrum(Vector3{0.0f, 0.0f, 0.0f}, r * 0.86f, r * 0.86f,
+                             r * 1.85f, 6, 0.0f, 0.0f, PI * 0.5f);
+            joint.addHexDrum(Vector3{0.0f, 0.0f, 0.0f}, r * 0.52f, r * 0.52f,
+                             r * 2.26f, 6, 0.0f, 0.0f, PI * 0.5f);
+            joint.addBevelBox(Vector3{0.0f, 0.0f, 0.0f},
+                              Vector3{r * 1.20f, r * 1.48f, r * 1.56f}, 0.12f);
+        }
+
         // --- Hard-Surface Mech Thigh (faceted angular armor + hydraulic frame) ---
         {
             MeshBuilder body, detail;
@@ -379,13 +496,25 @@ struct RobotRig::SharedMeshes {
                                    r * 0.22f, r * 1.05f, r * 0.28f, r * 1.32f,
                                    b.thighLen * 0.62f, 0.0f, 0.0f, 0.0f, 0.0f, side * 0.08f);
             }
+            // Small mech extra slanted sharp-edge reactive thigh fins & knee spurs.
+            if (isStandard) {
+                body.addArmorWedge(Vector3{0.0f, hl * 0.54f, r * 1.20f},
+                                   r * 1.12f, r * 0.30f, r * 0.52f, r * 0.12f,
+                                   b.thighLen * 0.34f, 0.0f, -r * 0.16f, -0.26f, 0.0f, 0.0f);
+                for (const float side : {-1.0f, 1.0f}) {
+                    detail.addArmorWedge(
+                        Vector3{side * r * 1.18f, -hl * 0.18f, r * 0.24f},
+                        r * 0.16f, r * 0.72f, r * 0.08f, r * 0.32f,
+                        b.thighLen * 0.54f, side * r * 0.10f, -r * 0.14f,
+                        0.18f, 0.0f, -side * 0.24f);
+                }
+            }
             // Exposed dual rear hexagonal hydraulic pistons.
             for (const float side : {-1.0f, 1.0f}) {
                 detail.addHexDrum(Vector3{side * r * 0.36f, 0.0f, -r * 0.82f},
                                   r * 0.18f, r * 0.16f, b.thighLen * 0.82f, 6);
             }
-            thighBody = body.upload();
-            thighDetail = detail.upload();
+            thigh = MeshBuilder::uploadMerged({{&body, cBody, {}}, {&detail, cDetail, {}}});
         }
 
         // --- Hard-Surface Mech Shin (flared armored greave + sharp knee blade) ---
@@ -408,6 +537,21 @@ struct RobotRig::SharedMeshes {
             body.addArmorWedge(Vector3{0.0f, -hl * 0.42f, r * 1.02f},
                                r * 1.48f, r * 0.48f, r * 1.18f, r * 0.34f,
                                b.shinLen * 0.44f, 0.0f, -r * 0.10f, 0.14f, 0.0f, 0.0f);
+            // Small mech extra razor-slanted calf deflectors & swept ankle winglets.
+            if (isStandard) {
+                for (const float side : {-1.0f, 1.0f}) {
+                    body.addArmorWedge(
+                        Vector3{side * r * 1.18f, -hl * 0.26f, -r * 0.08f},
+                        r * 0.24f, r * 0.92f, r * 0.08f, r * 0.46f,
+                        b.shinLen * 0.48f, side * r * 0.16f, -r * 0.20f,
+                        0.26f, 0.0f, -side * 0.28f);
+                    detail.addArmorWedge(
+                        Vector3{side * r * 0.88f, hl * 0.64f, r * 0.72f},
+                        r * 0.20f, r * 0.48f, r * 0.08f, r * 0.20f,
+                        b.shinLen * 0.30f, side * r * 0.08f, r * 0.14f,
+                        -0.28f, side * 0.16f, -side * 0.20f);
+                }
+            }
             // Exposed rear calf thruster / hydraulic shock housing.
             detail.addArmorWedge(Vector3{0.0f, hl * 0.12f, -r * 1.02f},
                                  r * 0.95f, r * 0.42f, r * 1.18f, r * 0.56f,
@@ -416,8 +560,11 @@ struct RobotRig::SharedMeshes {
                 detail.addHexDrum(Vector3{side * r * 0.48f, hl * 0.32f, -r * 0.72f},
                                   r * 0.16f, r * 0.14f, b.shinLen * 0.62f, 6);
             }
-            shinBody = body.upload();
-            shinDetail = detail.upload();
+            shin = MeshBuilder::uploadMerged({
+                {&body, cBody, {}},
+                {&detail, cDetail, {}},
+                {&joint, cAccent, Vector3{0.0f, b.shinLen * 0.5f, 0.0f}},
+            });
         }
 
         // --- Heavy Twin-Toe Clawed Mech Foot (two front claws + rear spur) ---
@@ -460,24 +607,7 @@ struct RobotRig::SharedMeshes {
             detail.addHexDrum(Vector3{0.0f, hh * 0.58f, -b.footForward},
                               hw * 0.34f, hw * 0.34f, b.footWidth * 0.96f, 6,
                               0.0f, 0.0f, PI * 0.5f);
-            footAccent = accent.upload();
-            footDetail = detail.upload();
-        }
-
-        // --- Hard-Surface Mechanical Hinge Drum Joint (flat-shaded hex axle) ---
-        {
-            MeshBuilder joint;
-            const float r = b.thighWidth * 0.44f;
-            // Primary hexagonal mechanical drum along the hinge axis.
-            joint.addHexDrum(Vector3{0.0f, 0.0f, 0.0f}, r * 0.86f, r * 0.86f,
-                             r * 1.85f, 6, 0.0f, 0.0f, PI * 0.5f);
-            // Protruding bolt hub caps on both sides.
-            joint.addHexDrum(Vector3{0.0f, 0.0f, 0.0f}, r * 0.52f, r * 0.52f,
-                             r * 2.26f, 6, 0.0f, 0.0f, PI * 0.5f);
-            // Angular clevis yoke collar wrapping the drum.
-            joint.addBevelBox(Vector3{0.0f, 0.0f, 0.0f},
-                              Vector3{r * 1.20f, r * 1.48f, r * 1.56f}, 0.12f);
-            jointAccent = joint.upload();
+            foot = MeshBuilder::uploadMerged({{&accent, cAccent, {}}, {&detail, cDetail, {}}});
         }
 
         // --- Angular Mech Pelvis (armored waist + canted hip skirts + pistons) ---
@@ -513,9 +643,22 @@ struct RobotRig::SharedMeshes {
                 detail.addHexDrum(Vector3{side * hw * 0.56f, hh * 0.48f, hd * 0.54f},
                                   hw * 0.12f, hw * 0.10f, b.torsoBottomHeight * 0.58f, 6,
                                   0.0f, 0.0f, -side * 0.18f);
+                // Small mech extra slanted front-hip tasset blades & rear stabilizer tail.
+                if (isStandard) {
+                    body.addArmorWedge(
+                        Vector3{side * hw * 0.86f, -hh * 0.36f, hd * 0.72f},
+                        hw * 0.56f, hd * 0.24f, hw * 0.30f, hd * 0.10f,
+                        b.torsoBottomHeight * 0.82f, side * hw * 0.12f, hd * 0.14f,
+                        -0.28f, side * 0.26f, -side * 0.18f);
+                }
             }
-            torsoBottomBody = body.upload();
-            torsoBottomDetail = detail.upload();
+            if (isStandard) {
+                detail.addArmorWedge(Vector3{0.0f, -hh * 0.18f, -hd * 1.08f},
+                                     hw * 0.78f, hd * 0.32f, hw * 0.34f, hd * 0.12f,
+                                     b.torsoBottomHeight * 0.76f, 0.0f, -hd * 0.26f,
+                                     0.34f, 0.0f, 0.0f);
+            }
+            torsoBottom = MeshBuilder::uploadMerged({{&body, cBody, {}}, {&detail, cDetail, {}}});
         }
 
         // --- Angular Combat Mech Chassis (sloped glacis prow + shield pauldrons + collar) ---
@@ -563,35 +706,56 @@ struct RobotRig::SharedMeshes {
 
             // Sharp multi-plane angular shoulder shield pauldrons + dorsal pods.
             const float padY = (b.shoulderY - b.torsoTopY) + b.torsoTopHeight * 0.14f;
-            for (const float side : {-1.0f, 1.0f}) {
-                // Heavy cantilevered angular top shoulder shield block.
-                body.addArmorWedge(
-                    Vector3{side * (b.shoulderX * 1.04f), padY, b.shoulderZ},
-                    b.shoulderX * 0.94f, b.shoulderX * 0.96f,
-                    b.shoulderX * 0.70f, b.shoulderX * 0.76f,
-                    b.torsoTopHeight * 0.30f, -side * b.shoulderX * 0.10f, 0.0f,
-                    0.0f, 0.0f, -side * 0.28f);
-                // Crisp folded outer vertical armor shield flap hanging past the upper arm.
-                body.addArmorWedge(
-                    Vector3{side * (b.shoulderX * 1.40f), padY - b.torsoTopHeight * 0.22f,
-                            b.shoulderZ},
-                    b.shoulderX * 0.16f, b.shoulderX * 0.82f,
-                    b.shoulderX * 0.22f, b.shoulderX * 0.98f,
-                    b.torsoTopHeight * 0.52f, -side * b.shoulderX * 0.08f, 0.0f,
-                    0.0f, 0.0f, side * 0.16f);
-                // Sharp angular dorsal shoulder sensor/missile pod crest.
-                accent.addArmorWedge(
-                    Vector3{side * (b.shoulderX * 0.92f), padY + b.torsoTopHeight * 0.18f,
-                            b.shoulderZ - hd * 0.18f},
-                    b.shoulderX * 0.42f, b.shoulderX * 0.52f,
-                    b.shoulderX * 0.32f, b.shoulderX * 0.38f,
-                    b.torsoTopHeight * 0.18f, 0.0f, 0.0f, 0.0f, 0.0f, -side * 0.16f);
-                // Front shoulder vent intake detail.
-                detail.addBevelBox(
-                    Vector3{side * (b.shoulderX * 1.00f), padY - b.torsoTopHeight * 0.02f,
-                            b.shoulderZ + b.shoulderX * 0.48f},
-                    Vector3{b.shoulderX * 0.44f, b.torsoTopHeight * 0.16f, b.shoulderX * 0.12f},
-                    0.06f);
+            if (isScout) {
+                // SR1 Recon: slim, low-drag swept-back aerodynamic shoulder fins
+                // instead of SR2's bulky wide shield pauldrons.
+                for (const float side : {-1.0f, 1.0f}) {
+                    body.addArmorWedge(
+                        Vector3{side * (b.shoulderX * 0.96f), padY + b.torsoTopHeight * 0.04f,
+                                b.shoulderZ - hd * 0.06f},
+                        b.shoulderX * 0.56f, b.shoulderX * 0.92f,
+                        b.shoulderX * 0.30f, b.shoulderX * 0.52f,
+                        b.torsoTopHeight * 0.22f, side * b.shoulderX * 0.08f, -hd * 0.14f,
+                        -0.18f, 0.0f, -side * 0.36f);
+                    accent.addArmorWedge(
+                        Vector3{side * (b.shoulderX * 1.18f), padY + b.torsoTopHeight * 0.18f,
+                                b.shoulderZ - hd * 0.24f},
+                        b.shoulderX * 0.14f, b.shoulderX * 0.84f,
+                        b.shoulderX * 0.05f, b.shoulderX * 0.34f,
+                        b.torsoTopHeight * 0.38f, side * b.shoulderX * 0.18f, -hd * 0.24f,
+                        -0.42f, -side * 0.12f, -side * 0.52f);
+                }
+            } else {
+                for (const float side : {-1.0f, 1.0f}) {
+                    // Heavy cantilevered angular top shoulder shield block.
+                    body.addArmorWedge(
+                        Vector3{side * (b.shoulderX * 1.04f), padY, b.shoulderZ},
+                        b.shoulderX * 0.94f, b.shoulderX * 0.96f,
+                        b.shoulderX * 0.70f, b.shoulderX * 0.76f,
+                        b.torsoTopHeight * 0.30f, -side * b.shoulderX * 0.10f, 0.0f,
+                        0.0f, 0.0f, -side * 0.28f);
+                    // Crisp folded outer vertical armor shield flap hanging past the upper arm.
+                    body.addArmorWedge(
+                        Vector3{side * (b.shoulderX * 1.40f), padY - b.torsoTopHeight * 0.22f,
+                                b.shoulderZ},
+                        b.shoulderX * 0.16f, b.shoulderX * 0.82f,
+                        b.shoulderX * 0.22f, b.shoulderX * 0.98f,
+                        b.torsoTopHeight * 0.52f, -side * b.shoulderX * 0.08f, 0.0f,
+                        0.0f, 0.0f, side * 0.16f);
+                    // Sharp angular dorsal shoulder sensor/missile pod crest.
+                    accent.addArmorWedge(
+                        Vector3{side * (b.shoulderX * 0.92f), padY + b.torsoTopHeight * 0.18f,
+                                b.shoulderZ - hd * 0.18f},
+                        b.shoulderX * 0.42f, b.shoulderX * 0.52f,
+                        b.shoulderX * 0.32f, b.shoulderX * 0.38f,
+                        b.torsoTopHeight * 0.18f, 0.0f, 0.0f, 0.0f, 0.0f, -side * 0.16f);
+                    // Front shoulder vent intake detail.
+                    detail.addBevelBox(
+                        Vector3{side * (b.shoulderX * 1.00f), padY - b.torsoTopHeight * 0.02f,
+                                b.shoulderZ + b.shoulderX * 0.48f},
+                        Vector3{b.shoulderX * 0.44f, b.torsoTopHeight * 0.16f, b.shoulderX * 0.12f},
+                        0.06f);
+                }
             }
 
             // Heavy angular reactor backpack + twin faceted vernier thruster pods + stabilizer fins.
@@ -600,19 +764,77 @@ struct RobotRig::SharedMeshes {
                                hw * 1.18f, hd * 0.78f, hw * 0.92f, hd * 0.58f,
                                b.torsoTopHeight * 0.84f, 0.0f, hd * 0.10f);
             for (const float side : {-1.0f, 1.0f}) {
-                // Angled hexagonal jumpjet thruster nozzles.
+                // Angled hexagonal jumpjet thruster nozzles (oversized vector pods on SR1).
+                const float nozScale = isScout ? 1.32f : 1.0f;
                 detail.addHexDrum(
-                    Vector3{side * hw * 0.38f, -b.torsoTopHeight * 0.26f,
-                            packZ - hd * 0.24f},
-                    hw * 0.20f, hw * 0.14f, b.torsoTopHeight * 0.34f, 6,
-                    0.30f, 0.0f, 0.0f);
+                    Vector3{side * hw * 0.42f, -b.torsoTopHeight * 0.28f,
+                            packZ - hd * 0.28f},
+                    hw * 0.20f * nozScale, hw * 0.14f * nozScale,
+                    b.torsoTopHeight * 0.36f * nozScale, 6,
+                    isScout ? 0.42f : 0.30f, 0.0f, 0.0f);
                 // Sharp swept angular dorsal stabilizer fins rising from the pack.
                 accent.addArmorWedge(
-                    Vector3{side * hw * 0.56f, b.torsoTopHeight * 0.46f,
-                            packZ - hd * 0.18f},
-                    hw * 0.12f, hd * 0.44f, hw * 0.06f, hd * 0.22f,
-                    b.torsoTopHeight * 0.52f, side * hw * 0.14f, -hd * 0.24f,
-                    -0.36f, 0.0f, -side * 0.22f);
+                    Vector3{side * hw * (isScout ? 0.78f : 0.56f),
+                            b.torsoTopHeight * (isScout ? 0.56f : 0.46f),
+                            packZ - hd * (isScout ? 0.36f : 0.18f)},
+                    hw * 0.12f, hd * (isScout ? 0.78f : 0.44f),
+                    hw * 0.05f, hd * (isScout ? 0.32f : 0.22f),
+                    b.torsoTopHeight * (isScout ? 0.98f : 0.52f),
+                    side * hw * (isScout ? 0.38f : 0.14f), -hd * (isScout ? 0.48f : 0.24f),
+                    isScout ? -0.54f : -0.36f, 0.0f, -side * (isScout ? 0.44f : 0.22f));
+            }
+            if (isScout) {
+                // SR1 sleek pointed sternum aero keel + twin lower vernier wing-spurs.
+                accent.addArmorWedge(Vector3{0.0f, -b.torsoTopHeight * 0.20f, hd * 1.24f},
+                                     hw * 0.48f, hd * 0.32f, hw * 0.14f, hd * 0.10f,
+                                     b.torsoTopHeight * 0.54f, 0.0f, hd * 0.18f,
+                                     -0.18f, 0.0f, 0.0f);
+                for (const float side : {-1.0f, 1.0f}) {
+                    body.addArmorWedge(
+                        Vector3{side * hw * 0.82f, -b.torsoTopHeight * 0.14f, packZ - hd * 0.24f},
+                        hw * 0.14f, hd * 0.62f, hw * 0.05f, hd * 0.26f,
+                        b.torsoTopHeight * 0.58f, side * hw * 0.28f, -hd * 0.32f,
+                        0.42f, -side * 0.18f, -side * 0.42f);
+                }
+            }
+
+            // Small mech extra slanted sharp-edge stealth armor detailing:
+            // layered chevron chest wings, swept shoulder aero-fins, canted
+            // side rib strakes, and angular rear booster winglets.
+            if (isStandard) {
+                for (const float side : {-1.0f, 1.0f}) {
+                    // Slanted chevron chest armor wings sweeping off the glacis prow.
+                    body.addArmorWedge(
+                        Vector3{side * hw * 0.86f, b.torsoTopHeight * 0.10f, hd * 1.12f},
+                        hw * 0.62f, hd * 0.34f, hw * 0.26f, hd * 0.12f,
+                        b.torsoTopHeight * 0.46f, side * hw * 0.18f, -hd * 0.10f,
+                        -0.24f, side * 0.36f, -side * 0.22f);
+                    // Razor-sharp swept outer shoulder aero-blade extending past pauldron.
+                    accent.addArmorWedge(
+                        Vector3{side * (b.shoulderX * 1.48f), padY + b.torsoTopHeight * 0.14f,
+                                b.shoulderZ - hd * 0.06f},
+                        b.shoulderX * 0.24f, b.shoulderX * 0.96f,
+                        b.shoulderX * 0.08f, b.shoulderX * 0.42f,
+                        b.torsoTopHeight * 0.34f, side * b.shoulderX * 0.26f, -hd * 0.18f,
+                        -0.22f, side * 0.14f, -side * 0.48f);
+                    // Slanted oblique lower-rib armored intake strakes.
+                    detail.addArmorWedge(
+                        Vector3{side * hw * 0.96f, -b.torsoTopHeight * 0.24f, hd * 0.46f},
+                        hw * 0.18f, hd * 0.72f, hw * 0.08f, hd * 0.40f,
+                        b.torsoTopHeight * 0.42f, -side * hw * 0.10f, 0.0f,
+                        0.16f, side * 0.24f, side * 0.22f);
+                    // Swept angular thruster shroud blades flanking the reactor pack.
+                    body.addArmorWedge(
+                        Vector3{side * hw * 0.78f, -b.torsoTopHeight * 0.04f, packZ - hd * 0.14f},
+                        hw * 0.18f, hd * 0.56f, hw * 0.08f, hd * 0.26f,
+                        b.torsoTopHeight * 0.68f, side * hw * 0.16f, -hd * 0.22f,
+                        -0.28f, -side * 0.18f, -side * 0.24f);
+                }
+                // Sharp lower sternum chin prow.
+                detail.addArmorWedge(Vector3{0.0f, -b.torsoTopHeight * 0.32f, hd * 1.18f},
+                                     hw * 0.66f, hd * 0.26f, hw * 0.28f, hd * 0.10f,
+                                     b.torsoTopHeight * 0.26f, 0.0f, hd * 0.14f,
+                                     0.24f, 0.0f, 0.0f);
             }
 
             // Extra Siege Titan Dreadnought superstructure: heavy layered reactive
@@ -650,9 +872,9 @@ struct RobotRig::SharedMeshes {
                                    b.torsoTopHeight * 0.28f, 0.0f, hd * 0.08f);
             }
 
-            torsoTopBody = body.upload();
-            torsoTopAccent = accent.upload();
-            torsoTopDetail = detail.upload();
+            torsoTop = MeshBuilder::uploadMerged({
+                {&body, cBody, {}}, {&accent, cAccent, {}}, {&detail, cDetail, {}},
+            });
         }
 
         // --- Angular Mech Sensor Turret Head (non-humanoid faceted armored unit) ---
@@ -740,6 +962,56 @@ struct RobotRig::SharedMeshes {
                                 b.headDepth * 0.22f},
                         0.06f, 0.0f, side * 0.28f, -side * 0.10f);
                 }
+            } else if (isScout) {
+                // SR1 Recon Scout: narrow forward-raked interceptor helmet,
+                // twin swept-back V-tail recon ear fins, pointed aero chin,
+                // and a distinctive V-chevron + vertical diamond cyclops visor!
+                body.addArmorWedge(Vector3{0.0f, -hh * 0.24f, hd * 0.14f},
+                                   b.headWidth * 0.68f, b.headDepth * 0.96f,
+                                   b.headWidth * 0.94f, b.headDepth * 1.18f,
+                                   b.headHeight * 0.46f, 0.0f, hd * 0.14f);
+                // Tapered forward-swept aero dome crown (longer, narrower than SR2).
+                body.addArmorWedge(Vector3{0.0f, hh * 0.46f, -hd * 0.02f},
+                                   b.headWidth * 0.98f, b.headDepth * 1.24f,
+                                   b.headWidth * 0.48f, b.headDepth * 0.86f,
+                                   b.headHeight * 0.58f, 0.0f, -hd * 0.24f);
+                // Sharp pointed forward recon chin prow.
+                detail.addArmorWedge(Vector3{0.0f, -hh * 0.34f, hd * 0.86f},
+                                     hw * 0.68f, hd * 0.46f, hw * 0.24f, hd * 0.18f,
+                                     b.headHeight * 0.34f, 0.0f, hd * 0.18f,
+                                     0.26f, 0.0f, 0.0f);
+                // Sleek central dorsal ridge + twin swept-back V-tail recon sensor fins!
+                accent.addArmorWedge(Vector3{0.0f, hh * 0.96f, -hd * 0.12f},
+                                     hw * 0.26f, b.headDepth * 0.92f,
+                                     hw * 0.10f, b.headDepth * 0.56f,
+                                     b.headHeight * 0.28f, 0.0f, -hd * 0.18f);
+                for (const float side : {-1.0f, 1.0f}) {
+                    accent.addArmorWedge(
+                        Vector3{side * hw * 0.72f, hh * 1.14f, -hd * 0.32f},
+                        hw * 0.12f, hd * 0.52f, hw * 0.04f, hd * 0.20f,
+                        b.headHeight * 1.04f, side * hw * 0.34f, -hd * 0.44f,
+                        -0.46f, 0.0f, -side * 0.34f);
+                    // Slim side aero-sensor ear pods.
+                    detail.addArmorWedge(
+                        Vector3{side * hw * 0.96f, hh * 0.08f, -hd * 0.08f},
+                        hw * 0.20f, hd * 0.86f, hw * 0.10f, hd * 0.54f,
+                        b.headHeight * 0.36f, 0.0f, -hd * 0.12f,
+                        0.0f, -side * 0.16f, -side * 0.18f);
+                }
+                // Distinct SR1 Visor: bold forward-seated angled V-chevron twin
+                // optical wings converging on a central vertical targeting eye
+                // diamond (unmistakable vs SR2's flat rectangular bar!).
+                for (const float side : {-1.0f, 1.0f}) {
+                    visorBuilder.addBevelBox(
+                        Vector3{side * hw * 0.42f, hh * 0.24f, hd * 1.26f},
+                        Vector3{b.headWidth * 0.48f, b.headHeight * 0.16f, hd * 0.26f},
+                        0.05f, 0.0f, side * 0.30f, side * 0.34f);
+                }
+                // Central vertical optical diamond slit between the V-chevron wings.
+                visorBuilder.addBevelBox(
+                    Vector3{0.0f, hh * 0.04f, hd * 1.32f},
+                    Vector3{b.headWidth * 0.20f, b.headHeight * 0.38f, hd * 0.24f},
+                    0.05f);
             } else {
                 // Standard combat mech: low-profile wide angular sensor turret
                 // (sloped armored brow + sharp cheek plates + recessed tactical slit + twin antennae).
@@ -760,11 +1032,24 @@ struct RobotRig::SharedMeshes {
                         hw * 0.26f, hd * 0.74f, hw * 0.22f, hd * 0.64f,
                         b.headHeight * 0.54f, 0.0f, 0.0f, 0.0f, side * 0.18f, 0.0f);
                 }
-                // Flat-topped armored sensor crest + asymmetric twin blade comms antennae.
+                // Flat-topped armored sensor crest + swept V-blade forehead fin
+                // + asymmetric twin blade comms antennae + slanted mandible deflectors.
                 accent.addArmorWedge(Vector3{0.0f, hh * 0.90f, -hd * 0.12f},
                                      hw * 0.62f, b.headDepth * 0.66f,
                                      hw * 0.38f, b.headDepth * 0.46f,
                                      b.headHeight * 0.22f);
+                // Razor-slanted forward brow-crest blade & cheek deflector winglets.
+                accent.addArmorWedge(Vector3{0.0f, hh * 0.98f, hd * 0.52f},
+                                     hw * 0.24f, hd * 0.56f, hw * 0.08f, hd * 0.22f,
+                                     b.headHeight * 0.36f, 0.0f, -hd * 0.22f,
+                                     -0.42f, 0.0f, 0.0f);
+                for (const float side : {-1.0f, 1.0f}) {
+                    accent.addArmorWedge(
+                        Vector3{side * hw * 1.02f, -hh * 0.26f, hd * 0.64f},
+                        hw * 0.18f, hd * 0.52f, hw * 0.06f, hd * 0.22f,
+                        b.headHeight * 0.36f, side * hw * 0.08f, hd * 0.14f,
+                        0.28f, side * 0.32f, -side * 0.18f);
+                }
                 accent.addArmorWedge(Vector3{hw * 0.68f, hh * 1.38f, -hd * 0.38f},
                                      hw * 0.10f, hd * 0.20f, hw * 0.04f, hd * 0.08f,
                                      b.headHeight * 0.92f, hw * 0.12f, -hd * 0.28f,
@@ -786,9 +1071,9 @@ struct RobotRig::SharedMeshes {
                     0.06f);
             }
 
-            headBody = body.upload();
-            headAccent = accent.upload();
-            headDetail = detail.upload();
+            head = MeshBuilder::uploadMerged({
+                {&body, cBody, {}}, {&accent, cAccent, {}}, {&detail, cDetail, {}},
+            });
             visor = visorBuilder.upload();
         }
 
@@ -811,8 +1096,11 @@ struct RobotRig::SharedMeshes {
             detail.addHexDrum(Vector3{0.0f, -r * 0.76f, 0.0f},
                               r * 0.18f, r * 0.16f, b.upperArmLen * 0.84f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            upperArmBody = body.upload();
-            upperArmDetail = detail.upload();
+            upperArm = MeshBuilder::uploadMerged({
+                {&body, cBody, {}},
+                {&detail, cDetail, {}},
+                {&joint, cAccent, Vector3{0.0f, 0.0f, -b.upperArmLen * 0.5f}},
+            });
         }
 
         // --- Forearm + Mechanical Robot Hand + Handheld Weapons ---------------
@@ -830,6 +1118,16 @@ struct RobotRig::SharedMeshes {
             body.addArmorWedge(Vector3{0.0f, r * 1.02f, hl * 0.08f},
                                r * 1.06f, r * 0.30f, r * 0.74f, r * 0.22f,
                                b.lowerArmLen * 0.76f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Small mech extra razor-slanted gauntlet blade shields on forearm flanks.
+            if (isStandard) {
+                for (const float side : {-1.0f, 1.0f}) {
+                    body.addArmorWedge(
+                        Vector3{side * r * 1.06f, r * 0.18f, hl * 0.14f},
+                        r * 0.18f, r * 0.72f, r * 0.07f, r * 0.34f,
+                        b.lowerArmLen * 0.78f, side * r * 0.12f, -r * 0.10f,
+                        PI * 0.5f, 0.0f, -side * 0.24f);
+                }
+            }
 
             // Articulated mechanical robot hand centered at the wrist (z = 0):
             // hexagonal wrist swivel, armored back-of-hand guard, thumb clamp,
@@ -853,52 +1151,83 @@ struct RobotRig::SharedMeshes {
                                   Vector3{r * 0.86f, r * 0.22f, r * 0.16f}, 0.08f);
             }
 
-            lowerArmBody = body.upload();
-            handAccent = handA.upload();
-            handDetail = handD.upload();
+            lowerArm = MeshBuilder::uploadMerged({
+                {&body, cBody, {}},
+                {&joint, cAccent, Vector3{0.0f, 0.0f, -b.lowerArmLen * 0.5f}},
+                {&handA, cAccent, Vector3{0.0f, 0.0f, b.lowerArmLen * 0.5f}},
+                {&handD, cDetail, Vector3{0.0f, 0.0f, b.lowerArmLen * 0.5f}},
+            });
         }
 
         // --- Handheld Weapons per Loadout ------------------------------------
-        if (b.weaponLoadout == WeaponLoadout::DualPistols) {
-            // Small robot (Player & AI): angular sci-fi energy pistol held in each hand.
+        if (b.weaponLoadout == WeaponLoadout::DualPistols ||
+            b.weaponLoadout == WeaponLoadout::TwoHandedPistol) {
+            // SR2 (DualPistols) & SR1 (TwoHandedPistol): sleek razor-slanted sci-fi
+            // energy handgun with angled slide, canted shroud blades, cooling
+            // serrations, underbarrel capacitor wedge, and flared compensator.
+            // SR1's two-handed recon handgun features a slightly longer barrel shroud.
             MeshBuilder body, accent, detail;
-            const float r = b.lowerArmWidth * 0.54f;
-            const float muzzleZ = b.barrelLength * 2.25f;
+            const float r = b.lowerArmWidth * (isScout ? 0.66f : 0.54f);
+            const float muzzleZ = b.barrelLength * (isScout ? 2.75f : 2.25f);
 
-            // Angled pistol grip seated squarely inside the robot's curled fingers.
-            detail.addArmorWedge(Vector3{0.0f, -r * 0.42f, r * 0.40f},
-                                 r * 0.48f, r * 0.56f, r * 0.52f, r * 0.62f,
-                                 r * 1.10f, 0.0f, r * 0.12f, -0.20f, 0.0f, 0.0f);
-            // Trigger guard beneath forward receiver.
-            detail.addBevelBox(Vector3{0.0f, -r * 0.18f, r * 0.82f},
-                               Vector3{r * 0.34f, r * 0.14f, r * 0.54f}, 0.06f);
-            // Heavy chamfered upper pistol slide / energy receiver.
+            // Slanted ergonomic pistol grip + flared armored magwell heel.
+            detail.addArmorWedge(Vector3{0.0f, -r * 0.44f, r * 0.40f},
+                                 r * 0.46f, r * 0.54f, r * 0.52f, r * 0.62f,
+                                 r * 1.12f, 0.0f, r * 0.14f, -0.24f, 0.0f, 0.0f);
+            accent.addArmorWedge(Vector3{0.0f, -r * 0.96f, r * 0.26f},
+                                 r * 0.62f, r * 0.72f, r * 0.48f, r * 0.56f,
+                                 r * 0.22f, 0.0f, r * 0.06f, -0.24f, 0.0f, 0.0f);
+            // Sharp slanted forward trigger-guard blade.
+            detail.addArmorWedge(Vector3{0.0f, -r * 0.18f, r * 0.86f},
+                                 r * 0.30f, r * 0.56f, r * 0.18f, r * 0.34f,
+                                 r * 0.22f, 0.0f, r * 0.12f, 0.22f, 0.0f, 0.0f);
+            // Forward-raked sharp faceted pistol receiver / slide hull.
             body.addChamferedHull({
-                {r * 0.06f, r * 0.46f, r * 0.42f, 0.0f, 0.0f, 0.12f},
-                {muzzleZ * 0.72f, r * 0.44f, r * 0.40f, 0.0f, 0.0f, 0.12f},
-                {muzzleZ * 0.88f, r * 0.34f, r * 0.32f, 0.0f, 0.0f, 0.14f},
+                {-r * 0.12f, r * 0.48f, r * 0.44f, 0.0f, 0.0f, 0.12f},
+                {muzzleZ * 0.64f, r * 0.46f, r * 0.42f, 0.0f, 0.0f, 0.12f},
+                {muzzleZ * 0.88f, r * 0.30f, r * 0.28f, 0.0f, 0.0f, 0.14f},
             }, Vector3{0.0f, r * 0.46f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
-            // Accent top rail & side slide bevels.
-            accent.addBevelBox(Vector3{0.0f, r * 0.74f, muzzleZ * 0.46f},
-                               Vector3{r * 0.42f, r * 0.18f, muzzleZ * 0.76f}, 0.08f);
-            // Rear iron-sight fins.
+            // Slanted angular upper slide crest tapering cleanly toward the muzzle.
+            body.addArmorWedge(Vector3{0.0f, r * 0.78f, muzzleZ * 0.42f},
+                               r * 0.66f, r * 0.26f, r * 0.34f, r * 0.12f,
+                               muzzleZ * 0.76f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Swept rear hammer/charging spur + razor top optic rail.
+            accent.addArmorWedge(Vector3{0.0f, r * 0.82f, -r * 0.08f},
+                                 r * 0.38f, r * 0.42f, r * 0.18f, r * 0.18f,
+                                 r * 0.36f, 0.0f, -r * 0.16f, -0.45f, 0.0f, 0.0f);
+            accent.addArmorWedge(Vector3{0.0f, r * 0.88f, muzzleZ * 0.44f},
+                                 r * 0.36f, r * 0.16f, r * 0.20f, r * 0.10f,
+                                 muzzleZ * 0.64f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Slanted lateral cooling serration fins flanking both sides of the slide.
             for (const float s : {-1.0f, 1.0f}) {
-                detail.addBevelBox(Vector3{s * r * 0.24f, r * 0.86f, r * 0.24f},
-                                   Vector3{r * 0.10f, r * 0.16f, r * 0.24f}, 0.06f);
+                detail.addArmorWedge(
+                    Vector3{s * r * 0.48f, r * 0.48f, muzzleZ * 0.46f},
+                    r * 0.12f, r * 0.42f, r * 0.05f, r * 0.22f,
+                    muzzleZ * 0.56f, s * r * 0.06f, 0.0f, PI * 0.5f, 0.0f, -s * 0.24f);
+                // Swept rear iron-sight blade fins.
+                detail.addArmorWedge(
+                    Vector3{s * r * 0.24f, r * 0.94f, r * 0.22f},
+                    r * 0.08f, r * 0.26f, r * 0.04f, r * 0.12f,
+                    r * 0.22f, 0.0f, -r * 0.08f, -0.32f, 0.0f, 0.0f);
             }
-            // Under-barrel laser sight / power capacitor block.
-            detail.addBevelBox(Vector3{0.0f, r * 0.10f, muzzleZ * 0.58f},
-                               Vector3{r * 0.42f, r * 0.28f, muzzleZ * 0.44f}, 0.08f);
-            // Extended hexagonal energy barrel + angular muzzle compensator.
+            // Slanted underslung laser-sight / energy capacitor prow wedge.
+            detail.addArmorWedge(Vector3{0.0f, r * 0.06f, muzzleZ * 0.56f},
+                                 r * 0.46f, r * 0.30f, r * 0.26f, r * 0.16f,
+                                 muzzleZ * 0.50f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Extended hexagonal energy barrel + razor-slanted twin-prong compensator.
             detail.addHexDrum(Vector3{0.0f, r * 0.46f, muzzleZ * 0.84f},
-                              r * 0.20f, r * 0.18f, muzzleZ * 0.36f, 6,
+                              r * 0.20f, r * 0.16f, muzzleZ * 0.38f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            accent.addBevelBox(Vector3{0.0f, r * 0.46f, muzzleZ * 0.94f},
-                               Vector3{r * 0.50f, r * 0.56f, r * 0.34f}, 0.08f);
+            for (const float vSide : {-1.0f, 1.0f}) {
+                accent.addArmorWedge(
+                    Vector3{0.0f, r * 0.46f + vSide * r * 0.24f, muzzleZ * 0.92f},
+                    r * 0.48f, r * 0.16f, r * 0.26f, r * 0.07f,
+                    r * 0.46f, 0.0f, vSide * r * 0.08f, PI * 0.5f, 0.0f, 0.0f);
+            }
 
-            gunBody = body.upload();
-            gunAccent = accent.upload();
-            gunDetail = detail.upload();
+            gun = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
         } else if (b.weaponLoadout == WeaponLoadout::DualGatlings) {
             // Titan Class: massive 6-barrel rotary laser gatling gun held in EACH hand.
             MeshBuilder body, accent, detail;
@@ -950,169 +1279,149 @@ struct RobotRig::SharedMeshes {
                                     PI * 0.5f, 0.0f, 0.0f);
             }
 
-            gunBody = body.upload();
-            gunAccent = accent.upload();
-            gunDetail = detail.upload();
-            gatlingBarrelsDetail = barrelsD.upload();
-            gatlingBarrelsAccent = barrelsA.upload();
+            gun = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
+            gatlingBarrels = MeshBuilder::uploadMerged({
+                {&barrelsD, cWeaponBarrel, {}}, {&barrelsA, cWeaponAccent, {}},
+            });
         } else if (b.weaponLoadout == WeaponLoadout::DualRifles) {
-            // Large Siege Titan: heavy angular sci-fi rifle held in EACH hand.
+            // Large Siege Robot: sharp slanted heavy railgun rifle held in EACH hand.
             MeshBuilder body, accent, detail;
             const float r = b.lowerArmWidth * 0.54f;
             const float muzzleZ = b.barrelLength * 4.30f;
 
-            // Pistol grip seated inside the Titan's mechanical hand.
+            // Slanted pistol grip seated inside the mechanical hand.
             detail.addArmorWedge(Vector3{0.0f, -r * 0.44f, r * 0.40f},
-                                 r * 0.52f, r * 0.58f, r * 0.56f, r * 0.66f,
-                                 r * 1.12f, 0.0f, r * 0.14f, -0.20f, 0.0f, 0.0f);
-            // Heavy angular rear buttstock extending back along the forearm.
-            body.addArmorWedge(Vector3{0.0f, r * 0.36f, -r * 0.92f},
-                               r * 0.54f, r * 1.72f, r * 0.62f, r * 1.56f,
-                               r * 0.72f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-            // Long armored rifle receiver & handguard shroud.
+                                 r * 0.50f, r * 0.56f, r * 0.56f, r * 0.66f,
+                                 r * 1.14f, 0.0f, r * 0.16f, -0.24f, 0.0f, 0.0f);
+            // Swept sharp angular rear buttstock + cheek riser extending back along forearm.
+            body.addArmorWedge(Vector3{0.0f, r * 0.36f, -r * 0.96f},
+                               r * 0.52f, r * 1.82f, r * 0.62f, r * 1.44f,
+                               r * 0.78f, 0.0f, -r * 0.12f, 0.0f, 0.0f, 0.0f);
+            accent.addArmorWedge(Vector3{0.0f, r * 0.78f, -r * 0.86f},
+                                 r * 0.44f, r * 1.12f, r * 0.24f, r * 0.64f,
+                                 r * 0.26f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            // Sharp multi-plane armored rifle receiver & tapered handguard shroud.
             body.addChamferedHull({
-                {-r * 0.22f, r * 0.54f, r * 0.52f, 0.0f, 0.0f, 0.12f},
-                {muzzleZ * 0.62f, r * 0.52f, r * 0.48f, 0.0f, 0.0f, 0.12f},
-                {muzzleZ * 0.78f, r * 0.38f, r * 0.36f, 0.0f, 0.0f, 0.14f},
+                {-r * 0.24f, r * 0.56f, r * 0.54f, 0.0f, 0.0f, 0.12f},
+                {muzzleZ * 0.58f, r * 0.52f, r * 0.48f, 0.0f, 0.0f, 0.12f},
+                {muzzleZ * 0.78f, r * 0.32f, r * 0.30f, 0.0f, 0.0f, 0.14f},
             }, Vector3{0.0f, r * 0.48f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
-            // Forward angled energy magazine cell beneath receiver.
-            accent.addArmorWedge(Vector3{0.0f, -r * 0.36f, muzzleZ * 0.32f},
-                                 r * 0.44f, r * 0.66f, r * 0.48f, r * 0.72f,
-                                 r * 1.04f, 0.0f, r * 0.16f, 0.14f, 0.0f, 0.0f);
-            // Dorsal rail + armored combat optic scope atop receiver.
-            accent.addBevelBox(Vector3{0.0f, r * 0.86f, muzzleZ * 0.34f},
-                               Vector3{r * 0.46f, r * 0.20f, muzzleZ * 0.66f}, 0.08f);
-            detail.addHexDrum(Vector3{0.0f, r * 1.12f, muzzleZ * 0.22f},
-                              r * 0.28f, r * 0.32f, muzzleZ * 0.28f, 6,
+            // Slanted side heat-vent armor blades flanking the handguard.
+            for (const float s : {-1.0f, 1.0f}) {
+                body.addArmorWedge(
+                    Vector3{s * r * 0.60f, r * 0.48f, muzzleZ * 0.44f},
+                    r * 0.16f, r * 0.56f, r * 0.07f, r * 0.28f,
+                    muzzleZ * 0.48f, s * r * 0.08f, 0.0f, PI * 0.5f, 0.0f, -s * 0.24f);
+            }
+            // Forward-raked high-capacity energy magazine cell beneath receiver.
+            accent.addArmorWedge(Vector3{0.0f, -r * 0.40f, muzzleZ * 0.30f},
+                                 r * 0.42f, r * 0.64f, r * 0.48f, r * 0.72f,
+                                 r * 1.10f, 0.0f, r * 0.22f, 0.22f, 0.0f, 0.0f);
+            // Slanted dorsal Picatinny spine + hooded combat optic scope.
+            accent.addArmorWedge(Vector3{0.0f, r * 0.88f, muzzleZ * 0.34f},
+                                 r * 0.48f, r * 0.20f, r * 0.28f, r * 0.10f,
+                                 muzzleZ * 0.64f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            detail.addHexDrum(Vector3{0.0f, r * 1.14f, muzzleZ * 0.22f},
+                              r * 0.28f, r * 0.34f, muzzleZ * 0.30f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            // Parallel twin accelerator rails + central hex barrel + heavy muzzle brake.
+            body.addArmorWedge(Vector3{0.0f, r * 1.38f, muzzleZ * 0.24f},
+                               r * 0.42f, r * 0.14f, r * 0.22f, r * 0.08f,
+                               muzzleZ * 0.28f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Tapered razor-edged twin accelerator rail blades + central hex barrel + finned muzzle brake.
             for (const float vSide : {-1.0f, 1.0f}) {
-                accent.addBevelBox(
-                    Vector3{0.0f, r * 0.48f + vSide * r * 0.28f, muzzleZ * 0.76f},
-                    Vector3{r * 0.42f, r * 0.18f, muzzleZ * 0.48f}, 0.08f);
+                accent.addArmorWedge(
+                    Vector3{0.0f, r * 0.48f + vSide * r * 0.30f, muzzleZ * 0.76f},
+                    r * 0.46f, r * 0.20f, r * 0.22f, r * 0.08f,
+                    muzzleZ * 0.50f, 0.0f, -vSide * r * 0.08f, PI * 0.5f, 0.0f, 0.0f);
             }
             detail.addHexDrum(Vector3{0.0f, r * 0.48f, muzzleZ * 0.78f},
-                              r * 0.22f, r * 0.20f, muzzleZ * 0.46f, 6,
+                              r * 0.22f, r * 0.18f, muzzleZ * 0.46f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            detail.addBevelBox(Vector3{0.0f, r * 0.48f, muzzleZ * 0.95f},
-                               Vector3{r * 0.64f, r * 0.74f, muzzleZ * 0.10f}, 0.08f);
+            detail.addArmorWedge(Vector3{0.0f, r * 0.48f, muzzleZ * 0.94f},
+                                 r * 0.72f, r * 0.82f, r * 0.46f, r * 0.52f,
+                                 muzzleZ * 0.12f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
 
-            gunBody = body.upload();
-            gunAccent = accent.upload();
-            gunDetail = detail.upload();
-        } else if (b.weaponLoadout == WeaponLoadout::DualGatlings) {
-            // Titan Class: massive 6-barrel rotary laser gatling gun held in EACH hand.
-            MeshBuilder body, accent, detail;
-            MeshBuilder barrelsD, barrelsA;
-            const float r = b.lowerArmWidth * 0.56f;
-            const float muzzleZ = b.barrelLength * 4.55f;
-
-            // Heavy mechanical pistol grip + wrist stabilizer cradle.
-            detail.addArmorWedge(Vector3{0.0f, -r * 0.44f, r * 0.35f},
-                                 r * 0.56f, r * 0.62f, r * 0.62f, r * 0.72f,
-                                 r * 1.15f, 0.0f, r * 0.14f, -0.20f, 0.0f, 0.0f);
-            // Underslung armored power-cell drum magazine feeding the gatling.
-            accent.addHexDrum(Vector3{0.0f, -r * 0.25f, muzzleZ * 0.24f},
-                              r * 0.68f, r * 0.64f, muzzleZ * 0.34f, 8,
-                              PI * 0.5f, 0.0f, 0.0f);
-            // Heavy faceted drum housing / rotary motor breech.
-            body.addChamferedHull({
-                {-r * 0.55f, r * 0.86f, r * 0.86f, 0.0f, 0.0f, 0.16f},
-                {muzzleZ * 0.34f, r * 0.90f, r * 0.90f, 0.0f, 0.0f, 0.16f},
-                {muzzleZ * 0.44f, r * 0.72f, r * 0.72f, 0.0f, 0.0f, 0.16f},
-            }, Vector3{0.0f, r * 0.44f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
-            // Top carry handle / recoil rail spanning over the housing.
-            detail.addBevelBox(Vector3{0.0f, r * 1.24f, muzzleZ * 0.16f},
-                               Vector3{r * 0.54f, r * 0.22f, muzzleZ * 0.44f}, 0.08f);
-            // Side cooling heat-sink plates on housing.
-            for (const float s : {-1.0f, 1.0f}) {
-                accent.addBevelBox(Vector3{s * r * 0.92f, r * 0.44f, muzzleZ * 0.18f},
-                                   Vector3{r * 0.22f, r * 0.68f, muzzleZ * 0.36f}, 0.08f);
-            }
-
-            // Rotating 6-barrel cluster (built centered on local (0, 0, z) so
-            // drawParts rotates it cleanly around the barrel axis by gatlingSpinAngle!).
-            const float ringR = r * 0.44f;
-            const float bLen = muzzleZ * 0.62f;
-            const float bMidZ = muzzleZ * 0.66f;
-            for (int k = 0; k < 6; ++k) {
-                const float a = (2.0f * PI * static_cast<float>(k)) / 6.0f;
-                barrelsD.addHexDrum(
-                    Vector3{std::cos(a) * ringR, std::sin(a) * ringR, bMidZ},
-                    r * 0.14f, r * 0.13f, bLen, 6, PI * 0.5f, 0.0f, 0.0f);
-            }
-            // Central drive spindle + two circular rotary clamp rings + muzzle collar.
-            barrelsD.addHexDrum(Vector3{0.0f, 0.0f, bMidZ},
-                                r * 0.20f, r * 0.18f, bLen * 0.96f, 6,
-                                PI * 0.5f, 0.0f, 0.0f);
-            for (const float cz : {muzzleZ * 0.56f, muzzleZ * 0.80f, muzzleZ * 0.95f}) {
-                barrelsA.addHexDrum(Vector3{0.0f, 0.0f, cz},
-                                    r * 0.64f, r * 0.64f, r * 0.22f, 8,
-                                    PI * 0.5f, 0.0f, 0.0f);
-            }
-
-            gunBody = body.upload();
-            gunAccent = accent.upload();
-            gunDetail = detail.upload();
-            gatlingBarrelsDetail = barrelsD.upload();
-            gatlingBarrelsAccent = barrelsA.upload();
+            gun = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
         }
         if (b.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
-            b.robotClass == RobotClass::Standard) {
-            // Two-handed precision railgun rifle (Medium Heavy AI + equippable
-            // by Standard player mech): centered on rear pistol grip (z = 0),
-            // with buttstock behind (-Z) to brace into shoulder and foregrip ahead (+Z).
+            b.robotClass == RobotClass::Standard ||
+            b.robotClass == RobotClass::ScoutSR1) {
+            // Two-handed razor-slanted precision railgun rifle (Medium Heavy AI +
+            // equippable by Standard player mech): centered on rear pistol grip (z = 0).
             MeshBuilder body, accent, detail;
             const float r = b.lowerArmWidth * 0.54f;
             const float foregripZ = b.lowerArmLen * 1.02f;
             const float muzzleZ = b.lowerArmLen * 2.48f;
 
-            // Rear pistol grip (right hand grips at z = 0).
-            detail.addArmorWedge(Vector3{0.0f, -r * 0.32f, 0.0f},
-                                 r * 0.46f, r * 0.54f, r * 0.52f, r * 0.62f,
-                                 r * 1.15f, 0.0f, r * 0.14f, -0.22f, 0.0f, 0.0f);
-            // Heavy angular shoulder buttstock extending rearward to brace at shoulder.
+            // Slanted rear pistol grip + flared magwell base.
+            detail.addArmorWedge(Vector3{0.0f, -r * 0.34f, 0.0f},
+                                 r * 0.44f, r * 0.52f, r * 0.52f, r * 0.62f,
+                                 r * 1.18f, 0.0f, r * 0.18f, -0.26f, 0.0f, 0.0f);
+            // Swept angular shoulder buttstock + raised slanted cheek-rest & buttpad spur.
             body.addArmorWedge(Vector3{0.0f, r * 0.26f, -b.lowerArmLen * 0.58f},
-                               r * 0.56f, b.lowerArmLen * 1.02f,
-                               r * 0.66f, b.lowerArmLen * 0.92f,
-                               r * 0.92f);
-            detail.addBevelBox(Vector3{0.0f, r * 0.24f, -b.lowerArmLen * 1.06f},
-                               Vector3{r * 0.64f, r * 1.06f, r * 0.26f}, 0.08f);
-            // Main faceted rifle receiver + forward handguard shroud.
+                               r * 0.52f, b.lowerArmLen * 1.06f,
+                               r * 0.64f, b.lowerArmLen * 0.86f,
+                               r * 0.96f, 0.0f, -r * 0.12f, 0.0f, 0.0f, 0.0f);
+            accent.addArmorWedge(Vector3{0.0f, r * 0.76f, -b.lowerArmLen * 0.56f},
+                                 r * 0.46f, b.lowerArmLen * 0.66f,
+                                 r * 0.24f, b.lowerArmLen * 0.38f,
+                                 r * 0.26f);
+            detail.addArmorWedge(Vector3{0.0f, r * 0.22f, -b.lowerArmLen * 1.08f},
+                                 r * 0.64f, r * 0.28f, r * 0.46f, r * 0.18f,
+                                 r * 1.14f, 0.0f, -r * 0.08f, -0.14f, 0.0f, 0.0f);
+            // Main faceted sharp-tapered rifle receiver + forward handguard shroud.
             body.addChamferedHull({
-                {-b.lowerArmLen * 0.16f, r * 0.56f, r * 0.58f, 0.0f, 0.0f, 0.12f},
-                {muzzleZ * 0.58f, r * 0.54f, r * 0.52f, 0.0f, 0.0f, 0.12f},
-                {muzzleZ * 0.74f, r * 0.40f, r * 0.38f, 0.0f, 0.0f, 0.14f},
+                {-b.lowerArmLen * 0.18f, r * 0.58f, r * 0.60f, 0.0f, 0.0f, 0.12f},
+                {muzzleZ * 0.54f, r * 0.54f, r * 0.52f, 0.0f, 0.0f, 0.12f},
+                {muzzleZ * 0.76f, r * 0.34f, r * 0.32f, 0.0f, 0.0f, 0.14f},
             }, Vector3{0.0f, r * 0.46f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
-            // Angled vertical foregrip underneath handguard (left hand grips here).
-            detail.addArmorWedge(Vector3{0.0f, -r * 0.24f, foregripZ},
-                                 r * 0.42f, r * 0.48f, r * 0.48f, r * 0.56f,
-                                 r * 0.92f, 0.0f, -r * 0.10f, 0.14f, 0.0f, 0.0f);
-            // Boxed energy magazine ahead of rear trigger guard.
-            accent.addArmorWedge(Vector3{0.0f, -r * 0.38f, foregripZ * 0.52f},
-                                 r * 0.46f, r * 0.68f, r * 0.50f, r * 0.74f,
-                                 r * 1.08f, 0.0f, r * 0.16f, 0.16f, 0.0f, 0.0f);
-            // Dorsal Picatinny rail + heavy combat sniper/rifle optic scope.
-            accent.addBevelBox(Vector3{0.0f, r * 0.88f, muzzleZ * 0.30f},
-                               Vector3{r * 0.48f, r * 0.20f, muzzleZ * 0.58f}, 0.08f);
+            // Slanted side heat-dissipation armor shrouds flanking the receiver.
+            for (const float s : {-1.0f, 1.0f}) {
+                body.addArmorWedge(
+                    Vector3{s * r * 0.60f, r * 0.46f, muzzleZ * 0.42f},
+                    r * 0.16f, r * 0.56f, r * 0.06f, r * 0.26f,
+                    muzzleZ * 0.48f, s * r * 0.08f, 0.0f, PI * 0.5f, 0.0f, -s * 0.26f);
+            }
+            // Angled sharp tactical foregrip underneath handguard (left hand grips here).
+            detail.addArmorWedge(Vector3{0.0f, -r * 0.26f, foregripZ},
+                                 r * 0.40f, r * 0.46f, r * 0.48f, r * 0.56f,
+                                 r * 0.96f, 0.0f, -r * 0.14f, 0.20f, 0.0f, 0.0f);
+            // Forward-canted energy magazine ahead of trigger guard.
+            accent.addArmorWedge(Vector3{0.0f, -r * 0.42f, foregripZ * 0.52f},
+                                 r * 0.44f, r * 0.66f, r * 0.50f, r * 0.74f,
+                                 r * 1.12f, 0.0f, r * 0.22f, 0.22f, 0.0f, 0.0f);
+            // Slanted dorsal rail + hooded sniper optic scope + angled sunshade visor.
+            accent.addArmorWedge(Vector3{0.0f, r * 0.88f, muzzleZ * 0.30f},
+                                 r * 0.48f, r * 0.22f, r * 0.28f, r * 0.10f,
+                                 muzzleZ * 0.58f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
             detail.addHexDrum(Vector3{0.0f, r * 1.18f, muzzleZ * 0.18f},
-                              r * 0.32f, r * 0.38f, muzzleZ * 0.30f, 6,
+                              r * 0.32f, r * 0.38f, muzzleZ * 0.32f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            // Long twin magnetic accelerator rails + central hex barrel + muzzle brake.
+            body.addArmorWedge(Vector3{0.0f, r * 1.44f, muzzleZ * 0.22f},
+                               r * 0.46f, r * 0.14f, r * 0.22f, r * 0.08f,
+                               muzzleZ * 0.28f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Razor-tapered upper & lower electromagnetic accelerator rail blades +
+            // central hex barrel + slanted wing muzzle brake.
             for (const float vSide : {-1.0f, 1.0f}) {
-                accent.addBevelBox(
-                    Vector3{0.0f, r * 0.46f + vSide * r * 0.28f, muzzleZ * 0.74f},
-                    Vector3{r * 0.42f, r * 0.18f, muzzleZ * 0.50f}, 0.08f);
+                accent.addArmorWedge(
+                    Vector3{0.0f, r * 0.46f + vSide * r * 0.30f, muzzleZ * 0.74f},
+                    r * 0.46f, r * 0.20f, r * 0.20f, r * 0.08f,
+                    muzzleZ * 0.52f, 0.0f, -vSide * r * 0.08f, PI * 0.5f, 0.0f, 0.0f);
             }
             detail.addHexDrum(Vector3{0.0f, r * 0.46f, muzzleZ * 0.76f},
-                              r * 0.24f, r * 0.20f, muzzleZ * 0.48f, 6,
+                              r * 0.24f, r * 0.18f, muzzleZ * 0.48f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            detail.addBevelBox(Vector3{0.0f, r * 0.46f, muzzleZ * 0.96f},
-                               Vector3{r * 0.66f, r * 0.78f, muzzleZ * 0.09f}, 0.08f);
+            detail.addArmorWedge(Vector3{0.0f, r * 0.46f, muzzleZ * 0.95f},
+                                 r * 0.74f, r * 0.84f, r * 0.44f, r * 0.50f,
+                                 muzzleZ * 0.11f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
 
-            twoHandRifleBody = body.upload();
-            twoHandRifleAccent = accent.upload();
-            twoHandRifleDetail = detail.upload();
+            twoHandRifle = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
         }
 
         // --- Articulated Dorsal Shoulder Laser Cannons (Large 4-laser Titan) ---
@@ -1149,67 +1458,83 @@ struct RobotRig::SharedMeshes {
             detail.addBevelBox(Vector3{0.0f, 0.0f, len * 0.94f},
                                Vector3{r * 0.98f, r * 1.24f, len * 0.18f}, 0.08f);
 
-            shoulderCannonBody = body.upload();
-            shoulderCannonAccent = accent.upload();
-            shoulderCannonDetail = detail.upload();
+            shoulderCannon = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
         }
 
-        // --- Visible Shoulder-Mounted Rocket Launcher (shared by Player & Large) ---
+        // --- Visible Shoulder-Mounted Rocket Launcher (Player, SR1, Medium & Large) ---
         {
             MeshBuilder body, accent, detail, warhead;
-            const float r = b.lowerArmWidth * 0.42f;
+            const float r = b.lowerArmWidth * (isScout ? 0.54f : 0.42f);
             const float len = b.barrelLength * 3.10f;
 
-            // Sturdy angled mounting pylon bolted down to the shoulder pauldron.
+            // Sturdy swept angled mounting pylon bolted down to the shoulder pauldron.
             detail.addArmorWedge(Vector3{0.0f, -r * 1.05f, -len * 0.04f},
-                                 r * 0.85f, len * 0.24f, r * 0.56f, len * 0.18f,
-                                 r * 1.10f, 0.0f, 0.0f);
+                                 r * 0.88f, len * 0.28f, r * 0.54f, len * 0.16f,
+                                 r * 1.14f, 0.0f, len * 0.04f, -0.18f, 0.0f, 0.0f);
             detail.addBevelBox(Vector3{0.0f, -r * 1.52f, -len * 0.04f},
-                               Vector3{r * 1.08f, r * 0.24f, len * 0.30f}, 0.08f);
+                               Vector3{r * 1.12f, r * 0.24f, len * 0.32f}, 0.08f);
 
-            // Faceted armored rocket pod casing (angular chamfered launcher body).
+            // Razor-slanted stealth armored rocket pod casing.
             body.addChamferedHull({
-                {-len * 0.34f, r * 0.96f, r * 0.92f, 0.0f, 0.0f, 0.14f},
-                {len * 0.28f, r * 1.02f, r * 0.96f, 0.0f, 0.0f, 0.14f},
-                {len * 0.62f, r * 0.86f, r * 0.82f, 0.0f, 0.0f, 0.16f},
+                {-len * 0.38f, r * 0.92f, r * 0.88f, 0.0f, 0.0f, 0.14f},
+                {len * 0.24f, r * 1.06f, r * 0.98f, 0.0f, 0.0f, 0.14f},
+                {len * 0.68f, r * 0.78f, r * 0.74f, 0.0f, 0.0f, 0.16f},
             }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
 
-            // Sloped dorsal recoil-armor shroud atop the pod.
-            body.addArmorWedge(Vector3{0.0f, r * 0.96f, len * 0.06f},
-                               r * 1.56f, r * 0.32f, r * 1.04f, r * 0.22f,
-                               len * 0.64f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Swept dorsal stealth recoil-armor cowl + forward targeting wedge.
+            body.addArmorWedge(Vector3{0.0f, r * 1.02f, len * 0.06f},
+                               r * 1.62f, r * 0.36f, r * 0.88f, r * 0.18f,
+                               len * 0.72f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
 
-            // Accent side guard plates & dorsal targeting lock-on rail.
+            // Slanted side wing-guard blades & dorsal targeting lock-on fin.
             for (const float sSide : {-1.0f, 1.0f}) {
-                accent.addBevelBox(
-                    Vector3{sSide * r * 0.96f, 0.0f, len * 0.16f},
-                    Vector3{r * 0.22f, r * 0.72f, len * 0.58f}, 0.08f);
+                accent.addArmorWedge(
+                    Vector3{sSide * r * 1.06f, -r * 0.04f, len * 0.18f},
+                    r * 0.24f, r * 0.86f, r * 0.08f, r * 0.42f,
+                    len * 0.64f, sSide * r * 0.14f, 0.0f, PI * 0.5f, 0.0f, -sSide * 0.28f);
             }
-            accent.addBevelBox(Vector3{0.0f, r * 1.14f, len * 0.26f},
-                               Vector3{r * 0.34f, r * 0.22f, len * 0.44f}, 0.08f);
+            accent.addArmorWedge(Vector3{0.0f, r * 1.24f, len * 0.24f},
+                                 r * 0.38f, r * 0.28f, r * 0.16f, r * 0.10f,
+                                 len * 0.50f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
 
-            // Heavy octagonal launch tube extending forward into the nozzle collar.
+            // Heavy hexagonal launch tube + slanted front nozzle-hood blades.
             detail.addHexDrum(Vector3{0.0f, 0.0f, len * 0.46f},
-                              r * 0.62f, r * 0.58f, len * 0.84f, 8,
+                              r * 0.62f, r * 0.56f, len * 0.84f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            // Flared reinforced front launch nozzle lip at the muzzle tip.
+            for (const float vSide : {-1.0f, 1.0f}) {
+                detail.addArmorWedge(
+                    Vector3{0.0f, vSide * r * 0.68f, len * 0.84f},
+                    r * 0.92f, r * 0.16f, r * 0.52f, r * 0.07f,
+                    len * 0.24f, 0.0f, -vSide * r * 0.12f, PI * 0.5f, 0.0f, 0.0f);
+            }
+            // Flared angular front launch nozzle collar & rear blast-vent cone.
             detail.addHexDrum(Vector3{0.0f, 0.0f, len * 0.88f},
-                              r * 0.62f, r * 0.76f, len * 0.12f, 8,
+                              r * 0.62f, r * 0.78f, len * 0.12f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
-            // Rear exhaust blast-vent cone behind the breech.
-            detail.addHexDrum(Vector3{0.0f, 0.0f, -len * 0.42f},
-                              r * 0.70f, r * 0.48f, len * 0.20f, 8,
+            detail.addHexDrum(Vector3{0.0f, 0.0f, -len * 0.44f},
+                              r * 0.74f, r * 0.46f, len * 0.22f, 6,
                               PI * 0.5f, 0.0f, 0.0f);
 
-            // Loaded rocket warhead cone seated visibly right inside the front nozzle.
-            warhead.addHexDrum(Vector3{0.0f, 0.0f, len * 0.88f},
-                               r * 0.44f, r * 0.10f, len * 0.22f, 8,
+            // Loaded razor-pointed finned missile warhead seated right inside the nozzle.
+            warhead.addHexDrum(Vector3{0.0f, 0.0f, len * 0.90f},
+                               r * 0.44f, r * 0.06f, len * 0.28f, 6,
                                PI * 0.5f, 0.0f, 0.0f);
+            for (const float fSide : {-1.0f, 1.0f}) {
+                warhead.addArmorWedge(
+                    Vector3{fSide * r * 0.34f, 0.0f, len * 0.82f},
+                    r * 0.08f, r * 0.34f, r * 0.04f, r * 0.14f,
+                    len * 0.16f, fSide * r * 0.08f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            }
 
-            shoulderRocketBody = body.upload();
-            shoulderRocketAccent = accent.upload();
-            shoulderRocketDetail = detail.upload();
-            shoulderRocketWarhead = warhead.upload();
+            shoulderRocketEmpty = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
+            shoulderRocketLoaded = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+                {&warhead, cWeaponWarhead, {}},
+            });
         }
 
         // --- Titan Right-Shoulder Large Artillery Cannon (500u arcing shells) ---
@@ -1249,9 +1574,9 @@ struct RobotRig::SharedMeshes {
             detail.addBevelBox(Vector3{0.0f, r * 0.10f, len * 0.94f},
                                Vector3{r * 1.38f, r * 1.12f, len * 0.15f}, 0.10f);
 
-            artilleryBody = body.upload();
-            artilleryAccent = accent.upload();
-            artilleryDetail = detail.upload();
+            artillery = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
         }
 
         // --- Titan Left-Shoulder Independent Dual-Rifle Tracking Turret ---
@@ -1292,75 +1617,57 @@ struct RobotRig::SharedMeshes {
                                    Vector3{r * 0.44f, r * 0.50f, len * 0.09f}, 0.06f);
             }
 
-            turretBaseDetail = baseD.upload();
-            turretHeadBody = body.upload();
-            turretHeadAccent = accent.upload();
-            turretHeadDetail = detail.upload();
+            turretBase = MeshBuilder::uploadMerged({{&baseD, cWeaponBarrel, {}}});
+            turretHead = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
             turretOptic = optic.upload();
         }
+
+        shieldShell = MeshBuilder::makeShieldShellMesh();
     }
 
     ~SharedMeshes() {
         auto freeMesh = [](Mesh& m) {
             if (m.vertexCount > 0) UnloadMesh(m);
         };
-        freeMesh(thighBody);
-        freeMesh(thighDetail);
-        freeMesh(shinBody);
-        freeMesh(shinDetail);
-        freeMesh(footAccent);
-        freeMesh(footDetail);
-        freeMesh(jointAccent);
-        freeMesh(torsoBottomBody);
-        freeMesh(torsoBottomDetail);
-        freeMesh(torsoTopBody);
-        freeMesh(torsoTopAccent);
-        freeMesh(torsoTopDetail);
-        freeMesh(headBody);
-        freeMesh(headAccent);
-        freeMesh(headDetail);
+        freeMesh(thigh);
+        freeMesh(shin);
+        freeMesh(foot);
+        freeMesh(torsoBottom);
+        freeMesh(torsoTop);
+        freeMesh(head);
         freeMesh(visor);
-        freeMesh(upperArmBody);
-        freeMesh(upperArmDetail);
-        freeMesh(lowerArmBody);
-        freeMesh(handAccent);
-        freeMesh(handDetail);
-        freeMesh(gunBody);
-        freeMesh(gunAccent);
-        freeMesh(gunDetail);
-        freeMesh(gatlingBarrelsDetail);
-        freeMesh(gatlingBarrelsAccent);
-        freeMesh(twoHandRifleBody);
-        freeMesh(twoHandRifleAccent);
-        freeMesh(twoHandRifleDetail);
-        freeMesh(shoulderCannonBody);
-        freeMesh(shoulderCannonAccent);
-        freeMesh(shoulderCannonDetail);
-        freeMesh(shoulderRocketBody);
-        freeMesh(shoulderRocketAccent);
-        freeMesh(shoulderRocketDetail);
-        freeMesh(shoulderRocketWarhead);
-        freeMesh(artilleryBody);
-        freeMesh(artilleryAccent);
-        freeMesh(artilleryDetail);
-        freeMesh(turretBaseDetail);
-        freeMesh(turretHeadBody);
-        freeMesh(turretHeadAccent);
-        freeMesh(turretHeadDetail);
+        freeMesh(upperArm);
+        freeMesh(lowerArm);
+        freeMesh(gun);
+        freeMesh(gatlingBarrels);
+        freeMesh(twoHandRifle);
+        freeMesh(shoulderCannon);
+        freeMesh(shoulderRocketEmpty);
+        freeMesh(shoulderRocketLoaded);
+        freeMesh(artillery);
+        freeMesh(turretBase);
+        freeMesh(turretHead);
         freeMesh(turretOptic);
+        freeMesh(shieldShell);
     }
 
     SharedMeshes(const SharedMeshes&) = delete;
     SharedMeshes& operator=(const SharedMeshes&) = delete;
 
     static std::shared_ptr<SharedMeshes> acquire(const RobotBuild& build) {
-        static std::weak_ptr<SharedMeshes> cache[4];
-        const int slot = std::clamp(static_cast<int>(build.robotClass), 0, 3);
-        auto shared = cache[slot].lock();
-        if (!shared) {
-            shared = std::make_shared<SharedMeshes>(build);
-            cache[slot] = shared;
+        static std::unordered_map<uint64_t, std::weak_ptr<SharedMeshes>> cache;
+        const uint64_t key =
+            (static_cast<uint64_t>(static_cast<int>(build.robotClass)) << 48) |
+            (static_cast<uint64_t>(build.colors.body & 0xFFFFFFu) << 24) |
+            static_cast<uint64_t>(build.colors.accent & 0xFFFFFFu);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            if (auto shared = it->second.lock()) return shared;
         }
+        auto shared = std::make_shared<SharedMeshes>(build);
+        cache[key] = shared;
         return shared;
     }
 };
@@ -1369,9 +1676,56 @@ RobotBuild standardBuild() {
     RobotBuild build{};
     build.robotClass = RobotClass::Standard;
     build.weaponLoadout = WeaponLoadout::DualPistols;
+    build.partNames = chassisPartNamesFor(RobotClass::Standard);
     build.weaponRange = 200.0f;
     build.weaponDamage = 5.0f;
     scaleSkeleton(build, 2.13f);  // top of head ~ level-3 floor (6.84u)
+    return build;
+}
+
+RobotBuild scoutSR1Build() {
+    RobotBuild build{};
+    build.robotClass = RobotClass::ScoutSR1;
+    build.weaponLoadout = WeaponLoadout::TwoHandedPistol;
+    build.partNames = chassisPartNamesFor(RobotClass::ScoutSR1);
+    build.colors.body = 0x1b222c;    // deep stealth obsidian-titanium
+    build.colors.accent = 0xf0a830;  // recon amber-gold trim
+
+    // SR1 Stats: -30% health & shields, +30% speed / dash energy / jumpjet fuel,
+    // same main energy level (shared MK-I FUSION CORE reactor with SR2).
+    build.torsoHealth = kRobotTorsoHealth * 0.70f;
+    build.headHealth = robotVitals::kHeadHealth * 0.70f;
+    build.armHealth = robotVitals::kArmHealth * 0.70f;
+    build.legHealth = robotVitals::kLegHealth * 0.70f;
+    build.shield = kRobotShield * 0.70f;
+    build.speed = kRobotBaseSpeed * 1.30f;
+    build.maxDashFuel = robotMove::kDashFuelMax * 1.30f;
+    build.maxJumpjetFuel = robotMove::kJumpjetFuelMax * 1.30f;
+    build.maxEnergy = kLaserEnergyMax;
+    build.energyRegen = kLaserEnergyRegen;
+    build.weaponRange = 200.0f;
+    build.weaponDamage = 5.0f;
+    build.shoulderRocketLeft = true;  // Left-shoulder mounted rocket launcher!
+
+    // Thinner, narrower recon proportions at the same small-robot height class.
+    build.legOffsetX = 0.29f;
+    build.thighWidth = 0.27f;
+    build.shinWidth = 0.22f;
+    build.footWidth = 0.26f;
+    build.footLength = 0.74f;
+    build.torsoWidth = 0.66f;
+    build.torsoDepth = 0.42f;
+    build.torsoTopWidth = 0.74f;
+    build.torsoTopDepth = 0.46f;
+    build.shoulderX = 0.48f;
+    build.upperArmWidth = 0.20f;
+    build.lowerArmWidth = 0.18f;
+    build.headWidth = 0.38f;
+    build.headHeight = 0.48f;
+    build.headDepth = 0.64f;
+    build.radius = kRobotRadius * 0.84f;
+
+    scaleSkeleton(build, 2.13f);
     return build;
 }
 
@@ -1381,7 +1735,8 @@ RobotBuild heavyBuild() {
     build.weaponLoadout = WeaponLoadout::TwoHandedRifle;
     build.weaponRange = 350.0f;
     build.weaponDamage = 8.0f;
-    build.colors.body = 0x6e5a3f;    // dusty bronze
+    build.shoulderRocketRight = true;  // Right-shoulder mounted rocket pod!
+    build.colors.body = 0x362a1d;    // dark burnished bronze steel
     build.colors.accent = 0xff7a2f;  // ember orange
 
     // 30% more health/shield, 30% less speed.
@@ -1392,47 +1747,47 @@ RobotBuild heavyBuild() {
     build.legHealth = robotVitals::kLegHealth * 1.3f;
     build.shield = kRobotShield * 1.3f;
 
-    // Sleek armored heavy bird skeleton: 1.3x bulk (radius ~0.91), athletic
-    // stout legs, broad V-tapered carapace torso, aerodynamic crested cowl,
-    // proportioned arms to hold a two-handed rifle at hip and shoulder.
-    build.legHeight = 1.05f;
-    build.legOffsetX = 0.52f;
-    build.thighLen = 0.55f;
-    build.thighWidth = 0.54f;
-    build.shinLen = 0.50f;
-    build.shinWidth = 0.44f;
-    build.footWidth = 0.48f;
-    build.footHeight = 0.24f;
-    build.footLength = 0.94f;
+    // Tall, sleek, athletic Medium assault-mech proportions (less squat:
+    // longer striding legs, trimmer V-tapered waist-to-shoulder carapace,
+    // agile silhouette ~10.55u tall so it clears all 12.2u interior ceilings).
+    build.legHeight = 1.54f;
+    build.legOffsetX = 0.44f;
+    build.thighLen = 0.82f;
+    build.thighWidth = 0.42f;
+    build.shinLen = 0.72f;
+    build.shinWidth = 0.35f;
+    build.footWidth = 0.40f;
+    build.footHeight = 0.22f;
+    build.footLength = 0.86f;
     build.footForward = 0.16f;
-    build.torsoBottomHeight = 0.5f;
-    build.torsoTopHeight = 0.85f;
-    build.torsoWidth = 1.48f;
-    build.torsoDepth = 0.92f;
-    build.torsoTopWidth = 1.56f;
-    build.torsoTopDepth = 0.90f;
-    build.shoulderX = 0.80f;
-    build.shoulderY = 2.05f;
-    build.shoulderZ = 0.16f;
-    build.upperArmLen = 0.82f;
-    build.upperArmWidth = 0.34f;
-    build.lowerArmLen = 0.74f;
-    build.lowerArmWidth = 0.30f;
+    build.torsoBottomHeight = 0.52f;
+    build.torsoTopHeight = 0.90f;
+    build.torsoWidth = 1.12f;
+    build.torsoDepth = 0.72f;
+    build.torsoTopWidth = 1.28f;
+    build.torsoTopDepth = 0.76f;
+    build.shoulderX = 0.74f;
+    build.shoulderY = 2.66f;
+    build.shoulderZ = 0.14f;
+    build.upperArmLen = 0.78f;
+    build.upperArmWidth = 0.30f;
+    build.lowerArmLen = 0.72f;
+    build.lowerArmWidth = 0.27f;
     build.barrelLength = 0.26f;
-    build.headWidth = 0.68f;
-    build.headHeight = 0.52f;
-    build.headDepth = 0.80f;
+    build.headWidth = 0.58f;
+    build.headHeight = 0.46f;
+    build.headDepth = 0.70f;
     build.bird = true;
 
-    build.radius = kRobotRadius * 1.3f;
+    build.radius = kRobotRadius * 1.22f;
     build.torsoBottomY = build.legHeight + build.torsoBottomHeight * 0.5f;
     build.torsoTopY = build.legHeight + build.torsoBottomHeight +
                       build.torsoTopHeight * 0.5f;
     build.headY = build.legHeight + build.torsoBottomHeight + build.torsoTopHeight +
                   0.06f + build.headHeight * 0.5f;
     build.eyeHeight = build.headY;
-    build.topHeight = build.headY + build.headHeight * 0.5f + 0.30f;  // crest
-    scaleSkeleton(build, 2.98f);
+    const float unscaledTop = build.headY + build.headHeight * 0.5f + 0.30f;
+    scaleSkeleton(build, 10.55f / unscaledTop);
     return build;
 }
 
@@ -1442,7 +1797,7 @@ RobotBuild largeBuild() {
     build.weaponLoadout = WeaponLoadout::DualRifles;
     build.weaponRange = 350.0f;
     build.weaponDamage = 8.0f;
-    build.colors.body = 0x3b424c;    // dark armored gunmetal
+    build.colors.body = 0x181d25;    // deep armored dark charcoal titanium
     build.colors.accent = 0xe85a2a;  // siege crimson-orange
 
     // Exact Titan stats: half the speed of the small robot, 2x health/shield/energy,
@@ -1510,8 +1865,8 @@ RobotBuild titanBuild() {
     build.weaponLoadout = WeaponLoadout::DualGatlings;
     build.weaponRange = 300.0f;      // 300u dual rotary laser gatling guns
     build.weaponDamage = 1.25f;      // 100 shots/sec combined rapid laser stream
-    build.colors.body = 0x2a2f3a;    // dark obsidian warlord steel
-    build.colors.accent = 0xd93829;  // crimson-vermilion siege trim
+    build.colors.body = 0x12151d;    // deep obsidian-black warlord steel
+    build.colors.accent = 0xe23224;  // crimson-vermilion siege trim
 
     // Exact Titan Class specs:
     // - 1.5x bigger than the Large robot (~22.2u tall)
@@ -1555,10 +1910,11 @@ RobotRig::RobotRig(const RobotBuild& build) : build_(build) {
     visorMaterial_ = LoadMaterialDefault();
     visorMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = visorColor_;
 
-    // Cached dark metallic mechanical detail material (avoids per-frame copies).
+    // Cached polished blued-gunmetal / machined-steel detail material so gun
+    // barrels, receivers, pistons, and actuators gleam cleanly under shiny PBR.
     detailMaterial_ = LoadMaterialDefault();
     detailMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
-        build_.bird ? ColorHex(0x4a3a2a) : ColorHex(0x303a4e);
+        build_.bird ? ColorHex(0x6c5842) : ColorHex(0x4e5d74);
 
     // Cached translucent shield hit overlay material.
     shieldMaterial_ = LoadMaterialDefault();
@@ -1577,6 +1933,7 @@ void RobotRig::setShader(const Shader& shader) {
     detailMaterial_.shader = shader;
     shieldMaterial_.shader = shader;
     visorMaterial_.shader = shader;
+    useVertexColorLoc_ = GetShaderLocation(shader, "useVertexColor");
 }
 
 void RobotRig::setMetalTexture(const Texture2D& texture) {
@@ -1587,10 +1944,14 @@ void RobotRig::setMetalTexture(const Texture2D& texture) {
 }
 
 void RobotRig::setColors(unsigned int body, unsigned int accent) {
+    const bool changed = (build_.colors.body != body || build_.colors.accent != accent);
     build_.colors.body = body;
     build_.colors.accent = accent;
     baseBody_ = ColorHex(body);
     baseAccent_ = ColorHex(accent);
+    if (changed) {
+        meshes_ = SharedMeshes::acquire(build_);
+    }
     applyMaterialColors();
 }
 
@@ -1679,12 +2040,12 @@ void drawPart(const RobotRig& rig, const Mesh& mesh, const Material& material,
 }  // namespace
 
 void RobotRig::applyMaterialColors() const {
-    // Damage flash overrides the base colors.
-    const Color body = flashTimer > 0.0f ? ColorHex(0xff4d4d) : baseBody_;
-    const Color accent =
+    // Merged per-segment meshes carry exact body/accent/detail vertex colors;
+    // colDiffuse multiplies them (WHITE normally, bright red during hit flash).
+    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
+        flashTimer > 0.0f ? Color{255, 96, 96, 255} : WHITE;
+    accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
         flashTimer > 0.0f ? ColorLerp(baseAccent_, WHITE, 0.5f) : baseAccent_;
-    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = body;
-    accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = accent;
 }
 
 Vector3 RobotRig::localToWorld(const Vector3& local) const {
@@ -1696,6 +2057,16 @@ Vector3 RobotRig::localToWorld(const Vector3& local) const {
     const Vector3 swayed = Vector3Add(rolled, Vector3{swaggerSway, swaggerBob, 0.0f});
     return Vector3Add(Vector3{position.x, position.y + visualYOffset, position.z},
                       Vector3RotateByAxisAngle(swayed, Vector3{0.0f, 1.0f, 0.0f}, yaw));
+}
+
+Vector3 RobotRig::worldToLocal(const Vector3& world) const {
+    const Vector3 rel = Vector3Subtract(
+        world, Vector3{position.x, position.y + visualYOffset, position.z});
+    const Vector3 unYawed =
+        Vector3RotateByAxisAngle(rel, Vector3{0.0f, 1.0f, 0.0f}, -yaw);
+    const Vector3 unSwayed =
+        Vector3Subtract(unYawed, Vector3{swaggerSway, swaggerBob, 0.0f});
+    return Vector3RotateByAxisAngle(unSwayed, Vector3{0.0f, 0.0f, 1.0f}, -swaggerRoll);
 }
 
 Vector3 RobotRig::localToWorldPelvis(const Vector3& local) const {
@@ -1817,6 +2188,30 @@ RobotRig::RiflePose RobotRig::riflePose() const {
         pose.roll = 0.0f;
     }
 
+    // Independent 3D target tracking for two-handed rifles: pivot the grip
+    // naturally across the chest/shoulder and point the barrel straight at
+    // aimTargetLocal_ within realistic two-handed horizontal/vertical ROM.
+    if (hasIndependentAim_) {
+        const float swingYaw = std::clamp(twoHandAimYaw_, -kTwoHandRifleMaxYaw, kTwoHandRifleMaxYaw);
+        const Vector3 chestPivot{0.0f, pose.grip.y, build_.torsoDepth * 0.22f};
+        const Vector3 gripRel = Vector3Subtract(pose.grip, chestPivot);
+        pose.grip = Vector3Add(
+            chestPivot,
+            Vector3RotateByAxisAngle(gripRel, Vector3{0.0f, 1.0f, 0.0f}, swingYaw * 0.55f));
+        const Vector3 delta = Vector3Subtract(aimTargetLocal_, pose.grip);
+        const float horiz = std::hypot(delta.x, delta.z);
+        const float targetYaw =
+            horiz > 0.05f ? std::clamp(std::atan2(delta.x, delta.z),
+                                       -kTwoHandRifleMaxYaw, kTwoHandRifleMaxYaw)
+                          : swingYaw;
+        const float targetElev =
+            horiz > 0.05f ? std::clamp(std::atan2(delta.y, horiz),
+                                       -kMaxArmDownPitch * 0.88f, kMaxArmPitch * 0.94f)
+                          : twoHandAimPitch_;
+        pose.yaw = targetYaw;
+        pose.pitch = -targetElev;
+    }
+
     // Match partTransform rotation order: Rx(pitch) then Ry(yaw).
     const auto rot = [&](const Vector3& v) {
         Vector3 p = Vector3RotateByAxisAngle(v, Vector3{1.0f, 0.0f, 0.0f}, pose.pitch);
@@ -1836,20 +2231,95 @@ RobotRig::RiflePose RobotRig::riflePose() const {
     return pose;
 }
 
+RobotRig::RiflePose RobotRig::pistolTwoHandPose() const {
+    // SR1 single handgun held with BOTH hands in a centered tactical weaver/
+    // isosceles stance: low-ready in front of chest while moving -> raised to
+    // upper chest/eye line when aiming!
+    const float aim = std::clamp(armRaise, 0.0f, 1.0f);
+    RiflePose pose;
+
+    const Vector3 hipGrip{
+        -build_.shoulderX * 0.08f,
+        build_.torsoBottomY + build_.torsoBottomHeight * 0.64f,
+        build_.torsoDepth * 1.24f,
+    };
+    const float hipPitch = 0.04f;
+    const float hipYaw = 0.0f;
+
+    const Vector3 aimGrip{
+        0.0f,
+        build_.shoulderY - build_.torsoTopHeight * 0.08f,
+        build_.shoulderZ + build_.upperArmLen * 0.96f,
+    };
+    const float aimPitch = -armAimPitch;
+    const float aimYaw = 0.0f;
+
+    pose.grip = Vector3Lerp(hipGrip, aimGrip, aim);
+    pose.pitch = hipPitch + (aimPitch - hipPitch) * aim;
+    pose.yaw = hipYaw + (aimYaw - hipYaw) * aim;
+    pose.roll = 0.0f;
+
+    // Independent 3D target tracking for SR1's two-handed handgun: pivot the
+    // grip cleanly in front of the chest and aim dead-on at aimTargetLocal_.
+    if (hasIndependentAim_) {
+        const float swingYaw =
+            std::clamp(twoHandAimYaw_, -kTwoHandPistolMaxYaw, kTwoHandPistolMaxYaw);
+        const Vector3 chestPivot{0.0f, pose.grip.y, build_.torsoDepth * 0.30f};
+        const Vector3 gripRel = Vector3Subtract(pose.grip, chestPivot);
+        pose.grip = Vector3Add(
+            chestPivot,
+            Vector3RotateByAxisAngle(gripRel, Vector3{0.0f, 1.0f, 0.0f}, swingYaw * 0.70f));
+        const Vector3 delta = Vector3Subtract(aimTargetLocal_, pose.grip);
+        const float horiz = std::hypot(delta.x, delta.z);
+        const float targetYaw =
+            horiz > 0.05f ? std::clamp(std::atan2(delta.x, delta.z),
+                                       -kTwoHandPistolMaxYaw, kTwoHandPistolMaxYaw)
+                          : swingYaw;
+        const float targetElev =
+            horiz > 0.05f ? std::clamp(std::atan2(delta.y, horiz),
+                                       -kMaxArmDownPitch, kMaxArmPitch)
+                          : twoHandAimPitch_;
+        pose.yaw = targetYaw;
+        pose.pitch = -targetElev;
+    }
+
+    const auto rot = [&](const Vector3& v) {
+        Vector3 p = Vector3RotateByAxisAngle(v, Vector3{1.0f, 0.0f, 0.0f}, pose.pitch);
+        return Vector3RotateByAxisAngle(p, Vector3{0.0f, 1.0f, 0.0f}, pose.yaw);
+    };
+    const Vector3 fwd = rot(Vector3{0.0f, 0.0f, 1.0f});
+    const Vector3 up = rot(Vector3{0.0f, 1.0f, 0.0f});
+    const Vector3 right = rot(Vector3{1.0f, 0.0f, 0.0f});
+    const float r = build_.lowerArmWidth * 0.66f;
+    // Support hand cups the forward/lower side of the same pistol grip.
+    pose.foregrip = Vector3Add(
+        pose.grip,
+        Vector3Add(Vector3Scale(fwd, r * 0.36f),
+                   Vector3Add(Vector3Scale(up, -r * 0.24f),
+                              Vector3Scale(right, r * 0.24f))));
+    pose.muzzle = Vector3Add(
+        pose.grip,
+        Vector3Add(Vector3Scale(fwd, build_.barrelLength * 2.75f),
+                   Vector3Scale(up, r * 0.46f)));
+    return pose;
+}
+
 RobotRig::ArmPose RobotRig::armPose(bool left) const {
     ArmPose pose;
     const float side = left ? -1.0f : 1.0f;
     pose.shoulder = Vector3{side * build_.shoulderX, build_.shoulderY, build_.shoulderZ};
 
-    // Two-handed rifle IK: connects BOTH arms and mechanical hands onto the
-    // rifle's rear grip and forward foregrip in both hip-carry and shoulder-aim stances.
-    if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle) {
-        const RiflePose rifle = riflePose();
-        // On Standard (!bird), right arm (-X, left==true) grips rear trigger
-        // below right shoulder rocket; left arm (+X, left==false) grips foregrip.
+    // Two-handed weapon IK (TwoHandedRifle for Medium/SR2-rifle, TwoHandedPistol for SR1):
+    // connects BOTH arms and mechanical hands onto the weapon's primary and support grips!
+    if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
+        build_.weaponLoadout == WeaponLoadout::TwoHandedPistol) {
+        const bool isTwoHandPistol = build_.weaponLoadout == WeaponLoadout::TwoHandedPistol;
+        const RiflePose weapon = isTwoHandPistol ? pistolTwoHandPose() : riflePose();
+        // On non-bird robots (SR1/SR2), right arm (-X, left==true) grips primary trigger
+        // and left arm (+X, left==false) cups the support grip/foregrip.
         const Vector3 target =
-            build_.bird ? (left ? rifle.foregrip : rifle.grip)
-                        : (left ? rifle.grip : rifle.foregrip);
+            build_.bird ? (left ? weapon.foregrip : weapon.grip)
+                        : (left ? weapon.grip : weapon.foregrip);
         const Vector3 delta = Vector3Subtract(target, pose.shoulder);
         const float L1 = build_.upperArmLen;
         const float L2 = build_.lowerArmLen;
@@ -1858,7 +2328,7 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
                                       (L1 + L2) * 0.992f);
         const Vector3 dir = rawDist > 1e-5f ? Vector3Scale(delta, 1.0f / rawDist)
                                             : Vector3{0.0f, 0.0f, 1.0f};
-        // Outward + downward elbow bend hint so elbows drop naturally below the rifle.
+        // Outward + downward elbow bend hint so elbows drop naturally below the weapon.
         const Vector3 poleHint = Vector3Normalize(
             Vector3{side * 0.72f, -0.78f, -0.22f});
         Vector3 bendAxis = Vector3Subtract(
@@ -1875,7 +2345,7 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
             pose.shoulder,
             Vector3Add(Vector3Scale(dir, L1 * cosA), Vector3Scale(bendAxis, L1 * sinA)));
         pose.wrist = Vector3Add(pose.shoulder, Vector3Scale(dir, dist));
-        pose.muzzle = rifle.muzzle;
+        pose.muzzle = weapon.muzzle;
 
         const auto segAngles = [](const Vector3& from, const Vector3& to,
                                   float& outPitch, float& outYaw) {
@@ -1889,11 +2359,66 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
         return pose;
     }
 
+    const int idx = left ? 0 : 1;
+    const float r = build_.lowerArmWidth * 0.54f;
+    const float barrelReach =
+        build_.weaponLoadout == WeaponLoadout::DualGatlings
+            ? build_.barrelLength * 4.55f
+            : (build_.weaponLoadout == WeaponLoadout::DualRifles
+                   ? build_.barrelLength * 4.30f
+                   : build_.barrelLength * 2.25f);
+
+    if (hasIndependentAim_) {
+        // Independent per-arm 3D tracking: shoulder swivels within realistic
+        // biomechanical/mech ROM (-75..+28 deg for -X arm, -28..+75 deg for +X
+        // arm) and the forearm/weapon aligns from elbow directly onto the 3D
+        // target point so barrels point dead-on even when hip-firing or turning.
+        const float upperYaw = armAimYaw_[idx];
+        const float armPitch = armAimPitchPerArm_[idx];
+        const float shoulderElev = std::clamp(
+            armPitch - kHipDroop * (1.0f - armRaise),
+            -kMaxShoulderElev, kMaxShoulderElev);
+        const float uSin = std::sin(upperYaw);
+        const float uCos = std::cos(upperYaw);
+        const Vector3 upperDir{uSin * std::cos(shoulderElev), std::sin(shoulderElev),
+                               uCos * std::cos(shoulderElev)};
+        pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, build_.upperArmLen));
+
+        const Vector3 eDelta = Vector3Subtract(aimTargetLocal_, pose.elbow);
+        const float eHoriz = std::hypot(eDelta.x, eDelta.z);
+        const float minYaw = left ? -kArmMaxOutwardYaw : -kArmMaxInwardYaw;
+        const float maxYaw = left ?  kArmMaxInwardYaw  :  kArmMaxOutwardYaw;
+        float rawLowerYaw = (eHoriz > 0.08f) ? std::atan2(eDelta.x, eDelta.z) : upperYaw;
+        float yawDelta = std::atan2(std::sin(rawLowerYaw - upperYaw),
+                                    std::cos(rawLowerYaw - upperYaw));
+        yawDelta = std::clamp(yawDelta, -0.42f, 0.42f);
+        const float lowerYaw = std::clamp(upperYaw + yawDelta, minYaw, maxYaw);
+        const float rawLowerElev =
+            (eHoriz > 0.08f) ? std::atan2(eDelta.y, eHoriz)
+                             : (eDelta.y >= 0.0f ? kMaxArmPitch : -kMaxArmDownPitch);
+        const float lowerElev = std::clamp(rawLowerElev, -kMaxArmDownPitch, kMaxArmPitch);
+
+        const float lSin = std::sin(lowerYaw);
+        const float lCos = std::cos(lowerYaw);
+        const Vector3 lowerDir{lSin * std::cos(lowerElev), std::sin(lowerElev),
+                               lCos * std::cos(lowerElev)};
+        const Vector3 lowerUp{-lSin * std::sin(lowerElev), std::cos(lowerElev),
+                              -lCos * std::sin(lowerElev)};
+
+        pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
+        pose.muzzle = Vector3Add(
+            pose.wrist,
+            Vector3Add(Vector3Scale(lowerDir, barrelReach), Vector3Scale(lowerUp, r * 0.46f)));
+        pose.upperPitch = -shoulderElev;
+        pose.lowerPitch = -lowerElev;
+        pose.upperYaw = upperYaw;
+        pose.lowerYaw = lowerYaw;
+        return pose;
+    }
+
     const float shoulderElev = shoulderElevation();
 
-    // Outward slope shared with the first-person viewmodel: the whole arm
-    // chain yaws away from the body center by kArmSplay so scene robots
-    // splay out exactly like the drawn viewmodel arms.
+    // Legacy torso-aligned fallback (used by explicit aimArms(pitch, raise) calls).
     const float splayYaw = side * kArmSplay;
     const float splaySin = std::sin(splayYaw);
     const float splayCos = std::cos(splayYaw);
@@ -1907,13 +2432,6 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
 
     pose.elbow = Vector3Add(pose.shoulder, Vector3Scale(upperDir, build_.upperArmLen));
     pose.wrist = Vector3Add(pose.elbow, Vector3Scale(lowerDir, build_.lowerArmLen));
-    const float r = build_.lowerArmWidth * 0.54f;
-    const float barrelReach =
-        build_.weaponLoadout == WeaponLoadout::DualGatlings
-            ? build_.barrelLength * 4.55f
-            : (build_.weaponLoadout == WeaponLoadout::DualRifles
-                   ? build_.barrelLength * 4.30f
-                   : build_.barrelLength * 2.25f);
     pose.muzzle = Vector3Add(
         pose.wrist,
         Vector3Add(Vector3Scale(lowerDir, barrelReach), Vector3Scale(lowerUp, r * 0.46f)));
@@ -1924,10 +2442,54 @@ RobotRig::ArmPose RobotRig::armPose(bool left) const {
     return pose;
 }
 
-void RobotRig::poseWalk(float phase, float dt, float aimBlend,
-                        float forwardWeight, float strafeWeight) {
+float RobotRig::walkStrideScale(float actualSpeed, float refStanceSpeed) {
+    const float ref = std::max(0.5f, refStanceSpeed);
+    const float ratio = std::max(0.0f, actualSpeed / ref);
+    if (ratio <= 1.0f) {
+        return std::clamp(0.45f + 0.55f * ratio, 0.35f, 1.0f);
+    }
+    return std::min(1.18f, 1.0f + (ratio - 1.0f) * 0.25f);
+}
+
+float RobotRig::walkPhaseDelta(float distXZ, float aimBlend,
+                               float forwardWeight, float strafeWeight,
+                               float strideScale) const {
+    if (distXZ <= 0.0f) return 0.0f;
     const float crouch = crouchPoseAmount();
-    const float swingScale = 1.0f - kCrouchWalkAmplitudeScale * crouch;
+    const float sScale = std::clamp(strideScale, 0.25f, 1.35f);
+    const float swingScale = (1.0f - kCrouchWalkAmplitudeScale * crouch) * sScale;
+    aimBlend = std::clamp(aimBlend, 0.0f, 1.0f);
+
+    const float fwdMag = std::fabs(std::clamp(forwardWeight, -1.0f, 1.0f));
+    const float strafeMag = std::min(1.0f, std::fabs(strafeWeight));
+    const float aimStrideScale = 1.0f - 0.22f * aimBlend;
+
+    // Exact horizontal reach from hip to ankle under crouch knee bend:
+    // z(-A) - z(+A) = 2 * (thighLen + shinLen) * cos(crouchAngle) * sin(A).
+    const float legReach =
+        (build_.thighLen + build_.shinLen) * std::cos(kJumpCrouchBend * crouch);
+
+    // Forward/backward full 2*PI cycle distance = 2 stance sweeps of 2*L*sin(A).
+    const float hipAmp =
+        std::min(1.25f, kWalkHipAmplitude * swingScale * fwdMag * aimStrideScale);
+    const float distFwd = 4.0f * legReach * std::sin(hipAmp);
+
+    // Lateral side-step full 2*PI cycle distance = 2 alternating planted sweeps
+    // of L * sin(latAmp).
+    const float latAmp = std::min(1.1f, kSideStepAbduction * swingScale * strafeMag);
+    const float distLat = 2.0f * legReach * std::sin(latAmp);
+
+    const float cycleDistance =
+        std::max(0.35f, std::sqrt(distFwd * distFwd + distLat * distLat));
+    return (2.0f * PI * distXZ) / cycleDistance;
+}
+
+void RobotRig::poseWalk(float phase, float dt, float aimBlend,
+                        float forwardWeight, float strafeWeight,
+                        float strideScale) {
+    const float crouch = crouchPoseAmount();
+    const float sScale = std::clamp(strideScale, 0.25f, 1.35f);
+    const float swingScale = (1.0f - kCrouchWalkAmplitudeScale * crouch) * sScale;
     aimBlend = std::max(0.0f, std::min(1.0f, aimBlend));
     const float hipBlend = 1.0f - aimBlend;  // swagger weight (suppressed while aiming)
 
@@ -1936,38 +2498,43 @@ void RobotRig::poseWalk(float phase, float dt, float aimBlend,
     // side-step shuffle.
     const float fwd = std::clamp(forwardWeight, -1.0f, 1.0f);
     const float fwdMag = std::fabs(fwd);
-    const float strafeMag = std::min(1.0f, std::fabs(strafeWeight));
+    const float strafe = std::clamp(strafeWeight, -1.0f, 1.0f);
+    const float strafeMag = std::fabs(strafe);
     const float stridePhase = fwd >= 0.0f ? phase : -phase;
     const float aimStrideScale = 1.0f - 0.22f * aimBlend;
 
     // Forward/backward stride gait.
-    const float swing = std::sin(stridePhase) * kWalkHipAmplitude * swingScale *
-                        fwdMag * aimStrideScale;
+    const float hipAmp =
+        std::min(1.25f, kWalkHipAmplitude * swingScale * fwdMag * aimStrideScale);
+    const float swing = std::sin(stridePhase) * hipAmp;
 
     // Knees bend during the forward swing (opposite legs, half a cycle apart).
-    const float kneeLeftF =
-        std::max(0.0f, -std::cos(stridePhase)) * kWalkKneeAmplitude * swingScale *
-        fwdMag * aimStrideScale;
-    const float kneeRightF =
-        std::max(0.0f, std::cos(stridePhase)) * kWalkKneeAmplitude * swingScale *
-        fwdMag * aimStrideScale;
+    const float kneeAmp =
+        std::min(1.35f, kWalkKneeAmplitude * swingScale * fwdMag * aimStrideScale);
+    const float kneeLeftF = std::max(0.0f, -std::cos(stridePhase)) * kneeAmp;
+    const float kneeRightF = std::max(0.0f, std::cos(stridePhase)) * kneeAmp;
 
     // Side-step shuffle (only when moving laterally relative to the pelvis):
-    // the stepping leg splays out laterally and lifts slightly.
-    const float stepAmp = kSideStepAbduction * swingScale;
-    const float stepLeft = std::max(0.0f, std::sin(phase)) * stepAmp * strafeMag;
-    const float stepRight = std::max(0.0f, -std::sin(phase)) * stepAmp * strafeMag;
-    const float liftLeft = std::max(0.0f, std::sin(phase)) * kSideStepKneeLift *
-                           swingScale * strafeMag;
-    const float liftRight = std::max(0.0f, -std::sin(phase)) * kSideStepKneeLift *
-                            swingScale * strafeMag;
+    // legs alternate between planting/pushing in the direction of motion and
+    // lifting to step/recover without ever crossing past vertical.
+    const float latPhase = strafe >= 0.0f ? phase : -phase;
+    const float latAmp = std::min(1.1f, kSideStepAbduction * swingScale * strafeMag);
+    const float straddle = 0.5f * (1.0f + std::sin(latPhase));
+    const float stepLeft = straddle * latAmp;
+    const float stepRight = straddle * latAmp;
+    const float liftAmp = kSideStepKneeLift * swingScale * strafeMag;
+    const float liftLeft = std::max(0.0f, std::cos(latPhase)) * liftAmp;
+    const float liftRight = std::max(0.0f, -std::cos(latPhase)) * liftAmp;
 
     // Walk swagger (upper body + aim sway): strongest at a normal walk,
-    // reduced by crouch, suppressed to zero by aiming.
+    // reduced by crouch and slow creeping, suppressed to zero by aiming.
+    // Linear sway/bob scale with leg height so Large/Titan mechs carry
+    // proportional weight on each heavy step.
     const float swaggerScale = hipBlend * swingScale;
+    const float heightScale = build_.legHeight / 2.982f;
     swaggerRoll = std::sin(phase) * kSwaggerRoll * swaggerScale;
-    swaggerSway = std::sin(phase) * kSwaggerSway * swaggerScale;
-    swaggerBob = -std::abs(std::cos(phase)) * kSwaggerBob * swaggerScale;
+    swaggerSway = std::sin(phase) * kSwaggerSway * swaggerScale * heightScale;
+    swaggerBob = -std::abs(std::cos(phase)) * kSwaggerBob * swaggerScale * heightScale;
     swaggerAimYaw = std::sin(phase) * kSwaggerAimYaw * swaggerScale;
     swaggerAimPitch = std::sin(phase * 2.0f) * kSwaggerAimPitch * swaggerScale;
 
@@ -2074,8 +2641,79 @@ void RobotRig::poseJump() {
 }
 
 void RobotRig::aimArms(float aimPitch, float raiseBlend) {
-    armAimPitch = std::max(-kMaxArmPitch, std::min(kMaxArmPitch, aimPitch));
+    armAimPitch = std::max(-kMaxArmDownPitch, std::min(kMaxArmPitch, aimPitch));
     armRaise = std::max(0.0f, std::min(1.0f, raiseBlend));
+    hasIndependentAim_ = false;
+    armAimYaw_[0] = 0.0f;
+    armAimYaw_[1] = 0.0f;
+    armAimPitchPerArm_[0] = armAimPitch;
+    armAimPitchPerArm_[1] = armAimPitch;
+    twoHandAimYaw_ = 0.0f;
+    twoHandAimPitch_ = armAimPitch;
+}
+
+void RobotRig::aimArmsAt(const Vector3& targetWorld, float raiseBlend) {
+    armRaise = std::max(0.0f, std::min(1.0f, raiseBlend));
+    aimTargetLocal_ = worldToLocal(targetWorld);
+    hasIndependentAim_ = true;
+
+    // Solve center-chest reference pitch & yaw (drives shoulder rockets, dorsal
+    // cannons, and two-handed weapon sweep).
+    const Vector3 chestRef{0.0f, build_.shoulderY, build_.shoulderZ};
+    const Vector3 cDelta = Vector3Subtract(aimTargetLocal_, chestRef);
+    const float cHoriz = std::hypot(cDelta.x, cDelta.z);
+    const float cPitch =
+        (cHoriz > 0.05f) ? std::atan2(cDelta.y, cHoriz)
+                         : (cDelta.y >= 0.0f ? kMaxArmPitch : -kMaxArmDownPitch);
+    armAimPitch = std::clamp(cPitch, -kMaxArmDownPitch, kMaxArmPitch);
+    const float cRawYaw = (cHoriz > 0.05f) ? std::atan2(cDelta.x, cDelta.z) : 0.0f;
+    const float maxTwoHandYaw =
+        (build_.weaponLoadout == WeaponLoadout::TwoHandedPistol)
+            ? kTwoHandPistolMaxYaw
+            : kTwoHandRifleMaxYaw;
+    twoHandAimYaw_ = std::clamp(cRawYaw, -maxTwoHandYaw, maxTwoHandYaw);
+    twoHandAimPitch_ = armAimPitch;
+
+    // Solve each shoulder independently with realistic biomechanical ROM:
+    //   - Left (-X, idx 0): outward [-75 deg], inward across chest [+28 deg]
+    //   - Right (+X, idx 1): inward across chest [-28 deg], outward [+75 deg]
+    for (int idx = 0; idx < 2; ++idx) {
+        const bool left = (idx == 0);
+        const float side = left ? -1.0f : 1.0f;
+        const Vector3 shoulder{side * build_.shoulderX, build_.shoulderY, build_.shoulderZ};
+        const Vector3 sDelta = Vector3Subtract(aimTargetLocal_, shoulder);
+        const float sHoriz = std::hypot(sDelta.x, sDelta.z);
+        const float rawYaw = (sHoriz > 0.05f) ? std::atan2(sDelta.x, sDelta.z) : 0.0f;
+        const float minYaw = left ? -kArmMaxOutwardYaw : -kArmMaxInwardYaw;
+        const float maxYaw = left ?  kArmMaxInwardYaw  :  kArmMaxOutwardYaw;
+        armAimYaw_[idx] = std::clamp(rawYaw, minYaw, maxYaw);
+
+        const float rawPitch =
+            (sHoriz > 0.05f) ? std::atan2(sDelta.y, sHoriz)
+                             : (sDelta.y >= 0.0f ? kMaxArmPitch : -kMaxArmDownPitch);
+        armAimPitchPerArm_[idx] = std::clamp(rawPitch, -kMaxArmDownPitch, kMaxArmPitch);
+    }
+}
+
+Vector3 RobotRig::armForwardWorld(bool left) const {
+    if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
+        build_.weaponLoadout == WeaponLoadout::TwoHandedPistol) {
+        const RiflePose weapon =
+            build_.weaponLoadout == WeaponLoadout::TwoHandedPistol
+                ? pistolTwoHandPose()
+                : riflePose();
+        const Vector3 a = localToWorld(weapon.grip);
+        const Vector3 b = localToWorld(weapon.muzzle);
+        const Vector3 d = Vector3Subtract(b, a);
+        const float len = Vector3Length(d);
+        return len > 1e-5f ? Vector3Scale(d, 1.0f / len) : Vector3{0.0f, 0.0f, 1.0f};
+    }
+    const ArmPose arm = armPose(left);
+    const Vector3 a = localToWorld(arm.elbow);
+    const Vector3 b = localToWorld(arm.wrist);
+    const Vector3 d = Vector3Subtract(b, a);
+    const float len = Vector3Length(d);
+    return len > 1e-5f ? Vector3Scale(d, 1.0f / len) : Vector3{0.0f, 0.0f, 1.0f};
 }
 
 void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
@@ -2083,15 +2721,16 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                          bool omitHead) const {
     if (!meshes_) return;
     const SharedMeshes& m = *meshes_;
-    const Material& bodyMat = overrideMaterial != nullptr ? *overrideMaterial : bodyMaterial_;
-    const Material& accentMat =
-        overrideMaterial != nullptr ? *overrideMaterial : accentMaterial_;
-    const Material& detailMat =
-        overrideMaterial != nullptr ? *overrideMaterial : detailMaterial_;
-    const Material& visorMat =
-        overrideMaterial != nullptr ? *overrideMaterial : visorMaterial_;
+    const Material& mat = overrideMaterial != nullptr ? *overrideMaterial : bodyMaterial_;
+    const Material& visorMat = overrideMaterial != nullptr ? *overrideMaterial : visorMaterial_;
     const Matrix partScale = MatrixScale(scale, scale, scale);
     const bool detail = lod == RigLod::Full;
+
+    const bool switchVCol = (overrideMaterial == nullptr && useVertexColorLoc_ != -1);
+    if (switchVCol) {
+        const int mode = 2;  // VertexColor * colDiffuse (no world macro drift)
+        SetShaderValue(mat.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
+    }
 
     auto part = [&](const Vector3& center, float rotationX, float rotationZ = 0.0f,
                     float rotationY = 0.0f) {
@@ -2102,164 +2741,125 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         return MatrixMultiply(partScale, MatrixTranslate(center.x, center.y, center.z));
     };
 
-    // --- Legs (pelvis space): sculpted greaves + rounded joints + wedge feet ---
+    // --- Legs (pelvis space): 1 DrawMesh per thigh, shin+knee, and foot ------
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
         const LegPose leg = legPose(left);
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        const Matrix thighXf = part(thighCenter, leg.thighPitch, leg.abduct);
-        drawPart(*this, m.thighBody, bodyMat, thighXf, pelvis);
-        if (detail) drawPart(*this, m.thighDetail, detailMat, thighXf, pelvis);
+        drawPart(*this, m.thigh, mat, part(thighCenter, leg.thighPitch, leg.abduct), pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        const Matrix shinXf = part(shinCenter, leg.shinPitch, leg.abduct);
-        drawPart(*this, m.shinBody, bodyMat, shinXf, pelvis);
-        if (detail) drawPart(*this, m.shinDetail, detailMat, shinXf, pelvis);
+        drawPart(*this, m.shin, mat, part(shinCenter, leg.shinPitch, leg.abduct), pelvis);
 
-        drawPart(*this, m.jointAccent, accentMat, part(leg.knee, leg.shinPitch, leg.abduct), pelvis);
-
-        const Matrix footXf = part(leg.footCenter, leg.footPitch, leg.abduct);
-        drawPart(*this, m.footAccent, accentMat, footXf, pelvis);
-        if (detail) drawPart(*this, m.footDetail, detailMat, footXf, pelvis);
+        drawPart(*this, m.foot, mat, part(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
     }
 
-    // --- Lower torso / pelvis (pelvis space) ----------------------------------
-    {
-        const Matrix lowerXf = placed(Vector3{0.0f, build_.torsoBottomY, 0.0f});
-        drawPart(*this, m.torsoBottomBody, bodyMat, lowerXf, pelvis);
-        if (detail) drawPart(*this, m.torsoBottomDetail, detailMat, lowerXf, pelvis);
-    }
+    // --- Lower torso / pelvis & Upper torso (1 DrawMesh each) ----------------
+    drawPart(*this, m.torsoBottom, mat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
+    drawPart(*this, m.torsoTop, mat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
 
-    // --- Upper torso / chest / swept pauldrons / thruster pack (body space) ---
-    {
-        const Matrix upperXf = placed(Vector3{0.0f, build_.torsoTopY, 0.0f});
-        drawPart(*this, m.torsoTopBody, bodyMat, upperXf, body);
-        drawPart(*this, m.torsoTopAccent, accentMat, upperXf, body);
-        if (detail) drawPart(*this, m.torsoTopDetail, detailMat, upperXf, body);
-    }
-
-    // --- Articulated dorsal shoulder laser cannons (Large 4-laser Titan) ------
-    if (build_.shoulderLasers && m.shoulderCannonBody.vertexCount > 0) {
+    // --- Articulated dorsal shoulder laser cannons (Large 4-laser Titan) -----
+    if (build_.shoulderLasers && m.shoulderCannon.vertexCount > 0) {
         const float mountY = build_.torsoTopY + build_.torsoTopHeight * 0.72f;
         const float mountZ = build_.shoulderZ - build_.torsoTopDepth * 0.08f;
         for (const int side : {-1, 1}) {
             const Vector3 pivot{static_cast<float>(side) * (build_.shoulderX * 0.56f),
                                 mountY, mountZ};
-            const Matrix cannonXf = part(pivot, -armAimPitch, 0.0f, 0.0f);
-            drawPart(*this, m.shoulderCannonBody, bodyMat, cannonXf, body);
-            drawPart(*this, m.shoulderCannonAccent, accentMat, cannonXf, body);
-            if (detail) drawPart(*this, m.shoulderCannonDetail, detailMat, cannonXf, body);
+            drawPart(*this, m.shoulderCannon, mat, part(pivot, -armAimPitch), body);
         }
     }
 
-    // --- Visible shoulder-mounted rocket launcher(s) (Player: right; Large: both) -
-    if (m.shoulderRocketBody.vertexCount > 0 &&
-        (build_.shoulderRocketRight || build_.shoulderRocketLeft)) {
-        const bool mounts[2] = {build_.shoulderRocketRight, build_.shoulderRocketLeft};
-        for (int idx = 0; idx < 2; ++idx) {
-            if (!mounts[idx]) continue;
-            const bool rightSide = (idx == 0);
-            const Vector3 pivot = shoulderRocketPivot(rightSide);
-            const Matrix rocketXf = part(pivot, -armAimPitch, 0.0f, 0.0f);
-            drawPart(*this, m.shoulderRocketBody, bodyMat, rocketXf, body);
-            drawPart(*this, m.shoulderRocketAccent, accentMat, rocketXf, body);
-            if (detail) drawPart(*this, m.shoulderRocketDetail, detailMat, rocketXf, body);
-            if (shoulderRocketLoaded && m.shoulderRocketWarhead.vertexCount > 0) {
-                drawPart(*this, m.shoulderRocketWarhead, accentMat, rocketXf, body);
+    // --- Visible shoulder-mounted rocket launcher(s) (1 DrawMesh each) -------
+    if (build_.shoulderRocketRight || build_.shoulderRocketLeft) {
+        const Mesh& rMesh = shoulderRocketLoaded ? m.shoulderRocketLoaded : m.shoulderRocketEmpty;
+        if (rMesh.vertexCount > 0) {
+            const bool mounts[2] = {build_.shoulderRocketRight, build_.shoulderRocketLeft};
+            for (int idx = 0; idx < 2; ++idx) {
+                if (!mounts[idx]) continue;
+                const Vector3 pivot = shoulderRocketPivot(idx == 0);
+                drawPart(*this, rMesh, mat, part(pivot, -armAimPitch), body);
             }
         }
     }
 
-    // --- Titan Right-Shoulder Large Artillery Cannon -------------------------
-    if (build_.shoulderArtillery && m.artilleryBody.vertexCount > 0) {
-        const Vector3 pivot = shoulderArtilleryPivot();
-        const Matrix artXf = part(pivot, -artilleryPitch, 0.0f, 0.0f);
-        drawPart(*this, m.artilleryBody, bodyMat, artXf, body);
-        drawPart(*this, m.artilleryAccent, accentMat, artXf, body);
-        if (detail) drawPart(*this, m.artilleryDetail, detailMat, artXf, body);
+    // --- Titan Right-Shoulder Large Artillery Cannon (1 DrawMesh) ------------
+    if (build_.shoulderArtillery && m.artillery.vertexCount > 0) {
+        drawPart(*this, m.artillery, mat, part(shoulderArtilleryPivot(), -artilleryPitch), body);
     }
 
     // --- Titan Left-Shoulder Independent Dual-Rifle Tracking Turret ----------
-    if (build_.shoulderTurret && m.turretHeadBody.vertexCount > 0) {
+    if (build_.shoulderTurret && m.turretHead.vertexCount > 0) {
         const Vector3 pivot = shoulderTurretPivotLocal();
-        if (detail && m.turretBaseDetail.vertexCount > 0) {
-            drawPart(*this, m.turretBaseDetail, detailMat, placed(pivot), body);
+        if (detail && m.turretBase.vertexCount > 0) {
+            drawPart(*this, m.turretBase, mat, placed(pivot), body);
         }
         const Matrix turretXf = part(pivot, -shoulderTurretPitch, 0.0f, shoulderTurretYaw);
-        drawPart(*this, m.turretHeadBody, bodyMat, turretXf, body);
-        drawPart(*this, m.turretHeadAccent, accentMat, turretXf, body);
-        if (detail) drawPart(*this, m.turretHeadDetail, detailMat, turretXf, body);
+        drawPart(*this, m.turretHead, mat, turretXf, body);
         if (m.turretOptic.vertexCount > 0) {
             drawPart(*this, m.turretOptic, visorMat, turretXf, body);
         }
     }
 
-    // --- Head / neck / visor (body space; skipped in first person or head kill) -
+    // --- Head / neck / visor (2 DrawMesh calls total) ------------------------
     if (!hideFace && !omitHead) {
         const Matrix headXf = placed(Vector3{0.0f, build_.headY, 0.0f});
-        drawPart(*this, m.headBody, bodyMat, headXf, body);
+        drawPart(*this, m.head, mat, headXf, body);
         drawPart(*this, m.visor, visorMat, headXf, body);
-        if (detail) {
-            drawPart(*this, m.headAccent, accentMat, headXf, body);
-            drawPart(*this, m.headDetail, detailMat, headXf, body);
-        }
     }
 
-    // --- Arms + Mechanical Hands + Handheld Weapons (body space) -------------
+    // --- Arms + Mechanical Hands + Handheld Weapons --------------------------
     for (const int side : {-1, 1}) {
         const bool left = side < 0;
         if (armDestroyed[left ? 0 : 1]) continue;
         const ArmPose arm = armPose(left);
 
-        drawPart(*this, m.jointAccent, accentMat, part(arm.shoulder, 0.0f), body);
-
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
-        const Matrix upperArmXf = part(upperCenter, arm.upperPitch, 0.0f, arm.upperYaw);
-        drawPart(*this, m.upperArmBody, bodyMat, upperArmXf, body);
-        if (detail) drawPart(*this, m.upperArmDetail, detailMat, upperArmXf, body);
-
-        drawPart(*this, m.jointAccent, accentMat,
-                 part(arm.elbow, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
+        drawPart(*this, m.upperArm, mat,
+                 part(upperCenter, arm.upperPitch, 0.0f, arm.upperYaw), body);
 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
-        drawPart(*this, m.lowerArmBody, bodyMat,
+        drawPart(*this, m.lowerArm, mat,
                  part(lowerCenter, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
 
-        const Matrix wristXf = part(arm.wrist, arm.lowerPitch, 0.0f, arm.lowerYaw);
-        drawPart(*this, m.handAccent, accentMat, wristXf, body);
-        if (detail) drawPart(*this, m.handDetail, detailMat, wristXf, body);
-
-        // DualPistols (Small), DualRifles (Large), and DualGatlings (Titan):
-        // draw weapon held in each equipped hand.
         if (build_.weaponLoadout != WeaponLoadout::TwoHandedRifle &&
+            build_.weaponLoadout != WeaponLoadout::TwoHandedPistol &&
             handWeaponVisible[left ? 0 : 1] &&
-            m.gunBody.vertexCount > 0) {
-            drawPart(*this, m.gunBody, bodyMat, wristXf, body);
-            drawPart(*this, m.gunAccent, accentMat, wristXf, body);
-            if (detail) drawPart(*this, m.gunDetail, detailMat, wristXf, body);
+            m.gun.vertexCount > 0) {
+            const Matrix wristXf = part(arm.wrist, arm.lowerPitch, 0.0f, arm.lowerYaw);
+            drawPart(*this, m.gun, mat, wristXf, body);
             if (build_.weaponLoadout == WeaponLoadout::DualGatlings &&
-                m.gatlingBarrelsDetail.vertexCount > 0) {
+                m.gatlingBarrels.vertexCount > 0) {
                 const float r = build_.lowerArmWidth * 0.56f;
                 Matrix spinXf = MatrixRotateZ(left ? gatlingSpinAngle : -gatlingSpinAngle);
                 spinXf = MatrixMultiply(spinXf, MatrixTranslate(0.0f, r * 0.44f, 0.0f));
                 spinXf = MatrixMultiply(spinXf, wristXf);
-                drawPart(*this, m.gatlingBarrelsDetail, detailMat, spinXf, body);
-                if (detail) drawPart(*this, m.gatlingBarrelsAccent, accentMat, spinXf, body);
+                drawPart(*this, m.gatlingBarrels, mat, spinXf, body);
             }
         }
     }
 
-    // Two-handed rifle: held at the hip (walk/idle) or braced into the right shoulder (aiming).
+    // Two-handed rifle (1 DrawMesh)
     const bool rifleArmAlive = build_.bird ? !armDestroyed[1]
                                            : (!armDestroyed[0] || !armDestroyed[1]);
     if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle &&
-        rifleArmAlive && m.twoHandRifleBody.vertexCount > 0) {
+        rifleArmAlive && m.twoHandRifle.vertexCount > 0) {
         const RiflePose rifle = riflePose();
-        const Matrix rifleXf = part(rifle.grip, rifle.pitch, rifle.roll, rifle.yaw);
-        drawPart(*this, m.twoHandRifleBody, bodyMat, rifleXf, body);
-        drawPart(*this, m.twoHandRifleAccent, accentMat, rifleXf, body);
-        if (detail) drawPart(*this, m.twoHandRifleDetail, detailMat, rifleXf, body);
+        drawPart(*this, m.twoHandRifle, mat,
+                 part(rifle.grip, rifle.pitch, rifle.roll, rifle.yaw), body);
+    }
+
+    // SR1 single handgun gripped with BOTH hands (1 DrawMesh)
+    if (build_.weaponLoadout == WeaponLoadout::TwoHandedPistol &&
+        (!armDestroyed[0] || !armDestroyed[1]) && m.gun.vertexCount > 0) {
+        const RiflePose pistol = pistolTwoHandPose();
+        drawPart(*this, m.gun, mat,
+                 part(pistol.grip, pistol.pitch, pistol.roll, pistol.yaw), body);
+    }
+
+    if (switchVCol) {
+        const int off = 0;
+        SetShaderValue(mat.shader, useVertexColorLoc_, &off, SHADER_UNIFORM_INT);
     }
 }
 
@@ -2277,9 +2877,9 @@ void RobotRig::draw(RigLod lod) const {
 
     drawRobotPieces(body, pelvis, lod);
 
-    // The shield overlay re-draws every part with an inflated shell — far too
-    // expensive beyond full detail, so only the near tier flashes.
-    if (shieldFlashTimer > 0.0f && lod == RigLod::Full) {
+    // Lightweight single-shell energy shield flash (1 DrawMesh instead of
+    // re-drawing the entire rig).
+    if (shieldFlashTimer > 0.0f) {
         drawShieldOverlay(body, pelvis);
     }
 }
@@ -2288,19 +2888,22 @@ void RobotRig::drawFallenBody(const Vector3& pos, float bodyYaw, float fallPitch
                               bool omitHead) const {
     if (!meshes_) return;
     applyMaterialColors();
-    // Lift slightly as the body lies horizontal so its chest/back rests on
-    // top of the ground instead of clipping halfway beneath the asphalt.
     const float lift = build_.torsoTopDepth * 0.56f * std::fabs(std::sin(fallPitch));
     Matrix xf = MatrixRotateX(fallPitch);
     xf = MatrixMultiply(xf, MatrixRotateY(bodyYaw));
     xf = MatrixMultiply(xf, MatrixTranslate(pos.x, pos.y + lift, pos.z));
-    drawParts(xf, xf, nullptr, 1.0f, RigLod::Full, omitHead);
+    drawParts(xf, xf, nullptr, 1.0f, RigLod::Core, omitHead);
 }
 
 void RobotRig::drawDetachedLegs(const Vector3& pos, float bodyYaw, float fallPitch) const {
     if (!meshes_) return;
     applyMaterialColors();
     const SharedMeshes& m = *meshes_;
+    const bool switchVCol = (useVertexColorLoc_ != -1);
+    if (switchVCol) {
+        const int mode = 2;
+        SetShaderValue(bodyMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
+    }
     const float lift = build_.thighWidth * 0.65f * std::fabs(std::sin(fallPitch));
     Matrix pelvis = MatrixRotateX(fallPitch);
     pelvis = MatrixMultiply(pelvis, MatrixRotateY(bodyYaw));
@@ -2310,26 +2913,24 @@ void RobotRig::drawDetachedLegs(const Vector3& pos, float bodyYaw, float fallPit
         const bool left = side < 0;
         const LegPose leg = legPose(left);
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        const Matrix thighXf = partTransform(thighCenter, leg.thighPitch, leg.abduct);
-        drawPart(*this, m.thighBody, bodyMaterial_, thighXf, pelvis);
-        drawPart(*this, m.thighDetail, detailMaterial_, thighXf, pelvis);
+        drawPart(*this, m.thigh, bodyMaterial_,
+                 partTransform(thighCenter, leg.thighPitch, leg.abduct), pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        const Matrix shinXf = partTransform(shinCenter, leg.shinPitch, leg.abduct);
-        drawPart(*this, m.shinBody, bodyMaterial_, shinXf, pelvis);
-        drawPart(*this, m.shinDetail, detailMaterial_, shinXf, pelvis);
+        drawPart(*this, m.shin, bodyMaterial_,
+                 partTransform(shinCenter, leg.shinPitch, leg.abduct), pelvis);
 
-        drawPart(*this, m.jointAccent, accentMaterial_,
-                 partTransform(leg.knee, leg.shinPitch, leg.abduct), pelvis);
-
-        const Matrix footXf = partTransform(leg.footCenter, leg.footPitch, leg.abduct);
-        drawPart(*this, m.footAccent, accentMaterial_, footXf, pelvis);
-        drawPart(*this, m.footDetail, detailMaterial_, footXf, pelvis);
+        drawPart(*this, m.foot, bodyMaterial_,
+                 partTransform(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
     }
 
-    const Matrix lowerXf = MatrixTranslate(0.0f, build_.torsoBottomY, 0.0f);
-    drawPart(*this, m.torsoBottomBody, bodyMaterial_, lowerXf, pelvis);
-    drawPart(*this, m.torsoBottomDetail, detailMaterial_, lowerXf, pelvis);
+    drawPart(*this, m.torsoBottom, bodyMaterial_,
+             MatrixTranslate(0.0f, build_.torsoBottomY, 0.0f), pelvis);
+
+    if (switchVCol) {
+        const int off = 0;
+        SetShaderValue(bodyMaterial_.shader, useVertexColorLoc_, &off, SHADER_UNIFORM_INT);
+    }
 }
 
 void RobotRig::drawDetachedArm(const Vector3& pos, const Vector3& rotEuler, bool left) const {
@@ -2337,36 +2938,105 @@ void RobotRig::drawDetachedArm(const Vector3& pos, const Vector3& rotEuler, bool
     (void)left;
     applyMaterialColors();
     const SharedMeshes& m = *meshes_;
+    const bool switchVCol = (useVertexColorLoc_ != -1);
+    if (switchVCol) {
+        const int mode = 2;
+        SetShaderValue(bodyMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
+    }
 
-    // Assemble the arm along local +Z centered at the elbow (z = 0) so
-    // airborne tumbling rotates smoothly around its center of mass.
     Matrix parent = MatrixRotateXYZ(rotEuler);
     parent = MatrixMultiply(parent, MatrixTranslate(pos.x, pos.y, pos.z));
 
     const float uLen = build_.upperArmLen;
     const float lLen = build_.lowerArmLen;
-    const Matrix shoulderXf = MatrixTranslate(0.0f, 0.0f, -uLen);
-    const Matrix upperXf = MatrixTranslate(0.0f, 0.0f, -uLen * 0.5f);
-    const Matrix elbowXf = MatrixIdentity();
-    const Matrix lowerXf = MatrixTranslate(0.0f, 0.0f, lLen * 0.5f);
-    const Matrix handXf = MatrixTranslate(0.0f, 0.0f, lLen);
+    drawPart(*this, m.upperArm, bodyMaterial_, MatrixTranslate(0.0f, 0.0f, -uLen * 0.5f), parent);
+    drawPart(*this, m.lowerArm, bodyMaterial_, MatrixTranslate(0.0f, 0.0f, lLen * 0.5f), parent);
 
-    drawPart(*this, m.jointAccent, accentMaterial_, shoulderXf, parent);
-    drawPart(*this, m.upperArmBody, bodyMaterial_, upperXf, parent);
-    drawPart(*this, m.upperArmDetail, detailMaterial_, upperXf, parent);
-    drawPart(*this, m.jointAccent, accentMaterial_, elbowXf, parent);
-    drawPart(*this, m.lowerArmBody, bodyMaterial_, lowerXf, parent);
-    drawPart(*this, m.handAccent, accentMaterial_, handXf, parent);
-    drawPart(*this, m.handDetail, detailMaterial_, handXf, parent);
+    if (switchVCol) {
+        const int off = 0;
+        SetShaderValue(bodyMaterial_.shader, useVertexColorLoc_, &off, SHADER_UNIFORM_INT);
+    }
 }
 
 void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const {
+    if (!meshes_) return;
+    const SharedMeshes& m = *meshes_;
     const float intensity = std::max(
         0.0f, std::min(1.0f, shieldFlashTimer / kShieldFlashDuration));
-    shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
-        Color{70, 255, 130, static_cast<unsigned char>(180.0f * intensity)};
+    if (intensity <= 0.001f) return;
 
-    drawParts(body, pelvis, &shieldMaterial_, kShieldOverlayScale);
+    // Translucent body-conforming energy shield overlay: wraps every articulated
+    // armor piece slightly outward with a Fresnel edge glow instead of an oval
+    // bubble, staying nicely transparent so the mech silhouette shows clearly.
+    shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
+        Color{65, 248, 175, static_cast<unsigned char>(122.0f * intensity)};
+
+    const bool switchShieldMode = (useVertexColorLoc_ != -1);
+    if (switchShieldMode) {
+        const int mode = 3;  // Fresnel translucent energy shield shader branch
+        SetShaderValue(shieldMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
+    }
+
+    const Matrix torsoScale = MatrixScale(1.065f, 1.065f, 1.065f);
+    const Matrix limbScale = MatrixScale(1.085f, 1.045f, 1.085f);
+    const Matrix armScale = MatrixScale(1.085f, 1.085f, 1.045f);
+    const auto placed = [&](const Vector3& center, const Matrix& sc) {
+        return MatrixMultiply(sc, MatrixTranslate(center.x, center.y, center.z));
+    };
+    const auto posed = [&](const Vector3& center, const Matrix& sc,
+                           float rotX, float rotZ = 0.0f, float rotY = 0.0f) {
+        return MatrixMultiply(sc, partTransform(center, rotX, rotZ, rotY));
+    };
+
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+
+    // Legs (pelvis space)
+    for (const int side : {-1, 1}) {
+        const bool left = side < 0;
+        const LegPose leg = legPose(left);
+        const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
+        drawPart(*this, m.thigh, shieldMaterial_,
+                 posed(thighCenter, limbScale, leg.thighPitch, leg.abduct), pelvis);
+        const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
+        drawPart(*this, m.shin, shieldMaterial_,
+                 posed(shinCenter, limbScale, leg.shinPitch, leg.abduct), pelvis);
+        drawPart(*this, m.foot, shieldMaterial_,
+                 posed(leg.footCenter, torsoScale, leg.footPitch, leg.abduct), pelvis);
+    }
+
+    // Pelvis & Torso
+    drawPart(*this, m.torsoBottom, shieldMaterial_,
+             placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}, torsoScale), pelvis);
+    drawPart(*this, m.torsoTop, shieldMaterial_,
+             placed(Vector3{0.0f, build_.torsoTopY, 0.0f}, torsoScale), body);
+
+    // Head (omitted in first-person when hideFace is active)
+    if (!hideFace) {
+        drawPart(*this, m.head, shieldMaterial_,
+                 placed(Vector3{0.0f, build_.headY, 0.0f}, torsoScale), body);
+    }
+
+    // Intact Arms (body space, hugging independent arm aiming transforms)
+    for (const int side : {-1, 1}) {
+        const bool left = side < 0;
+        if (armDestroyed[left ? 0 : 1]) continue;
+        const ArmPose arm = armPose(left);
+        const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
+        drawPart(*this, m.upperArm, shieldMaterial_,
+                 posed(upperCenter, armScale, arm.upperPitch, 0.0f, arm.upperYaw), body);
+        const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
+        drawPart(*this, m.lowerArm, shieldMaterial_,
+                 posed(lowerCenter, armScale, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
+    }
+
+    rlEnableDepthMask();
+    EndBlendMode();
+
+    if (switchShieldMode) {
+        const int off = 0;
+        SetShaderValue(shieldMaterial_.shader, useVertexColorLoc_, &off, SHADER_UNIFORM_INT);
+    }
 }
 
 Vector3 RobotRig::muzzleWorld(bool left) const {
@@ -2391,6 +3061,12 @@ Vector3 RobotRig::shoulderRocketPivot(bool rightSide) const {
         return Vector3{side * (build_.shoulderX * 1.08f),
                        build_.torsoTopY + build_.torsoTopHeight * 0.58f,
                        build_.shoulderZ + build_.torsoTopDepth * 0.10f};
+    }
+    if (build_.robotClass == RobotClass::ScoutSR1) {
+        // Seated cleanly proud above the SR1's slim swept shoulder fin.
+        return Vector3{side * (build_.shoulderX * 1.12f),
+                       build_.torsoTopY + build_.torsoTopHeight * 0.72f,
+                       build_.shoulderZ + build_.torsoTopDepth * 0.12f};
     }
     return Vector3{side * (build_.shoulderX * 0.96f),
                    build_.torsoTopY + build_.torsoTopHeight * 0.56f,
@@ -2602,10 +3278,11 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
     RobotPart hitPart = RobotPart::None;
 
     auto testObb = [&](const Vector3& centerLocal, const Vector3& half, float pitch,
-                       RobotPart part, bool pelvisSpace, float roll = 0.0f) {
+                       RobotPart part, bool pelvisSpace, float roll = 0.0f,
+                       float yawOffset = 0.0f) {
         const Vector3 centerWorld =
             pelvisSpace ? localToWorldPelvis(centerLocal) : localToWorld(centerLocal);
-        const float spaceYaw = pelvisSpace ? pelvisYaw : yaw;
+        const float spaceYaw = (pelvisSpace ? pelvisYaw : yaw) + yawOffset;
         const float t = geom::rayObb(ray.position, ray.direction, centerWorld, half, spaceYaw,
                                      pitch, best, roll);
         if (t >= 0.0f && t < best) {
@@ -2691,14 +3368,14 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
         testObb(upperCenter,
                 Vector3{build_.upperArmWidth * 0.5f, build_.upperArmWidth * 0.5f, build_.upperArmLen * 0.5f},
-                arm.upperPitch, armPart, false, swaggerRoll);
+                arm.upperPitch, armPart, false, swaggerRoll, arm.upperYaw);
         testObb(lowerCenter,
                 Vector3{build_.lowerArmWidth * 0.5f, build_.lowerArmWidth * 0.5f, build_.lowerArmLen * 0.5f},
-                arm.lowerPitch, armPart, false, swaggerRoll);
+                arm.lowerPitch, armPart, false, swaggerRoll, arm.lowerYaw);
         testObb(arm.wrist,
                 Vector3{build_.lowerArmWidth * 0.5714f, build_.lowerArmWidth * 0.4643f,
                         build_.lowerArmWidth * 0.4643f},
-                arm.lowerPitch, armPart, false, swaggerRoll);
+                arm.lowerPitch, armPart, false, swaggerRoll, arm.lowerYaw);
     }
 
     if (hit && partOut != nullptr) *partOut = hitPart;

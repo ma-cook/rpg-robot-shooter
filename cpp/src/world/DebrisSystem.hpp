@@ -26,6 +26,8 @@
 #include "core/DamageSystem.hpp"
 #include "world/BuildingFactory.hpp"
 
+class LightingSystem;
+
 class DebrisSystem {
 public:
     /** Vertical gravity acceleration (units/s^2) acting on debris. */
@@ -71,8 +73,9 @@ int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type 
     /** Route chunk materials through the point-light shader. */
     void setShader(const Shader& shader);
 
-    /** Draw every live chunk (optional view-frustum culling). */
-    void draw(const geom::Frustum* frustum = nullptr) const;
+    /** Draw every live chunk (optional view-frustum culling & GPU instancing). */
+    void draw(const geom::Frustum* frustum = nullptr,
+              const LightingSystem* lighting = nullptr) const;
 
     /** Live chunk count (diagnostics/tests). */
     [[nodiscard]] int chunkCount() const { return static_cast<int>(chunks_.size()); }
@@ -92,6 +95,7 @@ private:
         Vector3 scale{};      // per-axis scale of the unit cube
         float baseScale = 1.0f;
         float half = 0.1f;
+        float boundRadius = 0.2f;
         float age = 0.0f;
         bool settled = false;
         PieceType type = PieceType::WallPanel;
@@ -129,4 +133,5 @@ private:
     /** Shared materials indexed by PieceType. */
     Material materials_[static_cast<int>(PieceType::Count)]{};
     Shader defaultShader_{};
+    mutable std::vector<Matrix> instanceBuckets_[static_cast<int>(PieceType::Count)];
 };

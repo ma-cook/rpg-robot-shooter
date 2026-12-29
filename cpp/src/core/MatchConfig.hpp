@@ -9,12 +9,18 @@ enum class MatchMode {
     Survival,
 };
 
+/** Selectable starting small mech chassis for New Game (Survival). */
+enum class StarterMech {
+    SR2 = 0,  // Original balanced small mech (dual pistols + shoulder rocket)
+    SR1 = 1,  // Thinner agile recon scout (-30% HP/shield, +30% speed/dash/jumpjet, 2H pistol)
+};
+
 inline constexpr int kPlayerTeam = 0;
 inline constexpr int kEnemyTeam = 1;
 inline constexpr int kNeutralTeam = -1;
 /** Skirmish configuration cap. The dedicated New Game mode has its own cap. */
 inline constexpr int kMaxAiRobots = 7;
-inline constexpr int kMaxSurvivalAiRobots = 40;
+inline constexpr int kMaxSurvivalAiRobots = 45;  // 40 baseline + 5 extra SR1 recon scouts
 
 struct MatchConfig {
     MatchMode mode = MatchMode::Duel;
@@ -22,6 +28,7 @@ struct MatchConfig {
     int alliedAiCount = 1;
     int enemyAiCount = 2;
     int survivalAiCount = kMaxSurvivalAiRobots;
+    StarterMech starterMech = StarterMech::SR2;
 
     [[nodiscard]] static MatchConfig duel() {
         MatchConfig config;
@@ -44,10 +51,12 @@ struct MatchConfig {
         return config.normalized();
     }
 
-    [[nodiscard]] static MatchConfig survival(int aiCount = kMaxSurvivalAiRobots) {
+    [[nodiscard]] static MatchConfig survival(int aiCount = kMaxSurvivalAiRobots,
+                                              StarterMech starter = StarterMech::SR2) {
         MatchConfig config;
         config.mode = MatchMode::Survival;
         config.survivalAiCount = aiCount;
+        config.starterMech = starter;
         return config.normalized();
     }
 

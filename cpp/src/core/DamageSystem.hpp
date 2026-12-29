@@ -120,6 +120,8 @@ struct Damageable {
     bool affectsNavigation = false;
     /** True when Arena's static-geometry XZ grid supplies ray candidates. */
     bool raySpatiallyIndexed = false;
+    /** True for transient debris chunks (skipped by AI raycasts & friendly-fire checks). */
+    bool isDebris = false;
     /** True while registered in DamageSystem (enables O(1) isAlive()). */
     bool registered = false;
 };
@@ -181,6 +183,8 @@ public:
     [[nodiscard]] const std::vector<Damageable*>& entities() const { return entities_; }
     /** Registered ray targets excluding static geometry indexed by Arena. */
     [[nodiscard]] const std::vector<Damageable*>& raycastEntities() const;
+    /** Combat ray targets excluding both Arena geometry AND transient debris chunks. */
+    [[nodiscard]] const std::vector<Damageable*>& raycastCombatEntities() const;
     void markRaySpatiallyIndexed(Damageable& entity);
     /** World-space AABB of a destroyed navigation blocker for O(local) nav refresh. */
     struct NavDirtyBox {
@@ -206,6 +210,7 @@ private:
     /** Only robots currently have shields; do not scan world pieces per frame. */
     std::vector<Damageable*> shieldedEntities_;
     mutable std::vector<Damageable*> raycastEntities_;
+    mutable std::vector<Damageable*> raycastCombatEntities_;
     mutable bool raycastEntitiesDirty_ = true;
     std::unordered_set<const Damageable*> registered_;
     std::vector<std::function<void(Damageable&)>> deathListeners_;

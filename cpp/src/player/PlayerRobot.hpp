@@ -122,7 +122,8 @@ public:
     /** Attach the raised highway for ground-height movement (null = flat). */
     void setHighway(const Highway* highway) { highway_ = highway; }
 
-    PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris);
+    PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris,
+                RobotClass robotClass = RobotClass::Standard);
 
     /**
      * Advance the player one frame: aim, move, collide, animate.
@@ -170,6 +171,7 @@ public:
 
     [[nodiscard]] bool grounded() const { return grounded_; }
     [[nodiscard]] bool crouched() const { return crouched_; }
+    [[nodiscard]] float walkPhase() const { return walkPhase_; }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
     [[nodiscard]] float maxJumpjetFuel() const { return maxJumpjetFuel_; }
@@ -177,10 +179,12 @@ public:
     [[nodiscard]] float dashRegenSpeedMultiplier() const { return dashRegenSpeedScale_; }
     /** Apply RPG skill multipliers (Leg/Arm/Fuel/Dash/Energy/Brace). */
     void applySkills(const SkillSystem& skills, bool preserveCurrentHp = false);
+    /** Revive the player at a fresh factory chassis spawn with full HP/parts/shield/fuel. */
+    void respawnAt(const Vector3& spawnPos, float facingYaw, const SkillSystem& skills);
     /** Restore jumpjet and dash fuel charges when loading a saved game. */
     void restoreMobilityFuel(float jumpjet, float dash) {
         jumpjetFuel_ = std::clamp(jumpjet, 0.0f, maxJumpjetFuel_);
-        dashFuel_ = std::clamp(dash, 0.0f, kDashFuelMax);
+        dashFuel_ = std::clamp(dash, 0.0f, maxDashFuel_);
     }
     [[nodiscard]] bool jumpjetRegenerating() const {
         return !jumpjetActive_ && jumpjetFuel_ < maxJumpjetFuel_ &&
@@ -190,8 +194,9 @@ public:
     /** Ignition direction while dashing, zero otherwise (effects/nav hooks). */
     [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
     [[nodiscard]] float dashFuel() const { return dashFuel_; }
+    [[nodiscard]] float maxDashFuel() const { return maxDashFuel_; }
     [[nodiscard]] bool dashRegenerating() const {
-        return !dashing_ && dashFuel_ < kDashFuelMax && dashRegenTimer_ > 0.0f;
+        return !dashing_ && dashFuel_ < kDashFuelCost;
     }
 
     RobotRig rig;
@@ -238,5 +243,6 @@ private:
     float dashTimer_ = 0.0f;
     Vector3 dashDir_{};
     float dashFuel_ = kDashFuelMax;
+    float maxDashFuel_ = kDashFuelMax;
     float dashRegenTimer_ = 0.0f;
 };

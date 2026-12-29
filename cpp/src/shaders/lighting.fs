@@ -15,7 +15,7 @@ in vec4 VertexColor;
 uniform vec3 viewPos;
 uniform vec3 ambientColor;
 uniform float ambientIntensity;
-uniform bool useVertexColor;
+uniform int useVertexColor;
 
 // Distance fog: clear near, fully opaque at fogEnd (matching the black sky
 // so fully-fogged geometry reads as not drawn). Applies to lit AND emissive
@@ -152,37 +152,56 @@ float spotConeFactor(vec3 L, vec3 spotDirection, float cosInner, float cosOuter)
 }
 
 void main() {
-    vec4 baseColor = useVertexColor ? VertexColor : colDiffuse;
-    vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
-    vec3 geomN = normalize(Normal);
+    vec4 baseColor = (useVertexColor == 1)
+                         ? VertexColor
+                         : ((useVertexColor == 2) ? (VertexColor * colDiffuse) : colDiffuse);
     vec3 viewDelta = viewPos - FragPos;
     float fragDist = length(viewDelta);
-    vec3 V = viewDelta / max(fragDist, 0.0001);
     float fogFactor = smoothstep(fogStart, fogEnd, fragDist);
 
-    // Batched world cubes reserve alpha=0 for emissive surfaces. Material
-    // meshes (robots, debris, beams) use useVertexColor=false and never take
-    // this path. Emissive glows fade 4x slower through the fog than lit
-    // geometry (full fade at 4x the fog distance instead of the fog line), so
-    // building light fixtures, robot visors and lamp lenses read as points of
-    // light across the whole district long after their surroundings have
-    // faded into the night.
-    if (useVertexColor && baseColor.a < 0.001) {
-        gl_FragColor = vec4(mix(albedo, fogColor, fogFactor * 0.25), 1.0);
+    // Body-conforming translucent Fresnel energy shield overlay (useVertexColor == 3):
+    // stays cleanly transparent across armor plate interiors while catching a
+    // crisp holographic energy rim along grazing silhouette edges.
+    if (useVertexColor == 3) {
+        vec3 N = normalize(Normal);
+        vec3 V = viewDelta / max(fragDist, 0.0001);
+        float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+        float fresnel = pow(1.0 - ndv, 1.75);
+        float scan = 0.86 + 0.14 * sin(FragPos.y * 16.0 + FragPos.x * 6.0) *
+                                   cos(FragPos.z * 6.0);
+        float alpha = colDiffuse.a * (0.14 + 0.86 * fresnel) * scan *
+                      (1.0 - fogFactor * 0.45);
+        vec3 glowCol = mix(colDiffuse.rgb * 0.82, vec3(0.72, 1.0, 0.94),
+                           fresnel * 0.58);
+        gl_FragColor = vec4(glowCol, clamp(alpha, 0.0, 0.62));
         return;
     }
 
-    // Fog early-out: fragments beyond fogEnd resolve to pure fogColor, so skip
-    // normal-map derivatives, tile lookups, and the entire PBR light loop.
-    if (fogFactor >= 0.995) {
+    // Fog early-out for non-emissive fragments BEFORE sampling texture0,
+    // normalizing normals, tile lookups, or running the PBR light loop.
+    bool isEmissive = (useVertexColor == 1) && baseColor.a < 0.001;
+    if (!isEmissive && fogFactor >= 0.995) {
         gl_FragColor = vec4(fogColor, 1.0);
         return;
     }
 
+    vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
+
+    // Batched world cubes reserve alpha=0 for emissive surfaces. Emissive glows
+    // fade 4x slower through the fog than lit geometry so building fixtures,
+    // billboards, visors and lamp lenses read across the district at night.
+    if (isEmissive) {
+        gl_FragColor = vec4(mix(albedo, fogColor, fogFactor * 0.25), 1.0);
+        return;
+    }
+
+    vec3 geomN = normalize(Normal);
+    vec3 V = viewDelta / max(fragDist, 0.0001);
+
     // World-space macro variation breakup for lit static world surfaces:
     // low-frequency tonal drift breaks repeating texture tile seams across
     // wide sand dunes, asphalt avenues, and tall facades at ~2 ALU ops.
-    if (useVertexColor) {
+    if (useVertexColor == 1) {
         float macro = 0.92 + 0.05 * sin(FragPos.x * 0.043 + FragPos.z * 0.031)
                            + 0.04 * cos(FragPos.x * 0.017 - FragPos.z * 0.053 + FragPos.y * 0.08);
         albedo *= macro;
@@ -199,7 +218,13 @@ void main() {
     }
 
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    vec3 kD_base = (vec3(1.0) - F0) * (1.0 - metallic);
+    // Shiny robot metal (>= 0.70) uses a high-contrast dark-anodized chrome
+    // reflection model: minimal diffuse floor so dark armor stays deeply dark
+    // (clearly separated from matte concrete buildings), paired with crisp
+    // mirror-satin skyline reflections and sharp dual-lobe specular highlights.
+    bool isShinyMetal = (metallic >= 0.70);
+    float diffuseWeight = isShinyMetal ? 0.09 : (1.0 - metallic);
+    vec3 kD_base = (vec3(1.0) - F0) * diffuseWeight;
     vec3 baseDiffuse = kD_base * albedo * (1.0 / PI);
 
     // Per-fragment GGX constants (roughness-only): hoisted out of the light
@@ -207,16 +232,50 @@ void main() {
     // brick, asphalt, sidewalk, sand: roughness > 0.78, metallic < 0.05) skip
     // the ~25-op Cook-Torrance specular block entirely, saving massive ALU on
     // ~85% of screen pixels while keeping crisp PBR highlights on metal & mechs.
-    bool allowSpecular = (metallic >= 0.05 || roughness <= 0.78) && fragDist < 65.0;
-    float a = roughness * roughness;
+    float specMaxDist = isShinyMetal ? 155.0 : 48.0;
+    bool allowSpecular = (metallic >= 0.05 || roughness <= 0.78) && fragDist < specMaxDist;
+    float effRough = isShinyMetal ? max(roughness * 0.78, 0.10) : roughness;
+    float a = effRough * effRough;
     float a2 = a * a;
-    float rk = roughness + 1.0;
+    float rk = effRough + 1.0;
     float k = (rk * rk) / 8.0;
-    const float kSpecularRadiusFraction = 0.55;
+    float kSpecularRadiusFraction = isShinyMetal ? 0.95 : 0.55;
 
     // Near-black night sky fill. Point lights do nearly all of the work.
-    vec3 Lo = ambientColor * ambientIntensity * albedo * (1.0 - metallic);
-    float NdotV = max(dot(N, V), 0.0);
+    vec3 Lo = ambientColor * ambientIntensity * albedo * (isShinyMetal ? 0.35 : (1.0 - metallic));
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+
+    // Procedural night-city metallic IBL / skyline environment reflection.
+    // Gated exclusively to shiny metal (>= 0.70, i.e. robot skins & salvage)
+    // so world buildings/streets pay zero ALU cost.
+    if (isShinyMetal) {
+        vec3 R = reflect(-V, N);
+        float gloss = clamp(1.0 - effRough, 0.0, 1.0);
+        // Deep dark night-sky metallic reflection with crisp lunar glint:
+        // dark armor stays dark and glossy instead of washing out to grey.
+        vec3 skyRefl = mix(vec3(0.025, 0.045, 0.090), vec3(0.32, 0.46, 0.74),
+                           pow(clamp(R.y, 0.0, 1.0), 0.90));
+        float moonSpec = pow(max(dot(R, normalize(vec3(-0.38, 0.54, 0.75))), 0.0), 28.0);
+        skyRefl += vec3(1.60, 1.75, 2.05) * moonSpec * (0.45 + 0.55 * gloss);
+        // Deep obsidian ground reflection for strong metallic contrast.
+        vec3 groundRefl = mix(vec3(0.012, 0.014, 0.018), vec3(0.055, 0.050, 0.045),
+                              clamp(1.0 + R.y * 1.5, 0.0, 1.0));
+        vec3 envRefl = mix(groundRefl, skyRefl, smoothstep(-0.10, 0.12, R.y));
+
+        // Razor-sharp gleaming city-horizon specular ribbon across angled bevels.
+        float horizBand = exp(-abs(R.y) * 13.0);
+        float upperStripe = exp(-abs(R.y - 0.36) * 20.0);
+        float azWave = 0.45 + 0.55 * sin(R.x * 4.6 + R.z * 3.1) * cos(R.z * 3.6 - R.x * 2.5);
+        vec3 cityRibbon = mix(vec3(0.38, 0.70, 1.05), vec3(0.95, 0.68, 0.36),
+                              0.5 + 0.5 * sin(R.x * 2.6 - R.z * 3.4));
+        envRefl += cityRibbon * (horizBand * (0.65 + 0.95 * azWave) + upperStripe * 0.55) * gloss;
+
+        // Fresnel-weighted metallic mirror reflection + crisp silver grazing edge rim.
+        vec3 F_env = fresnelSchlick(NdotV, F0);
+        float rimPow = pow(max(1.0 - NdotV, 0.0), 3.6);
+        vec3 rimSheen = mix(F0, vec3(0.92, 0.96, 1.0), 0.72) * rimPow * (0.38 + 0.36 * horizBand);
+        Lo += envRefl * F_env * (0.55 + 0.55 * gloss) * metallic + rimSheen;
+    }
 
     // Screen-space tiled light lookup: iterate only lights overlapping this
     // pixel's tile (falls back to all active lights if disabled or overflowed).
@@ -300,7 +359,14 @@ void main() {
 
             vec3 specular = (D * G * F) /
                             (4.0 * NdotV * NdotL + 0.001);
-            vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+            if (isShinyMetal) {
+                // Dual-lobe polished+brushed metallic highlight: keeps razor-sharp
+                // mirror-chrome specular glints plus a sleek satin sheen.
+                float D_broad = DistributionGGX(NdotH, 0.11);
+                vec3 broadSpec = (D_broad * G * F) / (4.0 * NdotV * NdotL + 0.001);
+                specular = specular * 1.48 + broadSpec * 0.38;
+            }
+            vec3 kD = (vec3(1.0) - F) * diffuseWeight;
             Lo += (kD * albedo * (1.0 / PI)) * radiance * effectiveNdotL +
                   specular * radiance * NdotL;
         } else {

@@ -1,17 +1,29 @@
 #include "weapons/LaserSystem.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+#include "rlgl.h"
+
+#include "audio/SoundSystem.hpp"
 #include "core/MatchConfig.hpp"
 #include "math/Geom.hpp"
 #include "world/BuildingFactory.hpp"
 
 namespace {
-constexpr Color kPlayerBoltColor = ColorHex(0x4da3ff);
-constexpr Color kAiBoltColor = ColorHex(0xff4d4d);
-constexpr Color kPlayerCoreColor = ColorHex(0xd8ecff);
-constexpr Color kAiCoreColor = ColorHex(0xffd9d9);
-/** Glow/core material alphas (JS beam opacity was 0.9). */
-constexpr unsigned char kGlowAlpha = static_cast<unsigned char>(0.55f * 255.0f);
-constexpr unsigned char kCoreAlpha = static_cast<unsigned char>(0.90f * 255.0f);
+// Richer, higher-contrast plasma palette: vivid saturated outer glow ->
+// bright hot mid-sheath -> near-white incandescent core.
+constexpr Color kPlayerOuterColor = ColorHex(0x2892ff);
+constexpr Color kAiOuterColor     = ColorHex(0xff2c24);
+constexpr Color kPlayerMidColor   = ColorHex(0x88d4ff);
+constexpr Color kAiMidColor       = ColorHex(0xff8468);
+constexpr Color kPlayerCoreColor  = ColorHex(0xf2faff);
+constexpr Color kAiCoreColor      = ColorHex(0xfff1eb);
+
+constexpr unsigned char kOuterAlpha = static_cast<unsigned char>(0.36f * 255.0f);
+constexpr unsigned char kMidAlpha   = static_cast<unsigned char>(0.62f * 255.0f);
+constexpr unsigned char kCoreAlpha  = static_cast<unsigned char>(0.95f * 255.0f);
 
 Material makeBeamMaterial(Color color, unsigned char alpha) {
     Material material = LoadMaterialDefault();
@@ -19,13 +31,102 @@ Material makeBeamMaterial(Color color, unsigned char alpha) {
     material.maps[MATERIAL_MAP_DIFFUSE].color = color;
     return material;
 }
+
+Color scaleAlpha(Color c, float alpha01) {
+    c.a = static_cast<unsigned char>(std::clamp(alpha01 * 255.0f, 0.0f, 255.0f));
+    return c;
+}
+
+/** Smooth 64x64 radial bloom texture with hot core and zero edge clipping. */
+Texture2D makeRadialGlowTexture() {
+    constexpr int kSize = 64;
+    std::vector<unsigned char> pixels(static_cast<size_t>(kSize * kSize * 4), 255);
+    for (int y = 0; y < kSize; ++y) {
+        const float dy = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSize) * 2.0f - 1.0f;
+        for (int x = 0; x < kSize; ++x) {
+            const float dx = (static_cast<float>(x) + 0.5f) / static_cast<float>(kSize) * 2.0f - 1.0f;
+            const float r = std::sqrt(dx * dx + dy * dy);
+            float a = 0.0f;
+            if (r < 1.0f) {
+                const float edge = 1.0f - r;
+                // Soft outer Gaussian glow + concentrated bright heart.
+                const float outer = std::exp(-3.6f * r * r) * edge * edge;
+                const float core = std::exp(-16.0f * r * r) * edge;
+                a = std::clamp(outer * 0.78f + core * 0.65f, 0.0f, 1.0f);
+            }
+            const size_t idx = static_cast<size_t>((y * kSize + x) * 4);
+            pixels[idx + 0] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = static_cast<unsigned char>(std::lround(a * 255.0f));
+        }
+    }
+    Image img{};
+    img.data = pixels.data();
+    img.width = kSize;
+    img.height = kSize;
+    img.mipmaps = 1;
+    img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    Texture2D tex = LoadTextureFromImage(img);
+    SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(tex, TEXTURE_WRAP_CLAMP);
+    return tex;
+}
+
+/** Smooth 64x64 volumetric plasma-streak texture (u = cross-width, v = tail->head). */
+Texture2D makeBeamGlowTexture() {
+    constexpr int kSize = 64;
+    std::vector<unsigned char> pixels(static_cast<size_t>(kSize * kSize * 4), 255);
+    for (int y = 0; y < kSize; ++y) {
+        // v = 0 at tail, v = 1 at leading head tip.
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSize);
+        // Smooth comet envelope: gentle taper from tail -> intense peak near head (v ~ 0.80) -> soft round nose.
+        float along = 0.0f;
+        if (v < 0.80f) {
+            const float t = v / 0.80f;
+            along = std::pow(t, 0.72f);
+        } else {
+            const float t = (1.0f - v) / 0.20f;
+            along = std::sin(std::clamp(t, 0.0f, 1.0f) * PI * 0.5f);
+        }
+        // Fade outer pixel rows cleanly to 0 to avoid clamp streak artifacts.
+        const float vEdge = std::min(1.0f, std::min(v, 1.0f - v) * 14.0f);
+        for (int x = 0; x < kSize; ++x) {
+            const float du = (static_cast<float>(x) + 0.5f) / static_cast<float>(kSize) * 2.0f - 1.0f;
+            const float ad = std::fabs(du);
+            float across = 0.0f;
+            if (ad < 1.0f) {
+                const float e = 1.0f - ad;
+                const float softHalo = std::exp(-4.2f * ad * ad) * e * e;
+                const float brightCore = std::exp(-18.0f * ad * ad) * e;
+                across = std::clamp(softHalo * 0.80f + brightCore * 0.55f, 0.0f, 1.0f);
+            }
+            const float a = std::clamp(along * across * vEdge, 0.0f, 1.0f);
+            const size_t idx = static_cast<size_t>((y * kSize + x) * 4);
+            pixels[idx + 0] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = static_cast<unsigned char>(std::lround(a * 255.0f));
+        }
+    }
+    Image img{};
+    img.data = pixels.data();
+    img.width = kSize;
+    img.height = kSize;
+    img.mipmaps = 1;
+    img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    Texture2D tex = LoadTextureFromImage(img);
+    SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(tex, TEXTURE_WRAP_CLAMP);
+    return tex;
+}
 }  // namespace
 
 LaserSystem::LaserSystem(DamageSystem& damageSystem, const Arena* arena,
                          LightingSystem* lighting)
     : damageSystem_(damageSystem), arena_(arena), lighting_(lighting),
       beamRange_(kBeamRange) {
-    cylinder_ = GenMeshCylinder(1.0f, 1.0f, 6);
+    cylinder_ = GenMeshCylinder(1.0f, 1.0f, 10);
     // raylib's GenMeshCylinder pivots at its base (y in [0,1]) and uploads the
     // mesh immediately, so shift the vertices down by half a unit and refresh
     // the GPU buffer; the draw transform scales/translates around the midpoint.
@@ -36,22 +137,26 @@ LaserSystem::LaserSystem(DamageSystem& damageSystem, const Arena* arena,
         UpdateMeshBuffer(cylinder_, 0, cylinder_.vertices,
                          cylinder_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
     }
-    sphere_ = GenMeshSphere(1.0f, 10, 8);
-    playerGlowMaterial_ = makeBeamMaterial(kPlayerBoltColor, kGlowAlpha);
-    aiGlowMaterial_ = makeBeamMaterial(kAiBoltColor, kGlowAlpha);
+    radialGlowTex_ = makeRadialGlowTexture();
+    beamGlowTex_ = makeBeamGlowTexture();
+    playerOuterMaterial_ = makeBeamMaterial(kPlayerOuterColor, kOuterAlpha);
+    aiOuterMaterial_ = makeBeamMaterial(kAiOuterColor, kOuterAlpha);
+    playerMidMaterial_ = makeBeamMaterial(kPlayerMidColor, kMidAlpha);
+    aiMidMaterial_ = makeBeamMaterial(kAiMidColor, kMidAlpha);
     playerCoreMaterial_ = makeBeamMaterial(kPlayerCoreColor, kCoreAlpha);
     aiCoreMaterial_ = makeBeamMaterial(kAiCoreColor, kCoreAlpha);
-    flashMaterial_ = LoadMaterialDefault();
 }
 
 LaserSystem::~LaserSystem() {
     UnloadMesh(cylinder_);
-    UnloadMesh(sphere_);
-    UnloadMaterial(playerGlowMaterial_);
-    UnloadMaterial(aiGlowMaterial_);
+    if (radialGlowTex_.id != 0) UnloadTexture(radialGlowTex_);
+    if (beamGlowTex_.id != 0) UnloadTexture(beamGlowTex_);
+    UnloadMaterial(playerOuterMaterial_);
+    UnloadMaterial(aiOuterMaterial_);
+    UnloadMaterial(playerMidMaterial_);
+    UnloadMaterial(aiMidMaterial_);
     UnloadMaterial(playerCoreMaterial_);
     UnloadMaterial(aiCoreMaterial_);
-    UnloadMaterial(flashMaterial_);
 }
 
 float LaserSystem::fire(const LaserShot& shot) {
@@ -87,18 +192,20 @@ float LaserSystem::fire(const LaserShot& shot) {
 
     // One shot per surviving, affordable barrel; each runs muzzle -> aimPoint.
     if (fireLeft) {
-        totalDamage += fireBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range, damage);
+        totalDamage += fireBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range,
+                                damage, shot.weaponKind);
     }
     if (fireRight) {
-        totalDamage += fireBolt(shot.muzzleRight, shot.aimPoint, shot.source, range, damage);
+        totalDamage += fireBolt(shot.muzzleRight, shot.aimPoint, shot.source, range,
+                                damage, shot.weaponKind);
     }
     if (fireShoulderLeft) {
         totalDamage += fireBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source,
-                                range, damage);
+                                range, damage, shot.weaponKind);
     }
     if (fireShoulderRight) {
         totalDamage += fireBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source,
-                                range, damage);
+                                range, damage, shot.weaponKind);
     }
     return totalDamage;
 }
@@ -107,21 +214,26 @@ void LaserSystem::fireProjectile(const LaserShot& shot) {
     const float range = shot.range > 0.0f ? shot.range : beamRange_;
     const float damage = shot.damage > 0.0f ? shot.damage : kBeamDamage;
     if (shot.fireLeft) {
-        spawnProjectileBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range, damage);
+        spawnProjectileBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range, damage,
+                            shot.weaponKind);
     }
     if (shot.fireRight) {
-        spawnProjectileBolt(shot.muzzleRight, shot.aimPoint, shot.source, range, damage);
+        spawnProjectileBolt(shot.muzzleRight, shot.aimPoint, shot.source, range, damage,
+                            shot.weaponKind);
     }
     if (shot.fireShoulderLeft) {
-        spawnProjectileBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source, range, damage);
+        spawnProjectileBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source, range,
+                            damage, shot.weaponKind);
     }
     if (shot.fireShoulderRight) {
-        spawnProjectileBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source, range, damage);
+        spawnProjectileBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source, range,
+                            damage, shot.weaponKind);
     }
 }
 
 void LaserSystem::spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimPoint,
-                                      const Damageable* source, float range, float damage) {
+                                      const Damageable* source, float range, float damage,
+                                      LaserWeaponKind weaponKind) {
     Vector3 dir = Vector3Subtract(aimPoint, muzzle);
     if (Vector3LengthSqr(dir) < 1e-8f) return;
     dir = Vector3Normalize(dir);
@@ -140,21 +252,26 @@ void LaserSystem::spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimP
     bolt.projectile = true;
     bolt.damage = damage > 0.0f ? damage : kBeamDamage;
     bolt.source = source;
+    bolt.weaponKind = weaponKind;
     bolts_.push_back(bolt);
 
-    flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
-    if (lighting_ != nullptr) {
-        const Vector3 flashColor = friendly ? Vector3{0.35f, 0.62f, 1.0f}
-                                            : Vector3{1.0f, 0.3f, 0.25f};
-        lighting_->registerPointLight(muzzle, flashColor, 3.5f, 6.0f, false, 0,
+    if (flashes_.size() < 64) {
+        flashes_.push_back(Flash{muzzle, friendly, true, 0.0f, weaponKind});
+    }
+    if (lighting_ != nullptr && muzzleFlashLightCooldown_ <= 0.0f) {
+        const Vector3 flashColor = friendly ? Vector3{0.28f, 0.65f, 1.0f}
+                                            : Vector3{1.0f, 0.25f, 0.20f};
+        lighting_->registerPointLight(muzzle, flashColor, 4.0f, 7.5f, false, 0,
                                       false, kMuzzleFlashLifetime);
+        muzzleFlashLightCooldown_ = 0.045f;
     }
 }
 
 LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
                                               const Vector3& aimPoint,
                                               const Damageable* source,
-                                              float rangeOverride) const {
+                                              float rangeOverride,
+                                              bool includeDebris) const {
     BeamTrace trace{};
     trace.end = muzzle;
 
@@ -165,14 +282,15 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
     direction = Vector3Normalize(direction);
 
     // --- Raycast: first obstacle or opposing entity along the ray -----------
-    // Target list: every live registered entity except the source (so a shot
-    // can never clip its own arm and self-damage), plus the arena's boundary
-    // walls. Dead entities are skipped — a destroyed piece stops blocking
-    // shots the moment it dies. The ray also reports which robot body section
-    // (torso/head/arm/leg) it struck so damage can be routed there.
+    // Player shots include transient debris chunks (shootable air rubble),
+    // while AI shots / friendly-fire checks / turret steps use the combat-only
+    // entity list (~46 robots instead of ~200 entities).
     const Ray ray{muzzle, direction};
     float bestT = rangeOverride > 0.0f ? rangeOverride : beamRange_;
-    for (Damageable* entity : damageSystem_.raycastEntities()) {
+    const auto& candidates =
+        includeDebris ? damageSystem_.raycastEntities()
+                      : damageSystem_.raycastCombatEntities();
+    for (Damageable* entity : candidates) {
         if (entity == source || !damageSystem_.isAlive(*entity)) continue;
         // Broadphase: entities that publish a conservative AABB are skipped
         // entirely when the (shrinking) ray misses their bounds — this keeps
@@ -228,7 +346,8 @@ bool LaserSystem::wouldHitFriendly(const LaserShot& shot) const {
 
     const float range = shot.range > 0.0f ? shot.range : beamRange_;
     const auto hitsAlly = [&](const Vector3& muzzle) {
-        const BeamTrace trace = traceBeam(muzzle, shot.aimPoint, shot.source, range);
+        const BeamTrace trace =
+            traceBeam(muzzle, shot.aimPoint, shot.source, range, /*includeDebris=*/false);
         return trace.entity != nullptr && trace.entity != shot.source &&
                trace.entity->teamId == shot.source->teamId &&
                damageSystem_.isAlive(*trace.entity);
@@ -239,11 +358,30 @@ bool LaserSystem::wouldHitFriendly(const LaserShot& shot) const {
            (shot.fireShoulderRight && hitsAlly(shot.muzzleShoulderRight));
 }
 
+void LaserSystem::playImpactSound(const Damageable& /*target*/, RobotPart part,
+                                  bool hadShield, LaserWeaponKind weaponKind,
+                                  const Vector3& impactPoint) const {
+    if (sound_ == nullptr) return;
+    if (hadShield) {
+        const WeaponSound sfx = (weaponKind == LaserWeaponKind::Rifle)
+                                    ? WeaponSound::RifleShieldHit
+                                    : WeaponSound::HandgunShieldHit;
+        sound_->playWeapon(sfx, impactPoint, false);
+    } else if (part != RobotPart::None) {
+        const WeaponSound sfx = (weaponKind == LaserWeaponKind::Rifle)
+                                    ? WeaponSound::RifleRobotHit
+                                    : WeaponSound::HandgunRobotHit;
+        sound_->playWeapon(sfx, impactPoint, false);
+    }
+}
+
 float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
-                            const Damageable* source, float range, float damage) {
+                            const Damageable* source, float range, float damage,
+                            LaserWeaponKind weaponKind) {
     const float maxRange = range > 0.0f ? range : beamRange_;
     const float boltDamage = damage > 0.0f ? damage : kBeamDamage;
-    const BeamTrace trace = traceBeam(muzzle, aimPoint, source, maxRange);
+    const bool includeDebris = (source == nullptr || source->teamId == kPlayerTeam);
+    const BeamTrace trace = traceBeam(muzzle, aimPoint, source, maxRange, includeDebris);
     const Vector3& end = trace.end;
 
     // --- Damage --------------------------------------------------------------
@@ -254,7 +392,9 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
     // spawned below is purely the visual of this resolved shot in flight.
     float damageDealt = 0.0f;
     if (trace.entity != nullptr && damageSystem_.isAlive(*trace.entity)) {
+        const bool hadShield = trace.entity->shield > 0.0f;
         damageSystem_.applyDamage(*trace.entity, boltDamage, end, trace.part);
+        playImpactSound(*trace.entity, trace.part, hadShield, weaponKind, end);
         damageDealt = boltDamage;
     }
 
@@ -270,20 +410,21 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
         bolt.end = end;
         bolt.distance = distance;
         bolt.friendly = friendly;
+        bolt.weaponKind = weaponKind;
         // Anything closer than max range clipped the ray (robot, building
         // piece, arena wall) — burst there when the bolt arrives.
         bolt.impact = trace.distance < maxRange - 0.5f;
         bolts_.push_back(bolt);
 
         if (flashes_.size() < 64) {
-            flashes_.push_back(Flash{muzzle, friendly, true, 0.0f});
+            flashes_.push_back(Flash{muzzle, friendly, true, 0.0f, weaponKind});
         }
         // Matching flash light: throttled so 100/s rotary gatling bolts don't
         // spam dynamic point lights every millisecond.
         if (lighting_ != nullptr && muzzleFlashLightCooldown_ <= 0.0f) {
-            const Vector3 flashColor = friendly ? Vector3{0.35f, 0.62f, 1.0f}
-                                                : Vector3{1.0f, 0.3f, 0.25f};
-            lighting_->registerPointLight(muzzle, flashColor, 3.5f, 6.0f, false, 0,
+            const Vector3 flashColor = friendly ? Vector3{0.28f, 0.65f, 1.0f}
+                                                : Vector3{1.0f, 0.25f, 0.20f};
+            lighting_->registerPointLight(muzzle, flashColor, 4.0f, 7.5f, false, 0,
                                           false, kMuzzleFlashLifetime);
             muzzleFlashLightCooldown_ = 0.045f;
         }
@@ -312,7 +453,7 @@ void LaserSystem::update(float dt) {
               const Vector3 segAim =
                   Vector3Add(segStart, Vector3Scale(bolt.direction, segLen));
               const BeamTrace hit =
-                  traceBeam(segStart, segAim, bolt.source, segLen);
+                  traceBeam(segStart, segAim, bolt.source, segLen, /*includeDebris=*/false);
               // Ground plane check (y = 0 outside basement ramp opening).
               float hitDist = hit.distance;
               Damageable* hitEntity = hit.entity;
@@ -336,15 +477,21 @@ void LaserSystem::update(float dt) {
                   const Vector3 impactPt =
                       Vector3Add(segStart, Vector3Scale(bolt.direction, hitDist));
                   if (hitEntity != nullptr && damageSystem_.isAlive(*hitEntity)) {
+                      const bool hadShield = hitEntity->shield > 0.0f;
                       damageSystem_.applyDamage(*hitEntity, bolt.damage, impactPt, hitPart);
+                      playImpactSound(*hitEntity, hitPart, hadShield, bolt.weaponKind,
+                                      impactPt);
                   }
-                  flashes_.push_back(Flash{impactPt, bolt.friendly, false, 0.0f});
-                  if (lighting_ != nullptr) {
+                  if (flashes_.size() < 64) {
+                      flashes_.push_back(Flash{impactPt, bolt.friendly, false, 0.0f, bolt.weaponKind});
+                  }
+                  if (lighting_ != nullptr && impactFlashLightCooldown_ <= 0.0f) {
                       const Vector3 flashColor = bolt.friendly
-                                                     ? Vector3{0.35f, 0.62f, 1.0f}
-                                                     : Vector3{1.0f, 0.3f, 0.25f};
-                      lighting_->registerPointLight(impactPt, flashColor, 5.0f, 8.0f,
+                                                     ? Vector3{0.28f, 0.65f, 1.0f}
+                                                     : Vector3{1.0f, 0.25f, 0.20f};
+                      lighting_->registerPointLight(impactPt, flashColor, 6.0f, 10.5f,
                                                     false, 0, false, kImpactLifetime);
+                      impactFlashLightCooldown_ = 0.045f;
                   }
                   bolts_.erase(bolts_.begin() + static_cast<long>(i));
                   continue;
@@ -355,14 +502,14 @@ void LaserSystem::update(float dt) {
           if (bolt.traveled >= bolt.distance) {
               if (bolt.impact) {
                   if (flashes_.size() < 64) {
-                      flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f});
+                      flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f, bolt.weaponKind});
                   }
                   // Impact flash light where the bolt detonates (throttled for gatlings).
                   if (lighting_ != nullptr && impactFlashLightCooldown_ <= 0.0f) {
                       const Vector3 flashColor = bolt.friendly
-                                                     ? Vector3{0.35f, 0.62f, 1.0f}
-                                                     : Vector3{1.0f, 0.3f, 0.25f};
-                      lighting_->registerPointLight(bolt.end, flashColor, 5.0f, 8.0f,
+                                                     ? Vector3{0.28f, 0.65f, 1.0f}
+                                                     : Vector3{1.0f, 0.25f, 0.20f};
+                      lighting_->registerPointLight(bolt.end, flashColor, 6.0f, 10.5f,
                                                     false, 0, false, kImpactLifetime);
                       impactFlashLightCooldown_ = 0.045f;
                   }
@@ -379,55 +526,181 @@ void LaserSystem::update(float dt) {
     }
 }
 
-void LaserSystem::draw() const {
+void LaserSystem::draw(const Vector3& cameraPos) const {
     if (bolts_.empty() && flashes_.empty()) return;
 
-    // Additive blending keeps bolts a bright overlay that never dims the
-    // scene (the JS used AdditiveBlending + depthWrite:false).
+    // Additive blending with depth-write disabled so nested energy layers and
+    // soft bloom halos never self-occlude or leave sharp polygon seams.
+    // All bolt plasma sheaths, white-hot inner cores, and crossed star flares
+    // share ONE batched RL_QUADS draw call (0 per-bolt DrawMesh calls even
+    // during 150-bolt multi-robot + Titan gatling firefights).
     BeginBlendMode(BLEND_ADDITIVE);
+    rlDisableDepthMask();
+    rlDisableBackfaceCulling();
 
-    for (const Bolt& bolt : bolts_) {
-        const Material& coreMaterial = bolt.friendly ? playerCoreMaterial_ : aiCoreMaterial_;
-        const Material& glowMaterial = bolt.friendly ? playerGlowMaterial_ : aiGlowMaterial_;
+    if (beamGlowTex_.id != 0) {
+        rlDrawRenderBatchActive();
+        rlActiveTextureSlot(0);
+        rlSetTexture(beamGlowTex_.id);
+        int emittedQuads = 0;
+        const auto ensureBatchRoom = [&](int neededQuads) {
+            if (emittedQuads + neededQuads > 900) {
+                rlEnd();
+                rlDrawRenderBatchActive();
+                rlBegin(RL_QUADS);
+                emittedQuads = 0;
+            }
+            emittedQuads += neededQuads;
+        };
+        rlCheckRenderBatchLimit(960 * 4);
+        rlBegin(RL_QUADS);
 
-        // Head-first slug: the leading edge is `traveled` along the ray and
-        // the tail trails kBoltLength behind (clamped at the muzzle, so the
-        // bolt visibly grows out of the barrel when fired).
-        const float headDist = std::min(bolt.traveled, bolt.distance);
-        const float tailDist = std::max(0.0f, headDist - kBoltLength);
-        const Vector3 head = Vector3Add(bolt.origin, Vector3Scale(bolt.direction, headDist));
-        const float length = headDist - tailDist;
+        for (const Bolt& bolt : bolts_) {
+            const BoltDimensions dim = dimensionsFor(bolt.weaponKind);
+            const float headDist = std::min(bolt.traveled, bolt.distance);
+            const float tailDist = std::max(0.0f, headDist - dim.length);
+            const float length = headDist - tailDist;
+            if (length < 0.01f) continue;
 
-        if (length >= 0.01f) {
-            const Vector3 tail =
-                Vector3Add(bolt.origin, Vector3Scale(bolt.direction, tailDist));
-            drawSlug(tail, head, length, kBoltCoreRadius, coreMaterial);
-            drawSlug(tail, head, length, kBoltGlowRadius, glowMaterial);
+            ensureBatchRoom(3);
+            // Extend the soft feathered aura slightly past tail & nose so the
+            // glow smoothly wraps both ends of the plasma slug.
+            const float extTail = std::max(0.0f, tailDist - dim.length * 0.24f);
+            const float extHead = std::min(bolt.distance, headDist + dim.length * 0.14f);
+            const Vector3 rTail = Vector3Add(bolt.origin, Vector3Scale(bolt.direction, extTail));
+            const Vector3 rHead = Vector3Add(bolt.origin, Vector3Scale(bolt.direction, extHead));
+
+            const Vector3 head = Vector3Add(bolt.origin, Vector3Scale(bolt.direction, headDist));
+            const float coreLen = length * 0.88f;
+            const Vector3 coreTail = Vector3Subtract(head, Vector3Scale(bolt.direction, coreLen));
+
+            const Color outerC = bolt.friendly ? kPlayerOuterColor : kAiOuterColor;
+            const Color midC   = bolt.friendly ? kPlayerMidColor   : kAiMidColor;
+            const Color coreC  = bolt.friendly ? kPlayerCoreColor  : kAiCoreColor;
+
+            // 1. Wide soft colored bloom sheath
+            emitBeamRibbon(rTail, rHead, cameraPos, dim.glowRadius * 4.6f,
+                           scaleAlpha(outerC, 0.64f));
+            // 2. Luminous mid plasma sheath
+            emitBeamRibbon(rTail, rHead, cameraPos, dim.glowRadius * 1.95f,
+                           scaleAlpha(midC, 0.82f));
+            // 3. Incandescent white-hot inner plasma core (replaces 3 DrawMesh cylinders)
+            emitBeamRibbon(coreTail, head, cameraPos, dim.coreRadius * 2.1f,
+                           scaleAlpha(coreC, 0.98f));
         }
 
-        // Comet flare at the head so the bolt reads while in flight.
-        drawSphereFlash(head, kBoltCoreRadius * 1.8f, coreMaterial.maps[MATERIAL_MAP_DIFFUSE].color);
-        drawSphereFlash(head, kBoltGlowRadius * 1.7f, glowMaterial.maps[MATERIAL_MAP_DIFFUSE].color);
+        // Crisp 4-point crossed lens-flare spikes on fresh muzzle flashes & impacts.
+        for (const Flash& flash : flashes_) {
+            const float life = flash.muzzle ? kMuzzleFlashLifetime : kImpactLifetime;
+            const float t = std::min(flash.age / life, 1.0f);
+            if (t >= 0.78f) continue;
+            ensureBatchRoom(2);
+            const float fade = 1.0f - (t / 0.78f);
+            const float starAlpha = fade * fade * 0.78f;
+            const BoltDimensions dim = dimensionsFor(flash.weaponKind);
+            const float baseR =
+                (flash.muzzle ? kMuzzleFlashRadius * (0.85f + 0.55f * t)
+                              : (0.22f + kImpactRadius * 0.85f * t)) * dim.flashScale;
+
+            Vector3 toCam = Vector3Subtract(cameraPos, flash.position);
+            if (Vector3LengthSqr(toCam) < 1e-6f) continue;
+            toCam = Vector3Normalize(toCam);
+            const Vector3 refUp = (std::fabs(toCam.y) > 0.92f)
+                                      ? Vector3{1.0f, 0.0f, 0.0f}
+                                      : Vector3{0.0f, 1.0f, 0.0f};
+            const Vector3 right = Vector3Normalize(Vector3CrossProduct(refUp, toCam));
+            const Vector3 up = Vector3Normalize(Vector3CrossProduct(toCam, right));
+
+            const Color spikeCol =
+                scaleAlpha(flash.friendly ? kPlayerMidColor : kAiMidColor, starAlpha);
+            const float spikeHalfLen = baseR * (flash.muzzle ? 2.15f : 2.35f);
+            const float spikeHalfW = baseR * 0.24f;
+            emitBillboardQuad(flash.position, right, up, spikeHalfLen, spikeHalfW, spikeCol);
+            emitBillboardQuad(flash.position, up, Vector3Negate(right),
+                              spikeHalfLen * 0.78f, spikeHalfW * 0.90f, spikeCol);
+        }
+
+        rlEnd();
+        rlDrawRenderBatchActive();
     }
 
-    for (const Flash& flash : flashes_) {
-        const float life = flash.muzzle ? kMuzzleFlashLifetime : kImpactLifetime;
-        const float t = std::min(flash.age / life, 1.0f);
-        const float fade = 1.0f - t;
-        // The impact burst expands; the muzzle pop shrinks slightly as it dies.
-        const float radius =
-            flash.muzzle ? kMuzzleFlashRadius * (0.45f + 0.55f * t)
-                         : 0.10f + (kImpactRadius - 0.10f) * t;
+    // 3. Soft camera-facing radial bloom halos for comet heads, muzzle pops,
+    //    and expanding impact bursts (batched with radialGlowTex_).
+    if (radialGlowTex_.id != 0) {
+        rlActiveTextureSlot(0);
+        rlSetTexture(radialGlowTex_.id);
+        const int maxQuads = static_cast<int>(bolts_.size() * 2 + flashes_.size() * 3);
+        rlCheckRenderBatchLimit(maxQuads * 4);
+        rlBegin(RL_QUADS);
 
-        Color glow = flash.friendly ? kPlayerBoltColor : kAiBoltColor;
-        Color core = flash.friendly ? kPlayerCoreColor : kAiCoreColor;
-        glow.a = static_cast<unsigned char>(static_cast<float>(kGlowAlpha) * fade);
-        core.a = static_cast<unsigned char>(static_cast<float>(kCoreAlpha) * fade);
+        const auto basisFor = [&](const Vector3& pos, Vector3& rightOut, Vector3& upOut) {
+            Vector3 toCam = Vector3Subtract(cameraPos, pos);
+            if (Vector3LengthSqr(toCam) < 1e-6f) {
+                rightOut = Vector3{1.0f, 0.0f, 0.0f};
+                upOut = Vector3{0.0f, 1.0f, 0.0f};
+                return;
+            }
+            toCam = Vector3Normalize(toCam);
+            const Vector3 refUp = (std::fabs(toCam.y) > 0.92f)
+                                      ? Vector3{1.0f, 0.0f, 0.0f}
+                                      : Vector3{0.0f, 1.0f, 0.0f};
+            rightOut = Vector3Normalize(Vector3CrossProduct(refUp, toCam));
+            upOut = Vector3Normalize(Vector3CrossProduct(toCam, rightOut));
+        };
 
-        drawSphereFlash(flash.position, radius, glow);
-        drawSphereFlash(flash.position, radius * 0.55f, core);
+        for (const Bolt& bolt : bolts_) {
+            const BoltDimensions dim = dimensionsFor(bolt.weaponKind);
+            const float headDist = std::min(bolt.traveled, bolt.distance);
+            const Vector3 head = Vector3Add(bolt.origin, Vector3Scale(bolt.direction, headDist));
+            Vector3 right{}, up{};
+            basisFor(head, right, up);
+
+            const Color outerC = bolt.friendly ? kPlayerOuterColor : kAiOuterColor;
+            const Color coreC  = bolt.friendly ? kPlayerCoreColor  : kAiCoreColor;
+
+            // Soft colored comet halo around the leading edge
+            const float outerR = dim.glowRadius * 4.4f;
+            emitBillboardQuad(head, right, up, outerR, outerR, scaleAlpha(outerC, 0.72f));
+            // Intense white-hot pinpoint flare at the bolt tip
+            const float coreR = dim.coreRadius * 4.6f;
+            emitBillboardQuad(head, right, up, coreR, coreR, scaleAlpha(coreC, 0.92f));
+        }
+
+        for (const Flash& flash : flashes_) {
+            const float life = flash.muzzle ? kMuzzleFlashLifetime : kImpactLifetime;
+            const float t = std::min(flash.age / life, 1.0f);
+            const float fade = 1.0f - t;
+            const float softFade = fade * std::sqrt(fade);
+            const BoltDimensions dim = dimensionsFor(flash.weaponKind);
+
+            const float radius =
+                (flash.muzzle ? kMuzzleFlashRadius * (0.65f + 0.55f * t)
+                              : (0.16f + (kImpactRadius - 0.16f) * std::sqrt(t))) *
+                dim.flashScale;
+
+            Vector3 right{}, up{};
+            basisFor(flash.position, right, up);
+
+            const Color outerC = flash.friendly ? kPlayerOuterColor : kAiOuterColor;
+            const Color midC   = flash.friendly ? kPlayerMidColor   : kAiMidColor;
+            const Color coreC  = flash.friendly ? kPlayerCoreColor  : kAiCoreColor;
+
+            // Wide soft colored bloom -> bright mid halo -> incandescent heart
+            emitBillboardQuad(flash.position, right, up, radius * 2.15f, radius * 2.15f,
+                              scaleAlpha(outerC, 0.68f * softFade));
+            emitBillboardQuad(flash.position, right, up, radius * 1.15f, radius * 1.15f,
+                              scaleAlpha(midC, 0.82f * softFade));
+            emitBillboardQuad(flash.position, right, up, radius * 0.52f, radius * 0.52f,
+                              scaleAlpha(coreC, 0.95f * fade * fade));
+        }
+
+        rlEnd();
+        rlDrawRenderBatchActive();
+        rlSetTexture(rlGetTextureIdDefault());
     }
 
+    rlEnableBackfaceCulling();
+    rlEnableDepthMask();
     EndBlendMode();
 }
 
@@ -450,11 +723,57 @@ void LaserSystem::drawSlug(const Vector3& tail, const Vector3& head, float lengt
     DrawMesh(cylinder_, material, transform);
 }
 
-void LaserSystem::drawSphereFlash(const Vector3& position, float radius,
-                                  const Color& color) const {
-    flashMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = color;
-    const Matrix transform = MatrixMultiply(
-        MatrixScale(radius, radius, radius),
-        MatrixTranslate(position.x, position.y, position.z));
-    DrawMesh(sphere_, flashMaterial_, transform);
+void LaserSystem::emitBeamRibbon(const Vector3& tail, const Vector3& head,
+                                 const Vector3& cameraPos, float halfWidth,
+                                 const Color& color) {
+    const Vector3 seg = Vector3Subtract(head, tail);
+    const float lenSq = Vector3LengthSqr(seg);
+    if (lenSq < 1e-6f) return;
+    const Vector3 dir = Vector3Scale(seg, 1.0f / std::sqrt(lenSq));
+    const Vector3 mid = Vector3Scale(Vector3Add(tail, head), 0.5f);
+    Vector3 toCam = Vector3Subtract(cameraPos, mid);
+    if (Vector3LengthSqr(toCam) < 1e-6f) return;
+    toCam = Vector3Normalize(toCam);
+
+    Vector3 side = Vector3CrossProduct(dir, toCam);
+    const float sideLenSq = Vector3LengthSqr(side);
+    if (sideLenSq < 1e-5f) {
+        // Looking nearly straight down the bolt axis; fall back to any perpendicular axis.
+        const Vector3 fallback = (std::fabs(dir.y) > 0.9f)
+                                     ? Vector3{1.0f, 0.0f, 0.0f}
+                                     : Vector3{0.0f, 1.0f, 0.0f};
+        side = Vector3Normalize(Vector3CrossProduct(dir, fallback));
+    } else {
+        side = Vector3Scale(side, 1.0f / std::sqrt(sideLenSq));
+    }
+    const Vector3 s = Vector3Scale(side, halfWidth);
+
+    const Vector3 tL = Vector3Subtract(tail, s);
+    const Vector3 tR = Vector3Add(tail, s);
+    const Vector3 hR = Vector3Add(head, s);
+    const Vector3 hL = Vector3Subtract(head, s);
+
+    rlColor4ub(color.r, color.g, color.b, color.a);
+    rlTexCoord2f(0.0f, 0.0f); rlVertex3f(tL.x, tL.y, tL.z);
+    rlTexCoord2f(1.0f, 0.0f); rlVertex3f(tR.x, tR.y, tR.z);
+    rlTexCoord2f(1.0f, 1.0f); rlVertex3f(hR.x, hR.y, hR.z);
+    rlTexCoord2f(0.0f, 1.0f); rlVertex3f(hL.x, hL.y, hL.z);
+}
+
+void LaserSystem::emitBillboardQuad(const Vector3& position, const Vector3& right,
+                                    const Vector3& up, float halfW, float halfH,
+                                    const Color& color) {
+    const Vector3 rx = Vector3Scale(right, halfW);
+    const Vector3 uy = Vector3Scale(up, halfH);
+
+    const Vector3 bl = Vector3Subtract(Vector3Subtract(position, rx), uy);
+    const Vector3 br = Vector3Subtract(Vector3Add(position, rx), uy);
+    const Vector3 tr = Vector3Add(Vector3Add(position, rx), uy);
+    const Vector3 tl = Vector3Add(Vector3Subtract(position, rx), uy);
+
+    rlColor4ub(color.r, color.g, color.b, color.a);
+    rlTexCoord2f(0.0f, 1.0f); rlVertex3f(bl.x, bl.y, bl.z);
+    rlTexCoord2f(1.0f, 1.0f); rlVertex3f(br.x, br.y, br.z);
+    rlTexCoord2f(1.0f, 0.0f); rlVertex3f(tr.x, tr.y, tr.z);
+    rlTexCoord2f(0.0f, 0.0f); rlVertex3f(tl.x, tl.y, tl.z);
 }

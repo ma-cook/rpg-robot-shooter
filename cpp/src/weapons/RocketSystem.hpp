@@ -28,6 +28,7 @@
 class Arena;
 class DebrisSystem;
 class LightingSystem;
+class SoundSystem;
 
 class RocketSystem {
 public:
@@ -46,6 +47,8 @@ public:
     static constexpr float kSplashDamage = 10.0f;
     /** Blast radius (units). */
     static constexpr float kSplashRadius = 7.0f;
+    /** Rockets deal +50% damage (1.5x) to building pieces (direct & splash). */
+    static constexpr float kRocketBuildingDamageMult = 1.5f;
     /** Seconds between launches. */
     static constexpr float kCooldown = 3.0f;
     /** Impact burst visual duration (seconds). */
@@ -61,6 +64,8 @@ public:
     static constexpr float kArtilleryDirectDamage = 45.0f;
     static constexpr float kArtillerySplashDamage = 22.0f;
     static constexpr float kArtillerySplashRadius = 12.0f;
+    /** Artillery shells deal +100% damage (2.0x) to building pieces (direct & splash). */
+    static constexpr float kArtilleryBuildingDamageMult = 2.0f;
 
     RocketSystem(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris,
                  LightingSystem* lighting = nullptr);
@@ -68,6 +73,8 @@ public:
 
     RocketSystem(const RocketSystem&) = delete;
     RocketSystem& operator=(const RocketSystem&) = delete;
+
+    void setSoundSystem(SoundSystem* sound) { sound_ = sound; }
 
     /**
      * Launch a rocket from `origin` along `direction` (normalized internally;
@@ -177,11 +184,13 @@ private:
     const Arena* arena_;
     DebrisSystem* debris_;
     LightingSystem* lighting_ = nullptr;  // explosion flash lights (may be null)
+    SoundSystem* sound_ = nullptr;        // rocket & artillery explosion SFX (may be null)
     float cooldownTimer_ = 0.0f;
     float cooldownScale_ = 1.0f;
     float playerDamageMult_ = 1.0f;
     std::vector<Rocket> rockets_;
     std::vector<Explosion> explosions_;
+    std::vector<Damageable*> splashScratch_;
 
     /** Shared +Y unit cylinder oriented per rocket (radius scale x/z, length y). */
     Mesh bodyMesh_{};

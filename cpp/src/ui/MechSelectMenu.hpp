@@ -1,0 +1,58 @@
+/**
+ * MechSelectMenu — New Game starting chassis selection screen (SR1 vs SR2).
+ *
+ * Shown after clicking "New Game" from the Main Menu so the player can compare
+ * silhouettes, stats, armament, and chassis part lists for SR1 (thinner, agile
+ * recon scout) and SR2 (balanced standard assault) before deploying.
+ */
+
+#pragma once
+
+#include "common.hpp"
+#include "core/MatchConfig.hpp"
+#include "robot/RobotFactory.hpp"
+
+enum class MechSelectAction {
+    None,
+    Start,
+    Back,
+};
+
+class MechSelectMenu {
+public:
+    MechSelectMenu() = default;
+
+    /** Reset selection (defaults to SR2) when opening from Main Menu. */
+    void open(StarterMech defaultChoice = StarterMech::SR2);
+
+    /** Process mouse clicks and keyboard shortcuts (1/2, Left/Right, Enter, Esc). */
+    MechSelectAction update();
+
+    /** Draw the full-screen SR1 vs SR2 selection overlay. */
+    void draw() const;
+
+    [[nodiscard]] StarterMech selectedMech() const { return selected_; }
+    void setSelectedMech(StarterMech mech) { selected_ = mech; }
+    [[nodiscard]] MatchConfig config() const {
+        return MatchConfig::survival(kMaxSurvivalAiRobots, selected_);
+    }
+
+private:
+    struct Layout {
+        Rectangle sr1Card{};
+        Rectangle sr2Card{};
+        Rectangle startBtn{};
+        Rectangle backBtn{};
+        float titleY = 0.0f;
+        float subtitleY = 0.0f;
+    };
+
+    [[nodiscard]] Layout computeLayout() const;
+    static bool hit(const Rectangle& r, Vector2 p);
+    static void drawMechCard(const Rectangle& card, StarterMech mech,
+                             bool selected, bool hovered);
+    static void drawSchematicPreview(const Rectangle& box, StarterMech mech,
+                                     Color accent);
+
+    StarterMech selected_ = StarterMech::SR2;
+};

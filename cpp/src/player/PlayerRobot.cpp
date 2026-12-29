@@ -8,10 +8,8 @@
 #include "world/Highway.hpp"
 
 namespace {
-/** Angular speed of the leg-swing sine wave while walking (rad/s). */
-constexpr float kWalkCycleSpeed = 10.0f;
-/** Walk-cycle speed multiplier while crouched (slower, heavier steps). */
-constexpr float kCrouchWalkCycleScale = 0.5f;
+/** Per-frame horizontal displacement below this counts as standing still. */
+constexpr float kWalkMoveEpsilon = 1.0e-4f;
 /** How quickly the arm stance blends between hip-fire and raised aim. */
 constexpr float kRaiseBlendRate = 12.0f;
 /** How long the hit flash lasts (seconds). */
@@ -21,26 +19,38 @@ constexpr int kArmDebrisCount = 8;
 constexpr float kArmDebrisSize = 0.55f;
 }  // namespace
 
-PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena, DebrisSystem* debris)
-    : arena_(arena), debris_(debris), damageSystem_(damageSystem), rig(standardBuild()) {
-    rig.setShoulderRockets(/*rightSide=*/true, /*leftSide=*/false);
+PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena,
+                         DebrisSystem* debris, RobotClass robotClass)
+    : arena_(arena), debris_(debris), damageSystem_(damageSystem),
+      rig(buildForClass(robotClass)) {
+    const RobotBuild& profile = rig.build();
+    const bool isScout = robotClass == RobotClass::ScoutSR1;
+    if (isScout) {
+        // Player SR1: deep glossy dark obsidian-slate finish with vivid cyan accent
+        // and a left-shoulder mounted rocket pod.
+        rig.setColors(0x1c2530u, 0x38b6ffu);
+        rig.setShoulderRockets(/*rightSide=*/false, /*leftSide=*/true);
+    } else {
+        rig.setShoulderRockets(/*rightSide=*/true, /*leftSide=*/false);
+    }
     rig.position = position;
     rig.yaw = yaw;
     rig.pelvisYaw = yaw;
-    health = kPlayerHealth;
-    shield = maxShield = kPlayerShield;
-    energy = maxEnergy = kLaserEnergyMax;
-    energyRegenRate = kLaserEnergyRegen;
+    health = maxHealth = profile.torsoHealth;
+    shield = maxShield = profile.shield;
+    energy = maxEnergy = profile.maxEnergy;
+    energyRegenRate = profile.energyRegen;
+    maxJumpjetFuel_ = jumpjetFuel_ = profile.maxJumpjetFuel;
+    maxDashFuel_ = dashFuel_ = profile.maxDashFuel;
 
-    // Sectional health: torso (mirrors Damageable::health), head, arms, legs.
-    parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
-    parts[static_cast<int>(RobotPart::Head)] = {robotVitals::kHeadHealth,
-                                                robotVitals::kHeadHealth, false};
+    // Sectional health from the chosen chassis profile (SR1 = -30% HP/shield, SR2 = baseline).
+    parts[static_cast<int>(RobotPart::Torso)] = {profile.torsoHealth, profile.torsoHealth, false};
+    parts[static_cast<int>(RobotPart::Head)] = {profile.headHealth, profile.headHealth, false};
     for (const RobotPart part : {RobotPart::ArmL, RobotPart::ArmR}) {
-        parts[static_cast<int>(part)] = {robotVitals::kArmHealth, robotVitals::kArmHealth, false};
+        parts[static_cast<int>(part)] = {profile.armHealth, profile.armHealth, false};
     }
     for (const RobotPart part : {RobotPart::LegL, RobotPart::LegR}) {
-        parts[static_cast<int>(part)] = {robotVitals::kLegHealth, robotVitals::kLegHealth, false};
+        parts[static_cast<int>(part)] = {profile.legHealth, profile.legHealth, false};
     }
 
     damageSystem.registerEntity(*this);
@@ -50,22 +60,34 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
                          const Vector3& aimPoint) {
     if (dt <= 0.0f) return;
 
-    // 1. Aiming: the camera controller owns the look angles; the body and
-    //    arms follow them.
-    yaw = aimYaw;
+    // 1. Aiming: the torso follows aimYaw with smooth mech-servo inertia
+    //    (tight in first-person, up to +/-48 deg in third-person) while the
+    //    arms independently snap & track directly onto the exact 3D aimPoint
+    //    within realistic shoulder ROM. Movement & dash use `aimYaw` directly
+    //    so WASD/stick controls stay 100% instant and crisp.
+    {
+        float yawErr = std::atan2(std::sin(aimYaw - yaw), std::cos(aimYaw - yaw));
+        const float maxTorsoLag = rig.hideFace ? 0.14f : 0.84f;
+        if (std::fabs(yawErr) > maxTorsoLag) {
+            yaw = aimYaw - std::copysign(maxTorsoLag, yawErr);
+            yawErr = std::copysign(maxTorsoLag, yawErr);
+        }
+        const float torsoTurnRate =
+            rig.hideFace ? 26.0f : (input.raiseArms() ? 11.5f : 7.8f);
+        yaw += yawErr * (1.0f - std::exp(-torsoTurnRate * dt));
+        yaw = std::atan2(std::sin(yaw), std::cos(yaw));
+    }
 
-    // 2. Dash input: Ctrl + a movement key ignites a dash (grounded or
-    //    airborne) that locks the normalized movement direction for its
-    //    duration. The single dash charge is spent at ignition; destroyed
-    //    legs (speedScale 0) and an unready cooldown block the dash.
+    // 2. Dash input: Ctrl / Xbox RB + a movement direction ignites a dash
+    //    (grounded or airborne) that locks the normalized movement direction.
     if (input.dashPressed() && !dashing_ && speedScale() > 0.0f &&
         dashFuel_ >= kDashFuelCost) {
-        const float mx = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
-        const float mz = (input.forward() ? 1.0f : 0.0f) - (input.back() ? 1.0f : 0.0f);
+        const float mx = input.moveX();
+        const float mz = input.moveZ();
         if (mx != 0.0f || mz != 0.0f) {
             const float len = std::sqrt(mx * mx + mz * mz);
-            const float sinY = std::sin(yaw);
-            const float cosY = std::cos(yaw);
+            const float sinY = std::sin(aimYaw);
+            const float cosY = std::cos(aimYaw);
             // forward = (sin, 0, cos); right = forward x up = (-cos, 0, sin)
             dashDir_ = Vector3{(sinY * mz - cosY * mx) / len, 0.0f,
                                (cosY * mz + sinY * mx) / len};
@@ -75,63 +97,56 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         }
     }
 
-    // 3. Jump input: Space launches from the ground, then re-triggers the
-    //    jumpjets in the air. Holding sustains an active jumpjet. Jump input
-    //    is ignored while dashing — the dash owns the robot for its duration.
+    // 3. Jump & Jumpjet input:
+    //    - Grounded: Space or Xbox A launches a jump.
+    //    - Airborne: Space or Xbox L3 activates jump jets (L3 supports both
+    //      click-and-hold and quick-click toggle; clicking again cuts jets).
     if (!dashing_) {
-        if (input.jumpPressed()) {
-            if (grounded_) {
+        if (grounded_) {
+            if (input.jumpPressed()) {
                 tryJump();
+            }
+        } else if (input.jumpjetPressed()) {
+            if (jumpjetActive_) {
+                jumpjetActive_ = false;
             } else {
                 tryActivateJumpjet();
             }
         }
         if (jumpjetActive_ &&
-            (!input.jumpHeld() || jumpjetFuel_ <= 0.0f || !canActivateJumpjet())) {
+            (!input.jumpjetHeld() || jumpjetFuel_ <= 0.0f || !canActivateJumpjet())) {
             jumpjetActive_ = false;
         }
     }
 
-    // 4. WASD movement relative to yaw (normalized so diagonals aren't faster).
-    //    Destroyed legs slow the robot: one leg halves the speed, both
-    //    immobilize it. Holding C while grounded crouches and slows walking to
-    //    a quarter speed; aiming (Shift) slows walking by 25% instead — the
-    //    crouch multiplier is never stacked with the aim penalty. The same
-    //    movement applies while airborne for air control (uncrouched). An
-    //    active dash overrides all of it: the locked dash direction at 2.5x
-    //    base speed, grounded or airborne. `intendedSpeed` (the horizontal
-    //    speed driving this frame's movement) feeds ram damage on collision.
-    const float moveX = (input.right() ? 1.0f : 0.0f) - (input.left() ? 1.0f : 0.0f);
-    const float moveZ = (input.forward() ? 1.0f : 0.0f) - (input.back() ? 1.0f : 0.0f);
+    // 4. Movement relative to yaw (WASD or Xbox Left Stick analog vector).
+    const float moveX = input.moveX();
+    const float moveZ = input.moveZ();
     const bool moving = moveX != 0.0f || moveZ != 0.0f;
 
     const float prevX = position.x;
     const float prevZ = position.z;
     float moveYaw = rig.pelvisYaw;
-    float moveDirX = 0.0f;
-    float moveDirZ = 0.0f;
     float intendedSpeed = 0.0f;
     if (dashing_) {
-        // Dash movement: the locked direction at 2.5x base speed (leg damage
-        // and Leg Circuits still scale it), bypassing the crouch/aim walk
-        // modifiers. The timer decrements after moving so the ignition frame is
-        // dash frame one and the dash covers exactly kDashDuration of motion.
-        const float dashSpeed = kPlayerSpeed * speedBonusScale_ * kDashSpeedScale * speedScale();
+        // Dash movement: the locked direction at 2.5x chassis base speed (SR1 is
+        // +30% faster; leg damage and Leg Circuits still scale it), bypassing
+        // crouch/aim walk modifiers.
+        const float dashSpeed = rig.build().speed * speedBonusScale_ * kDashSpeedScale * speedScale();
         position.x += dashDir_.x * dashSpeed * dt;
         position.z += dashDir_.z * dashSpeed * dt;
         intendedSpeed = dashSpeed;
-        moveDirX = dashDir_.x;
-        moveDirZ = dashDir_.z;
         moveYaw = std::atan2(dashDir_.x, dashDir_.z);
     } else if (moving) {
         const float len = std::sqrt(moveX * moveX + moveZ * moveZ);
-        const float sinY = std::sin(yaw);
-        const float cosY = std::cos(yaw);
+        const float throttle = std::min(1.0f, len);
+        const float sinY = std::sin(aimYaw);
+        const float cosY = std::cos(aimYaw);
         // forward = (sin, 0, cos); right = forward x up = (-cos, 0, sin)
         const float dirX = (sinY * moveZ - cosY * moveX) / len;
         const float dirZ = (cosY * moveZ + sinY * moveX) / len;
         const bool crouchWalking = input.crouchHeld() && grounded_;
-        float speed = kPlayerSpeed * speedBonusScale_ * speedScale();
+        float speed = rig.build().speed * speedBonusScale_ * speedScale() * throttle;
         if (crouchWalking) {
             speed *= kCrouchSpeedScale;
         } else if (input.raiseArms()) {
@@ -140,8 +155,6 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         position.x += dirX * speed * dt;
         position.z += dirZ * speed * dt;
         intendedSpeed = speed;
-        moveDirX = dirX;
-        moveDirZ = dirZ;
         moveYaw = std::atan2(dirX, dirZ);
     }
 
@@ -182,9 +195,9 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         if (dashTimer_ <= 0.0f) {
             dashing_ = false;
             dashTimer_ = 0.0f;
-            // The cooldown starts when the dash ends; updateDashFuel is
-            // suspended while dashing so the charge refills afterward.
-            dashRegenTimer_ = kDashCooldown;
+            // Refill resumes as soon as the dash ends proportional to fuel spent.
+            dashRegenTimer_ =
+                ((maxDashFuel_ - dashFuel_) / std::max(0.01f, maxDashFuel_)) * kDashCooldown;
         }
     }
 
@@ -194,7 +207,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     // lateral), keeping its last facing otherwise.
     {
         const float pelvisTarget =
-            dashing_ ? moveYaw : (input.raiseArms() ? yaw : moveYaw);
+            dashing_ ? moveYaw : (input.raiseArms() ? aimYaw : moveYaw);
         float dyaw = pelvisTarget - rig.pelvisYaw;
         dyaw = std::atan2(std::sin(dyaw), std::cos(dyaw));
         rig.pelvisYaw += dyaw * (1.0f - std::exp(-kPelvisTurnRate * dt));
@@ -243,17 +256,35 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     raiseBlend_ += (targetRaise - raiseBlend_) * (1.0f - std::exp(-kRaiseBlendRate * dt));
     syncAimPitch(aimPoint);
 
-    if (!dashing_ && moving && grounded_) {
-        walkPhase_ += dt * kWalkCycleSpeed *
-                      (crouched_ ? kCrouchWalkCycleScale : 1.0f);
-        // Project world movement into pelvis frame: forward/backward input
-        // uses a normal stride even while aiming; lateral strafing relative to
-        // pelvis triggers the side-step shuffle.
+    const float actualDx = position.x - prevX;
+    const float actualDz = position.z - prevZ;
+    const float distXZ = std::sqrt(actualDx * actualDx + actualDz * actualDz);
+
+    if (!dashing_ && grounded_ && distXZ > kWalkMoveEpsilon) {
+        // Project actual ground motion into pelvis frame so stride direction
+        // and phase speed stay locked to real walking velocity (including
+        // analog stick throttle, crouch/aim speed, leg damage, Leg Circuits,
+        // and wall-sliding — never running in place when blocked).
+        const float actDirX = actualDx / distXZ;
+        const float actDirZ = actualDz / distXZ;
         const float sinP = std::sin(rig.pelvisYaw);
         const float cosP = std::cos(rig.pelvisYaw);
-        const float forwardWeight = moveDirX * sinP + moveDirZ * cosP;
-        const float strafeWeight = -moveDirX * cosP + moveDirZ * sinP;
-        rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight);
+        const float forwardWeight = actDirX * sinP + actDirZ * cosP;
+        const float strafeWeight = -actDirX * cosP + actDirZ * sinP;
+        const float actualSpeed = distXZ / dt;
+        float refStanceSpeed = rig.build().speed;
+        if (crouched_) {
+            refStanceSpeed *= kCrouchSpeedScale;
+        } else if (input.raiseArms()) {
+            refStanceSpeed *= kAimWalkSpeedScale;
+        }
+        const float strideScale = RobotRig::walkStrideScale(actualSpeed, refStanceSpeed);
+        walkPhase_ += rig.walkPhaseDelta(distXZ, raiseBlend_, forwardWeight, strafeWeight,
+                                         strideScale);
+        if (walkPhase_ > 2.0f * PI * 1000.0f) {
+            walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
+        }
+        rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight, strideScale);
         rig.swaggerAimYaw *= swayScale_;
         rig.swaggerAimPitch *= swayScale_;
     } else {
@@ -272,18 +303,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
 }
 
 void PlayerRobot::syncAimPitch(const Vector3& aimPoint) {
-    const float dx = aimPoint.x - position.x;
-    const float dz = aimPoint.z - position.z;
-    const float horiz = std::sqrt(dx * dx + dz * dz);
-    const float shoulderY = position.y + rig.visualYOffset + rig.build().shoulderY;
-    float pitch;
-    if (horiz > 0.05f) {
-        pitch = std::atan2(aimPoint.y - shoulderY, horiz);
-    } else {
-        pitch = aimPoint.y >= shoulderY ? RobotRig::kMaxArmPitch
-                                        : -RobotRig::kMaxArmPitch;
-    }
-    rig.aimArms(pitch, raiseBlend_);
+    rig.aimArmsAt(aimPoint, raiseBlend_);
 }
 
 bool PlayerRobot::tryJump() {
@@ -393,13 +413,68 @@ void PlayerRobot::updateVerticalMotion(float dt) {
     verticalVelocity_ = 0.0f;
 }
 
+void PlayerRobot::respawnAt(const Vector3& spawnPos, float facingYaw,
+                            const SkillSystem& skills) {
+    position = spawnPos;
+    yaw = facingYaw;
+    rig.position = spawnPos;
+    rig.yaw = facingYaw;
+    rig.pelvisYaw = facingYaw;
+    rig.visible = true;
+    rig.flashTimer = 0.0f;
+    rig.shieldFlashTimer = 0.0f;
+    rig.armDestroyed[0] = false;
+    rig.armDestroyed[1] = false;
+    rig.legDestroyed[0] = false;
+    rig.legDestroyed[1] = false;
+
+    verticalVelocity_ = 0.0f;
+    grounded_ = true;
+    crouched_ = false;
+    jumpjetActive_ = false;
+    dashing_ = false;
+    dashTimer_ = 0.0f;
+    dashRegenTimer_ = 0.0f;
+    jumpjetRegenTimer_ = 0.0f;
+    walkPhase_ = 0.0f;
+    raiseBlend_ = 0.0f;
+    rig.setJumpAirborne(false);
+    rig.setJumpjetActive(false);
+    rig.setCrouched(false);
+    rig.setDashing(false);
+    rig.settleWalk(1.0f);
+    rig.updateJumpAnimation(1.0f);
+    rig.poseJump();
+
+    // Restore full chassis & limb vitals, then re-apply RPG skill bonuses at 100% HP.
+    const RobotBuild& profile = rig.build();
+    parts[static_cast<int>(RobotPart::Torso)] = {profile.torsoHealth, profile.torsoHealth, false};
+    parts[static_cast<int>(RobotPart::Head)] = {profile.headHealth, profile.headHealth, false};
+    for (const RobotPart p : {RobotPart::ArmL, RobotPart::ArmR}) {
+        parts[static_cast<int>(p)] = {profile.armHealth, profile.armHealth, false};
+    }
+    for (const RobotPart p : {RobotPart::LegL, RobotPart::LegR}) {
+        parts[static_cast<int>(p)] = {profile.legHealth, profile.legHealth, false};
+    }
+    health = maxHealth = profile.torsoHealth;
+    shield = maxShield = profile.shield;
+    shieldRechargeTimer = 0.0f;
+    energy = maxEnergy = profile.maxEnergy;
+    energyRegenRate = profile.energyRegen;
+    applySkills(skills, /*preserveCurrentHp=*/false);
+    jumpjetFuel_ = maxJumpjetFuel_;
+    dashFuel_ = maxDashFuel_;
+    damageSystem_.registerEntity(*this);
+}
+
 void PlayerRobot::applySkills(const SkillSystem& skills, bool preserveCurrentHp) {
+    const RobotBuild& profile = rig.build();
     speedBonusScale_ = skills.speedMultiplier();
     swayScale_ = skills.armSwayMultiplier();
     dashRegenSpeedScale_ = skills.dashRegenMultiplier();
-    energyRegenRate = kLaserEnergyRegen * skills.energyRegenMultiplier();
+    energyRegenRate = profile.energyRegen * skills.energyRegenMultiplier();
 
-    const float nextMaxFuel = kJumpjetFuelMax * skills.jumpFuelMultiplier();
+    const float nextMaxFuel = profile.maxJumpjetFuel * skills.jumpFuelMultiplier();
     if (!preserveCurrentHp && nextMaxFuel > maxJumpjetFuel_) {
         jumpjetFuel_ = std::min(nextMaxFuel, jumpjetFuel_ + (nextMaxFuel - maxJumpjetFuel_));
     } else {
@@ -410,12 +485,12 @@ void PlayerRobot::applySkills(const SkillSystem& skills, bool preserveCurrentHp)
     // Brace Defence (+10% health per point across every body section).
     const float hpMult = skills.healthMultiplier();
     float baseMax[static_cast<int>(RobotPart::Count)]{};
-    baseMax[static_cast<int>(RobotPart::Torso)] = kPlayerHealth;
-    baseMax[static_cast<int>(RobotPart::Head)] = robotVitals::kHeadHealth;
-    baseMax[static_cast<int>(RobotPart::ArmL)] = robotVitals::kArmHealth;
-    baseMax[static_cast<int>(RobotPart::ArmR)] = robotVitals::kArmHealth;
-    baseMax[static_cast<int>(RobotPart::LegL)] = robotVitals::kLegHealth;
-    baseMax[static_cast<int>(RobotPart::LegR)] = robotVitals::kLegHealth;
+    baseMax[static_cast<int>(RobotPart::Torso)] = profile.torsoHealth;
+    baseMax[static_cast<int>(RobotPart::Head)] = profile.headHealth;
+    baseMax[static_cast<int>(RobotPart::ArmL)] = profile.armHealth;
+    baseMax[static_cast<int>(RobotPart::ArmR)] = profile.armHealth;
+    baseMax[static_cast<int>(RobotPart::LegL)] = profile.legHealth;
+    baseMax[static_cast<int>(RobotPart::LegR)] = profile.legHealth;
     for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
         const float newMax = baseMax[i] * hpMult;
         PartVitals& pv = parts[i];
@@ -450,16 +525,17 @@ void PlayerRobot::updateJumpjetFuel(float dt) {
 }
 
 void PlayerRobot::updateDashFuel(float dt) {
-    if (dashing_) return;  // the charge is spent at ignition; the cooldown
-                           // starts when the dash ends
+    if (dashing_) return;  // fuel refills continuously once a dash ends
 
-    if (dashRegenTimer_ > 0.0f) {
+    if (dashFuel_ < maxDashFuel_) {
         const float effDt = dt * dashRegenSpeedScale_;
-        dashRegenTimer_ = std::max(0.0f, dashRegenTimer_ - effDt);
-        dashFuel_ = std::min(kDashFuelMax,
-                             dashFuel_ + (kDashFuelMax / kDashCooldown) * effDt);
-        if (dashRegenTimer_ <= 0.0f) dashFuel_ = kDashFuelMax;  // snap ready
+        dashFuel_ = std::min(maxDashFuel_,
+                             dashFuel_ + (maxDashFuel_ / kDashCooldown) * effDt);
     }
+    dashRegenTimer_ =
+        (dashFuel_ < maxDashFuel_)
+            ? ((maxDashFuel_ - dashFuel_) / std::max(0.01f, maxDashFuel_)) * kDashCooldown
+            : 0.0f;
 }
 
 void PlayerRobot::draw() const { rig.draw(); }

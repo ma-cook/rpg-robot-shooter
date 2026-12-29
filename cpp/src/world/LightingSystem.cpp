@@ -141,6 +141,17 @@ LightingSystem::~LightingSystem() {
         UnloadMaterial(coneMaterial_);
         UnloadMesh(coneMesh_);
     }
+    if (skyAssetsReady_) {
+        starMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = rlGetTextureIdDefault();
+        moonMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = rlGetTextureIdDefault();
+        UnloadMaterial(skyDomeMaterial_);
+        UnloadMaterial(starMaterial_);
+        UnloadMaterial(moonMaterial_);
+        UnloadMesh(skyDomeMesh_);
+        UnloadMesh(starSteadyMesh_);
+        UnloadMesh(starTwinkleMesh_);
+        UnloadMesh(moonMesh_);
+    }
     if (lightUbo_ != 0) {
         pglDeleteBuffers(1, &lightUbo_);
         lightUbo_ = 0;
@@ -527,15 +538,16 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         };
     };
 
-    const auto addEntryToTiles = [&](int packedEntry, int tx0, int tx1, int ty0, int ty1) {
+    const auto addEntryToTiles = [&](int packedEntry, int tx0, int tx1, int ty0, int ty1,
+                                     int tileLimit) {
         for (int ty = ty0; ty <= ty1; ++ty) {
             const int rowBase = ty * kTileCols;
             for (int tx = tx0; tx <= tx1; ++tx) {
                 const int tile = rowBase + tx;
                 const int c = tileCounts[tile];
-                // Hard cap at kMaxLightsPerTile (never write -1 overflow fallback,
+                // Hard cap at tileLimit (never write -1 overflow fallback,
                 // because lights are already sorted highest-priority/nearest first!).
-                if (c >= kMaxLightsPerTile) continue;
+                if (c >= tileLimit) continue;
                 tileIndices[tile * kMaxLightsPerTile + c] = packedEntry;
                 const int nextC = c + 1;
                 tileCounts[tile] = nextC;
@@ -545,7 +557,7 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     };
 
     const auto binOmniToTiles = [&](int lightSlot, const Vector3& sphereCenter,
-                                    float sphereRadius) {
+                                    float sphereRadius, int tileLimit) {
         if (!doTileCull) return;
         const Vector3 vp = toView(sphereCenter);
         const float depth = -vp.z;
@@ -587,14 +599,14 @@ void LightingSystem::beginLighting(const Camera3D& camera,
             ty1 = std::clamp(static_cast<int>(std::floor((ndcMaxY * 0.5f + 0.5f) * kTileRows)),
                              0, kTileRows - 1);
         }
-        addEntryToTiles(packedEntry, tx0, tx1, ty0, ty1);
+        addEntryToTiles(packedEntry, tx0, tx1, ty0, ty1, tileLimit);
     };
 
-    const auto binSpotToTiles = [&](int lightSlot, const PointLight& light) {
+    const auto binSpotToTiles = [&](int lightSlot, const PointLight& light, int tileLimit) {
         if (!doTileCull) return;
         // Very wide cones (e.g. 87-degree FP arm fill cone) use tight sphere binning.
         if (light.spotCosOuter <= 0.15f) {
-            binOmniToTiles(lightSlot, light.position, light.radius);
+            binOmniToTiles(lightSlot, light.position, light.radius, tileLimit);
             return;
         }
         // Build the 5-vertex pyramid that strictly encloses the circular cone
@@ -694,11 +706,12 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         const int ty1 = std::clamp(
             static_cast<int>(std::floor((maxNdcY * 0.5f + 0.5f) * kTileRows)),
             0, kTileRows - 1);
-        addEntryToTiles(packedEntry, tx0, tx1, ty0, ty1);
+        addEntryToTiles(packedEntry, tx0, tx1, ty0, ty1, tileLimit);
     };
 
-    // Collect frustum-visible active lights and sort highest-priority / nearest
-    // first so any densely lit tile keeps the most visually important lights.
+    // Collect frustum-visible active lights within fog reach and sort
+    // highest-priority / nearest first so densely lit tiles keep the most
+    // visually important lights while capping distant background lights.
     rankedLightsScratch_.clear();
     rankedLightsScratch_.reserve(pointLights_.size());
     for (const auto& light : pointLights_) {
@@ -711,6 +724,10 @@ void LightingSystem::beginLighting(const Camera3D& camera,
                 light.position, Vector3Scale(light.spotDirection, light.radius * 0.5f));
             cullRadius = light.radius * 0.58f + 2.0f;
         }
+        // Sqrt-free fog-range pre-reject before frustum plane tests.
+        const float maxReach = kFogEnd + cullRadius;
+        const float centerDistSq = Vector3DistanceSqr(camera.position, cullCenter);
+        if (centerDistSq > maxReach * maxReach) continue;
         if (!frustum.intersectsSphere(cullCenter, cullRadius)) continue;
         const float dist = Vector3Distance(camera.position, light.position);
         const float effDist = std::max(0.0f, dist - light.radius);
@@ -749,10 +766,15 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         rec[13] = light.spotCosOuter;
         rec[14] = light.radius > 1e-4f ? 1.0f / light.radius : 0.0f;
         rec[15] = light.radius * light.radius;
+        // Reserved & nearby lights get the full 20-slot tile budget; distant
+        // non-reserved lights cap at 10 per tile to keep GPU fragment loops fast.
+        const int tileLimit = (light.reserved || ref.sortKey < 110.0f)
+                                  ? kMaxLightsPerTile
+                                  : 10;
         if (ref.isSpot) {
-            binSpotToTiles(uniformIndex, light);
+            binSpotToTiles(uniformIndex, light, tileLimit);
         } else {
-            binOmniToTiles(uniformIndex, light.position, light.radius);
+            binOmniToTiles(uniformIndex, light.position, light.radius, tileLimit);
         }
         ++uniformIndex;
     }
@@ -834,7 +856,285 @@ void LightingSystem::endLighting() const {
 }
 
 void LightingSystem::drawSky() const {
-    // Sky is drawn via ClearBackground in main.
+    // Legacy no-op overload; call drawSky(camera) inside BeginMode3D().
+}
+
+void LightingSystem::ensureSkyAssets() const {
+    if (skyAssetsReady_) return;
+    ensureOrbAssets();
+
+    // 1. Deep midnight sky dome hemisphere + faint Milky Way band (radius 220u,
+    //    drawn centered on camera with depth test/write disabled). Lower band
+    //    stays pitch black near y <= 0 so distant fogged buildings dissolve
+    //    cleanly into the dark horizon.
+    constexpr int kRings = 16;
+    constexpr int kSegs = 32;
+    constexpr float kSkyRadius = 220.0f;
+    const Vector3 mwNormal = Vector3Normalize(Vector3{0.58f, 0.34f, -0.74f});
+
+    std::vector<float> dPos;
+    std::vector<float> dNrm;
+    std::vector<float> dUv;
+    std::vector<unsigned char> dCol;
+    std::vector<unsigned short> dIdx;
+    dPos.reserve(static_cast<size_t>((kRings + 1) * (kSegs + 1) * 3));
+    dNrm.reserve(static_cast<size_t>((kRings + 1) * (kSegs + 1) * 3));
+    dUv.reserve(static_cast<size_t>((kRings + 1) * (kSegs + 1) * 2));
+    dCol.reserve(static_cast<size_t>((kRings + 1) * (kSegs + 1) * 4));
+
+    for (int r = 0; r <= kRings; ++r) {
+        const float v = static_cast<float>(r) / static_cast<float>(kRings);
+        // Span from slightly below horizon (-0.12 rad) to zenith (+PI/2).
+        const float elev = -0.12f + v * (PI * 0.5f + 0.12f);
+        const float y = std::sin(elev);
+        const float ringR = std::cos(elev);
+        const float aboveHorizon = std::clamp((elev - 0.03f) / 0.32f, 0.0f, 1.0f);
+        const float zenithT = std::clamp(elev / (PI * 0.5f), 0.0f, 1.0f);
+
+        for (int s = 0; s <= kSegs; ++s) {
+            const float u = static_cast<float>(s) / static_cast<float>(kSegs);
+            const float az = u * 2.0f * PI;
+            const Vector3 dir{ringR * std::sin(az), y, ringR * std::cos(az)};
+
+            // Subtle deep midnight navy band rising above the pitch-black horizon,
+            // cooling to an ultra-deep obsidian-indigo zenith.
+            const float horizonGlow =
+                aboveHorizon * std::exp(-std::max(0.0f, elev - 0.10f) * 2.6f);
+            float cr = (4.0f + 7.0f * horizonGlow + 2.0f * (1.0f - zenithT)) * aboveHorizon;
+            float cg = (7.0f + 12.0f * horizonGlow + 4.0f * (1.0f - zenithT)) * aboveHorizon;
+            float cb = (18.0f + 22.0f * horizonGlow + 10.0f * (1.0f - zenithT)) * aboveHorizon;
+
+            // Faint galactic Milky Way dust ribbon arching across the night sky.
+            if (elev > 0.08f) {
+                const float planeDist = std::fabs(Vector3DotProduct(dir, mwNormal));
+                const float band = std::exp(-planeDist * planeDist * 18.0f);
+                const float wisp =
+                    0.65f + 0.35f * std::sin(dir.x * 7.5f + dir.z * 5.2f) *
+                                        std::cos(dir.y * 6.3f - dir.x * 4.1f);
+                const float mw = band * wisp * aboveHorizon;
+                cr += mw * 9.0f;
+                cg += mw * 13.0f;
+                cb += mw * 24.0f;
+            }
+
+            dPos.push_back(dir.x * kSkyRadius);
+            dPos.push_back(dir.y * kSkyRadius);
+            dPos.push_back(dir.z * kSkyRadius);
+            dNrm.push_back(-dir.x);
+            dNrm.push_back(-dir.y);
+            dNrm.push_back(-dir.z);
+            dUv.push_back(u);
+            dUv.push_back(v);
+            dCol.push_back(static_cast<unsigned char>(std::clamp(cr, 0.0f, 255.0f)));
+            dCol.push_back(static_cast<unsigned char>(std::clamp(cg, 0.0f, 255.0f)));
+            dCol.push_back(static_cast<unsigned char>(std::clamp(cb, 0.0f, 255.0f)));
+            dCol.push_back(255);
+        }
+    }
+    for (int r = 0; r < kRings; ++r) {
+        for (int s = 0; s < kSegs; ++s) {
+            const unsigned short i0 = static_cast<unsigned short>(r * (kSegs + 1) + s);
+            const unsigned short i1 = static_cast<unsigned short>(i0 + 1);
+            const unsigned short i2 = static_cast<unsigned short>(i0 + (kSegs + 1));
+            const unsigned short i3 = static_cast<unsigned short>(i2 + 1);
+            dIdx.push_back(i0); dIdx.push_back(i2); dIdx.push_back(i1);
+            dIdx.push_back(i1); dIdx.push_back(i2); dIdx.push_back(i3);
+        }
+    }
+
+    auto uploadColoredMesh = [](const std::vector<float>& pos,
+                                const std::vector<float>& nrm,
+                                const std::vector<float>& uv,
+                                const std::vector<unsigned char>& col,
+                                const std::vector<unsigned short>& idx) -> Mesh {
+        Mesh m{};
+        m.vertexCount = static_cast<int>(pos.size() / 3);
+        m.triangleCount = static_cast<int>(idx.size() / 3);
+        if (m.vertexCount == 0 || m.triangleCount == 0) return m;
+        m.vertices = static_cast<float*>(RL_MALLOC(pos.size() * sizeof(float)));
+        m.normals = static_cast<float*>(RL_MALLOC(nrm.size() * sizeof(float)));
+        m.texcoords = static_cast<float*>(RL_MALLOC(uv.size() * sizeof(float)));
+        m.colors = static_cast<unsigned char*>(RL_MALLOC(col.size() * sizeof(unsigned char)));
+        m.indices = static_cast<unsigned short*>(RL_MALLOC(idx.size() * sizeof(unsigned short)));
+        std::memcpy(m.vertices, pos.data(), pos.size() * sizeof(float));
+        std::memcpy(m.normals, nrm.data(), nrm.size() * sizeof(float));
+        std::memcpy(m.texcoords, uv.data(), uv.size() * sizeof(float));
+        std::memcpy(m.colors, col.data(), col.size() * sizeof(unsigned char));
+        std::memcpy(m.indices, idx.data(), idx.size() * sizeof(unsigned short));
+        UploadMesh(&m, false);
+        return m;
+    };
+
+    skyDomeMesh_ = uploadColoredMesh(dPos, dNrm, dUv, dCol, dIdx);
+
+    // 2. Procedural multi-magnitude starfield (~1,150 crisp tangent-plane star
+    //    billboards baked into two static meshes: steady stars + gently
+    //    twinkling hero/mid stars). Extra stars cluster along the Milky Way.
+    struct StarBuf {
+        std::vector<float> pos, nrm, uv;
+        std::vector<unsigned char> col;
+        std::vector<unsigned short> idx;
+        void addQuad(const Vector3& dir, float radius, float halfSize,
+                     unsigned char r, unsigned char g, unsigned char b) {
+            const Vector3 n = Vector3Negate(dir);
+            const Vector3 upRef = std::fabs(dir.y) > 0.95f ? Vector3{1.0f, 0.0f, 0.0f}
+                                                           : Vector3{0.0f, 1.0f, 0.0f};
+            const Vector3 t = Vector3Normalize(Vector3CrossProduct(upRef, n));
+            const Vector3 bi = Vector3CrossProduct(n, t);
+            const Vector3 c = Vector3Scale(dir, radius);
+            const Vector3 tx = Vector3Scale(t, halfSize);
+            const Vector3 by = Vector3Scale(bi, halfSize);
+            const Vector3 p[4] = {
+                Vector3Subtract(Vector3Subtract(c, tx), by),
+                Vector3Subtract(Vector3Add(c, tx), by),
+                Vector3Add(Vector3Add(c, tx), by),
+                Vector3Add(Vector3Subtract(c, tx), by),
+            };
+            const float uvs[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+            const unsigned short base = static_cast<unsigned short>(pos.size() / 3);
+            for (int k = 0; k < 4; ++k) {
+                pos.push_back(p[k].x); pos.push_back(p[k].y); pos.push_back(p[k].z);
+                nrm.push_back(n.x);    nrm.push_back(n.y);    nrm.push_back(n.z);
+                uv.push_back(uvs[k][0]); uv.push_back(uvs[k][1]);
+                col.push_back(r); col.push_back(g); col.push_back(b); col.push_back(255);
+            }
+            idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
+            idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 3);
+        }
+    };
+
+    StarBuf steadyStars;
+    StarBuf twinkleStars;
+    constexpr float kStarRadius = 212.0f;
+    constexpr int kTotalStars = 1150;
+    for (int i = 0; i < kTotalStars; ++i) {
+        const uint32_t s0 = hash32(static_cast<uint32_t>(i) * 2654435761u + 0x91e10da5u);
+        const uint32_t s1 = hash32(s0 ^ 0x4f1bbcdcu);
+        const uint32_t s2 = hash32(s1 ^ 0x9e3779b9u);
+        const uint32_t s3 = hash32(s2 ^ 0x85ebca6bu);
+
+        Vector3 dir{};
+        if (i < 820) {
+            // Uniform hemisphere distribution above elevation >= 4 deg.
+            const float az = hash01(s0) * 2.0f * PI;
+            const float sinElev = 0.07f + hash01(s1) * 0.93f;
+            const float cosElev = std::sqrt(std::max(0.0f, 1.0f - sinElev * sinElev));
+            dir = Vector3{cosElev * std::sin(az), sinElev, cosElev * std::cos(az)};
+        } else {
+            // Milky Way ribbon stars clustered tightly around the galactic band.
+            const Vector3 uAxis = Vector3Normalize(Vector3CrossProduct(mwNormal, Vector3{0.0f, 1.0f, 0.0f}));
+            const Vector3 vAxis = Vector3CrossProduct(mwNormal, uAxis);
+            const float theta = hash01(s0) * 2.0f * PI;
+            const float spread = (hash01(s1) + hash01(s2) - 1.0f) * 0.24f;
+            dir = Vector3Normalize(Vector3Add(
+                Vector3Add(Vector3Scale(uAxis, std::cos(theta)),
+                           Vector3Scale(vAxis, std::sin(theta))),
+                Vector3Scale(mwNormal, spread)));
+            if (dir.y < 0.07f) dir.y = -dir.y + 0.09f;
+            dir = Vector3Normalize(dir);
+        }
+
+        // Smooth atmospheric horizon extinction for stars low near rooftops.
+        const float horizFade = std::clamp((dir.y - 0.06f) / 0.14f, 0.0f, 1.0f);
+        if (horizFade <= 0.01f) continue;
+
+        // Power-law star magnitude: lots of tiny dim stars, fewer bright hero stars.
+        const float mag = hash01(s2);
+        const bool hero = mag > 0.955f;
+        const bool medium = mag > 0.80f;
+        const float brightness =
+            (hero ? 1.0f : (medium ? (0.58f + 0.34f * hash01(s3))
+                                   : (0.24f + 0.34f * hash01(s3)))) * horizFade;
+        const float halfSize =
+            hero ? (1.05f + 0.50f * hash01(s3 ^ 0x1234u))
+                 : (medium ? (0.58f + 0.28f * hash01(s3 ^ 0x5678u))
+                           : (0.34f + 0.22f * hash01(s3 ^ 0x9abcu)));
+
+        // Realistic stellar blackbody tints (blue-white, crisp white, pale gold, warm amber).
+        const float tint = hash01(s3);
+        float tr = 1.0f, tg = 1.0f, tb = 1.0f;
+        if (tint < 0.28f) {
+            tr = 0.72f; tg = 0.85f; tb = 1.00f;  // O/B/A blue-white
+        } else if (tint < 0.72f) {
+            tr = 0.96f; tg = 0.98f; tb = 1.00f;  // F/G crisp white
+        } else if (tint < 0.90f) {
+            tr = 1.00f; tg = 0.92f; tb = 0.76f;  // K pale yellow-white
+        } else {
+            tr = 1.00f; tg = 0.78f; tb = 0.56f;  // M warm amber-orange
+        }
+        const unsigned char r = static_cast<unsigned char>(std::clamp(tr * brightness * 255.0f, 0.0f, 255.0f));
+        const unsigned char g = static_cast<unsigned char>(std::clamp(tg * brightness * 255.0f, 0.0f, 255.0f));
+        const unsigned char b = static_cast<unsigned char>(std::clamp(tb * brightness * 255.0f, 0.0f, 255.0f));
+
+        StarBuf& dst = (hero || (i % 3 == 0)) ? twinkleStars : steadyStars;
+        dst.addQuad(dir, kStarRadius, halfSize, r, g, b);
+    }
+
+    starSteadyMesh_ = uploadColoredMesh(steadyStars.pos, steadyStars.nrm,
+                                        steadyStars.uv, steadyStars.col, steadyStars.idx);
+    starTwinkleMesh_ = uploadColoredMesh(twinkleStars.pos, twinkleStars.nrm,
+                                         twinkleStars.uv, twinkleStars.col, twinkleStars.idx);
+
+    // 3. Pale luminous night moon + subtle atmospheric corona high in the NNW sky.
+    StarBuf moonBuf;
+    const Vector3 moonDir = Vector3Normalize(Vector3{-0.38f, 0.54f, 0.75f});
+    moonBuf.addQuad(moonDir, 206.0f, 24.0f, 28, 42, 72);    // wide night-sky moon halo
+    moonBuf.addQuad(moonDir, 205.5f, 11.5f, 95, 118, 158);  // inner atmospheric glow
+    moonBuf.addQuad(moonDir, 205.0f, 5.2f, 232, 240, 255);  // bright pale moon disc
+    moonMesh_ = uploadColoredMesh(moonBuf.pos, moonBuf.nrm, moonBuf.uv,
+                                  moonBuf.col, moonBuf.idx);
+
+    skyDomeMaterial_ = LoadMaterialDefault();
+    skyDomeMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+
+    starMaterial_ = LoadMaterialDefault();
+    starMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = orbGlowTexture_;
+    starMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+
+    moonMaterial_ = LoadMaterialDefault();
+    moonMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = orbGlowTexture_;
+    moonMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+
+    skyAssetsReady_ = true;
+}
+
+void LightingSystem::drawSky(const Camera3D& camera) const {
+    ensureSkyAssets();
+    if (!skyAssetsReady_) return;
+
+    rlDrawRenderBatchActive();
+    rlDisableDepthTest();
+    rlDisableDepthMask();
+    rlDisableBackfaceCulling();
+
+    const Matrix skyXf = MatrixTranslate(camera.position.x, camera.position.y,
+                                         camera.position.z);
+
+    // 1. Midnight sky gradient dome + subtle Milky Way band.
+    DrawMesh(skyDomeMesh_, skyDomeMaterial_, skyXf);
+
+    // 2. Additive multi-magnitude starfield + moon halo.
+    BeginBlendMode(BLEND_ADDITIVE);
+    starMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+    DrawMesh(starSteadyMesh_, starMaterial_, skyXf);
+
+    const float twinkle = 0.76f + 0.24f * std::sin(time_ * 2.6f) * std::cos(time_ * 1.37f);
+    const unsigned char tw = static_cast<unsigned char>(std::clamp(twinkle * 255.0f, 0.0f, 255.0f));
+    starMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = Color{tw, tw, tw, 255};
+    DrawMesh(starTwinkleMesh_, starMaterial_, skyXf);
+
+    DrawMesh(moonMesh_, moonMaterial_, skyXf);
+    EndBlendMode();
+
+    rlDrawRenderBatchActive();
+    rlEnableBackfaceCulling();
+    rlEnableDepthMask();
+    rlEnableDepthTest();
+}
+
+void LightingSystem::setVertexColorMode(int mode) const {
+    if (!ready_ || useVertexColorLoc_ == -1) return;
+    SetShaderValue(shader_, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
 }
 
 int LightingSystem::registerPointLight(const Vector3& position, const Vector3& color,
@@ -1137,9 +1437,11 @@ float LightingSystem::tileSizeFor(SurfaceKind surface) {
         case SurfaceKind::Brick:      return 3.5f;
         case SurfaceKind::Asphalt:    return 6.5f;
         case SurfaceKind::Sidewalk:   return 3.5f;
-        case SurfaceKind::Sand:       return 9.0f;
-        case SurfaceKind::FacadeTrim: return 3.2f;
-        default:                      return 1.0f;
+        case SurfaceKind::Sand:            return 9.0f;
+        case SurfaceKind::FacadeTrim:      return 3.2f;
+        case SurfaceKind::IndustrialFloor: return 8.0f;
+        case SurfaceKind::IndustrialWall:  return 6.0f;
+        default:                           return 1.0f;
     }
 }
 
@@ -1176,6 +1478,16 @@ void LightingSystem::bindSurfacePbrAndNormal(SurfaceKind surface) const {
         case SurfaceKind::FacadeTrim:
             metallic = 0.34f;
             roughness = 0.62f;
+            normalStrength = 0.95f;
+            break;
+        case SurfaceKind::IndustrialFloor:
+            metallic = 0.22f;
+            roughness = 0.64f;
+            normalStrength = 0.92f;
+            break;
+        case SurfaceKind::IndustrialWall:
+            metallic = 0.38f;
+            roughness = 0.56f;
             normalStrength = 0.95f;
             break;
         default:
@@ -1257,7 +1569,8 @@ void LightingSystem::ensureInstancedMaterials() const {
 }
 
 void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
-                                       const Matrix* transforms, int count) const {
+                                       const Matrix* transforms, int count,
+                                       Color tint, bool useMaterialColor) const {
     if (!ready_ || !instancedReady_ || mesh.vertexCount == 0 ||
         transforms == nullptr || count <= 0) {
         return;
@@ -1274,7 +1587,9 @@ void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
         case SurfaceKind::Asphalt:    roughness = 0.82f; normalStrength = 0.85f; break;
         case SurfaceKind::Sidewalk:   roughness = 0.88f; normalStrength = 0.80f; break;
         case SurfaceKind::Sand:       roughness = 0.96f; normalStrength = 0.45f; break;
-        case SurfaceKind::FacadeTrim: metallic = 0.34f; roughness = 0.62f; normalStrength = 0.95f; break;
+        case SurfaceKind::FacadeTrim:      metallic = 0.34f; roughness = 0.62f; normalStrength = 0.95f; break;
+        case SurfaceKind::IndustrialFloor: metallic = 0.22f; roughness = 0.64f; normalStrength = 0.92f; break;
+        case SurfaceKind::IndustrialWall:  metallic = 0.38f; roughness = 0.56f; normalStrength = 0.95f; break;
         default: break;
     }
     const float ao = 1.0f;
@@ -1300,8 +1615,20 @@ void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
         rlActiveTextureSlot(0);
     }
 
-    DrawMeshInstanced(mesh, instancedMaterials_[static_cast<int>(surface)],
-                      transforms, count);
+    Material& mat = instancedMaterials_[static_cast<int>(surface)];
+    if (useMaterialColor && instUseVertexColorLoc_ != -1) {
+        const int off = 0;
+        SetShaderValue(instancedShader_, instUseVertexColorLoc_, &off, SHADER_UNIFORM_INT);
+        mat.maps[MATERIAL_MAP_DIFFUSE].color = tint;
+    }
+
+    DrawMeshInstanced(mesh, mat, transforms, count);
+
+    if (useMaterialColor && instUseVertexColorLoc_ != -1) {
+        const int on = 1;
+        SetShaderValue(instancedShader_, instUseVertexColorLoc_, &on, SHADER_UNIFORM_INT);
+        mat.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+    }
 
     // Restore standard world shader so subsequent batched cubes keep working.
     rlActiveTextureSlot(1);
@@ -1675,7 +2002,8 @@ void LightingSystem::flushQueuedOrbs() const {
 void LightingSystem::flushWorldDraws() const {
     const SurfaceKind order[] = {
         SurfaceKind::Concrete, SurfaceKind::Brick, SurfaceKind::Metal,
-        SurfaceKind::FacadeTrim, SurfaceKind::Asphalt, SurfaceKind::Sidewalk,
+        SurfaceKind::FacadeTrim, SurfaceKind::IndustrialFloor,
+        SurfaceKind::IndustrialWall, SurfaceKind::Asphalt, SurfaceKind::Sidewalk,
         SurfaceKind::Sand, SurfaceKind::Default};
     int surfaceGroups = 0;
     int concreteCubes = 0;
@@ -1725,6 +2053,40 @@ void LightingSystem::setMaterial(float metallic, float roughness, float ao) cons
         SetShaderValue(shader_, roughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
     }
     if (aoLoc_ != -1) SetShaderValue(shader_, aoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+}
+
+void LightingSystem::bindRobotMetalMaterial(float metallic, float roughness, float ao,
+                                            float normalStrength) const {
+    if (!ready_) return;
+    setMaterial(metallic, roughness, ao);
+    const bool hasNormal = normalStrength > 0.001f && surfaceTextures_.hasRobotMetalNormal();
+    if (useNormalMapLoc_ != -1) {
+        const int flag = hasNormal ? 1 : 0;
+        SetShaderValue(shader_, useNormalMapLoc_, &flag, SHADER_UNIFORM_INT);
+    }
+    if (normalStrengthLoc_ != -1) {
+        SetShaderValue(shader_, normalStrengthLoc_, &normalStrength, SHADER_UNIFORM_FLOAT);
+    }
+    if (hasNormal) {
+        rlActiveTextureSlot(1);
+        rlEnableTexture(surfaceTextures_.robotMetalNormalTexture().id);
+        rlActiveTextureSlot(0);
+    } else {
+        rlActiveTextureSlot(1);
+        rlDisableTexture();
+        rlActiveTextureSlot(0);
+    }
+}
+
+void LightingSystem::clearNormalMap() const {
+    if (!ready_) return;
+    if (useNormalMapLoc_ != -1) {
+        const int off = 0;
+        SetShaderValue(shader_, useNormalMapLoc_, &off, SHADER_UNIFORM_INT);
+    }
+    rlActiveTextureSlot(1);
+    rlDisableTexture();
+    rlActiveTextureSlot(0);
 }
 
 void LightingSystem::setAmbientFloor(float level) const {

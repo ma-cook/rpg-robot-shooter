@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
+#include "audio/SoundSystem.hpp"
 #include "math/Geom.hpp"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
@@ -13,22 +16,128 @@ constexpr Color kRocketBodyColor = ColorHex(0x4a4f58);
 constexpr Color kExhaustColor = ColorHex(0xffa040);
 constexpr Color kBurstColor = ColorHex(0xff8030);
 constexpr unsigned char kBurstAlpha = 200;
+
+/**
+ * Build a sharp, slanted hard-surface finned missile mesh oriented along +Y
+ * (nose tip at +0.58, rear exhaust nozzle at -0.52): 6-sided razor nosecone,
+ * faceted hexagonal fuselage, 4 swept delta tail fins, and 4 forward canards.
+ */
+Mesh makeSharpRocketMesh() {
+    std::vector<float> pos;
+    std::vector<float> nrm;
+    std::vector<float> uv;
+
+    const auto addTri = [&](const Vector3& a, const Vector3& b, const Vector3& c) {
+        const Vector3 e1 = Vector3Subtract(b, a);
+        const Vector3 e2 = Vector3Subtract(c, a);
+        Vector3 n = Vector3CrossProduct(e1, e2);
+        const float len = Vector3Length(n);
+        if (len < 1e-7f) return;
+        n = Vector3Scale(n, 1.0f / len);
+        for (const Vector3& v : {a, b, c}) {
+            pos.push_back(v.x);
+            pos.push_back(v.y);
+            pos.push_back(v.z);
+            nrm.push_back(n.x);
+            nrm.push_back(n.y);
+            nrm.push_back(n.z);
+            uv.push_back(0.5f);
+            uv.push_back(0.5f);
+        }
+    };
+    const auto addQuad = [&](const Vector3& a, const Vector3& b,
+                             const Vector3& c, const Vector3& d) {
+        addTri(a, b, c);
+        addTri(a, c, d);
+    };
+
+    // 6-sided faceted rocket fuselage rings from rear nozzle to razor nose tip.
+    struct Ring { float y; float r; };
+    static constexpr Ring kRings[] = {
+        {-0.52f, 0.72f},  // rear exhaust nozzle lip
+        {-0.36f, 1.02f},  // tail skirt flare
+        { 0.14f, 1.00f},  // forward body shoulder
+        { 0.24f, 0.86f},  // seeker collar step
+        { 0.58f, 0.05f},  // razor-pointed warhead tip
+    };
+    constexpr int kSides = 6;
+    constexpr int kRingCount = static_cast<int>(sizeof(kRings) / sizeof(kRings[0]));
+    Vector3 rings[kRingCount][kSides];
+    for (int r = 0; r < kRingCount; ++r) {
+        for (int s = 0; s < kSides; ++s) {
+            const float a = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(kSides);
+            rings[r][s] = Vector3{std::cos(a) * kRings[r].r, kRings[r].y,
+                                  std::sin(a) * kRings[r].r};
+        }
+    }
+    for (int r = 0; r + 1 < kRingCount; ++r) {
+        for (int s = 0; s < kSides; ++s) {
+            const int sn = (s + 1) % kSides;
+            addQuad(rings[r][sn], rings[r][s], rings[r + 1][s], rings[r + 1][sn]);
+        }
+    }
+    // Cap nose tip & rear nozzle cleanly.
+    const Vector3 noseTip{0.0f, 0.60f, 0.0f};
+    const Vector3 tailCenter{0.0f, -0.52f, 0.0f};
+    for (int s = 0; s < kSides; ++s) {
+        const int sn = (s + 1) % kSides;
+        addTri(rings[kRingCount - 1][sn], rings[kRingCount - 1][s], noseTip);
+        addTri(rings[0][s], rings[0][sn], tailCenter);
+    }
+
+    // Add 4 swept sharp delta tail fins + 4 smaller forward canard fins!
+    const auto addSweptFin = [&](float angle, float yLead, float yTrail,
+                                 float rootR, float tipR, float tipBackY, float halfT) {
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+        const float tx = -sa * halfT;
+        const float tz = ca * halfT;
+        const Vector3 rL{ca * rootR, yLead, sa * rootR};
+        const Vector3 rT{ca * rootR, yTrail, sa * rootR};
+        const Vector3 oT{ca * tipR, tipBackY, sa * tipR};
+        const Vector3 oM{ca * tipR, tipBackY + (yLead - yTrail) * 0.36f, sa * tipR};
+        const Vector3 offP{tx, 0.0f, tz};
+        const Vector3 offN{-tx, 0.0f, -tz};
+        // Both sides + sharp leading/trailing edges
+        addQuad(Vector3Add(rT, offP), Vector3Add(oT, offP),
+                Vector3Add(oM, offP), Vector3Add(rL, offP));
+        addQuad(Vector3Add(rL, offN), Vector3Add(oM, offN),
+                Vector3Add(oT, offN), Vector3Add(rT, offN));
+        addQuad(Vector3Add(rL, offP), Vector3Add(oM, offP),
+                Vector3Add(oM, offN), Vector3Add(rL, offN));
+        addQuad(Vector3Add(oM, offP), Vector3Add(oT, offP),
+                Vector3Add(oT, offN), Vector3Add(oM, offN));
+        addQuad(Vector3Add(oT, offP), Vector3Add(rT, offP),
+                Vector3Add(rT, offN), Vector3Add(oT, offN));
+    };
+    for (int f = 0; f < 4; ++f) {
+        const float ang = static_cast<float>(f) * (PI * 0.5f) + PI * 0.25f;
+        // Large swept rear delta stabilizer fins
+        addSweptFin(ang, -0.10f, -0.44f, 0.85f, 2.25f, -0.50f, 0.09f);
+        // Smaller sharp forward guidance canard blades
+        addSweptFin(ang, 0.24f, 0.08f, 0.80f, 1.48f, 0.04f, 0.07f);
+    }
+
+    Mesh mesh{};
+    const int vCount = static_cast<int>(pos.size() / 3);
+    mesh.vertexCount = vCount;
+    mesh.triangleCount = vCount / 3;
+    mesh.vertices = static_cast<float*>(RL_MALLOC(pos.size() * sizeof(float)));
+    mesh.normals = static_cast<float*>(RL_MALLOC(nrm.size() * sizeof(float)));
+    mesh.texcoords = static_cast<float*>(RL_MALLOC(uv.size() * sizeof(float)));
+    std::memcpy(mesh.vertices, pos.data(), pos.size() * sizeof(float));
+    std::memcpy(mesh.normals, nrm.data(), nrm.size() * sizeof(float));
+    std::memcpy(mesh.texcoords, uv.data(), uv.size() * sizeof(float));
+    UploadMesh(&mesh, false);
+    return mesh;
+}
 }  // namespace
 
 RocketSystem::RocketSystem(DamageSystem& damageSystem, const Arena* arena,
                              DebrisSystem* debris, LightingSystem* lighting)
     : damageSystem_(damageSystem), arena_(arena), debris_(debris),
       lighting_(lighting) {
-    bodyMesh_ = GenMeshCylinder(1.0f, 1.0f, 8);
-    // raylib's GenMeshCylinder pivots at its base; center it like the laser
-    // bolts do so the draw transform scales/translates around the midpoint.
-    for (int i = 0; i < bodyMesh_.vertexCount; i++) {
-        bodyMesh_.vertices[i * 3 + 1] -= 0.5f;
-    }
-    if (bodyMesh_.vboId != nullptr) {
-        UpdateMeshBuffer(bodyMesh_, 0, bodyMesh_.vertices,
-                         bodyMesh_.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
-    }
+    bodyMesh_ = makeSharpRocketMesh();
     sphereMesh_ = GenMeshSphere(1.0f, 8, 6);
     bodyMaterial_ = LoadMaterialDefault();
     bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = kRocketBodyColor;
@@ -236,22 +345,32 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
                            RobotPart directPart, Damageable* source,
                            float directDamage, float splashDamage,
                            float splashRadius, bool isArtillery) {
+    const float buildingMult =
+        isArtillery ? kArtilleryBuildingDamageMult : kRocketBuildingDamageMult;
+    const auto scaledDamageFor = [&](const Damageable* target, float baseDmg) -> float {
+        if (target != nullptr && dynamic_cast<const BuildingPiece*>(target) != nullptr) {
+            return baseDmg * buildingMult;
+        }
+        return baseDmg;
+    };
+
     if (direct != nullptr && damageSystem_.isAlive(*direct)) {
-        damageSystem_.applyDamage(*direct, directDamage, point, directPart);
+        damageSystem_.applyDamage(*direct, scaledDamageFor(direct, directDamage),
+                                  point, directPart);
     }
 
     // Splash: query spatial grid for nearby building pieces plus dynamic
     // entities (robots + debris) instead of copying and scanning the entire
     // ~100k-entity DamageSystem registry on every rocket detonation.
     const float splashSq = splashRadius * splashRadius;
-    std::vector<Damageable*> splashTargets;
+    splashScratch_.clear();
     const auto& dynamicEntities = damageSystem_.raycastEntities();
-    splashTargets.reserve(dynamicEntities.size() + 64);
+    splashScratch_.reserve(dynamicEntities.size() + 64);
     for (Damageable* entity : dynamicEntities) {
         if (entity == nullptr || entity == direct || entity == source) continue;
         if (!damageSystem_.isAlive(*entity)) continue;
         if (Vector3DistanceSqr(entity->worldCenter(), point) <= splashSq) {
-            splashTargets.push_back(entity);
+            splashScratch_.push_back(entity);
         }
     }
     if (arena_ != nullptr) {
@@ -259,7 +378,7 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
             if (piece == nullptr || piece == direct || piece == source) continue;
             if (!damageSystem_.isAlive(*piece)) continue;
             if (Vector3DistanceSqr(piece->worldCenter(), point) <= splashSq) {
-                splashTargets.push_back(piece);
+                splashScratch_.push_back(piece);
             }
         }
     } else {
@@ -270,13 +389,14 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
             if (!entity->raySpatiallyIndexed) continue;
             if (!damageSystem_.isAlive(*entity)) continue;
             if (Vector3DistanceSqr(entity->worldCenter(), point) <= splashSq) {
-                splashTargets.push_back(entity);
+                splashScratch_.push_back(entity);
             }
         }
     }
-    for (Damageable* target : splashTargets) {
+    for (Damageable* target : splashScratch_) {
         if (damageSystem_.isAlive(*target)) {
-            damageSystem_.applyDamage(*target, splashDamage, point, RobotPart::None);
+            damageSystem_.applyDamage(*target, scaledDamageFor(target, splashDamage),
+                                      point, RobotPart::None);
         }
     }
 
@@ -287,6 +407,11 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
             isArtillery ? 22.0f : 14.0f,
             isArtillery ? 26.0f : 15.0f,
             false, 0, false, kExplosionDuration * 0.9f);
+    }
+    if (sound_ != nullptr) {
+        sound_->playWeapon(isArtillery ? WeaponSound::ArtilleryExplosion
+                                       : WeaponSound::RocketExplosion,
+                           point, false);
     }
     explosions_.push_back(Explosion{point, 0.0f, splashRadius});
     if (debris_ != nullptr) {

@@ -2,6 +2,8 @@
 
 #include "game/GameSession.hpp"
 #include "tests/SmokeTests.hpp"
+#include "ui/IntroCutscene.hpp"
+#include "ui/MechSelectMenu.hpp"
 
 int main(int argc, char** argv) {
     std::optional<MatchConfig> smokeConfig;
@@ -53,8 +55,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    SetConfigFlags(FLAG_FULLSCREEN_MODE);
+    SetConfigFlags(FLAG_FULLSCREEN_MODE | FLAG_MSAA_4X_HINT);
     InitWindow(kWindowWidth, kWindowHeight, "FPS Robot Duel");
+    InitAudioDevice();
     // Disable raylib's default ESC-to-close so ESC opens our in-game Main Menu
     // (Save / Load / Quit) and closes sub-menus cleanly.
     SetExitKey(KEY_NULL);
@@ -66,18 +69,23 @@ int main(int argc, char** argv) {
 
     if (combatSmokeArg) {
         const bool passed = runCombatSmokeTests();
+        CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
     }
 
     enum class Screen {
         Main,
+        MechSelect,
+        IntroCutscene,
         Skirmish,
         Game,
     };
 
     Screen screen = Screen::Main;
     MainMenu menu;
+    MechSelectMenu mechSelectMenu;
+    IntroCutscene introCutscene;
     SkirmishMenu skirmishMenu;
     PauseMenu pauseMenu;
     pauseMenu.setRenderScale(renderScaleSetting, autoRenderScaleSetting);
@@ -142,6 +150,7 @@ int main(int argc, char** argv) {
             ToggleFullscreen();
         }
         if (screen == Screen::Main) {
+            InputManager::updateMenuGamepadCursor(GetFrameTime());
             if (pauseMenu.isOpen()) {
                 const PauseMenuResult res = pauseMenu.update();
                 if (res.kind == PauseMenuResultKind::LoadSlot) {
@@ -156,13 +165,9 @@ int main(int argc, char** argv) {
             } else {
                 const MainMenuAction action = menu.update();
                 if (action == MainMenuAction::NewGame) {
-                    activeConfig = MatchConfig::survival();
-                    game.emplace(activeConfig);
-                    game->aiDebug = aiDebugArg;
-                    game->profileEnabled_ = profileArg;
-                    game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
+                    mechSelectMenu.open(StarterMech::SR2);
                     pauseMenu.close();
-                    screen = Screen::Game;
+                    screen = Screen::MechSelect;
                     continue;
                 }
                 if (action == MainMenuAction::LoadGame) {
@@ -187,7 +192,55 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (screen == Screen::MechSelect) {
+            InputManager::updateMenuGamepadCursor(GetFrameTime());
+            const MechSelectAction action = mechSelectMenu.update();
+            if (action == MechSelectAction::Start) {
+                activeConfig = mechSelectMenu.config();
+                pauseMenu.close();
+                introCutscene.start(activeConfig.starterMech);
+                screen = Screen::IntroCutscene;
+                continue;
+            }
+            if (action == MechSelectAction::Back) {
+                menu = MainMenu{};
+                screen = Screen::Main;
+                continue;
+            }
+
+            BeginDrawing();
+            ClearBackground(kSkyColor);
+            mechSelectMenu.draw();
+            EndDrawing();
+            continue;
+        }
+
+        if (screen == Screen::IntroCutscene) {
+            const IntroCutsceneAction cutAction =
+                introCutscene.update(std::min(GetFrameTime(), kMaxFrameDelta));
+            if (cutAction == IntroCutsceneAction::Finished) {
+                introCutscene.unload();
+                game.emplace(activeConfig);
+                game->aiDebug = aiDebugArg;
+                game->profileEnabled_ = profileArg;
+                game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
+                // Awaken inside the robot in first-person mode upon upload completion.
+                game->cameraController.firstPerson = true;
+                game->player.rig.hideFace = true;
+                game->cameraController.syncTransformAndAim();
+                pauseMenu.close();
+                screen = Screen::Game;
+                continue;
+            }
+
+            BeginDrawing();
+            introCutscene.draw();
+            EndDrawing();
+            continue;
+        }
+
         if (screen == Screen::Skirmish) {
+            InputManager::updateMenuGamepadCursor(GetFrameTime());
             const SkirmishAction action = skirmishMenu.update();
             if (action == SkirmishAction::Start) {
                 activeConfig = skirmishMenu.config();
@@ -216,9 +269,10 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // In-game ESC opens the Pause / Main Menu (Resume, Save, Load, Quit).
+        // In-game ESC or Xbox Start opens the Pause / Main Menu (Resume, Save, Load, Quit).
         if (!smoke && !game->gameOver) {
             if (pauseMenu.isOpen()) {
+                InputManager::updateMenuGamepadCursor(GetFrameTime());
                 const PauseMenuResult res = pauseMenu.update();
                 if (res.kind == PauseMenuResultKind::CycleRenderScale) {
                     renderScaleSetting = game->cycleRenderScale3D(/*showToast=*/false);
@@ -245,7 +299,7 @@ int main(int argc, char** argv) {
                 game->draw(&pauseMenu);
                 continue;
             }
-            if (IsKeyPressed(KEY_ESCAPE) && !game->repairBays.isModalOpen()) {
+            if (InputManager::uiMenuPressed() && !game->repairBays.isModalOpen()) {
                 if (game->mechLoadout.isOpen()) {
                     game->mechLoadout.setOpen(false);
                     game->inventory.setOpen(false);
@@ -479,7 +533,9 @@ int main(int argc, char** argv) {
         }
 
         const HudGameOverAction action = game->hud.consumeGameOverAction();
-        if (action == HudGameOverAction::Restart) {
+        if (action == HudGameOverAction::Respawn) {
+            game->respawnPlayer();
+        } else if (action == HudGameOverAction::Restart) {
             game.emplace(activeConfig);
             game->aiDebug = aiDebugArg;
             game->profileEnabled_ = profileArg;
@@ -533,9 +589,10 @@ int main(int argc, char** argv) {
         } else if (dashSmokeArg) {
             const float groundDash = std::abs(dashGroundEndX - dashGroundStartX);
             const float airDash = std::abs(dashAirEndX - dashAirStartX);
-            passed = groundDash > 25.0f && groundDash < 35.0f &&
-                     dashGroundBlend > 0.9f && airDash > 25.0f && airDash < 35.0f &&
-                     dashSmokeFuel < PlayerRobot::kDashFuelMax - 0.5f;
+            passed = groundDash > 19.0f && groundDash < 27.0f &&
+                     dashGroundBlend > 0.9f && airDash > 19.0f && airDash < 27.0f &&
+                     std::abs(dashSmokeFuel -
+                              (PlayerRobot::kDashFuelMax - PlayerRobot::kDashFuelCost)) < 0.08f;
         } else if (citySmokeArg) {
             passed = cityShotsTaken == kCityShotCount;
         } else if (aimSmokeArg) {
@@ -554,11 +611,13 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            const Building& landmark = game->buildings.front();
+            const CentralTowerSpec& ct = game->centralTower.spec();
             const bool landmarkOk =
-                landmark.floors == 10 &&
-                std::abs(landmark.floorHeight - kFloorHeight * 2.0f) < 1e-3f &&
-                landmark.boundsMax.y >= 60.0f;
+                game->centralTower.enabled() &&
+                ct.floors == 6 &&
+                std::abs(ct.floorHeight - WeaponsFactorySystem::kFloorHeight) < 1e-3f &&
+                game->centralTower.groundRoomCount() == 3 &&
+                game->centralTower.secondFloorRoomCount() == 2;
             bool validSpawns = game->aiRobots.size() == kMaxSurvivalAiRobots &&
                                game->aiSpawns.size() == kMaxSurvivalAiRobots &&
                                std::abs(game->arena.size() - 1200.0f) < 1e-3f &&
@@ -605,17 +664,19 @@ int main(int argc, char** argv) {
             int titanCount = 0;
             int largeCount = 0;
             int heavyCount = 0;
-            int standardCount = 0;
+            int sr2Count = 0;
+            int sr1Count = 0;
             for (const auto& bot : game->aiRobots) {
                 switch (bot->build().robotClass) {
                     case RobotClass::Titan: ++titanCount; break;
                     case RobotClass::Large: ++largeCount; break;
                     case RobotClass::Heavy: ++heavyCount; break;
-                    case RobotClass::Standard: ++standardCount; break;
+                    case RobotClass::Standard: ++sr2Count; break;
+                    case RobotClass::ScoutSR1: ++sr1Count; break;
                 }
             }
             const bool classMixOk = titanCount == 1 && largeCount == 2 &&
-                                    heavyCount > 0 && standardCount > 0;
+                                    sr1Count == 5 && heavyCount > 0 && sr2Count > 0;
             const bool propsPlaced =
                 game->propsBuildings.size() == 4 && propPieces > 400 &&
                 game->aiRobots.front()->rig.build().colors.accent != 0x4da3ff;
@@ -670,12 +731,14 @@ int main(int argc, char** argv) {
                      aimHipMaxSway, aimHipMaxRoll, aimStepMaxAbduct, aimStepMaxRoll,
                      aimCrouchMaxAbduct, aimIdleMaxSway);
         }
-        game.reset();  // release GPU resources while the context is still live
+        game.reset();  // release GPU & audio resources while contexts are still live
+        CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
     }
 
     game.reset();
+    CloseAudioDevice();
     CloseWindow();
     return 0;
 }
