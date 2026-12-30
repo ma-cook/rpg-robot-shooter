@@ -49,6 +49,9 @@ public:
     BasementStorageSystem(const BasementStorageSystem&) = delete;
     BasementStorageSystem& operator=(const BasementStorageSystem&) = delete;
 
+    /** Pre-bake static rack container VAOs during match loading. */
+    void prewarmDrawCaches() const;
+
     /** Configure rack container placements from the BasementSpec. */
     void configure(const BasementSpec& basement);
     /** Empty all storage containers and close any open modal. */

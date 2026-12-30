@@ -32,6 +32,7 @@ void CityChunkRenderer::shutdown() {
     detachTime_.clear();
     visibleScratch_.clear();
     totalChunkBakes_ = 0;
+    prewarmCursor_ = 0;
 }
 
 void CityChunkRenderer::uploadSplitBuffers(const BakedSurfaceBuffers& buf,
@@ -207,6 +208,8 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
     if (chunks_.empty()) return 0;
 
     const double now = GetTime();
+    const double frameBakeStart = now;
+    constexpr double kRuntimeBakeBudgetSec = 0.0015;  // <= 1.5 ms for combat rebakes
     const float fogEnd = LightingSystem::kFogEnd;
     const float orbRange = LightingSystem::kFogEnd * 4.0f;
 
@@ -314,13 +317,15 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
 
         if (useMidLod) {
             if ((!chunk.midBuilt || chunk.midDirty) && cooldownReady &&
-                (newlyDetached || bakesThisFrame < bakeBudget)) {
+                (newlyDetached || (bakesThisFrame < bakeBudget &&
+                                   (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec))) {
                 bakeChunkMid(chunk, buildings, now);
                 ++bakesThisFrame;
             }
         } else {
             if ((!chunk.nearBuilt || chunk.nearDirty) && cooldownReady &&
-                (newlyDetached || bakesThisFrame < bakeBudget)) {
+                (newlyDetached || (bakesThisFrame < bakeBudget &&
+                                   (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec))) {
                 bakeChunkNear(chunk, buildings, now);
                 ++bakesThisFrame;
             }
@@ -367,6 +372,20 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
     }
 
     return chunkRenderedBuildings;
+}
+
+bool CityChunkRenderer::prewarmNextChunk(const std::vector<Building>& buildings) const {
+    if (prewarmCursor_ >= chunks_.size()) return false;
+    const Chunk& chunk = chunks_[prewarmCursor_++];
+    const double now = GetTime();
+    if (!chunk.nearBuilt || chunk.nearDirty) {
+        bakeChunkNear(chunk, buildings, now);
+    }
+    if (!chunk.midBuilt || chunk.midDirty) {
+        bakeChunkMid(chunk, buildings, now);
+    }
+    chunk.lastDirtyTime = now;
+    return prewarmCursor_ < chunks_.size();
 }
 
 void CityChunkRenderer::drawShadowOccluders(const std::vector<Building>& buildings,

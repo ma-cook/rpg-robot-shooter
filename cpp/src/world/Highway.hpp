@@ -84,6 +84,9 @@ public:
     void draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               const Vector3* cameraPos) const;
 
+    /** Pre-bake all 8 angular highway sector VAOs during match loading. */
+    void prewarmDrawCaches() const;
+
 private:
     struct SectorCache {
         Vector3 boundsMin{};

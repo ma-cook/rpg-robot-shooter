@@ -2,6 +2,7 @@
 
 #include "core/DamageSystem.hpp"
 #include "robot/RobotFactory.hpp"
+#include "world/Arena.hpp"
 #include "world/Highway.hpp"
 
 #include <algorithm>
@@ -73,6 +74,7 @@ Building* CollapseSystem::findOwner(const BuildingPiece* piece) {
 void CollapseSystem::onPieceDeath(Damageable& entity) {
     auto* piece = dynamic_cast<BuildingPiece*>(&entity);
     if (piece == nullptr) return;
+    if (arena_ != nullptr) arena_->markRayPieceDead(*piece);
     if (piece->affectsNavigation) damageSystem_.notifyNavigationChanged();
 
     Building* owner = findOwner(piece);
@@ -292,10 +294,13 @@ void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
 
                 if (piece.center.y < kKillY) {
                     piece.health = 0.0f;  // failsafe: fell out of the world
+                    if (arena_ != nullptr) arena_->markRayPieceDead(piece);
                     if (Building* owner = findOwner(&piece)) {
                         owner->markPieceLost(piece);
                     }
                     keep = false;
+                } else if (arena_ != nullptr) {
+                    arena_->syncRayPieceBounds(piece);
                 }
             }
         } else if (piece.state == PieceState::Standing && piece.pillarCollapsePending) {
@@ -311,6 +316,7 @@ void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
                 const float nextH = std::max(kMinPillarStubH, nextTopY - bottomY);
                 piece.half.y = nextH * 0.5f;
                 piece.center.y = bottomY + piece.half.y;
+                if (arena_ != nullptr) arena_->syncRayPieceBounds(piece);
                 if (piece.ownerCacheDirty != nullptr) *piece.ownerCacheDirty = true;
 
                 if (nextTopY <= piece.pillarTargetTopY + 1e-3f) {

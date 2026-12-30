@@ -81,6 +81,9 @@ public:
     /** Advance animated fortified basement blast gate based on nearby robot positions. */
     void updateBasement(float dt, const std::vector<Vector3>& robotPositions);
     [[nodiscard]] float basementGateOpenFrac() const { return basementGateOpenFrac_; }
+    /** Permanently blow open the fortified basement blast doors inward into the basement. */
+    void explodeBasementDoors();
+    [[nodiscard]] bool basementDoorsDestroyed() const { return basementGateDestroyed_; }
     [[nodiscard]] bool inBasementSideRoom(float x, float z, float margin = 0.0f) const;
     [[nodiscard]] bool inBasementAllySideRoom(float x, float z, float margin = 0.0f) const;
     [[nodiscard]] bool inBasementStorageRoom(float x, float z, float margin = 0.0f) const;
@@ -243,6 +246,11 @@ public:
     /** Pre-build the static spatial ground & basement VAO caches during load. */
     void prewarmDrawCaches(const LightingSystem* lighting) const;
 
+    /** Update a piece's contiguous ray-broadphase AABB after collapse motion. */
+    void syncRayPieceBounds(const BuildingPiece& piece);
+    /** Mark a destroyed piece as skipped in contiguous ray-broadphase queries. */
+    void markRayPieceDead(const BuildingPiece& piece);
+
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
 
@@ -306,7 +314,17 @@ private:
     float gridOriginX_ = -300.0f;
     float gridOriginZ_ = -300.0f;
     std::vector<std::vector<size_t>> grid_;
+    struct RayPieceBounds {
+        float minX = 0.0f;
+        float maxX = 0.0f;
+        float minY = 0.0f;
+        float maxY = 0.0f;
+        float minZ = 0.0f;
+        float maxZ = 0.0f;
+    };
+
     std::vector<BuildingPiece*> rayPieces_;
+    std::vector<RayPieceBounds> rayBounds_;
     std::vector<std::vector<size_t>> rayGrid_;
     mutable std::vector<size_t> rayVisitStamp_;
     mutable std::vector<BuildingPiece*> rayScratch_;
@@ -350,6 +368,7 @@ private:
     /** Central underground basement with ramp, fortified gate, and side room. */
     BasementSpec basement_;
     float basementGateOpenFrac_ = 0.0f;
+    bool basementGateDestroyed_ = false;
     /** Circular central ring road rendered smoothly around (0, 0). */
     CircularRoadSpec circularRoad_{};
     /** Non-owning pointer to North AI Military Base (optional). */

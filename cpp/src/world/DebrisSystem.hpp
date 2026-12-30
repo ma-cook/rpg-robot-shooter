@@ -65,6 +65,14 @@ public:
 int spawnBurst(const Vector3& center, float size, int count = 0, PieceType type = PieceType::WallPanel);
 
     /**
+     * Directional explosion burst that hurls tumbling debris chunks along `dir`
+     * (used e.g. when the fortified basement blast doors explode inwards).
+     */
+    int spawnDirectionalBurst(const Vector3& center, const Vector3& dir, float speed,
+                              float size, int count, PieceType type = PieceType::Pillar,
+                              float floorY = 0.0f);
+
+    /**
      * Advance debris physics and robot-contact despawning. Call once per
      * frame with every robot's feet position.
      */

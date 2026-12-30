@@ -2255,6 +2255,11 @@ void RobotRig::setShader(const Shader& shader) {
     shieldMaterial_.shader = shader;
     visorMaterial_.shader = shader;
     useVertexColorLoc_ = GetShaderLocation(shader, "useVertexColor");
+    matModelLoc_ = shader.locs != nullptr ? shader.locs[SHADER_LOC_MATRIX_MODEL] : -1;
+    matViewLoc_ = shader.locs != nullptr ? shader.locs[SHADER_LOC_MATRIX_VIEW] : -1;
+    matProjLoc_ = shader.locs != nullptr ? shader.locs[SHADER_LOC_MATRIX_PROJECTION] : -1;
+    colDiffuseLoc_ = shader.locs != nullptr ? shader.locs[SHADER_LOC_COLOR_DIFFUSE] : -1;
+    mapDiffuseLoc_ = shader.locs != nullptr ? shader.locs[SHADER_LOC_MAP_DIFFUSE] : -1;
 }
 
 void RobotRig::setMetalTexture(const Texture2D& texture, const Texture2D* normalTexture) {
@@ -2374,8 +2379,101 @@ Matrix partTransform(const Vector3& center, float rotationX, float rotationZ = 0
 /** part: local matrix relative to the group origin, drawn with a material. */
 void drawPart(const RobotRig& rig, const Mesh& mesh, const Material& material,
               const Matrix& local, const Matrix& group) {
+    (void)rig;
     DrawMesh(mesh, material, MatrixMultiply(local, group));
 }
+
+/**
+ * Direct-VAO batcher for articulated robot limbs using the main lighting shader.
+ * Binds the shader, camera view/proj matrices, and vertex-color mode ONCE per
+ * robot instead of repeating raylib's DrawMesh state churn & 12-slot texture
+ * loop across all 15-22 limbs of every mech on screen.
+ */
+struct FastLimbDrawer {
+    unsigned int shaderId = 0;
+    int matModelLoc = -1;
+    int colDiffuseLoc = -1;
+    int useVColLoc = -1;
+    bool active = false;
+    bool restoreVCol = false;
+    unsigned int boundTex = 0;
+    unsigned int boundVao = 0;
+    bool colorBound = false;
+    Color boundColor{0, 0, 0, 0};
+
+    FastLimbDrawer(unsigned int shId, int modelLoc, int viewLoc, int projLoc,
+                   int colLoc, int mapLoc, int vcolLoc, int vcolMode)
+        : shaderId(shId), matModelLoc(modelLoc), colDiffuseLoc(colLoc),
+          useVColLoc(vcolLoc) {
+        if (shId == 0 || modelLoc == -1 || viewLoc == -1 || projLoc == -1) return;
+        rlDrawRenderBatchActive();
+        rlEnableShader(shId);
+        rlSetUniformMatrix(viewLoc, rlGetMatrixModelview());
+        rlSetUniformMatrix(projLoc, rlGetMatrixProjection());
+        if (mapLoc != -1) {
+            const int slot = 0;
+            rlSetUniform(mapLoc, &slot, SHADER_UNIFORM_INT, 1);
+        }
+        if (vcolLoc != -1 && vcolMode >= 0) {
+            rlSetUniform(vcolLoc, &vcolMode, SHADER_UNIFORM_INT, 1);
+            restoreVCol = true;
+        }
+        active = true;
+    }
+
+    ~FastLimbDrawer() {
+        if (!active) return;
+        if (boundVao != 0) rlDisableVertexArray();
+        if (restoreVCol && useVColLoc != -1) {
+            const int off = 0;
+            rlSetUniform(useVColLoc, &off, SHADER_UNIFORM_INT, 1);
+        }
+        rlActiveTextureSlot(0);
+        rlEnableTexture(rlGetTextureIdDefault());
+        rlDisableShader();
+    }
+
+    void draw(const Mesh& mesh, const Material& mat,
+              const Matrix& local, const Matrix& group) {
+        if (mesh.vertexCount == 0) return;
+        if (!active || mesh.vaoId == 0) {
+            DrawMesh(mesh, mat, MatrixMultiply(local, group));
+            return;
+        }
+        unsigned int tex = mat.maps[MATERIAL_MAP_DIFFUSE].texture.id;
+        if (tex == 0) tex = rlGetTextureIdDefault();
+        if (tex != boundTex) {
+            rlActiveTextureSlot(0);
+            rlEnableTexture(tex);
+            boundTex = tex;
+        }
+        if (colDiffuseLoc != -1) {
+            const Color c = mat.maps[MATERIAL_MAP_DIFFUSE].color;
+            if (!colorBound || c.r != boundColor.r || c.g != boundColor.g ||
+                c.b != boundColor.b || c.a != boundColor.a) {
+                const float rgba[4] = {
+                    static_cast<float>(c.r) / 255.0f,
+                    static_cast<float>(c.g) / 255.0f,
+                    static_cast<float>(c.b) / 255.0f,
+                    static_cast<float>(c.a) / 255.0f,
+                };
+                rlSetUniform(colDiffuseLoc, rgba, SHADER_UNIFORM_VEC4, 1);
+                boundColor = c;
+                colorBound = true;
+            }
+        }
+        rlSetUniformMatrix(matModelLoc, MatrixMultiply(local, group));
+        if (mesh.vaoId != boundVao) {
+            rlEnableVertexArray(mesh.vaoId);
+            boundVao = mesh.vaoId;
+        }
+        if (mesh.indices != nullptr) {
+            rlDrawVertexArrayElements(0, mesh.triangleCount * 3, nullptr);
+        } else {
+            rlDrawVertexArray(0, mesh.vertexCount);
+        }
+    }
+};
 }  // namespace
 
 void RobotRig::applyMaterialColors() const {
@@ -3100,11 +3198,27 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     const Matrix partScale = MatrixScale(scale, scale, scale);
     const bool detail = lod == RigLod::Full;
 
-    const bool switchVCol = (overrideMaterial == nullptr && useVertexColorLoc_ != -1);
+    const bool useFastBatch =
+        (overrideMaterial == nullptr && matModelLoc_ != -1 && matViewLoc_ != -1 &&
+         matProjLoc_ != -1 && bodyMaterial_.shader.id != 0);
+    const bool switchVCol =
+        (!useFastBatch && overrideMaterial == nullptr && useVertexColorLoc_ != -1);
     if (switchVCol) {
         const int mode = 2;  // VertexColor * colDiffuse (no world macro drift)
         SetShaderValue(mat.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
     }
+    FastLimbDrawer fastBatch(useFastBatch ? bodyMaterial_.shader.id : 0u,
+                             matModelLoc_, matViewLoc_, matProjLoc_,
+                             colDiffuseLoc_, mapDiffuseLoc_,
+                             useVertexColorLoc_, 2);
+    auto emitPart = [&](const Mesh& mesh, const Material& material,
+                        const Matrix& local, const Matrix& group) {
+        if (fastBatch.active) {
+            fastBatch.draw(mesh, material, local, group);
+        } else {
+            drawPart(*this, mesh, material, local, group);
+        }
+    };
 
     auto part = [&](const Vector3& center, float rotationX, float rotationZ = 0.0f,
                     float rotationY = 0.0f) {
@@ -3130,25 +3244,25 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         lastLegPoses_[idx] = leg;
 
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, m.thigh, mat, part(thighCenter, leg.thighPitch, leg.abduct), pelvis);
+        emitPart(m.thigh, mat, part(thighCenter, leg.thighPitch, leg.abduct), pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        drawPart(*this, m.shin, mat, part(shinCenter, leg.shinPitch, leg.abduct), pelvis);
+        emitPart(m.shin, mat, part(shinCenter, leg.shinPitch, leg.abduct), pelvis);
 
-        drawPart(*this, m.foot, mat, part(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
+        emitPart(m.foot, mat, part(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
     }
 
     // --- Lower torso / pelvis & Upper torso (1 DrawMesh each) ----------------
     if (!partHidden[static_cast<int>(RobotPart::Torso)]) {
-        drawPart(*this, m.torsoBottom, mat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
-        drawPart(*this, m.torsoTop, mat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
+        emitPart(m.torsoBottom, mat, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}), pelvis);
+        emitPart(m.torsoTop, mat, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}), body);
     }
 
     // --- Head / neck / visor (2 DrawMesh calls total) ------------------------
     if (!hideFace && !omitHead && !partHidden[static_cast<int>(RobotPart::Head)]) {
         const Matrix headXf = placed(Vector3{0.0f, build_.headY, 0.0f});
-        drawPart(*this, m.head, mat, headXf, body);
-        drawPart(*this, m.visor, visorMat, headXf, body);
+        emitPart(m.head, mat, headXf, body);
+        emitPart(m.visor, visorMat, headXf, body);
     }
 
     // --- Arms + Mechanical Hands (cache poses for handheld weapons below) ----
@@ -3165,11 +3279,11 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         const ArmPose& arm = cachedArms[idx];
 
         const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
-        drawPart(*this, m.upperArm, mat,
+        emitPart(m.upperArm, mat,
                  part(upperCenter, arm.upperPitch, 0.0f, arm.upperYaw), body);
 
         const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
-        drawPart(*this, m.lowerArm, mat,
+        emitPart(m.lowerArm, mat,
                  part(lowerCenter, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
     }
 
@@ -3191,7 +3305,7 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
         for (const int side : {-1, 1}) {
             const Vector3 pivot{static_cast<float>(side) * (build_.shoulderX * 0.56f),
                                 mountY, mountZ};
-            drawPart(*this, m.shoulderCannon, weaponMat, part(pivot, -armAimPitch), body);
+            emitPart(m.shoulderCannon, weaponMat, part(pivot, -armAimPitch), body);
         }
     }
 
@@ -3203,7 +3317,7 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
             for (int idx = 0; idx < 2; ++idx) {
                 if (!mounts[idx]) continue;
                 const Vector3 pivot = shoulderRocketPivot(idx == 0);
-                drawPart(*this, rMesh, weaponMat, part(pivot, -armAimPitch), body);
+                emitPart(rMesh, weaponMat, part(pivot, -armAimPitch), body);
             }
         }
     }
@@ -3224,26 +3338,26 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                     pivot.y += build_.torsoTopHeight * 0.42f;
                     pivot.x *= 0.84f;
                 }
-                drawPart(*this, mMesh, weaponMat, part(pivot, -armAimPitch), body);
+                emitPart(mMesh, weaponMat, part(pivot, -armAimPitch), body);
             }
         }
     }
 
     // --- Titan Right-Shoulder Large Artillery Cannon (1 DrawMesh) ------------
     if (build_.shoulderArtillery && m.artillery.vertexCount > 0) {
-        drawPart(*this, m.artillery, weaponMat, part(shoulderArtilleryPivot(), -artilleryPitch), body);
+        emitPart(m.artillery, weaponMat, part(shoulderArtilleryPivot(), -artilleryPitch), body);
     }
 
     // --- Titan Left-Shoulder Independent Dual-Rifle Tracking Turret ----------
     if (build_.shoulderTurret && m.turretHead.vertexCount > 0) {
         const Vector3 pivot = shoulderTurretPivotLocal();
         if (detail && m.turretBase.vertexCount > 0) {
-            drawPart(*this, m.turretBase, weaponMat, placed(pivot), body);
+            emitPart(m.turretBase, weaponMat, placed(pivot), body);
         }
         const Matrix turretXf = part(pivot, -shoulderTurretPitch, 0.0f, shoulderTurretYaw);
-        drawPart(*this, m.turretHead, weaponMat, turretXf, body);
+        emitPart(m.turretHead, weaponMat, turretXf, body);
         if (m.turretOptic.vertexCount > 0) {
-            drawPart(*this, m.turretOptic, visorMat, turretXf, body);
+            emitPart(m.turretOptic, visorMat, turretXf, body);
         }
     }
 
@@ -3256,14 +3370,14 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
             const bool left = (idx == 0);
             const ArmPose& arm = cachedArms[idx];
             const Matrix wristXf = part(arm.wrist, arm.lowerPitch, 0.0f, arm.lowerYaw);
-            drawPart(*this, m.gun, weaponMat, wristXf, body);
+            emitPart(m.gun, weaponMat, wristXf, body);
             if (build_.weaponLoadout == WeaponLoadout::DualGatlings &&
                 m.gatlingBarrels.vertexCount > 0) {
                 const float r = build_.lowerArmWidth * 0.56f;
                 Matrix spinXf = MatrixRotateZ(left ? gatlingSpinAngle : -gatlingSpinAngle);
                 spinXf = MatrixMultiply(spinXf, MatrixTranslate(0.0f, r * 0.44f, 0.0f));
                 spinXf = MatrixMultiply(spinXf, wristXf);
-                drawPart(*this, m.gatlingBarrels, weaponMat, spinXf, body);
+                emitPart(m.gatlingBarrels, weaponMat, spinXf, body);
             }
         }
     }
@@ -3274,7 +3388,7 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     if (build_.weaponLoadout == WeaponLoadout::TwoHandedRifle &&
         rifleArmAlive && m.twoHandRifle.vertexCount > 0) {
         const RiflePose rifle = riflePose();
-        drawPart(*this, m.twoHandRifle, weaponMat,
+        emitPart(m.twoHandRifle, weaponMat,
                  part(rifle.grip, rifle.pitch, rifle.roll, rifle.yaw), body);
     }
 
@@ -3282,7 +3396,7 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     if (build_.weaponLoadout == WeaponLoadout::TwoHandedPistol &&
         (!armDestroyed[0] || !armDestroyed[1]) && m.gun.vertexCount > 0) {
         const RiflePose pistol = pistolTwoHandPose();
-        drawPart(*this, m.gun, weaponMat,
+        emitPart(m.gun, weaponMat,
                  part(pistol.grip, pistol.pitch, pistol.roll, pistol.yaw), body);
     }
 
@@ -3413,7 +3527,10 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
     shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
         Color{65, 248, 175, static_cast<unsigned char>(122.0f * intensity)};
 
-    const bool switchShieldMode = (useVertexColorLoc_ != -1);
+    const bool useFastBatch =
+        (matModelLoc_ != -1 && matViewLoc_ != -1 && matProjLoc_ != -1 &&
+         shieldMaterial_.shader.id != 0);
+    const bool switchShieldMode = (!useFastBatch && useVertexColorLoc_ != -1);
     if (switchShieldMode) {
         const int mode = 3;  // Fresnel translucent energy shield shader branch
         SetShaderValue(shieldMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
@@ -3433,53 +3550,57 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
 
     BeginBlendMode(BLEND_ALPHA);
     rlDisableDepthMask();
+    {
+        FastLimbDrawer shieldBatch(useFastBatch ? shieldMaterial_.shader.id : 0u,
+                                   matModelLoc_, matViewLoc_, matProjLoc_,
+                                   colDiffuseLoc_, mapDiffuseLoc_,
+                                   useVertexColorLoc_, 3);
+        auto emitShield = [&](const Mesh& mesh, const Matrix& local, const Matrix& group) {
+            if (shieldBatch.active) {
+                shieldBatch.draw(mesh, shieldMaterial_, local, group);
+            } else {
+                drawPart(*this, mesh, shieldMaterial_, local, group);
+            }
+        };
 
-    // Legs (pelvis space; Core LOD skips tiny shin/foot overlay shells to cut translucent draw calls)
-    for (const int side : {-1, 1}) {
-        const bool left = side < 0;
-        const int idx = left ? 0 : 1;
-        const LegPose leg = lastPoseCached_ ? lastLegPoses_[idx] : legPose(left);
-        const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, m.thigh, shieldMaterial_,
-                 posed(thighCenter, limbScale, leg.thighPitch, leg.abduct), pelvis);
-        if (fullDetail) {
-            const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-            drawPart(*this, m.shin, shieldMaterial_,
-                     posed(shinCenter, limbScale, leg.shinPitch, leg.abduct), pelvis);
-            drawPart(*this, m.foot, shieldMaterial_,
-                     posed(leg.footCenter, torsoScale, leg.footPitch, leg.abduct), pelvis);
+        // Legs (pelvis space; Core LOD skips tiny shin/foot overlay shells)
+        for (const int side : {-1, 1}) {
+            const bool left = side < 0;
+            const int idx = left ? 0 : 1;
+            const LegPose leg = lastPoseCached_ ? lastLegPoses_[idx] : legPose(left);
+            const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
+            emitShield(m.thigh, posed(thighCenter, limbScale, leg.thighPitch, leg.abduct), pelvis);
+            if (fullDetail) {
+                const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
+                emitShield(m.shin, posed(shinCenter, limbScale, leg.shinPitch, leg.abduct), pelvis);
+                emitShield(m.foot, posed(leg.footCenter, torsoScale, leg.footPitch, leg.abduct), pelvis);
+            }
+        }
+
+        // Pelvis & Torso
+        emitShield(m.torsoBottom, placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}, torsoScale), pelvis);
+        emitShield(m.torsoTop, placed(Vector3{0.0f, build_.torsoTopY, 0.0f}, torsoScale), body);
+
+        // Head (omitted in first-person when hideFace is active)
+        if (!hideFace) {
+            emitShield(m.head, placed(Vector3{0.0f, build_.headY, 0.0f}, torsoScale), body);
+        }
+
+        // Intact Arms (reuses cached arm IK poses; Core LOD skips forearm overlay)
+        for (const int side : {-1, 1}) {
+            const bool left = side < 0;
+            const int idx = left ? 0 : 1;
+            if (armDestroyed[idx] ||
+                partHidden[static_cast<int>(left ? RobotPart::ArmL : RobotPart::ArmR)]) continue;
+            const ArmPose arm = lastPoseCached_ ? lastArmPoses_[idx] : armPose(left);
+            const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
+            emitShield(m.upperArm, posed(upperCenter, armScale, arm.upperPitch, 0.0f, arm.upperYaw), body);
+            if (fullDetail) {
+                const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
+                emitShield(m.lowerArm, posed(lowerCenter, armScale, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
+            }
         }
     }
-
-    // Pelvis & Torso
-    drawPart(*this, m.torsoBottom, shieldMaterial_,
-             placed(Vector3{0.0f, build_.torsoBottomY, 0.0f}, torsoScale), pelvis);
-    drawPart(*this, m.torsoTop, shieldMaterial_,
-             placed(Vector3{0.0f, build_.torsoTopY, 0.0f}, torsoScale), body);
-
-    // Head (omitted in first-person when hideFace is active)
-    if (!hideFace) {
-        drawPart(*this, m.head, shieldMaterial_,
-                 placed(Vector3{0.0f, build_.headY, 0.0f}, torsoScale), body);
-    }
-
-    // Intact Arms (reuses cached arm IK poses; Core LOD skips forearm overlay)
-    for (const int side : {-1, 1}) {
-        const bool left = side < 0;
-        const int idx = left ? 0 : 1;
-        if (armDestroyed[idx] ||
-            partHidden[static_cast<int>(left ? RobotPart::ArmL : RobotPart::ArmR)]) continue;
-        const ArmPose arm = lastPoseCached_ ? lastArmPoses_[idx] : armPose(left);
-        const Vector3 upperCenter = Vector3Scale(Vector3Add(arm.shoulder, arm.elbow), 0.5f);
-        drawPart(*this, m.upperArm, shieldMaterial_,
-                 posed(upperCenter, armScale, arm.upperPitch, 0.0f, arm.upperYaw), body);
-        if (fullDetail) {
-            const Vector3 lowerCenter = Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f);
-            drawPart(*this, m.lowerArm, shieldMaterial_,
-                     posed(lowerCenter, armScale, arm.lowerPitch, 0.0f, arm.lowerYaw), body);
-        }
-    }
-
     rlEnableDepthMask();
     EndBlendMode();
 

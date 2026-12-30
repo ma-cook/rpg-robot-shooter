@@ -97,6 +97,11 @@ public:
                      std::string* messageOut = nullptr,
                      LightingSystem* lighting = nullptr);
 
+    /** Pre-bake static open shipping container VAOs during match loading. */
+    void prewarmDrawCaches(const LightingSystem& lighting) const {
+        ensureStaticCache(lighting);
+    }
+
     /** Render all containers (static baked open containers + animated loot crates). */
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
               const Vector3& cameraPos, float timeSec) const;

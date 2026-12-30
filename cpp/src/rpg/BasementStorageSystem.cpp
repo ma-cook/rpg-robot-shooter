@@ -314,52 +314,53 @@ void BasementStorageSystem::updateUi(Inventory& playerInventory, std::string* me
     }
 }
 
-void BasementStorageSystem::drawWorld(const LightingSystem& lighting, float /*timeSec*/) const {
-    if (!enabled_) return;
-
+void BasementStorageSystem::prewarmDrawCaches() const {
+    if (!enabled_ || cacheBuilt_) return;
     const Color boxSteel  = ColorHex(0x2c3c4c);
     const Color boxTrim   = ColorHex(0x4e6276);
     const Color boxBumper = ColorHex(0x1e2630);
     const Color upperCrate = ColorHex(0x3a4048);
     const Color upperTrim  = ColorHex(0x5c646e);
+
+    BakedSurfaceBuffers buf;
+    for (const ContainerUnit& u : containers_) {
+        const float cx = u.position.x;
+        const float cy = u.position.y;
+        const float cz = u.position.z;
+        const float faceSign = u.northWall ? -1.0f : 1.0f;
+        const float frontZ = cz + faceSign * 3.24f;
+        buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 2.15f, cz},
+                      Vector3{9.2f, 4.1f, 6.4f}, 0.0f, 0.0f, 0.0f, boxSteel);
+        buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 4.22f, cz},
+                      Vector3{9.5f, 0.28f, 6.7f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 0.12f, cz},
+                      Vector3{9.5f, 0.24f, 6.7f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        for (const float lx : {-3.2f, -0.55f, 0.55f, 3.2f}) {
+            buf.appendBox(SurfaceKind::Metal, Vector3{cx + lx, cy + 2.15f, frontZ},
+                          Vector3{0.28f, 3.65f, 0.16f}, 0.0f, 0.0f, 0.0f, boxTrim);
+        }
+        const float midY = floorY_ + 5.95f;
+        buf.appendBox(SurfaceKind::Metal, Vector3{cx, midY + 2.0f, cz},
+                      Vector3{8.8f, 3.85f, 6.2f}, 0.0f, 0.0f, 0.0f, upperCrate);
+        buf.appendBox(SurfaceKind::Metal, Vector3{cx, midY + 3.92f, cz},
+                      Vector3{9.1f, 0.22f, 6.45f}, 0.0f, 0.0f, 0.0f, upperTrim);
+        const float topY = floorY_ + 11.05f;
+        for (const float tx : {-2.3f, 2.3f}) {
+            buf.appendBox(SurfaceKind::Metal, Vector3{cx + tx, topY + 1.35f, cz},
+                          Vector3{3.9f, 2.6f, 5.4f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        }
+    }
+    staticCache_ = std::make_unique<StaticCubeMeshCache>();
+    uploadBakedSurfaceBuffers(buf, *staticCache_);
+    cacheBuilt_ = true;
+}
+
+void BasementStorageSystem::drawWorld(const LightingSystem& lighting, float /*timeSec*/) const {
+    if (!enabled_) return;
+    if (!cacheBuilt_) prewarmDrawCaches();
+
     const Color amberLed   = ColorHex(0xf6aa38);
     const Color cyanLed    = ColorHex(0x48dcff);
-
-    // Lazily bake all 80+ static metal storage containers & upper rack crates
-    // into a single GPU VAO cache so only the 8 small status LEDs emit per frame.
-    if (!cacheBuilt_) {
-        BakedSurfaceBuffers buf;
-        for (const ContainerUnit& u : containers_) {
-            const float cx = u.position.x;
-            const float cy = u.position.y;
-            const float cz = u.position.z;
-            const float faceSign = u.northWall ? -1.0f : 1.0f;
-            const float frontZ = cz + faceSign * 3.24f;
-            buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 2.15f, cz},
-                          Vector3{9.2f, 4.1f, 6.4f}, 0.0f, 0.0f, 0.0f, boxSteel);
-            buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 4.22f, cz},
-                          Vector3{9.5f, 0.28f, 6.7f}, 0.0f, 0.0f, 0.0f, boxBumper);
-            buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 0.12f, cz},
-                          Vector3{9.5f, 0.24f, 6.7f}, 0.0f, 0.0f, 0.0f, boxBumper);
-            for (const float lx : {-3.2f, -0.55f, 0.55f, 3.2f}) {
-                buf.appendBox(SurfaceKind::Metal, Vector3{cx + lx, cy + 2.15f, frontZ},
-                              Vector3{0.28f, 3.65f, 0.16f}, 0.0f, 0.0f, 0.0f, boxTrim);
-            }
-            const float midY = floorY_ + 5.95f;
-            buf.appendBox(SurfaceKind::Metal, Vector3{cx, midY + 2.0f, cz},
-                          Vector3{8.8f, 3.85f, 6.2f}, 0.0f, 0.0f, 0.0f, upperCrate);
-            buf.appendBox(SurfaceKind::Metal, Vector3{cx, midY + 3.92f, cz},
-                          Vector3{9.1f, 0.22f, 6.45f}, 0.0f, 0.0f, 0.0f, upperTrim);
-            const float topY = floorY_ + 11.05f;
-            for (const float tx : {-2.3f, 2.3f}) {
-                buf.appendBox(SurfaceKind::Metal, Vector3{cx + tx, topY + 1.35f, cz},
-                              Vector3{3.9f, 2.6f, 5.4f}, 0.0f, 0.0f, 0.0f, boxBumper);
-            }
-        }
-        staticCache_ = std::make_unique<StaticCubeMeshCache>();
-        uploadBakedSurfaceBuffers(buf, *staticCache_);
-        cacheBuilt_ = true;
-    }
 
     if (staticCache_) {
         for (int s = 0; s < kSurfaceKindCount; ++s) {

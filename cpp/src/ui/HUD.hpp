@@ -104,6 +104,12 @@ public:
     [[nodiscard]] float hitEdgeGlowShield() const { return hitEdgeGlowShield_; }
     [[nodiscard]] float hitEdgeGlowBody() const { return hitEdgeGlowBody_; }
 
+    /** Opening New-Game power-surge activation HUD overlay (active + 0..1 progress). */
+    void setOpeningPowerSurge(bool active, float progress) {
+        openingSurgeActive_ = active;
+        openingSurgeProgress_ = std::clamp(progress, 0.0f, 1.0f);
+    }
+
     /** Live mech ground speed converted from units/sec to km/h (bottom-left HUD). */
     void setSpeedKmh(float kmh) { speedKmh_ = std::max(0.0f, kmh); }
     [[nodiscard]] float speedKmh() const { return speedKmh_; }
@@ -235,6 +241,8 @@ private:
     // Translucent screen-edge weapon-hit glow (green = shields hit, red = body hit).
     float hitEdgeGlowShield_ = 0.0f;
     float hitEdgeGlowBody_ = 0.0f;
+    bool openingSurgeActive_ = false;
+    float openingSurgeProgress_ = 0.0f;
     mutable Shader hitGlowShader_{};
     mutable int hitGlowColorLoc_ = -1;
     mutable int hitGlowInvSizeLoc_ = -1;

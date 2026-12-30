@@ -140,8 +140,9 @@ float rand01FromSeed(uint32_t seed) {
 
 /** Scorch below this (≈7 weapon hits) marks cache dirty for re-bake. */
 constexpr float kCacheScorchFloor = 0.9f;  // relative to the piece's creation scorch
-/** Bake budget per drawn frame: bounds upload hitches to ~4 buildings. */
-constexpr int kMaxCacheBakesPerFrame = 4;
+/** Bake budget per drawn frame: cap runtime damage rebakes to 1 building/frame
+ *  so combat destruction never stalls frame pacing. */
+constexpr int kMaxCacheBakesPerFrame = 1;
 /** Bake meshes across the full fog range (300u) with hysteresis beyond so the
  *  235-300u ring never falls through to thousands of immediate-mode cubes. */
 constexpr float kCacheBakeDistance = 315.0f;
@@ -1288,8 +1289,8 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               allowSilhouette && cameraPos != nullptr &&
               surfaceDist > kForcedBoxDistance;
           if (boxUsable || boxForced) {
-              // The one-box silhouette replaces everything: reclaim the meshes.
-              renderCache.reset();
+              // Keep any baked renderCache resident in VRAM instead of unloading
+              // and re-uploading VAOs whenever the player walks away and back.
               const Vector3 size = Vector3Scale(boundsHalf, 2.0f);
               if (lighting != nullptr) {
                   lighting->drawCube(boundsCenter, size, pieceColor(PieceType::Foundation));
@@ -1329,9 +1330,9 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
           }
           if (renderCache != nullptr) {
               const bool stale = renderCacheStale();
-              if (stale || cacheDistance > kCacheEvictDistance) {
+              if (stale) {
                   renderCache.reset();
-                  if (stale) lastCacheDirtyTime_ = GetTime();
+                  lastCacheDirtyTime_ = GetTime();
               }
           }
           if (renderCache == nullptr && cacheDistance < kCacheBakeDistance &&
@@ -1464,6 +1465,12 @@ float Building::structuralRatio(int floor) const {
         if (piece->health <= 0.0f) destroyed += 1.0f;
     }
     return total > 0.0f ? destroyed / total : 0.0f;
+}
+
+void Building::prewarmRenderCache() const {
+    if (renderCache == nullptr && !pieces.empty() && renderCacheBakeable()) {
+        bakeRenderCache();
+    }
 }
 
 void Building::triggerCollapse(int floor) {

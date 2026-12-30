@@ -1559,6 +1559,12 @@ void Highway::initSectorCaches() const {
     sectorCachesBuilt_ = true;
 }
 
+void Highway::prewarmDrawCaches() const {
+    if (!sectorCachesBuilt_ && !building.pieces.empty() && building.renderCacheBakeable()) {
+        initSectorCaches();
+    }
+}
+
 void Highway::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                    const Vector3* cameraPos) const {
     if (!isOval_ || lighting == nullptr || !lighting->isReady() ||

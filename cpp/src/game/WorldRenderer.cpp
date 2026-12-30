@@ -59,12 +59,17 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         (camPos.y >= 1.5f && !game.arena.inBasementRampOpening(camPos.x, camPos.z, 24.0f));
 
     // Real-time depth shadow atlas pass for robot cone spotlights (up to 9
-    // beams in a 1024x1024 depth texture) so headlights never shine through
-    // buildings, walls, pillars, bridges, containers, blast doors, or robots.
+    // persistent 3x3 tiles in a 1024x1024 depth texture): player/close lights
+    // refresh at 60 Hz when moved, while AI lights only refresh when dirty
+    // (staggered up to 2 tiles/frame) — cutting shadow GPU cost by ~65-80%.
     BeginDrawing();
+    const uint64_t shadowWorldRev =
+        (static_cast<uint64_t>(game.damageSystem.navigationRevision()) << 8) ^
+        static_cast<uint64_t>(std::lround(game.arena.basementGateOpenFrac() * 20.0f));
     const int shadowSlots =
-        game.lighting.beginShadowAtlasPass(game.camera, &frustum, deepUnderground);
+        game.lighting.beginShadowAtlasPass(game.camera, &frustum, deepUnderground, shadowWorldRev);
     for (int s = 0; s < shadowSlots; ++s) {
+        if (!game.lighting.shadowSlotNeedsRender(s)) continue;
         const LightingSystem::SpotShadowSlotInfo& slot = game.lighting.shadowSlotInfo(s);
         game.lighting.beginShadowSlot(s);
         const bool slotUnderground = slot.origin.y < -1.0f;
@@ -313,6 +318,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
             game.northFrontier.drawEffects(camPos, game.lighting.time());
         }
     }
+    game.drawOpeningDoorExplosionFx();
     game.drawVolumetricHeadlightCones(frustum);
 
     EndMode3D();

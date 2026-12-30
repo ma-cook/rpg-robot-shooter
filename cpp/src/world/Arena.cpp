@@ -88,6 +88,7 @@ void Arena::configureLayout(const CityLayout& layout) {
     craters_ = layout.craters;
     basement_ = layout.basement;
     basementGateOpenFrac_ = 0.0f;
+    basementGateDestroyed_ = false;
     circularRoad_ = layout.circularRoad;
     northFrontierSpec_ = layout.northFrontier;
     groundTiles_.clear();
@@ -170,8 +171,18 @@ bool Arena::inBasementHorizontalBounds(float x, float z, float margin) const {
            inBasementMediumFactoryRoom(x, z, margin);
 }
 
+void Arena::explodeBasementDoors() {
+    if (!basement_.enabled || !basement_.hasGate) return;
+    basementGateDestroyed_ = true;
+    basementGateOpenFrac_ = 1.0f;
+}
+
 void Arena::updateBasement(float dt, const std::vector<Vector3>& robotPositions) {
     if (!basement_.enabled || !basement_.hasGate || dt <= 0.0f) return;
+    if (basementGateDestroyed_) {
+        basementGateOpenFrac_ = 1.0f;
+        return;
+    }
     constexpr float kTriggerRadius = 36.0f;
     constexpr float kTriggerSq = kTriggerRadius * kTriggerRadius;
     constexpr float kOpenSpeed = 1.05f;
@@ -888,6 +899,61 @@ bool Arena::circleTouchesObb(const Vector3& pos, float radius, const PieceBox& b
     return std::fabs(lx) <= box.half.x + radius && std::fabs(lz) <= box.half.z + radius;
 }
 
+namespace {
+inline void computePieceRayAabb(const BuildingPiece& piece,
+                                float& minX, float& maxX,
+                                float& minY, float& maxY,
+                                float& minZ, float& maxZ) {
+    if (piece.health <= 0.0f) {
+        minX = 1.0e30f;
+        maxX = -1.0e30f;
+        minY = 1.0e30f;
+        maxY = -1.0e30f;
+        minZ = 1.0e30f;
+        maxZ = -1.0e30f;
+        return;
+    }
+    if (piece.state == PieceState::Standing) {
+        const float c = std::fabs(std::cos(piece.yaw));
+        const float s = std::fabs(std::sin(piece.yaw));
+        const float ex = c * piece.half.x + s * piece.half.z + 0.06f;
+        const float ez = s * piece.half.x + c * piece.half.z + 0.06f;
+        const float ey = piece.half.y + 0.06f;
+        minX = piece.center.x - ex;
+        maxX = piece.center.x + ex;
+        minY = piece.center.y - ey;
+        maxY = piece.center.y + ey;
+        minZ = piece.center.z - ez;
+        maxZ = piece.center.z + ez;
+    } else {
+        const float r = Vector3Length(piece.half) + 0.12f;
+        minX = piece.center.x - r;
+        maxX = piece.center.x + r;
+        minY = piece.center.y - r;
+        maxY = piece.center.y + r;
+        minZ = piece.center.z - r;
+        maxZ = piece.center.z + r;
+    }
+}
+}  // namespace
+
+void Arena::syncRayPieceBounds(const BuildingPiece& piece) {
+    if (piece.rayGridIndex < 0) return;
+    const size_t idx = static_cast<size_t>(piece.rayGridIndex);
+    if (idx >= rayBounds_.size()) return;
+    RayPieceBounds& b = rayBounds_[idx];
+    computePieceRayAabb(piece, b.minX, b.maxX, b.minY, b.maxY, b.minZ, b.maxZ);
+}
+
+void Arena::markRayPieceDead(const BuildingPiece& piece) {
+    if (piece.rayGridIndex < 0) return;
+    const size_t idx = static_cast<size_t>(piece.rayGridIndex);
+    if (idx >= rayBounds_.size()) return;
+    RayPieceBounds& b = rayBounds_[idx];
+    b.minX = 1.0e30f;
+    b.maxX = -1.0e30f;
+}
+
 void Arena::addRayOnlyPieces(
     const std::vector<std::unique_ptr<BuildingPiece>>& pieces,
     DamageSystem& damageSystem) {
@@ -904,7 +970,12 @@ void Arena::addRayOnlyPieces(
         if (!piece->raySpatiallyIndexed) {
             piece->raySpatiallyIndexed = true;
             const size_t rayIndex = rayPieces_.size();
+            piece->rayGridIndex = static_cast<int32_t>(rayIndex);
             rayPieces_.push_back(piece.get());
+            RayPieceBounds bounds{};
+            computePieceRayAabb(*piece, bounds.minX, bounds.maxX,
+                                bounds.minY, bounds.maxY, bounds.minZ, bounds.maxZ);
+            rayBounds_.push_back(bounds);
             rayVisitStamp_.push_back(0);
             const float rayMargin = 3.5f;
             const float rayEx = std::fabs(std::cos(piece->yaw)) * piece->half.x +
@@ -931,7 +1002,12 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
         if (!piece->raySpatiallyIndexed) {
             piece->raySpatiallyIndexed = true;
             const size_t rayIndex = rayPieces_.size();
+            piece->rayGridIndex = static_cast<int32_t>(rayIndex);
             rayPieces_.push_back(piece.get());
+            RayPieceBounds bounds{};
+            computePieceRayAabb(*piece, bounds.minX, bounds.maxX,
+                                bounds.minY, bounds.maxY, bounds.minZ, bounds.maxZ);
+            rayBounds_.push_back(bounds);
             rayVisitStamp_.push_back(0);
             const float rayMargin = 3.5f;  // tight cell indexing (~3x fewer ray candidates)
             const float rayEx = std::fabs(std::cos(piece->yaw)) * piece->half.x +
@@ -1046,18 +1122,47 @@ const std::vector<BuildingPiece*>& Arena::rayCandidates(
     }
     if (maxDistance <= 0.0f || rayGrid_.empty()) return rayScratch_;
 
-    // 2D Amanatides-Woo DDA grid traversal along the ray's XZ projection.
-    // Pieces are inserted into rayGrid_ with a 12u (half-cell) padding, so
-    // visiting each traversed cell directly covers nearby edge geometry while
-    // eliminating ~80% of the redundant 3x3 cell lookups of fixed stepping.
+    // 2D Amanatides-Woo DDA grid traversal along the ray's XZ projection,
+    // paired with a contiguous 3D slab test against `rayBounds_` so dead pieces
+    // and out-of-elevation / off-ray pieces are rejected without chasing
+    // scattered `BuildingPiece*` pointers on the heap.
+    const float invDirX =
+        (std::fabs(direction.x) > 1e-8f) ? (1.0f / direction.x) : 1.0e20f;
+    const float invDirY =
+        (std::fabs(direction.y) > 1e-8f) ? (1.0f / direction.y) : 1.0e20f;
+    const float invDirZ =
+        (std::fabs(direction.z) > 1e-8f) ? (1.0f / direction.z) : 1.0e20f;
+    const RayPieceBounds* boundsData = rayBounds_.data();
+    const BuildingPiece* const* piecesData = rayPieces_.data();
+    size_t* stampData = rayVisitStamp_.data();
+    const size_t stampCount = rayVisitStamp_.size();
+    const uint32_t stamp = rayQueryStamp_;
+
     const float invCell = 1.0f / kGridCellSize;
     const auto emitCell = [&](int gx, int gz) {
         if (gx < 0 || gx >= gridCols_ || gz < 0 || gz >= gridRows_) return;
         for (size_t index : rayGrid_[static_cast<size_t>(gz * gridCols_ + gx)]) {
-            if (index >= rayVisitStamp_.size() ||
-                rayVisitStamp_[index] == rayQueryStamp_) continue;
-            rayVisitStamp_[index] = rayQueryStamp_;
-            rayScratch_.push_back(rayPieces_[index]);
+            if (index >= stampCount || stampData[index] == stamp) continue;
+            stampData[index] = stamp;
+            const RayPieceBounds& b = boundsData[index];
+            if (b.minX > b.maxX) continue;
+            float t1 = (b.minX - origin.x) * invDirX;
+            float t2 = (b.maxX - origin.x) * invDirX;
+            float tmin = std::min(t1, t2);
+            float tmax = std::max(t1, t2);
+
+            t1 = (b.minY - origin.y) * invDirY;
+            t2 = (b.maxY - origin.y) * invDirY;
+            tmin = std::max(tmin, std::min(t1, t2));
+            tmax = std::min(tmax, std::max(t1, t2));
+
+            t1 = (b.minZ - origin.z) * invDirZ;
+            t2 = (b.maxZ - origin.z) * invDirZ;
+            tmin = std::max(tmin, std::min(t1, t2));
+            tmax = std::min(tmax, std::max(t1, t2));
+
+            if (tmax < 0.0f || tmin > tmax || tmin > maxDistance) continue;
+            rayScratch_.push_back(const_cast<BuildingPiece*>(piecesData[index]));
         }
     };
 
@@ -1133,12 +1238,23 @@ const std::vector<BuildingPiece*>& Arena::piecesInRadius(
     const int x1 = std::min(cellX(center.x + radius), gridCols_ - 1);
     const int z0 = std::max(cellZ(center.z - radius), 0);
     const int z1 = std::min(cellZ(center.z + radius), gridRows_ - 1);
+    const float radiusSq = radius * radius;
+    const RayPieceBounds* boundsData = rayBounds_.data();
+    const size_t stampCount = rayVisitStamp_.size();
     for (int gz = z0; gz <= z1; ++gz) {
         for (int gx = x0; gx <= x1; ++gx) {
             for (size_t index : rayGrid_[static_cast<size_t>(gz * gridCols_ + gx)]) {
-                if (index >= rayVisitStamp_.size() ||
+                if (index >= stampCount ||
                     rayVisitStamp_[index] == rayQueryStamp_) continue;
                 rayVisitStamp_[index] = rayQueryStamp_;
+                const RayPieceBounds& b = boundsData[index];
+                if (b.minX > b.maxX) continue;
+                // piecesInRadius is an XZ-cylinder query (callers such as
+                // Large/Titan crush & fragile overhead sign break pass feet
+                // position.y and check vertical span themselves).
+                const float cx = std::clamp(center.x, b.minX, b.maxX) - center.x;
+                const float cz = std::clamp(center.z, b.minZ, b.maxZ) - center.z;
+                if (cx * cx + cz * cz > radiusSq) continue;
                 rayScratch_.push_back(rayPieces_[index]);
             }
         }
@@ -1157,33 +1273,52 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
     position.x = std::max(-limitEast, std::min(limitWest, position.x));
     position.z = std::max(-limitSouth, std::min(limitNorth, position.z));
 
-    // 2. Standing building pieces: least-penetration push-out in the piece's
-    //    local frame. Dead pieces are skipped lazily. The last piece that
-    //    actually pushed the body out is reported for ram damage. Pieces
-    //    entirely below the body's feet are stepped over (e.g. pillars under
-    //    the highway deck) and nav-only ramps never push; facade pieces are
-    //    handled over their own y span in step 4.
+    // 2-4. Single cache-friendly scan over cell candidates: reject out-of-Y-span
+    //      and non-overlapping OBBs using only contiguous `PieceBox` data
+    //      (cached cosYaw/sinYaw, zero trig, zero BuildingPiece* dereference),
+    //      then preserve exact push-out priority:
+    //        (2) solid ground pieces -> (3) elevated FloorPanels -> (4) facades.
     BuildingPiece* contacted = nullptr;
     const std::vector<size_t>& candidates = queryCandidates(position, radius);
+    const PieceBox* boxes = buildingBoxes_.data();
+    constexpr int kMaxDeferred = 32;
+    size_t slabHits[kMaxDeferred];
+    size_t facadeHits[kMaxDeferred];
+    int slabCount = 0;
+    int facadeCount = 0;
+    const float footMinY = position.y + 0.1f;
+    const float headMaxY = position.y + bodyTop - 0.05f;
+    const float slabMinY = position.y + 0.05f;
+    const float slabMaxY = position.y + bodyTop - 0.05f;
+    const float deferredMargin = radius + 0.85f;
+
     for (size_t index : candidates) {
-        const PieceBox& entry = buildingBoxes_[index];
+        const PieceBox& entry = boxes[index];
+        if (entry.navOnly) continue;
+        if (entry.floorSlab) {
+            if (entry.top <= slabMinY || entry.bottom >= slabMaxY) continue;
+            if (!circleTouchesObb(position, deferredMargin, entry)) continue;
+            if (slabCount < kMaxDeferred) slabHits[slabCount++] = index;
+            continue;
+        }
+        if (entry.top <= footMinY || entry.bottom >= headMaxY) continue;
+        if (entry.sideSolid) {
+            if (!circleTouchesObb(position, deferredMargin, entry)) continue;
+            if (facadeCount < kMaxDeferred) facadeHits[facadeCount++] = index;
+            continue;
+        }
+        if (!circleTouchesObb(position, radius, entry)) continue;
         if (entry.piece->health <= 0.0f) continue;
-        if (entry.navOnly || entry.floorSlab || entry.sideSolid) continue;
-        if (entry.top <= position.y + 0.1f) continue;
-        if (entry.bottom >= position.y + bodyTop - 0.05f) continue;
         if (geom::pushOutCircleObbXz(position, radius, entry.center,
                                      Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
             contacted = entry.piece;
         }
     }
 
-    // 3. Elevated FloorPanel slabs: side contact only. The body must overlap
-    //    the slab's vertical span while standing outside its footprint; being
-    //    on top, underneath, or inside the footprint is not a side push (the
-    //    support/underside queries handle those and a jump breaks the slab).
-    for (size_t index : candidates) {
-        const PieceBox& entry = buildingBoxes_[index];
-        if (!entry.floorSlab) continue;
+    // 3. Elevated FloorPanel slabs: side contact only.
+    for (int i = 0; i < slabCount; ++i) {
+        const PieceBox& entry = boxes[slabHits[i]];
+        if (!circleTouchesObb(position, radius, entry)) continue;
         BuildingPiece& piece = *entry.piece;
         if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
         const float bottom = piece.center.y - piece.half.y;
@@ -1199,16 +1334,12 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         }
     }
 
-    // 4. Upright facade pieces (walls, glass, frames, doors): side contact
-    //    while the body's vertical span overlaps the piece. Only Standing
-    //    pieces block; walking under an upper-floor piece stays clear.
-    for (size_t index : candidates) {
-        const PieceBox& entry = buildingBoxes_[index];
-        if (!entry.sideSolid) continue;
+    // 4. Upright facade pieces (walls, glass, frames, doors): side contact.
+    for (int i = 0; i < facadeCount; ++i) {
+        const PieceBox& entry = boxes[facadeHits[i]];
+        if (!circleTouchesObb(position, radius, entry)) continue;
         BuildingPiece& piece = *entry.piece;
         if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
-        if (entry.top <= position.y + 0.1f) continue;
-        if (entry.bottom >= position.y + bodyTop - 0.05f) continue;
         if (geom::pushOutCircleObbXz(position, radius, entry.center,
                                      Vector3{entry.half.x, 0.0f, entry.half.z}, entry.yaw)) {
             contacted = &piece;
@@ -3933,24 +4064,48 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                     const Color statusCol = basementGateOpenFrac_ > 0.25f
                                                 ? Color{68, 248, 144, 255}
                                                 : Color{255, 62, 48, 255};
-                    for (const float side : {-1.0f, 1.0f}) {
-                        const float lx = basement_.rampX + side * (slide + leafW * 0.5f);
-                        lighting->drawCube(Vector3{lx, baseY + gateH * 0.5f, gateZ},
-                                           Vector3{leafW - 0.14f, gateH, 1.8f},
-                                           armorCol, 0.0f, false, 1.0f, 0.0f, 0.0f,
-                                           SurfaceKind::Metal);
-                        for (const float ry : {2.4f, 8.2f, 13.8f}) {
-                            if (ry > gateH - 1.0f) continue;
+                    if (basementGateDestroyed_) {
+                        // Twisted, scorched blast-door remnants bent inward along +Z on the jambs
+                        // plus charred floor blast mark just inside the breached threshold.
+                        const Color charredSteel{30, 34, 40, 255};
+                        const Color scorchMark{16, 17, 20, 255};
+                        for (const float side : {-1.0f, 1.0f}) {
+                            const float stubX = basement_.rampX + side * (leafW - 0.55f);
                             lighting->drawCube(
-                                Vector3{lx, baseY + ry, gateZ},
-                                Vector3{leafW - 0.4f, 0.85f, 2.08f},
-                                ry < 3.0f ? hazardCol : ribCol, 0.0f, false, 1.0f, 0.0f, 0.0f,
+                                Vector3{stubX, baseY + gateH * 0.28f, gateZ + 1.35f},
+                                Vector3{1.25f, gateH * 0.52f, 1.45f}, charredSteel,
+                                side * -0.48f, false, 1.0f, 0.14f, side * 0.16f,
+                                SurfaceKind::Metal);
+                            lighting->drawCube(
+                                Vector3{stubX - side * 0.25f, baseY + gateH * 0.78f, gateZ + 0.95f},
+                                Vector3{1.05f, gateH * 0.30f, 1.15f}, ribCol,
+                                side * -0.35f, false, 1.0f, -0.12f, 0.0f,
                                 SurfaceKind::Metal);
                         }
                         lighting->drawCube(
-                            Vector3{lx, baseY + gateH * 0.5f, gateZ},
-                            Vector3{0.42f, gateH * 0.68f, 2.18f},
-                            statusCol, 0.0f, true, 1.9f);
+                            Vector3{basement_.rampX, baseY + 0.05f, gateZ + 7.5f},
+                            Vector3{leafW * 2.1f, 0.08f, 14.0f}, scorchMark, 0.0f,
+                            false, 1.0f, 0.0f, 0.0f, SurfaceKind::Concrete);
+                    } else {
+                        for (const float side : {-1.0f, 1.0f}) {
+                            const float lx = basement_.rampX + side * (slide + leafW * 0.5f);
+                            lighting->drawCube(Vector3{lx, baseY + gateH * 0.5f, gateZ},
+                                               Vector3{leafW - 0.14f, gateH, 1.8f},
+                                               armorCol, 0.0f, false, 1.0f, 0.0f, 0.0f,
+                                               SurfaceKind::Metal);
+                            for (const float ry : {2.4f, 8.2f, 13.8f}) {
+                                if (ry > gateH - 1.0f) continue;
+                                lighting->drawCube(
+                                    Vector3{lx, baseY + ry, gateZ},
+                                    Vector3{leafW - 0.4f, 0.85f, 2.08f},
+                                    ry < 3.0f ? hazardCol : ribCol, 0.0f, false, 1.0f, 0.0f, 0.0f,
+                                    SurfaceKind::Metal);
+                            }
+                            lighting->drawCube(
+                                Vector3{lx, baseY + gateH * 0.5f, gateZ},
+                                Vector3{0.42f, gateH * 0.68f, 2.18f},
+                                statusCol, 0.0f, true, 1.9f);
+                        }
                     }
                 }
             }

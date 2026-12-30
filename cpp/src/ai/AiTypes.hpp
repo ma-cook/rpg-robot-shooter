@@ -23,6 +23,7 @@ enum class AiState {
     Flank,      // move to a position off the target's aim direction
     Reposition, // ally blocks the firing line: move until the shot is clear
     Recharge,   // low and no usable cover: retreat while the shield recovers
+    Panic,      // shield dropped to 0 (20% chance in New Game): attack nearby AI or crouch still
 };
 
 /** Human-readable state name for diagnostics and the debug overlay. */
@@ -36,6 +37,7 @@ inline const char* aiStateName(AiState state) {
         case AiState::Flank: return "Flank";
         case AiState::Reposition: return "Reposition";
         case AiState::Recharge: return "Recharge";
+        case AiState::Panic: return "Panic";
     }
     return "Unknown";
 }
@@ -87,6 +89,7 @@ struct AiSelfSnapshot {
     RobotClass robotClass = RobotClass::Standard;
     bool hasShoulderRockets = false;
     bool hasArtillery = false;
+    bool panicking = false;
 };
 
 /** Read-only robot state supplied by the game shell each update. */

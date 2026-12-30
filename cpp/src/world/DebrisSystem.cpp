@@ -117,6 +117,59 @@ int DebrisSystem::spawnBurst(const Vector3& center, float size, int count, Piece
     return spawned;
 }
 
+int DebrisSystem::spawnDirectionalBurst(const Vector3& center, const Vector3& dir, float speed,
+                                        float size, int count, PieceType type, float floorY) {
+    if (count <= 0) count = 18;
+    const Vector3 forward =
+        Vector3LengthSqr(dir) > 1e-6f ? Vector3Normalize(dir) : Vector3{0.0f, 0.2f, 1.0f};
+    int spawned = 0;
+    for (int i = 0; i < count; ++i) {
+        if (static_cast<int>(chunks_.size()) >= kMaxChunks) {
+            size_t oldestIdx = 0;
+            float oldestAge = -1.0f;
+            for (size_t k = 0; k < chunks_.size(); ++k) {
+                if (chunks_[k]->age > oldestAge) {
+                    oldestAge = chunks_[k]->age;
+                    oldestIdx = k;
+                }
+            }
+            removeChunkAt(oldestIdx);
+        }
+        auto chunk = std::make_unique<Chunk>();
+        const float sz = std::clamp(size * (0.35f + rand01() * 0.45f),
+                                    kMinChunkSize * 1.4f, kMaxChunkSize * 1.35f);
+        chunk->scale = Vector3{sz * (0.8f + rand01() * 0.9f),
+                               sz * (0.5f + rand01() * 0.8f),
+                               sz * (0.6f + rand01() * 0.7f)};
+        chunk->baseScale = chunk->scale.x;
+        chunk->half = sz * 0.5f;
+        chunk->boundRadius = 0.5f * Vector3Length(chunk->scale);
+        const Vector3 pos{
+            center.x + randRange(7.5f),
+            std::max(floorY + chunk->half, center.y + randRange(5.5f)),
+            center.z + randRange(1.6f),
+        };
+        chunk->position = pos;
+        chunk->rotation = Vector3{rand01() * 2.0f * PI, rand01() * 2.0f * PI,
+                                  rand01() * 2.0f * PI};
+        const float spd = speed * (0.55f + rand01() * 0.85f);
+        chunk->velocity = Vector3{
+            forward.x * spd + randRange(speed * 0.34f),
+            forward.y * spd + 4.5f + rand01() * 14.0f,
+            forward.z * spd + randRange(speed * 0.18f),
+        };
+        chunk->spin = Vector3{randRange(14.0f), randRange(14.0f), randRange(14.0f)};
+        chunk->type = type;
+        chunk->isDebris = true;
+        chunk->health = 10.0f;
+        chunk->maxHealth = 10.0f;
+        damageSystem_.registerEntity(*chunk);
+        chunks_.push_back(std::move(chunk));
+        ++spawned;
+    }
+    return spawned;
+}
+
 bool DebrisSystem::spawnChunk(const Vector3& position, float baseSize, PieceType type) {
     if (static_cast<int>(chunks_.size()) >= kMaxChunks) {
         // Evict the oldest chunk in O(1) swap-and-pop (keeps worst-case burst cheap).

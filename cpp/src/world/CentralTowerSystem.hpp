@@ -95,6 +95,9 @@ public:
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
               const Vector3& cameraPos) const;
 
+    /** Pre-bake all Central Tower zone VAOs during match loading. */
+    void prewarmDrawCaches() const;
+
 private:
     struct VisualBox {
         Vector3 center{};

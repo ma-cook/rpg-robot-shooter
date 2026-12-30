@@ -226,6 +226,8 @@ struct BuildingPiece : Damageable {
     float pillarCollapseVel = 0.0f;
     /** A falling piece damages a robot at most once. */
     bool hasHitRobot = false;
+    /** Index inside Arena::rayPieces_ / rayBounds_ (-1 if not yet registered). */
+    int32_t rayGridIndex = -1;
     /** Non-owning pointer to the owning Building's heap-stable cache-dirty flag. */
     bool* ownerCacheDirty = nullptr;
 
@@ -420,6 +422,10 @@ struct Building {
              const geom::Frustum* frustum = nullptr,
              const Vector3* cameraPos = nullptr,
              bool allowStaticCache = true) const;
+
+    /** Pre-bake static per-surface VAOs once during match load so walking into
+     *  this building's district never pauses to upload meshes mid-gameplay. */
+    void prewarmRenderCache() const;
 
     /**
      * Destroyed/total ratio of the floor's structural metric pieces (Pillar,

@@ -33,6 +33,9 @@ public:
      */
     void update(float dt, const Vector3& cameraPos);
 
+    /** Pre-bake static streetlight pole VAOs during match loading. */
+    void prewarmDrawCaches() const { ensurePoleCache(); }
+
     /** Draw every pole, arm, housing and emissive lens (frustum & fog culled). */
     void draw(const geom::Frustum* frustum = nullptr,
               const Vector3* cameraPos = nullptr) const;

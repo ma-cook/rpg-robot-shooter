@@ -11,6 +11,7 @@ int main(int argc, char** argv) {
     std::optional<MatchConfig> smokeConfig;
     bool aiDebugArg = false;
     bool combatSmokeArg = false;
+    bool panicSmokeArg = false;
     bool jumpSmokeArg = false;
     bool aimSmokeArg = false;
     bool dashSmokeArg = false;
@@ -30,6 +31,8 @@ int main(int argc, char** argv) {
             smokeConfig = MatchConfig::ffa(kMaxAiRobots);
         } else if (std::strcmp(argv[i], "--smoke-combat") == 0) {
             combatSmokeArg = true;
+        } else if (std::strcmp(argv[i], "--smoke-panic") == 0) {
+            panicSmokeArg = true;
         } else if (std::strcmp(argv[i], "--smoke-jump") == 0) {
             smokeConfig = MatchConfig::duel();
             jumpSmokeArg = true;
@@ -82,8 +85,17 @@ int main(int argc, char** argv) {
         SoundSystem::startBackgroundPrewarm();
     }
 
+    if (panicSmokeArg) {
+        const bool passed = runAiPanicSmokeTests();
+        SoundSystem::releaseProcessCache();
+        LightingSystem::releaseProcessCache();
+        CloseAudioDevice();
+        CloseWindow();
+        return passed ? 0 : 1;
+    }
+
     if (combatSmokeArg) {
-        const bool passed = runCombatSmokeTests();
+        const bool passed = runCombatSmokeTests() && runAiPanicSmokeTests();
         SoundSystem::releaseProcessCache();
         LightingSystem::releaseProcessCache();
         CloseAudioDevice();
@@ -598,6 +610,7 @@ int main(int argc, char** argv) {
                 pendingLayoutActive = true;
                 cutsceneFramesDrawn = 0;
                 introCutscene.start(activeConfig.starterMech);
+                introCutscene.setPostUploadHoldSec(IntroCutscene::kGameplayAlertHoldSec);
                 screen = Screen::IntroCutscene;
                 BeginDrawing();
                 introCutscene.draw();
@@ -661,10 +674,12 @@ int main(int argc, char** argv) {
                 game->aiDebug = aiDebugArg;
                 game->profileEnabled_ = profileArg;
                 game->setRenderScale3D(renderScaleSetting, autoRenderScaleSetting);
-                // Awaken inside the robot in first-person mode upon upload completion.
+                // Awaken inside the robot in first-person mode upon upload completion
+                // and immediately initiate the opening power surge & basement door breach!
                 game->cameraController.firstPerson = true;
                 game->player.rig.hideFace = true;
                 game->cameraController.syncTransformAndAim();
+                game->beginOpeningBreachSequence();
                 pauseMenu.close();
                 screen = Screen::Game;
                 continue;

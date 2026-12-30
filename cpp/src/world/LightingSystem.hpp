@@ -92,31 +92,44 @@ public:
 
     /**
      * Begin the hardware depth-only spotlight shadow atlas pass before main 3D
-     * rendering. Selects up to kMaxSpotShadows visible robot cone lights, binds
-     * the 1024x1024 depth atlas FBO, and returns the active shadow slot count.
+     * rendering. Assigns persistent 3x3 atlas slots to up to kMaxSpotShadows
+     * visible robot cone lights, marks only moved/dirty slots for refresh
+     * (player/close lights at 60 Hz; AI lights staggered up to 2 per frame),
+     * and binds the depth FBO ONLY when at least one slot needs re-rendering.
+     * @param worldRevision monotonic counter (e.g. building destruction/gate motion)
+     *                      that invalidates cached shadow tiles when occluders move.
      */
     int beginShadowAtlasPass(const Camera3D& camera,
                              const geom::Frustum* camFrustum = nullptr,
-                             bool skipOutdoorLights = false) const;
+                             bool skipOutdoorLights = false,
+                             uint64_t worldRevision = 0u) const;
 
     /** Read back the frustum/origin/radius for an active shadow slot (0..count-1). */
     [[nodiscard]] const SpotShadowSlotInfo& shadowSlotInfo(int slotIndex) const {
         return spotShadowSlots_[slotIndex];
     }
 
-    /** Set viewport & depth shader view/projection matrices for shadow slot `slotIndex`. */
+    /** True if shadow slot `slotIndex` must be re-rendered this frame. */
+    [[nodiscard]] bool shadowSlotNeedsRender(int slotIndex) const {
+        return slotIndex >= 0 && slotIndex < kMaxSpotShadows &&
+               spotShadowNeedsRender_[slotIndex];
+    }
+
+    /** Set viewport/scissor, clear tile depth & bind matrices for shadow slot `slotIndex`. */
     void beginShadowSlot(int slotIndex) const;
 
     /** Flush queued static VAOs and non-emissive dynamic cubes into the active shadow slot. */
     void flushShadowSlotMeshes() const;
 
-    /** Finish the shadow atlas pass and restore default framebuffer & viewport. */
+    /** Finish the shadow atlas pass (no-op if no slots were rendered) & restore viewport. */
     void endShadowAtlasPass(int restoreViewportW, int restoreViewportH) const;
 
     /** True if the GPU depth FBO shadow atlas initialized cleanly. */
     [[nodiscard]] bool spotShadowsReady() const { return spotShadowReady_; }
-    /** Number of robot cone lights rendered into the shadow atlas this frame. */
+    /** Number of robot cone lights assigned to shadow atlas slots this frame. */
     [[nodiscard]] int activeSpotShadowCount() const { return activeSpotShadowCount_; }
+    /** Number of shadow tiles actually re-rendered this frame (<= activeSpotShadowCount). */
+    [[nodiscard]] int lastRenderedShadowSlots() const { return lastRenderedShadowSlots_; }
 
     /**
      * Begin lighting frame: bind PBR shader and set global uniforms. Lit world
@@ -569,6 +582,19 @@ private:
     static constexpr unsigned int kSpotShadowBlockBinding = 2;
     mutable bool shadowPassActive_ = false;
     mutable int activeSpotShadowCount_ = 0;
+    mutable int lastRenderedShadowSlots_ = 0;
+    mutable uint64_t shadowFrameCounter_ = 0u;
+    mutable uint64_t lastShadowWorldRevision_ = 0u;
+    struct CachedShadowTile {
+        int lightId = -1;
+        Vector3 origin{};
+        Vector3 direction{0.0f, 0.0f, 1.0f};
+        float radius = 0.0f;
+        uint64_t lastRenderFrame = 0u;
+        bool valid = false;
+    };
+    mutable CachedShadowTile cachedShadowTiles_[kMaxSpotShadows]{};
+    mutable bool spotShadowNeedsRender_[kMaxSpotShadows]{};
     mutable SpotShadowSlotInfo spotShadowSlots_[kMaxSpotShadows]{};
     mutable Matrix spotShadowView_[kMaxSpotShadows]{};
     mutable Matrix spotShadowProj_[kMaxSpotShadows]{};

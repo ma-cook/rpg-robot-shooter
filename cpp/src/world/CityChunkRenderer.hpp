@@ -25,8 +25,8 @@
 class CityChunkRenderer {
 public:
     static constexpr float kChunkSize = 150.0f;
-    static constexpr int kMaxChunkBakesPerFrame = 2;
-    static constexpr int kMaxColdChunkBakesPerFrame = 4;
+    static constexpr int kMaxChunkBakesPerFrame = 1;
+    static constexpr int kMaxColdChunkBakesPerFrame = 1;
     static constexpr double kChunkRebakeCooldown = 0.25;
     static constexpr double kChunkReattachCooldown = 3.0;
     static constexpr float kMidLodEnterDist = kBuildingMidLodDistance + 5.0f;
@@ -60,6 +60,18 @@ public:
                              const geom::Frustum& lightFrustum,
                              const Vector3& lightOrigin,
                              float maxRange) const;
+
+    /**
+     * Incrementally pre-bake BOTH Near-LOD and Mid-LOD static VAOs for the next
+     * unbaked city chunk during match loading so walking between areas triggers
+     * zero GPU mesh uploads or unloads. Returns true while more chunks remain.
+     */
+    bool prewarmNextChunk(const std::vector<Building>& buildings) const;
+
+    /** True once every city chunk has both Near-LOD and Mid-LOD VAOs resident. */
+    [[nodiscard]] bool allChunksPrewarmed() const {
+        return prewarmCursor_ >= chunks_.size();
+    }
 
     /** Free all GPU chunk VBOs cleanly before CloseWindow(). */
     void shutdown();
@@ -122,4 +134,5 @@ private:
     mutable int lastMidLodChunks_ = 0;
     mutable int lastDetachedDrawn_ = 0;
     mutable int totalChunkBakes_ = 0;
+    mutable size_t prewarmCursor_ = 0;
 };

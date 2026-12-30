@@ -349,50 +349,77 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
         wreck.reactorConsumed = false;
         ++activeReactorCount_;
     }
-    // 10% chance a destroyed robot yields an intact lootable mech part from its body/limbs
-    // (Arm = 4t/4 slots, Leg = 5t/5 slots, Reactor = 4t/4 slots, small internals = 1t/1 slot).
-    // If the destroyed robot carried a Tier 2 part/weapon, drop its Tier 2 equivalent!
-    const int dropRoll = GetRandomValue(0, 999);
-    const int dropThreshold = static_cast<int>(std::lround(partDropChance_ * 1000.0f));
-    if (dropThreshold > 0 && dropRoll < dropThreshold) {
+    // Base 10% chance a destroyed robot yields an intact lootable mech part from its body/limbs
+    // (Arm = 4t/4 slots, Leg = 5t/5 slots, Reactor = 4t/4 slots, small internals = 1t/1 slot),
+    // with Arm and Leg drops 50% more likely (weight 3 vs base weight 2, scaling the overall
+    // drop threshold by totalWeight / (2 * poolCount) so non-limb drop rates stay unchanged
+    // while intact Arms and Legs each drop at exactly 1.5x their base probability).
+    if (partDropChance_ > 0.0f) {
         const RobotPartTiers& pt = robot.partTiers();
-        ItemId pool[8]{};
+        struct PoolEntry {
+            ItemId id = ItemId::None;
+            int weight = 2;
+        };
+        PoolEntry pool[12]{};
         int poolCount = 0;
+        int totalWeight = 0;
+        const auto addEntry = [&](ItemId id, int weight) {
+            if (poolCount >= 12) return;
+            pool[poolCount++] = PoolEntry{id, weight};
+            totalWeight += weight;
+        };
         const bool anyArmIntact = !robot.rig.armDestroyed[0] || !robot.rig.armDestroyed[1];
         const bool anyLegIntact = !robot.rig.legDestroyed[0] || !robot.rig.legDestroyed[1];
         if (anyArmIntact) {
             const bool armT2 = (!robot.rig.armDestroyed[0] && pt.armL >= 2) ||
                                (!robot.rig.armDestroyed[1] && pt.armR >= 2);
-            pool[poolCount++] = armT2 ? ItemId::PartArmT2 : ItemId::PartArm;
+            addEntry(armT2 ? ItemId::PartArmT2 : ItemId::PartArm, 3);  // 1.5x (+50%)
         }
         if (anyLegIntact) {
             const bool legT2 = (!robot.rig.legDestroyed[0] && pt.legL >= 2) ||
                                (!robot.rig.legDestroyed[1] && pt.legR >= 2);
-            pool[poolCount++] = legT2 ? ItemId::PartLegT2 : ItemId::PartLeg;
+            addEntry(legT2 ? ItemId::PartLegT2 : ItemId::PartLeg, 3);  // 1.5x (+50%)
         }
-        pool[poolCount++] = (pt.reactor >= 2) ? ItemId::PartReactorT2 : ItemId::PartReactor;
-        pool[poolCount++] = (pt.jumpJets >= 2) ? ItemId::PartJumpJetsT2 : ItemId::PartJumpJets;
+        addEntry((pt.reactor >= 2) ? ItemId::PartReactorT2 : ItemId::PartReactor, 2);
+        addEntry((pt.jumpJets >= 2) ? ItemId::PartJumpJetsT2 : ItemId::PartJumpJets, 2);
         const RobotClass cls = robot.build().robotClass;
         if (cls == RobotClass::ScoutSR1) {
-            pool[poolCount++] = (pt.dash >= 2) ? ItemId::PartDashSR1T2 : ItemId::PartDashSR1;
+            addEntry((pt.dash >= 2) ? ItemId::PartDashSR1T2 : ItemId::PartDashSR1, 2);
         } else if (cls != RobotClass::Titan) {
-            pool[poolCount++] = (pt.dash >= 2) ? ItemId::PartDashSR2T2 : ItemId::PartDashSR2;
+            addEntry((pt.dash >= 2) ? ItemId::PartDashSR2T2 : ItemId::PartDashSR2, 2);
         }
         if (cause != RobotDeathCause::HeadDestroyed) {
-            pool[poolCount++] = (pt.head >= 2) ? ItemId::PartHeadT2 : ItemId::PartHead;
+            addEntry((pt.head >= 2) ? ItemId::PartHeadT2 : ItemId::PartHead, 2);
         }
         if (pt.handWeapon >= 2 && (cls == RobotClass::Standard || cls == RobotClass::ScoutSR1)) {
-            pool[poolCount++] = ItemId::LaserPistolT2;
+            addEntry(ItemId::LaserPistolT2, 2);
         }
         if (pt.shoulderRocket >= 2 && (robot.build().shoulderRocketRight || robot.build().shoulderRocketLeft)) {
-            pool[poolCount++] = ItemId::ShoulderRocketPodT2;
+            addEntry(ItemId::ShoulderRocketPodT2, 2);
         }
         if (pt.shoulderMissile >= 2 && robot.hasShoulderMissile()) {
-            pool[poolCount++] = ItemId::ShoulderMissilePodT2;
+            addEntry(ItemId::ShoulderMissilePodT2, 2);
         }
-        if (poolCount > 0) {
-            wreck.lootPartId = pool[GetRandomValue(0, poolCount - 1)];
-            wreck.lootPartCollected = false;
+        if (poolCount > 0 && totalWeight > 0) {
+            const float effectiveChance = std::clamp(
+                partDropChance_ * (static_cast<float>(totalWeight) /
+                                   static_cast<float>(poolCount * 2)),
+                0.0f, 1.0f);
+            const int dropThreshold = static_cast<int>(std::lround(effectiveChance * 1000.0f));
+            const int dropRoll = GetRandomValue(0, 999);
+            if (dropThreshold > 0 && dropRoll < dropThreshold) {
+                int pick = GetRandomValue(0, totalWeight - 1);
+                ItemId chosen = pool[poolCount - 1].id;
+                for (int i = 0; i < poolCount; ++i) {
+                    if (pick < pool[i].weight) {
+                        chosen = pool[i].id;
+                        break;
+                    }
+                    pick -= pool[i].weight;
+                }
+                wreck.lootPartId = chosen;
+                wreck.lootPartCollected = false;
+            }
         }
     }
     wrecks_.push_back(wreck);
@@ -922,10 +949,11 @@ std::optional<SalvageSystem::ExamineTarget> SalvageSystem::findExamineTarget(
         // Subtle priority bonus when pointing at the matching limb (arm/leg) for a part drop.
         float partBonus = 0.0f;
         if (hasPart) {
-            if (wreck.lootPartId == ItemId::PartArm &&
+            if ((wreck.lootPartId == ItemId::PartArm || wreck.lootPartId == ItemId::PartArmT2) &&
                 (piece.kind == PieceKind::ArmLeft || piece.kind == PieceKind::ArmRight)) {
                 partBonus = -1.2f;
-            } else if (wreck.lootPartId == ItemId::PartLeg && piece.kind == PieceKind::Legs) {
+            } else if ((wreck.lootPartId == ItemId::PartLeg || wreck.lootPartId == ItemId::PartLegT2) &&
+                       piece.kind == PieceKind::Legs) {
                 partBonus = -1.2f;
             }
         }

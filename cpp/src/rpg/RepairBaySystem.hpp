@@ -120,6 +120,9 @@ public:
     /** Close any open 2D popup without taking action. */
     void closeModal();
 
+    /** Pre-bake static repair bay VAOs during match loading. */
+    void prewarmDrawCaches(const LightingSystem& lighting) const;
+
     /** Programmatic / UI-triggered repair of a damaged bay (costs 5.0t scrap). */
     bool repairDamagedBay(int bayIndex, Inventory& inventory, LightingSystem* lighting);
 

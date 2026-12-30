@@ -1913,6 +1913,23 @@ void RepairBaySystem::drawDamagedBay3D(const Bay& bay, const LightingSystem& lig
     }
 }
 
+void RepairBaySystem::prewarmDrawCaches(const LightingSystem& lighting) const {
+    for (const Bay& bay : bays_) {
+        if (!bay.cacheBuilt || bay.cacheDamaged != bay.damaged) {
+            BakedSurfaceBuffers buf;
+            if (bay.damaged) {
+                drawDamagedBay3D(bay, lighting, 0.0f, &buf);
+            } else {
+                drawOperationalBay3D(bay, lighting, 0.0f, false, &buf);
+            }
+            if (!bay.staticCache) bay.staticCache = std::make_unique<StaticCubeMeshCache>();
+            uploadBakedSurfaceBuffers(buf, *bay.staticCache);
+            bay.cacheBuilt = true;
+            bay.cacheDamaged = bay.damaged;
+        }
+    }
+}
+
 void RepairBaySystem::draw(const LightingSystem& lighting, const geom::Frustum* frustum,
                            float timeSec, const Vector3* cameraPos) const {
     const float fogMaxSq = (LightingSystem::kFogEnd + 24.0f) * (LightingSystem::kFogEnd + 24.0f);

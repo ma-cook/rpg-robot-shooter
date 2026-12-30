@@ -223,6 +223,11 @@ public:
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
               const Vector3& cameraPos, float timeSec) const;
 
+    /** Pre-bake static fortress VAO during match loading. */
+    void prewarmDrawCaches(const LightingSystem& lighting) const {
+        if (spec_.enabled) ensureStaticCache(lighting);
+    }
+
     /** Draw additive factory assembly glows, power coils, and turret optics. */
     void drawEffects(const Vector3& cameraPos, float timeSec) const;
 

@@ -26,6 +26,7 @@
 #include "robot/RobotFactory.hpp"
 #include "world/BuildingFactory.hpp"
 
+class Arena;
 class DamageSystem;
 struct Damageable;
 class Highway;
@@ -71,6 +72,9 @@ public:
      */
     void setHighway(Highway* highway);
 
+    /** Optional Arena reference so falling/destroyed pieces sync contiguous ray bounds. */
+    void setArena(Arena* arena) { arena_ = arena; }
+
     /**
      * Callback fired once when a standing building is structurally destroyed
      * (ground-floor collapse or >45% total structural loss).
@@ -114,6 +118,7 @@ private:
 
     std::vector<Building>* buildings_ = nullptr;
     Highway* highway_ = nullptr;
+    Arena* arena_ = nullptr;
     DamageSystem& damageSystem_;
 
     /** Piece → building index in *buildings_ (or -1 for the highway). */

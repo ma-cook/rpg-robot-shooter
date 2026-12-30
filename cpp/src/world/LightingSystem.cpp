@@ -23,6 +23,7 @@ extern "C" __declspec(dllimport) void __stdcall glColorMask(unsigned char r,
 extern "C" __declspec(dllimport) void __stdcall glDepthFunc(unsigned int func);
 extern "C" __declspec(dllimport) void __stdcall glDepthMask(unsigned char flag);
 extern "C" __declspec(dllimport) void __stdcall glViewport(int x, int y, int width, int height);
+extern "C" __declspec(dllimport) void __stdcall glScissor(int x, int y, int width, int height);
 extern "C" __declspec(dllimport) void __stdcall glClear(unsigned int mask);
 extern "C" __declspec(dllimport) void __stdcall glEnable(unsigned int cap);
 extern "C" __declspec(dllimport) void __stdcall glDisable(unsigned int cap);
@@ -54,6 +55,7 @@ constexpr unsigned int kGlLess = 0x0201u;
 constexpr unsigned int kGlLequal = 0x0203u;
 constexpr unsigned int kGlDepthBufferBit = 0x00000100u;
 constexpr unsigned int kGlDepthTest = 0x0B71u;
+constexpr unsigned int kGlScissorTest = 0x0C11u;
 constexpr unsigned int kGlPolygonOffsetFill = 0x8037u;
 constexpr unsigned int kGlTexture2D = 0x0DE1u;
 constexpr unsigned int kGlDepthComponent = 0x1902u;
@@ -787,10 +789,25 @@ void LightingSystem::cacheUniformLocations() {
 
 int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
                                          const geom::Frustum* camFrustum,
-                                         bool skipOutdoorLights) const {
+                                         bool skipOutdoorLights,
+                                         uint64_t worldRevision) const {
     activeSpotShadowCount_ = 0;
+    lastRenderedShadowSlots_ = 0;
     shadowPassActive_ = false;
+    for (int s = 0; s < kMaxSpotShadows; ++s) {
+        spotShadowNeedsRender_[s] = false;
+        spotShadowSlots_[s].lightId = -1;
+    }
     if (!ready_ || !spotShadowReady_ || spotShadowFbo_ == 0 || !depthOnlyReady_) return 0;
+
+    ++shadowFrameCounter_;
+    const bool worldChanged = (worldRevision != lastShadowWorldRevision_);
+    lastShadowWorldRevision_ = worldRevision;
+    if (worldChanged) {
+        for (int s = 0; s < kMaxSpotShadows; ++s) {
+            cachedShadowTiles_[s].valid = false;
+        }
+    }
 
     const float aspect =
         static_cast<float>(std::max(1, GetScreenWidth())) /
@@ -801,6 +818,7 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
 
     struct ShadowCandidate {
         const PointLight* light = nullptr;
+        float distToCam = 0.0f;
         float sortKey = 0.0f;
     };
     ShadowCandidate cands[kMaxPointLightsHard];
@@ -818,7 +836,7 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
         const float dist = Vector3Distance(camera.position, light.position);
         const float key = (light.reserved ? -1000.0f : 0.0f) + dist;
         if (candCount < kMaxPointLightsHard) {
-            cands[candCount++] = ShadowCandidate{&light, key};
+            cands[candCount++] = ShadowCandidate{&light, dist, key};
         }
     }
     if (candCount == 0) return 0;
@@ -828,23 +846,123 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
                   return a.sortKey < b.sortKey;
               });
     const int count = std::min(candCount, kMaxSpotShadows);
+
+    // Persistent tile assignment: keep each active light in its existing atlas
+    // tile whenever possible so stationary lights reuse their cached depth map
+    // with zero re-rendering, and assign newly visible lights to free tiles.
+    const ShadowCandidate* slotAssigned[kMaxSpotShadows]{};
+    bool candAssigned[kMaxSpotShadows]{};
+    for (int c = 0; c < count; ++c) {
+        const int lid = cands[c].light->id;
+        for (int s = 0; s < kMaxSpotShadows; ++s) {
+            if (slotAssigned[s] == nullptr && cachedShadowTiles_[s].valid &&
+                cachedShadowTiles_[s].lightId == lid) {
+                slotAssigned[s] = &cands[c];
+                candAssigned[c] = true;
+                break;
+            }
+        }
+    }
+    for (int c = 0; c < count; ++c) {
+        if (candAssigned[c]) continue;
+        for (int s = 0; s < kMaxSpotShadows; ++s) {
+            if (slotAssigned[s] == nullptr) {
+                slotAssigned[s] = &cands[c];
+                candAssigned[c] = true;
+                break;
+            }
+        }
+    }
+
     constexpr int kGrid = 3;
     const float invAtlas = 1.0f / static_cast<float>(kSpotShadowAtlasSize);
     const float tileUv = static_cast<float>(kSpotShadowTileSize) * invAtlas;
-
     float* vpOut = spotShadowUploadScratch_.data();
     float* rectOut = vpOut + kMaxSpotShadows * 16;
 
-    for (int s = 0; s < count; ++s) {
-        const PointLight& light = *cands[s].light;
+    // Identify which slots MUST refresh immediately (new/invalid tile, or
+    // player/close spotlight <= 24u that moved/rotated) vs staggered AI slots
+    // (capped at 2 AI tile re-renders per frame, stalest/closest first).
+    struct StaggerCandidate {
+        int slot = -1;
+        uint64_t age = 0u;
+        float dist = 0.0f;
+    };
+    StaggerCandidate aiDirty[kMaxSpotShadows]{};
+    int aiDirtyCount = 0;
+    int maxUsedSlot = -1;
+
+    for (int s = 0; s < kMaxSpotShadows; ++s) {
+        if (slotAssigned[s] == nullptr) {
+            cachedShadowTiles_[s].valid = false;
+            cachedShadowTiles_[s].lightId = -1;
+            continue;
+        }
+        maxUsedSlot = s;
+        const ShadowCandidate& sc = *slotAssigned[s];
+        const PointLight& light = *sc.light;
         const Vector3 dir = Vector3Normalize(light.spotDirection);
-        const Vector3 up = std::fabs(dir.y) > 0.96f ? Vector3{1.0f, 0.0f, 0.0f}
-                                                    : Vector3{0.0f, 1.0f, 0.0f};
+        const CachedShadowTile& prev = cachedShadowTiles_[s];
+        const bool sameLight = prev.valid && prev.lightId == light.id;
+        const float posDeltaSq =
+            sameLight ? Vector3DistanceSqr(light.position, prev.origin) : 1e9f;
+        const float dirDot =
+            sameLight ? Vector3DotProduct(dir, prev.direction) : -1.0f;
+        const float radDelta =
+            sameLight ? std::fabs(light.radius - prev.radius) : 1e9f;
+        const uint64_t age =
+            sameLight ? (shadowFrameCounter_ - prev.lastRenderFrame) : 999u;
+
+        // Player / very close headlights refresh at full 60 Hz whenever moved/aimed.
+        const bool isHighPriority = (sc.distToCam <= 24.0f);
+        bool renderNow = false;
+        if (!sameLight || radDelta > 0.25f) {
+            renderNow = true;
+        } else if (isHighPriority) {
+            renderNow = (posDeltaSq > 0.04f * 0.04f) || (dirDot < 0.99985f) || (age >= 12u);
+        } else {
+            const bool aiMoved = (posDeltaSq > 0.35f * 0.35f) || (dirDot < 0.9965f) || (age >= 10u);
+            if (aiMoved) {
+                aiDirty[aiDirtyCount++] = StaggerCandidate{s, age, sc.distToCam};
+            }
+        }
+        spotShadowNeedsRender_[s] = renderNow;
+    }
+
+    // Stagger distant AI shadow refreshes to at most 2 tiles per frame (stalest
+    // & closest first) so heavy multi-robot brawls never run 9 shadow passes/frame.
+    if (aiDirtyCount > 0) {
+        std::sort(aiDirty, aiDirty + aiDirtyCount,
+                  [](const StaggerCandidate& a, const StaggerCandidate& b) {
+                      if (a.age != b.age) return a.age > b.age;
+                      return a.dist < b.dist;
+                  });
+        constexpr int kMaxStaggeredAiPerFrame = 2;
+        const int allow = std::min(aiDirtyCount, kMaxStaggeredAiPerFrame);
+        for (int i = 0; i < allow; ++i) {
+            spotShadowNeedsRender_[aiDirty[i].slot] = true;
+        }
+    }
+
+    int anyToRender = 0;
+    for (int s = 0; s <= maxUsedSlot; ++s) {
+        if (slotAssigned[s] == nullptr) continue;
+        const PointLight& light = *slotAssigned[s]->light;
+        const bool willRender = spotShadowNeedsRender_[s];
+        // Use the light's CURRENT pose if rendering this frame, or its CACHED
+        // pose if reusing its depth tile so shadow projection matches the tile!
+        const Vector3 usePos = willRender ? light.position : cachedShadowTiles_[s].origin;
+        const Vector3 useDir =
+            willRender ? Vector3Normalize(light.spotDirection) : cachedShadowTiles_[s].direction;
+        const float useRad = willRender ? light.radius : cachedShadowTiles_[s].radius;
+
+        const Vector3 up = std::fabs(useDir.y) > 0.96f ? Vector3{1.0f, 0.0f, 0.0f}
+                                                       : Vector3{0.0f, 1.0f, 0.0f};
         const float halfAngle = std::acos(std::clamp(light.spotCosOuter, 0.2f, 0.998f));
         const float fovY = std::clamp(halfAngle * 2.0f + 0.07f, 0.25f, 2.35f);
         const float zNear = 0.65f;
-        const float zFar = std::max(4.0f, light.radius + 1.0f);
-        const Matrix view = MatrixLookAt(light.position, Vector3Add(light.position, dir), up);
+        const float zFar = std::max(4.0f, useRad + 1.0f);
+        const Matrix view = MatrixLookAt(usePos, Vector3Add(usePos, useDir), up);
         const Matrix proj = MatrixPerspective(fovY, 1.0f, zNear, zFar);
         const Matrix vp = MatrixMultiply(view, proj);
 
@@ -852,12 +970,17 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
         spotShadowProj_[s] = proj;
         SpotShadowSlotInfo& info = spotShadowSlots_[s];
         info.lightId = light.id;
-        info.origin = light.position;
-        info.direction = dir;
-        info.radius = light.radius;
+        info.origin = usePos;
+        info.direction = useDir;
+        info.radius = useRad;
         info.frustum = geom::Frustum::fromViewProj(vp);
 
-        // OpenGL std140 mat4 is column-major -> MatrixToFloatV transposes raylib's row-major Matrix.
+        if (willRender) {
+            cachedShadowTiles_[s] = CachedShadowTile{
+                light.id, usePos, useDir, useRad, shadowFrameCounter_, true};
+            ++anyToRender;
+        }
+
         const float16 colMajor = MatrixToFloatV(vp);
         std::memcpy(vpOut + static_cast<size_t>(s) * 16u, colMajor.v, 16u * sizeof(float));
 
@@ -869,24 +992,29 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
         rectOut[s * 4 + 3] = tileUv;
     }
 
-    activeSpotShadowCount_ = count;
+    activeSpotShadowCount_ = maxUsedSlot + 1;
+    lastRenderedShadowSlots_ = anyToRender;
+    if (anyToRender == 0) {
+        // Every active shadow tile is already up-to-date: skip binding the FBO completely!
+        return activeSpotShadowCount_;
+    }
+
     shadowPassActive_ = true;
     shadowStaticMeshes_.clear();
     pendingShadowCubes_.clear();
 
     rlDrawRenderBatchActive();
     pglBindFramebuffer(kGlFramebuffer, spotShadowFbo_);
-    glViewport(0, 0, kSpotShadowAtlasSize, kSpotShadowAtlasSize);
     glColorMask(0, 0, 0, 0);
     glEnable(kGlDepthTest);
+    glEnable(kGlScissorTest);
     glDepthMask(1);
     glDepthFunc(kGlLess);
-    glClear(kGlDepthBufferBit);
     glEnable(kGlPolygonOffsetFill);
     glPolygonOffset(1.8f, 3.5f);
     rlEnableShader(depthOnlyShader_.id);
     rlSetUniformMatrix(depthMatModelLoc_, MatrixIdentity());
-    return count;
+    return activeSpotShadowCount_;
 }
 
 void LightingSystem::beginShadowSlot(int slotIndex) const {
@@ -894,8 +1022,11 @@ void LightingSystem::beginShadowSlot(int slotIndex) const {
     constexpr int kGrid = 3;
     const int col = slotIndex % kGrid;
     const int row = slotIndex / kGrid;
-    glViewport(col * kSpotShadowTileSize, row * kSpotShadowTileSize,
-               kSpotShadowTileSize, kSpotShadowTileSize);
+    const int vx = col * kSpotShadowTileSize;
+    const int vy = row * kSpotShadowTileSize;
+    glViewport(vx, vy, kSpotShadowTileSize, kSpotShadowTileSize);
+    glScissor(vx, vy, kSpotShadowTileSize, kSpotShadowTileSize);
+    glClear(kGlDepthBufferBit);
     rlEnableShader(depthOnlyShader_.id);
     rlSetUniformMatrix(depthMatModelLoc_, MatrixIdentity());
     rlSetUniformMatrix(depthMatViewLoc_, spotShadowView_[slotIndex]);
@@ -963,6 +1094,7 @@ void LightingSystem::endShadowAtlasPass(int restoreViewportW, int restoreViewpor
     shadowPassActive_ = false;
     shadowStaticMeshes_.clear();
     pendingShadowCubes_.clear();
+    glDisable(kGlScissorTest);
     glDisable(kGlPolygonOffsetFill);
     glColorMask(1, 1, 1, 1);
     glDepthMask(1);

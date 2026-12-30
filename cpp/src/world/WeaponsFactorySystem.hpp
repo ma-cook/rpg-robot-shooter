@@ -137,6 +137,9 @@ public:
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
               const Vector3& cameraPos, float timeSec) const;
 
+    /** Pre-bake all Weapons Factory zone VAOs during match loading. */
+    void prewarmDrawCaches() const;
+
     [[nodiscard]] const std::vector<std::unique_ptr<BuildingPiece>>& destructiblePieces() const {
         return destructiblePieces_;
     }

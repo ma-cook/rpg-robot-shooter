@@ -469,6 +469,60 @@ void HUD::draw() {
     // viewport naturally without obscuring HUD text, minimap, or status panels.
     drawHitEdgeGlow();
 
+    // Opening New-Game power-surge screen-edge electric cyan aura + status bar.
+    if (openingSurgeActive_ && !gameOver_) {
+        const int sw = GetScreenWidth();
+        const int sh = GetScreenHeight();
+        const float now = static_cast<float>(GetTime());
+        const float pulse = 0.55f + 0.45f * std::sin(now * 9.5f);
+        ensureHitGlowResources();
+        if (hitGlowShader_.id != 0 && hitGlowColorLoc_ != -1 && hitGlowInvSizeLoc_ != -1) {
+            const float surgeCol[4] = {0.22f, 0.86f, 1.0f, 0.35f + 0.35f * pulse};
+            const float invSize[2] = {1.0f / static_cast<float>(std::max(1, sw)),
+                                      1.0f / static_cast<float>(std::max(1, sh))};
+            SetShaderValue(hitGlowShader_, hitGlowColorLoc_, surgeCol, SHADER_UNIFORM_VEC4);
+            SetShaderValue(hitGlowShader_, hitGlowInvSizeLoc_, invSize, SHADER_UNIFORM_VEC2);
+            if (hitGlowTimeLoc_ != -1) {
+                SetShaderValue(hitGlowShader_, hitGlowTimeLoc_, &now, SHADER_UNIFORM_FLOAT);
+            }
+            BeginBlendMode(BLEND_ALPHA);
+            BeginShaderMode(hitGlowShader_);
+            DrawRectangle(0, 0, sw, sh, WHITE);
+            EndShaderMode();
+            EndBlendMode();
+        }
+        const int boxW = std::min(500, sw - 80);
+        const int boxH = 84;
+        const int boxX = (sw - boxW) / 2;
+        const int boxY = sh - 178;
+        DrawRectangle(boxX, boxY, boxW, boxH, Color{8, 20, 30, 215});
+        DrawRectangleLinesEx(
+            Rectangle{static_cast<float>(boxX), static_cast<float>(boxY),
+                      static_cast<float>(boxW), static_cast<float>(boxH)},
+            2.0f, Color{88, 232, 255, static_cast<unsigned char>(180 + 75 * pulse)});
+        const int pct = std::clamp(static_cast<int>(std::lround(openingSurgeProgress_ * 100.0f)), 0, 100);
+        const char* hdr = TextFormat("POWER SURGE ACTIVATING  %3d%%", pct);
+        const int hw = MeasureText(hdr, 20);
+        DrawText(hdr, boxX + (boxW - hw) / 2, boxY + 11, 20, Color{130, 245, 255, 255});
+
+        const int barX = boxX + 20;
+        const int barY = boxY + 38;
+        const int barW = boxW - 40;
+        const int barH = 18;
+        DrawRectangle(barX, barY, barW, barH, Color{10, 28, 38, 255});
+        DrawRectangleLinesEx(
+            Rectangle{static_cast<float>(barX), static_cast<float>(barY),
+                      static_cast<float>(barW), static_cast<float>(barH)},
+            1.5f, Color{72, 208, 242, 225});
+        const int fillW = static_cast<int>(std::lround(static_cast<float>(barW - 4) * openingSurgeProgress_));
+        if (fillW > 0) {
+            DrawRectangle(barX + 2, barY + 2, fillW, barH - 4, Color{74, 226, 255, 240});
+        }
+        const char* sub = "LOCOMOTION LOCKED  |  HOSTILE BREACH DETECTED";
+        const int swSub = MeasureText(sub, 12);
+        DrawText(sub, boxX + (boxW - swSub) / 2, boxY + 62, 12, Color{255, 132, 92, 240});
+    }
+
     if (!minimapWorld_.empty()) drawMinimap();
 
     // --- Top-left Following Ally sectional health icon (beside radar) --------

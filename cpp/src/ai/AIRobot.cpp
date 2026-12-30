@@ -319,6 +319,13 @@ void AIRobot::updateLod(const std::vector<AiTargetSnapshot>& targets, float dt) 
 
 void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     if (dt <= 0.0f) return;
+    if (panicTimer_ > 0.0f) {
+        panicTimer_ = std::max(0.0f, panicTimer_ - dt);
+        if (panicTimer_ <= 0.0f) {
+            // Force immediate re-think on panic exit so the robot stands back up right away.
+            thinkAccumulator_ = kAiThinkInterval * 2.0f;
+        }
+    }
     updateLod(targets, dt);
     const float thinkInterval =
         thinkIntervalFor(lod_) * (lod_ == AiLod::Active ? crowdThinkScale_ : 1.0f);
@@ -337,6 +344,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
             (build().shoulderRocketRight || build().shoulderRocketLeft) &&
                 rocketCooldownTimer_ <= 0.0f,
             build().shoulderArtillery && artilleryCooldownTimer_ <= 0.0f,
+            isPanicking(),
         };
         cachedIntent_ = tactics_.update(thinkDt, self, targets, lod_);
         hasThinkIntent_ = true;
@@ -589,7 +597,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         hasThinkIntent_ = true;
         // Nearby fallen glowing reactor: walk directly over the cracked torso and
     // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
-    if (reactorSeekActive_ && health > 0.0f) {
+    if (reactorSeekActive_ && health > 0.0f && !isPanicking()) {
         const float dx = reactorSeekPos_.x - position.x;
         const float dz = reactorSeekPos_.z - position.z;
         const float distXz = std::sqrt(dx * dx + dz * dz);
@@ -624,18 +632,28 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         return;
     }
 
-    // Factory-built replacement march: walk out of the factory bay, through
-    // the base blast gate, and navigate to the destroyed robot's location to
-    // take up its search area (yields immediately if engaged in combat).
+    // Factory-built replacement march (and scripted basement breach march):
+    // walk along waypoints; when scriptedBreachHold_ is active, hold fire and
+    // march cleanly without yielding to combat until released.
+    if (scriptedBreachHold_) {
+        lod_ = AiLod::Active;
+        activeTimer_ = std::max(activeTimer_, 2.0f);
+        cachedIntent_.fire = false;
+        cachedIntent_.fireRocket = false;
+        cachedIntent_.fireArtillery = false;
+        cachedIntent_.dash = false;
+        cachedIntent_.jump = false;
+        cachedIntent_.crouch = false;
+    }
     if (marchIndex_ < marchWaypoints_.size() &&
-        (!hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
+        (scriptedBreachHold_ || !hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
         activeTimer_ = std::max(activeTimer_, 0.5f);
         const bool isFinalLeg = (marchIndex_ + 1 == marchWaypoints_.size());
         const Vector3& goal = marchWaypoints_[marchIndex_];
         const float dxGoal = goal.x - position.x;
         const float dzGoal = goal.z - position.z;
         const float goalDist = std::sqrt(dxGoal * dxGoal + dzGoal * dzGoal);
-        const float arriveDist = isFinalLeg ? 9.0f : 5.0f;
+        const float arriveDist = scriptedBreachHold_ ? 3.0f : (isFinalLeg ? 9.0f : 5.0f);
         if (goalDist <= arriveDist) {
             ++marchIndex_;
             marchNavPath_.clear();
@@ -645,10 +663,15 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                 marchIndex_ = 0;
                 setSearchAnchor(marchSearchCenter_);
                 setSearchCenter(marchSearchCenter_);
+                if (scriptedBreachHold_) {
+                    cachedIntent_.moveDir = Vector3{};
+                }
             }
         } else {
             Vector3 steerTarget = goal;
-            if (isFinalLeg && tacticalMap_ != nullptr && tacticalMap_->ready()) {
+            // Skip surface TacticalMap A* when underground in the basement (y < -1).
+            const bool undergroundLeg = (position.y < -1.0f || goal.y < -1.0f);
+            if (!undergroundLeg && isFinalLeg && tacticalMap_ != nullptr && tacticalMap_->ready()) {
                 marchRepathTimer_ -= dt;
                 if (marchRepathTimer_ <= 0.0f || marchNavPath_.empty()) {
                     marchRepathTimer_ = 3.0f;
@@ -677,10 +700,13 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                 cachedIntent_.moveDir = dir;
                 cachedIntent_.aimPoint = Vector3Add(
                     position, Vector3{dir.x * 24.0f, build().shoulderY, dir.z * 24.0f});
-                cachedIntent_.armRaise = 0.0f;
+                cachedIntent_.armRaise = scriptedBreachHold_ ? 0.55f : 0.0f;
                 cachedIntent_.crouch = false;
             }
         }
+    } else if (scriptedBreachHold_) {
+        cachedIntent_.moveDir = Vector3{};
+        cachedIntent_.armRaise = 0.55f;
     } else if (!patrolWaypoints_.empty() &&
                (!hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
         // Looping multi-floor interior patrol (East Weapons Factory buildings):
@@ -708,7 +734,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
 
     // Nearby fallen glowing reactor: walk directly over the cracked torso and
     // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
-    if (reactorSeekActive_ && health > 0.0f) {
+    if (reactorSeekActive_ && health > 0.0f && !isPanicking()) {
         const float dx = reactorSeekPos_.x - position.x;
         const float dz = reactorSeekPos_.z - position.z;
         const float distXz = std::sqrt(dx * dx + dz * dz);
@@ -1341,20 +1367,27 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
         lod_ == AiLod::Dormant) {
         return;
     }
+    if (isPanicking() && cachedIntent_.crouch) {
+        return;
+    }
 
     // Independently acquire the closest living hostile within 350u rifle range
-    // (prioritizing the player so the shoulder turret tracks and engages
-    // independently of the Titan's facing yaw and other weaponry).
+    // (or any living AI robot inside detection range when panicking).
     const Vector3 pivotW = rig.shoulderTurretPivotWorld();
     const AiTargetSnapshot* bestTarget = nullptr;
     float bestScore = 1e30f;
     for (const AiTargetSnapshot& candidate : targets) {
-        if (candidate.entity == nullptr || candidate.dead || candidate.teamId == teamId) {
+        if (candidate.entity == nullptr || candidate.entity == this || candidate.dead) {
+            continue;
+        }
+        if (isPanicking()) {
+            if (candidate.isPlayer) continue;
+        } else if (candidate.teamId == teamId) {
             continue;
         }
         const float dist = Vector3Distance(pivotW, candidate.position);
         if (dist > LaserSystem::kRifleRange || dist < 4.0f) continue;
-        const float score = dist - (candidate.isPlayer ? 80.0f : 0.0f);
+        const float score = dist - (!isPanicking() && candidate.isPlayer ? 80.0f : 0.0f);
         if (score < bestScore) {
             bestScore = score;
             bestTarget = &candidate;
@@ -1467,7 +1500,7 @@ void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapsho
     rig.shoulderMissileLoaded = (missileCooldownTimer_ <= 0.0f);
 
     if (health <= 0.0f || parts[static_cast<int>(RobotPart::Torso)].destroyed ||
-        lod_ == AiLod::Dormant) {
+        lod_ == AiLod::Dormant || (isPanicking() && cachedIntent_.crouch)) {
         missileLock_.reset();
         return;
     }
@@ -1764,9 +1797,24 @@ void AIRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     }
 }
 
-void AIRobot::takeShieldDamage(float /*absorbed*/, const Vector3& /*hitPoint*/) {
+void AIRobot::takeShieldDamage(float absorbed, const Vector3& /*hitPoint*/) {
     if (health > 0.0f) rig.shieldFlashTimer = kShieldFlashTime;
     activeTimer_ = kLodCombatMemory;  // shield absorbed a hit: full sim
+
+    // New Game panic trigger: when shields drop from > 0 to 0, roll a 20% chance
+    // to enter Panic for 20 seconds (attacking any nearby AI robot or crouching still).
+    if (panicEnabled_ && health > 0.0f && absorbed > 0.0f &&
+        shield <= 0.0f && panicTimer_ <= 0.0f) {
+        const bool triggered =
+            (panicRollOverride_ > 0)
+                ? true
+                : ((panicRollOverride_ < 0) ? false : (GetRandomValue(0, 99) < 20));
+        if (triggered) {
+            panicTimer_ = kPanicDuration;
+            activeTimer_ = std::max(activeTimer_, kPanicDuration);
+            thinkAccumulator_ = kAiThinkInterval * 2.0f;  // react on the very next update
+        }
+    }
 }
 
 void AIRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitPoint*/) {

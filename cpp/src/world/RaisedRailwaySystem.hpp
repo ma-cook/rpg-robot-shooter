@@ -62,6 +62,9 @@ public:
                               Vector3* normalOut = nullptr) const;
 
     // --- Rendering -----------------------------------------------------------
+    void prewarmDrawCaches() const {
+        if (spec_.enabled) ensureStaticCache();
+    }
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
               const Vector3& cameraPos, float timeSec) const;
 

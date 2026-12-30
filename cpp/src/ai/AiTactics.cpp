@@ -183,6 +183,7 @@ void AiTactics::enterState(AiState state, const AiSelfSnapshot& self,
 }
 
 bool AiTactics::findCover(const AiSelfSnapshot& self, const AiTargetSnapshot& player) {
+    if (self.position.y < -1.0f) return false;
     if (!map_->ready() || !map_->isWalkable(self.position)) return false;
 
     const Vector3 playerChest =
@@ -222,6 +223,7 @@ bool AiTactics::findCover(const AiSelfSnapshot& self, const AiTargetSnapshot& pl
 }
 
 bool AiTactics::findFlank(const AiSelfSnapshot& self, const AiTargetSnapshot& player) {
+    if (self.position.y < -1.0f) return false;
     if (!map_->ready()) return false;
 
     Vector3 playerForward = normalizeXz(player.aimDirection);
@@ -386,6 +388,14 @@ std::optional<Vector3> AiTactics::findClearShotPoint(
 }
 
 Vector3 AiTactics::navigateTo(const Vector3& destination, const AiSelfSnapshot& self) {
+    if (self.position.y < -1.0f && destination.y < -1.0f) {
+        // Underground basement hall: steer directly instead of querying surface A*.
+        const float dx = destination.x - self.position.x;
+        const float dz = destination.z - self.position.z;
+        const float dist = std::sqrt(dx * dx + dz * dz);
+        if (dist < 0.8f) return Vector3{};
+        return Vector3{dx / dist, 0.0f, dz / dist};
+    }
     Vector3 target = destination;
     // Snap within the destination's own layer: a deck point must not fall
     // back to the ground below it.
@@ -493,6 +503,126 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
 
     const Vector3 selfChest =
         Vector3Add(self.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
+
+    // Panic state (20% chance for 20s when an AI robot's shields hit 0 in New Game):
+    // attack the nearest living AI robot inside detection range (even same-team AI),
+    // or crouch completely still if no AI robot is nearby.
+    if (self.panicking && self.health > 0.0f) {
+        state_ = AiState::Panic;
+        intent_.state = AiState::Panic;
+        debug_.state = AiState::Panic;
+        debug_.lod = lod_;
+
+        const float detectRange =
+            (self.robotClass == RobotClass::Titan) ? RocketSystem::kArtilleryMaxRange
+                                                   : kSensorRange;
+        const AiTargetSnapshot* bestVisibleAi = nullptr;
+        const AiTargetSnapshot* bestNearbyAi = nullptr;
+        float bestVisibleDist = 1e30f;
+        float bestNearbyDist = 1e30f;
+
+        for (const AiTargetSnapshot& candidate : targets) {
+            if (candidate.entity == nullptr || candidate.entity == self.entity) continue;
+            if (candidate.dead || candidate.isPlayer) continue;
+            const float distance = distanceXz(self.position, candidate.position);
+            if (distance > detectRange) continue;
+
+            if (distance < bestNearbyDist) {
+                bestNearbyDist = distance;
+                bestNearbyAi = &candidate;
+            }
+            const Vector3 targetChest =
+                Vector3Add(candidate.position, Vector3{0.0f, kCoverChestHeight, 0.0f});
+            if (map_->lineOfSight(selfChest, targetChest) && distance < bestVisibleDist) {
+                bestVisibleDist = distance;
+                bestVisibleAi = &candidate;
+            }
+        }
+
+        const AiTargetSnapshot* panicTarget =
+            (bestVisibleAi != nullptr) ? bestVisibleAi : bestNearbyAi;
+        if (panicTarget != nullptr) {
+            const bool hasLos = (bestVisibleAi != nullptr);
+            const float dist = hasLos ? bestVisibleDist : bestNearbyDist;
+            targetEntity_ = panicTarget->entity;
+            lastKnown_ = panicTarget->position;
+            hasLastKnown_ = true;
+            timeSinceSeen_ = 0.0f;
+
+            const RobotPart aimPart = chooseTargetPart(self, *panicTarget, dist, dt);
+            const Vector3 aimBase = targetPartAimPoint(*panicTarget, aimPart);
+            const float leadTime = std::min(dist / kLeadBoltSpeed, 0.5f) * kLeadFactor;
+            Vector3 leadOffset = Vector3Scale(panicTarget->velocity, leadTime);
+            const float leadLen = Vector3Length(leadOffset);
+            if (leadLen > kLeadMaxDistance && leadLen > 1e-4f) {
+                leadOffset = Vector3Scale(leadOffset, kLeadMaxDistance / leadLen);
+            }
+            intent_.aimedPart = aimPart;
+            intent_.aimPoint = Vector3Add(aimBase, leadOffset);
+            intent_.armRaise = 1.0f;
+            intent_.crouch = false;
+
+            const Vector3 toTarget = normalizeXz(Vector3Subtract(panicTarget->position, self.position));
+            if (hasLos) {
+                clearPath();
+                const float desiredMax = std::min(self.weaponRange * 0.85f, kFireRange * 0.85f);
+                if (dist > desiredMax) {
+                    intent_.moveDir = toTarget;
+                } else if (dist < kTooCloseDistance) {
+                    intent_.moveDir = Vector3Scale(toTarget, -1.0f);
+                } else {
+                    const float strafeSign = ((static_cast<int>(aimTime_ * 0.7f) & 1) == 0) ? 1.0f : -1.0f;
+                    intent_.moveDir = Vector3{-toTarget.z * strafeSign, 0.0f, toTarget.x * strafeSign};
+                }
+                const Vector3 fwd = horizontalForward(self.yaw);
+                const float aimDot = fwd.x * toTarget.x + fwd.z * toTarget.z;
+                if (dist <= self.weaponRange && fireCooldown_ <= 0.0f && aimDot >= 0.85f) {
+                    intent_.fire = true;
+                    fireCooldown_ = 0.28f;
+                }
+                if (self.hasShoulderRockets && dist <= 180.0f && aimDot >= 0.88f) {
+                    intent_.fireRocket = true;
+                }
+                if (self.hasArtillery && dist >= 35.0f &&
+                    dist <= RocketSystem::kArtilleryMaxRange && aimDot >= 0.88f) {
+                    intent_.fireArtillery = true;
+                    intent_.artilleryTarget = panicTarget->position;
+                }
+            } else {
+                intent_.moveDir = navigateTo(panicTarget->position, self);
+            }
+
+            debug_.hasTarget = true;
+            debug_.targetVisible = hasLos;
+            debug_.targetIsPlayer = false;
+            debug_.targetTeam = panicTarget->teamId;
+            debug_.distanceToTarget = dist;
+            debug_.hasLastKnown = true;
+            debug_.lastKnown = panicTarget->position;
+            debug_.pathValid = !path_.empty();
+            debug_.pathNodes = static_cast<int>(path_.size());
+        } else {
+            // No other AI robot within detection radius: crouch completely still.
+            targetEntity_ = nullptr;
+            clearPath();
+            intent_.moveDir = Vector3{};
+            intent_.crouch = true;
+            intent_.armRaise = 0.0f;
+            intent_.fire = false;
+            intent_.fireRocket = false;
+            intent_.fireArtillery = false;
+            const Vector3 fwd = horizontalForward(self.yaw);
+            intent_.aimPoint = Vector3Add(self.position, Vector3{fwd.x * 12.0f, 1.4f, fwd.z * 12.0f});
+            debug_.crouching = true;
+        }
+        return intent_;
+    } else if (state_ == AiState::Panic) {
+        // Panic timer expired: cleanly return to normal tactical behavior.
+        state_ = AiState::Search;
+        intent_.state = AiState::Search;
+        targetEntity_ = nullptr;
+        clearPath();
+    }
 
     const AiTargetSnapshot* current = nullptr;
     const AiTargetSnapshot* bestVisible = nullptr;   // LOS: can fire
@@ -984,6 +1114,8 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             }
             break;
         }
+        case AiState::Panic:
+            break;
     }
 
     // Cornered rocket-away: in Recharge with a close threat, hop and burn the

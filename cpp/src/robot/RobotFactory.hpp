@@ -971,6 +971,11 @@ private:
     unsigned int robotNormalTexId_ = 0;   // optional chassis normal map (1024x512 dual armor/trim)
     unsigned int weaponNormalTexId_ = 0;  // optional weapon normal map (512x512 knurled/fluted alloy)
     int useVertexColorLoc_ = -1; // cached location of `useVertexColor` in lighting shader
+    int matModelLoc_ = -1;
+    int matViewLoc_ = -1;
+    int matProjLoc_ = -1;
+    int colDiffuseLoc_ = -1;
+    int mapDiffuseLoc_ = -1;
 
     mutable LegPose lastLegPoses_[2]{};
     mutable ArmPose lastArmPoses_[2]{};

@@ -236,6 +236,30 @@ public:
     /** Smoke-test hook: force the dash charge gauge (0..kDashFuelMax). */
     void debugSetDashFuel(float fuel) { dashFuel_ = fuel; }
 
+    /** New Game panic state: 20% chance for 20s when shields drop to 0. */
+    static constexpr float kPanicChance = 0.20f;
+    static constexpr float kPanicDuration = 20.0f;
+    void setPanicEnabled(bool enabled) { panicEnabled_ = enabled; }
+    [[nodiscard]] bool isPanicEnabled() const { return panicEnabled_; }
+    [[nodiscard]] bool isPanicking() const { return panicTimer_ > 0.0f; }
+    [[nodiscard]] float panicTimeRemaining() const { return panicTimer_; }
+    /** Deterministic smoke-test hook: 0 = normal 20% random roll, +1 = force trigger, -1 = never. */
+    void setPanicRollOverride(int mode) { panicRollOverride_ = mode; }
+
+    /**
+     * Scripted breach hold (used for the 2 opening SR2 basement breachers):
+     * while true, forces full Active LOD, marches strictly along `marchWaypoints_`
+     * in formation without firing until released at power-surge completion.
+     */
+    void setScriptedBreachHold(bool hold) {
+        scriptedBreachHold_ = hold;
+        if (hold) {
+            lod_ = AiLod::Active;
+            activeTimer_ = std::max(activeTimer_, 12.0f);
+        }
+    }
+    [[nodiscard]] bool isScriptedBreachHold() const { return scriptedBreachHold_; }
+
     /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
     [[nodiscard]] float totalPartsHealth() const;
 
@@ -310,6 +334,9 @@ private:
     float activeTimer_ = 0.0f;  // combat memory: stay Active while > 0
     float thinkPhase_ = 1.0f;   // normalized spawn stagger (0..1]
     float crowdThinkScale_ = 1.0f;
+    bool panicEnabled_ = false;
+    float panicTimer_ = 0.0f;
+    int panicRollOverride_ = 0;  // 0 = normal 20% roll, +1 = force, -1 = suppress
     std::vector<BuildingPiece*> crushScratch_;
 
     Vector3 aimTarget_{0.0f, 2.0f, 0.0f};
@@ -380,4 +407,7 @@ private:
     // Nearby glowing head-kill reactor target for AI crouch-charging.
     bool reactorSeekActive_ = false;
     Vector3 reactorSeekPos_{};
+
+    // Scripted opening breach hold (march single-file & fan out without firing).
+    bool scriptedBreachHold_ = false;
 };

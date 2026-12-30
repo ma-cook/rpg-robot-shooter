@@ -1600,6 +1600,15 @@ void CentralTowerSystem::bakeZoneCache(int zoneIdx) const {
     zc.built = true;
 }
 
+void CentralTowerSystem::prewarmDrawCaches() const {
+    if (!spec_.enabled) return;
+    for (int z = 0; z < static_cast<int>(zoneCaches_.size()); ++z) {
+        if (!zoneCaches_[static_cast<size_t>(z)].built) {
+            bakeZoneCache(z);
+        }
+    }
+}
+
 void CentralTowerSystem::draw(const LightingSystem& lighting,
                               const geom::Frustum* frustum,
                               const Vector3& cameraPos) const {
