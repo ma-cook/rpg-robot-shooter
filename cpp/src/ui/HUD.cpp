@@ -573,7 +573,23 @@ void HUD::draw() {
             DrawText("Player", static_cast<int>(x) + 12, static_cast<int>(y),
                      kLabelFontSize, kLabelText);
         }
-        drawShieldReadout(x + 12.0f, y, playerShield_, playerMaxShield_, kPlayerShield);
+        if (shieldInvulnRemaining_ > 0.01f && !openingSurgeActive_ && !gameOver_) {
+            const float pulse = 0.65f + 0.35f * std::sin(static_cast<float>(GetTime()) * 8.0f);
+            const char* invTxt = TextFormat("SHIELD INVULNERABLE  %ds",
+                                            static_cast<int>(std::ceil(shieldInvulnRemaining_)));
+            const int iw = MeasureText(invTxt, 12);
+            const float bw = std::max(kDiagramWidth, static_cast<float>(iw + 16));
+            const Rectangle badge{x + panelWidth - bw - 12.0f, y - 24.0f, bw, 20.0f};
+            DrawRectangleRec(badge, Color{10, 32, 46, 220});
+            DrawRectangleLinesEx(badge, 1.5f,
+                                 Color{105, 242, 255, static_cast<unsigned char>(180 + 75 * pulse)});
+            DrawText(invTxt,
+                     static_cast<int>(badge.x + (badge.width - static_cast<float>(iw)) * 0.5f),
+                     static_cast<int>(badge.y + 4.0f), 12, Color{145, 248, 255, 255});
+        }
+        const Color shieldBarCol =
+            shieldInvulnRemaining_ > 0.01f ? Color{120, 248, 255, 255} : kPlayerShield;
+        drawShieldReadout(x + 12.0f, y, playerShield_, playerMaxShield_, shieldBarCol);
         drawRobotDiagram(x + 12.0f, y + kPanelHeaderHeight, playerParts_);
 
         const float rowsY = y + kPanelHeaderHeight + kDiagramHeight;

@@ -919,7 +919,7 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
         if (!sameLight || radDelta > 0.25f) {
             renderNow = true;
         } else if (isHighPriority) {
-            renderNow = (posDeltaSq > 0.04f * 0.04f) || (dirDot < 0.99985f) || (age >= 12u);
+            renderNow = (posDeltaSq > 0.04f * 0.04f) || (dirDot < 0.99985f);
         } else {
             const bool aiMoved = (posDeltaSq > 0.35f * 0.35f) || (dirDot < 0.9965f) || (age >= 10u);
             if (aiMoved) {

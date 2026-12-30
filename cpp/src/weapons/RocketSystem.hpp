@@ -42,7 +42,7 @@ class SoundSystem;
  *     `kReacquireRequired` (1.0s) within that window.
  */
 struct MissileLockTracker {
-    static constexpr float kDefaultLockDuration = 1.0f;
+    static constexpr float kDefaultLockDuration = 0.5f;
     static constexpr float kGraceWindow = 3.0f;
     static constexpr float kReacquireRequired = 1.0f;
     static constexpr float kMaxLockRange = 500.0f;

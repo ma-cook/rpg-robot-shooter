@@ -46,8 +46,8 @@ constexpr float kHighGroundMinDistance = 30.0f;
 constexpr float kLeadBoltSpeed = 120.0f;   // laser bolt flight speed (+20%)
 constexpr float kLeadFactor = 0.85f;       // fraction of perfect lead
 constexpr float kLeadMaxDistance = 6.0f;   // lead clamp (world units)
-constexpr float kHeadHuntTime = 1.2f;      // target stillness before head shots
-constexpr float kHeadHuntRange = 25.0f;
+constexpr float kHeadHuntTime = 1.55f;      // target stillness before head shots
+constexpr float kHeadHuntRange = 22.0f;
 constexpr float kHeadSpeedThreshold = 1.5f;
 constexpr float kAimDotFireGate = 0.985f;  // muzzle-on-target fire gate
 
@@ -1253,7 +1253,8 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
         const Vector3 toPlayer = normalizeXz(Vector3Subtract(player.position, self.position));
         const Vector3 right{toPlayer.z, 0.0f, -toPlayer.x};
         aimPoint = Vector3Add(aimPoint,
-                              Vector3Scale(right, std::sin(aimTime_ * 2.7f) * 0.14f));
+                              Vector3Scale(right, std::sin(aimTime_ * 2.7f) * 0.42f));
+        aimPoint.y += std::cos(aimTime_ * 3.3f) * 0.24f;
 
         // Lead the shot: bolts fly at a fixed speed, so aim where a moving
         // target will be when one arrives (flattened, clamped).
@@ -1375,12 +1376,12 @@ RobotPart AiTactics::chooseTargetPart(const AiSelfSnapshot& self,
         RobotPart::LegL, RobotPart::LegR,
     };
     const float baseWeights[kRobotPartCount] = {
-        0.19f * (distance < 45.0f ? 1.15f : 1.0f),  // Head
-        0.24f,                                       // Torso
-        0.16f,                                       // ArmL
-        0.16f,                                       // ArmR
-        0.125f,                                      // LegL
-        0.125f,                                      // LegR
+        0.045f,  // Head (rarely targeted directly so fire scatters across body/limbs)
+        0.335f,  // Torso
+        0.165f,  // ArmL
+        0.165f,  // ArmR
+        0.145f,  // LegL
+        0.145f,  // LegR
     };
 
     int aliveCount = 0;
@@ -1422,7 +1423,7 @@ RobotPart AiTactics::chooseTargetPart(const AiSelfSnapshot& self,
     }
 
     aimedPart_ = picked;
-    aimedPartTimer_ = 1.1f + nextFloat01() * 1.3f;
+    aimedPartTimer_ = 0.70f + nextFloat01() * 0.90f;
     return aimedPart_;
 }
 

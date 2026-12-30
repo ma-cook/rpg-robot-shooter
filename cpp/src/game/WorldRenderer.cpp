@@ -90,29 +90,6 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         }
         game.repairBays.draw(game.lighting, &slot.frustum, game.lighting.time(), &slot.origin);
         game.arena.draw(&game.lighting, &slot.origin, &slot.frustum, /*flushImmediately=*/false);
-
-        // Other robots inside the cone cast shadows too (skip the light's own robot).
-        const auto emitRobotOccluder = [&](const Vector3& rPos, float rRadius, float topH, float yaw) {
-            const Vector3 rCenter{rPos.x, rPos.y + topH * 0.5f, rPos.z};
-            const float minSelfDist = rRadius + 1.8f;
-            const float dSq = Vector3DistanceSqr(slot.origin, rCenter);
-            if (dSq < minSelfDist * minSelfDist) return;
-            const float maxD = slot.radius + topH;
-            if (dSq > maxD * maxD) return;
-            if (!slot.frustum.intersectsSphere(rCenter, topH * 0.65f)) return;
-            game.lighting.drawCube(
-                rCenter, Vector3{rRadius * 1.55f, topH * 0.96f, rRadius * 1.55f},
-                WHITE, yaw);
-        };
-        if (game.playerAlive()) {
-            const RobotBuild& pb = game.player.rig.build();
-            emitRobotOccluder(game.player.position, pb.radius, pb.topHeight, game.player.yaw);
-        }
-        for (const auto& robot : game.aiRobots) {
-            if (!robot->rig.visible) continue;
-            const RobotBuild& rb = robot->build();
-            emitRobotOccluder(robot->position, rb.radius, rb.topHeight, robot->yaw);
-        }
         game.lighting.flushShadowSlotMeshes();
     }
     if (shadowSlots > 0) {

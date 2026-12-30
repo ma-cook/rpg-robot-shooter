@@ -100,6 +100,8 @@ struct Damageable {
     /** Shield points absorb damage before any body section; 0 max = unshielded. */
     float shield = 0.0f;
     float maxShield = 0.0f;
+    /** Seconds remaining of weapon-fire shield invulnerability (0 = normal). */
+    float shieldInvulnerableTimer = 0.0f;
     /** Time since this entity last took damage, reset by applyDamage(). */
     float shieldRechargeTimer = 0.0f;
     /** Seconds without damage before the shield starts recharging. */

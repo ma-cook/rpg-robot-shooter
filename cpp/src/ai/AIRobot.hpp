@@ -290,6 +290,10 @@ private:
 
     /** Invoke the registered onFire callbacks with a LaserShot. */
     void fire();
+    /** Apply realistic per-shot angular/spatial scatter around `rawAim`. */
+    [[nodiscard]] Vector3 scatterAimPoint(const Vector3& muzzlePos,
+                                          const Vector3& rawAim,
+                                          float spreadScale = 1.0f);
     /** Fire one rotary gatling bolt from an alternating surviving hand (Titan). */
     void fireSingleGatlingBolt();
     /** Launch a shoulder-mounted rocket from the alternating right/left pod (Large class). */
@@ -410,4 +414,6 @@ private:
 
     // Scripted opening breach hold (march single-file & fan out without firing).
     bool scriptedBreachHold_ = false;
+    // Per-shot firing dispersion PRNG (scatters AI shots across target chassis).
+    uint32_t fireSpreadRng_ = 0x5f3759dfu;
 };

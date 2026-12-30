@@ -110,6 +110,11 @@ public:
         openingSurgeProgress_ = std::clamp(progress, 0.0f, 1.0f);
     }
 
+    /** Remaining seconds of power-surge shield invulnerability (0 = inactive). */
+    void setShieldInvulnerable(float remainingSec) {
+        shieldInvulnRemaining_ = std::max(0.0f, remainingSec);
+    }
+
     /** Live mech ground speed converted from units/sec to km/h (bottom-left HUD). */
     void setSpeedKmh(float kmh) { speedKmh_ = std::max(0.0f, kmh); }
     [[nodiscard]] float speedKmh() const { return speedKmh_; }
@@ -243,6 +248,7 @@ private:
     float hitEdgeGlowBody_ = 0.0f;
     bool openingSurgeActive_ = false;
     float openingSurgeProgress_ = 0.0f;
+    float shieldInvulnRemaining_ = 0.0f;
     mutable Shader hitGlowShader_{};
     mutable int hitGlowColorLoc_ = -1;
     mutable int hitGlowInvSizeLoc_ = -1;

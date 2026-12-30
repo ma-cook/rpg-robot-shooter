@@ -393,6 +393,7 @@ void Game::updateHud() {
         hud.setHitEdgeGlow(0.0f, 0.0f);
     }
     hud.setOpeningPowerSurge(openingBreachActive_, openingPowerSurgeProgress());
+    hud.setShieldInvulnerable(spectating_ ? 0.0f : player.shieldInvulnerableTimer);
     hud.setExperience(config.isSurvival(), experience.level(),
                       experience.currentExp(), experience.expToNextLevel(),
                       experience.isMaxLevel());

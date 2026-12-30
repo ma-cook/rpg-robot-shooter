@@ -8357,11 +8357,11 @@ bool runCombatSmokeTests() {
         {
             Damageable dummyA, dummyB;
             MissileLockTracker tr;
-            // Hold reticle on dummyA for 0.75s -> NOT locked yet.
-            for (int f = 0; f < 45; ++f) tr.update(kSmokeDelta, &dummyA, true);
-            const bool notEarly = tr.isActive() && !tr.isLocked() && tr.lockFraction() > 0.70f;
-            // Hold 0.30s more (total 1.05s) -> LOCKED!
-            for (int f = 0; f < 18; ++f) tr.update(kSmokeDelta, &dummyA, true);
+            // Hold reticle on dummyA for 0.35s -> NOT locked yet.
+            for (int f = 0; f < 21; ++f) tr.update(kSmokeDelta, &dummyA, true);
+            const bool notEarly = tr.isActive() && !tr.isLocked() && tr.lockFraction() > 0.65f;
+            // Hold 0.20s more (total 0.55s) -> LOCKED!
+            for (int f = 0; f < 12; ++f) tr.update(kSmokeDelta, &dummyA, true);
             const bool lockedAt1s = tr.isLocked() && tr.lockFraction() >= 0.999f;
 
             // Leave target for 1.2s, then return for >= 1.05s within grace -> lock PRESERVED!
@@ -8558,7 +8558,7 @@ bool runCombatSmokeTests() {
             });
             for (int f = 0; f < 120; ++f) {
                 mslAi.update(kSmokeDelta, {pSnap});
-                if (f < 48 && aiSalvoEvents > 0) aiLockedBefore1s = true;
+                if (f < 24 && aiSalvoEvents > 0) aiLockedBefore1s = true;
                 if (aiSalvoEvents > 0) break;
             }
             mslAiFireOk = !aiLockedBefore1s && aiSalvoEvents >= 1;

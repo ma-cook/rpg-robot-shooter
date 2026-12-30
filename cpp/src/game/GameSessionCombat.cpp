@@ -1525,6 +1525,10 @@ void Game::beginOpeningBreachSequence() {
     openingSurgeElapsed_ = 0.0f;
     openingDoorBlastFxTimer_ = 0.0f;
     openingBreachRobots_ = {nullptr, nullptr};
+    // Initial power surge makes the player's shield invulnerable to weapons
+    // fire for 30 seconds (plus protection through the surge activation).
+    player.shield = player.maxShield;
+    player.shieldInvulnerableTimer = kOpeningPowerSurgeDuration + kOpeningShieldInvulnDuration;
 
     // Orient the awakening player mech straight South (-Z) out of the North
     // Basement Small Robot Factory archway so the South blast door breach and
@@ -1647,12 +1651,15 @@ void Game::updateOpeningBreachSequence(float dt) {
         }
     }
 
-    // 2. Power surge completes: unlock player movement and let the 2 breaching
-    //    SR2 robots immediately detect and attack the player!
+    // 2. Power surge completes: unlock player movement, lock in the full 30s
+    //    weapon-fire shield invulnerability, and let the 2 breaching SR2
+    //    robots immediately detect and attack the player!
     if (openingSurgeElapsed_ >= kOpeningPowerSurgeDuration) {
         openingBreachActive_ = false;
-        salvageToast_ = "POWER SURGE COMPLETE  |  SYSTEMS ONLINE";
-        salvageToastTimer_ = 3.0f;
+        player.shield = player.maxShield;
+        player.shieldInvulnerableTimer = kOpeningShieldInvulnDuration;
+        salvageToast_ = "POWER SURGE COMPLETE  |  SHIELDS INVULNERABLE (30s)";
+        salvageToastTimer_ = 3.2f;
         for (AIRobot* bot : openingBreachRobots_) {
             if (bot == nullptr || !damageSystem.isAlive(*bot)) continue;
             bot->setScriptedBreachHold(false);

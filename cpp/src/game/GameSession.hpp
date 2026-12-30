@@ -718,6 +718,7 @@ struct Game {
 
     // --- Opening New-Game Power Surge & Basement Door Breach Sequence --------
     static constexpr float kOpeningPowerSurgeDuration = 6.5f;
+    static constexpr float kOpeningShieldInvulnDuration = 30.0f;
     static constexpr float kOpeningDoorBlastDelay = 0.65f;
     static constexpr float kOpeningDoorBlastFxDuration = 1.65f;
 

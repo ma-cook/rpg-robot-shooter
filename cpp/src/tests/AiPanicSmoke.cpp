@@ -400,7 +400,8 @@ bool runAiPanicSmokeTests() {
                 breachers[1]->position.x > 10.0f;
         }
 
-        // Finish power surge (t = 6.5s) and run 2.5s more: player regains movement
+        // Finish power surge (t = 6.5s) and run 2.5s more: player regains movement,
+        // shield invulnerability (~30s) blocks weapon fire with 0 shield/HP loss,
         // and BOTH SR2 breachers detect the player and begin attacking!
         for (int f = 0; f < 160; ++f) {
             breachGame.frame(kSmokeDelta);
@@ -408,6 +409,28 @@ bool runAiPanicSmokeTests() {
         const bool unlockedAndMoved =
             !breachGame.openingPowerSurgeActive() &&
             Vector3Distance(breachGame.player.position, startPos) > 4.0f;
+
+        // Verify 30s shield invulnerability blocks weapon fire cleanly, then expires after 30s.
+        const float invulnAfterSurge = breachGame.player.shieldInvulnerableTimer;
+        const float shieldBeforeFire = breachGame.player.shield;
+        const float hpBeforeFire = breachGame.player.totalPartsHealth();
+        breachGame.damageSystem.applyDamage(
+            breachGame.player, 150.0f, breachGame.player.position, RobotPart::Torso,
+            /*isWeaponFire=*/true);
+        const bool invulnBlocksWeapons =
+            invulnAfterSurge > 25.0f && invulnAfterSurge <= 30.0f &&
+            std::fabs(breachGame.player.shield - shieldBeforeFire) < 1e-3f &&
+            std::fabs(breachGame.player.totalPartsHealth() - hpBeforeFire) < 1e-3f;
+        // Expire invulnerability and confirm weapon fire damages shield normally again.
+        breachGame.player.shieldInvulnerableTimer = 0.05f;
+        breachGame.damageSystem.update(0.10f);
+        breachGame.damageSystem.applyDamage(
+            breachGame.player, 25.0f, breachGame.player.position, RobotPart::Torso,
+            /*isWeaponFire=*/true);
+        const bool expiresCleanly =
+            breachGame.player.shieldInvulnerableTimer <= 0.0f &&
+            breachGame.player.shield < shieldBeforeFire - 20.0f;
+
         bool detectedAndAttacking = false;
         if (breachers[0] != nullptr && breachers[1] != nullptr) {
             const auto& d0 = breachers[0]->debugInfo();
@@ -418,27 +441,121 @@ bool runAiPanicSmokeTests() {
         }
         breachGame.input.setMoveState(false, false, false, false);
 
+        // Verify 0.5s missile lock-on time.
+        Damageable mTarget;
+        MissileLockTracker mTr;
+        for (int f = 0; f < 20; ++f) mTr.update(kSmokeDelta, &mTarget, true);  // 0.33s
+        const bool notLockedAt033 = mTr.isActive() && !mTr.isLocked();
+        for (int f = 0; f < 12; ++f) mTr.update(kSmokeDelta, &mTarget, true);  // 0.53s
+        const bool lockedAt050 = mTr.isLocked() && mTr.lockFraction() >= 0.999f;
+        const bool missileHalfSecOk =
+            std::fabs(MissileLockTracker::kDefaultLockDuration - 0.5f) < 1e-4f &&
+            notLockedAt033 && lockedAt050;
+
         openingBreachGameplayOk =
             startsLocked && lockedAt1s && doorsBlewn && singleFileSpawn &&
             stillLocked && (shotsDuringSurge == 0) && fannedOutOk &&
-            unlockedAndMoved && detectedAndAttacking;
+            unlockedAndMoved && invulnBlocksWeapons && expiresCleanly &&
+            detectedAndAttacking && missileHalfSecOk;
         TraceLog(LOG_INFO,
                  "opening-breach-smoke: cut=%d(clean=%d corr=%d dual=%d prox=%d) "
-                 "game=%d(lock=%d/%d doors=%d sf=%d fan=%d noEarlyFire=%d move=%d atk=%d)",
+                 "game=%d(lock=%d/%d doors=%d sf=%d fan=%d noEarlyFire=%d move=%d invuln=%d/%d atk=%d msl05=%d)",
                  introBreachCutsceneOk, cleanEarly, corruptMid, dualBar97, proxShown,
                  openingBreachGameplayOk, lockedAt1s, stillLocked, doorsBlewn,
                  singleFileSpawn, fannedOutOk, (shotsDuringSurge == 0),
-                 unlockedAndMoved, detectedAndAttacking);
+                 unlockedAndMoved, invulnBlocksWeapons, expiresCleanly,
+                 detectedAndAttacking, missileHalfSecOk);
+    }
+
+    // 9. Enemy AI accuracy scatter check: verify AI laser fire scatters across
+    //    the player's chassis (torso/arms/legs) with a low headshot ratio (< 12%)
+    //    instead of clustering hits on the player's head.
+    bool aiScatterOk = false;
+    {
+        Arena scArena(300.0f);
+        std::vector<Building> emptyBlds;
+        TacticalMap scMap;
+        scMap.configure(&scArena, &emptyBlds);
+        scMap.refreshIfNeeded(1);
+        DamageSystem scDs;
+        AIRobot shooter(scDs, nullptr, RobotClass::Standard);
+        shooter.teamId = kEnemyTeam;
+        shooter.position = Vector3{0.0f, 0.0f, 0.0f};
+        shooter.rig.position = shooter.position;
+        shooter.setWorld(&scArena, &scMap);
+
+        PlayerRobot targetP(scDs, &scArena, nullptr);
+        targetP.teamId = kPlayerTeam;
+        targetP.position = Vector3{0.0f, 0.0f, 34.0f};
+        targetP.rig.position = targetP.position;
+        targetP.yaw = PI;
+        targetP.rig.yaw = PI;
+        targetP.rig.pelvisYaw = PI;
+        shooter.notifyAttackedBy(&targetP, targetP.position);
+
+        int partHits[kRobotPartCount]{};
+        int totalShots = 0;
+        int totalHits = 0;
+        shooter.onFire([&](const LaserShot& shot) {
+            for (const bool left : {true, false}) {
+                if (left ? !shot.fireLeft : !shot.fireRight) continue;
+                ++totalShots;
+                const Vector3 origin = left ? shot.muzzleLeft : shot.muzzleRight;
+                const Vector3 dir = Vector3Normalize(Vector3Subtract(shot.aimPoint, origin));
+                RobotPart hitPart = RobotPart::None;
+                const float t = targetP.rayHit(Ray{origin, dir}, shot.range, &hitPart);
+                if (t >= 0.0f && hitPart != RobotPart::None) {
+                    ++totalHits;
+                    ++partHits[static_cast<int>(hitPart)];
+                }
+            }
+        });
+
+        AiTargetSnapshot pSnap{};
+        pSnap.entity = &targetP;
+        pSnap.position = targetP.position;
+        pSnap.velocity = Vector3{2.5f, 0.0f, 0.0f};  // moving player in combat
+        pSnap.yaw = targetP.yaw;
+        pSnap.health = targetP.health;
+        pSnap.maxHealth = targetP.maxHealth;
+        pSnap.shield = targetP.shield;
+        pSnap.maxShield = targetP.maxShield;
+        pSnap.teamId = kPlayerTeam;
+        pSnap.isPlayer = true;
+        pSnap.hasPartCenters = true;
+        for (int p = 0; p < kRobotPartCount; ++p) {
+            pSnap.partCenters[p] = targetP.rig.partAimWorld(static_cast<RobotPart>(p));
+        }
+
+        for (int f = 0; f < 1800 && totalShots < 160; ++f) {
+            shooter.energy = shooter.maxEnergy;
+            shooter.update(kSmokeDelta, {pSnap});
+        }
+        const int headHits = partHits[static_cast<int>(RobotPart::Head)];
+        const int torsoHits = partHits[static_cast<int>(RobotPart::Torso)];
+        const int limbHits = partHits[static_cast<int>(RobotPart::ArmL)] +
+                             partHits[static_cast<int>(RobotPart::ArmR)] +
+                             partHits[static_cast<int>(RobotPart::LegL)] +
+                             partHits[static_cast<int>(RobotPart::LegR)];
+        const float headFrac = totalHits > 0
+            ? static_cast<float>(headHits) / static_cast<float>(totalHits)
+            : 1.0f;
+        aiScatterOk = (totalShots >= 80) && (totalHits >= 20) &&
+                      (headFrac <= 0.12f) && (torsoHits >= 5) && (limbHits >= 5);
+        TraceLog(LOG_INFO,
+                 "ai-scatter-smoke: shots=%d hits=%d head=%d(%.1f%%) torso=%d limbs=%d ok=%d",
+                 totalShots, totalHits, headHits, headFrac * 100.0f,
+                 torsoHits, limbHits, aiScatterOk);
     }
 
     const bool passed =
         modeGateOk && chanceAndTriggerOk && crouchStillOk &&
         attackNearbyAiOk && duration20sOk && limbDropBoostOk && shadowCacheOk &&
-        introBreachCutsceneOk && openingBreachGameplayOk;
+        introBreachCutsceneOk && openingBreachGameplayOk && aiScatterOk;
     TraceLog(LOG_INFO,
-             "ai-panic-smoke: modeGate=%d chance=%d crouchStill=%d attackAi=%d duration20s=%d shadowCache=%d openingBreach=%d/%d passed=%d",
+             "ai-panic-smoke: modeGate=%d chance=%d crouchStill=%d attackAi=%d duration20s=%d shadowCache=%d openingBreach=%d/%d aiScatter=%d passed=%d",
              modeGateOk, chanceAndTriggerOk, crouchStillOk, attackNearbyAiOk,
              duration20sOk, shadowCacheOk, introBreachCutsceneOk, openingBreachGameplayOk,
-             passed);
+             aiScatterOk, passed);
     return passed;
 }

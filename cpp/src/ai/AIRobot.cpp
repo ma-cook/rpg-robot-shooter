@@ -1304,20 +1304,14 @@ void AIRobot::fireSingleGatlingBolt() {
 
     const RobotBuild& b = build();
     const Vector3 muzzle = rig.muzzleWorld(useLeft);
-    // Subtle natural rotary-barrel dispersion so the 100/s laser torrent fans realistically.
-    const float dist = std::max(4.0f, Vector3Distance(muzzle, aimTarget_));
-    const float jitterScale = dist * 0.014f;
-    const Vector3 jitter{
-        (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale,
-        (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale * 0.7f,
-        (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale,
-    };
+    // Natural rotary-barrel dispersion so the 100/s laser torrent scatters across the chassis.
+    const Vector3 scatteredAim = scatterAimPoint(muzzle, aimTarget_, 1.25f);
     const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
     const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
     const LaserShot shot{
         useLeft ? muzzle : Vector3{},
         useLeft ? Vector3{} : muzzle,
-        Vector3Add(aimTarget_, jitter),
+        scatteredAim,
         this,
         useLeft,
         !useLeft,
@@ -1406,15 +1400,15 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
     const float dist = Vector3Distance(pivotW, bestTarget->position);
     const float leadT = std::min(dist / LaserSystem::kBoltSpeed, 1.5f) * 0.55f;
     // Aim the Titan's independent dual-rifle shoulder turret across intact parts
-    // of the target (Torso / Head / Arms / Legs) instead of shooting at knees!
-    static constexpr RobotPart kTurretCycle[6] = {
-        RobotPart::Torso, RobotPart::Head, RobotPart::ArmL,
-        RobotPart::ArmR,  RobotPart::LegL, RobotPart::LegR,
+    // of the target, weighted heavily toward torso/arms/legs so headshots stay rare.
+    static constexpr RobotPart kTurretCycle[8] = {
+        RobotPart::Torso, RobotPart::ArmL, RobotPart::LegR, RobotPart::Torso,
+        RobotPart::ArmR,  RobotPart::LegL, RobotPart::Torso, RobotPart::Head,
     };
-    const int cycleSlot = static_cast<int>(std::floor(GetTime() * 0.45)) % 6;
+    const int cycleSlot = static_cast<int>(std::floor(GetTime() * 0.45)) % 8;
     RobotPart turretPart = RobotPart::Torso;
-    for (int offset = 0; offset < 6; ++offset) {
-        const RobotPart cand = kTurretCycle[(cycleSlot + offset) % 6];
+    for (int offset = 0; offset < 8; ++offset) {
+        const RobotPart cand = kTurretCycle[(cycleSlot + offset) % 8];
         if (!bestTarget->partDestroyed[static_cast<int>(cand)]) {
             turretPart = cand;
             break;
@@ -1469,10 +1463,11 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
         rig.canShoulderTurretFireAt(targetAim)) {
         const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
         const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
+        const Vector3 scatteredTurretAim = scatterAimPoint(pivotW, targetAim, 0.95f);
         const LaserShot shot{
             rig.shoulderTurretMuzzleWorld(false),  // left rifle barrel
             rig.shoulderTurretMuzzleWorld(true),   // right rifle barrel
-            targetAim,
+            scatteredTurretAim,
             this,
             true,
             true,
@@ -1881,6 +1876,42 @@ float AIRobot::totalPartsHealth() const {
     return total;
 }
 
+Vector3 AIRobot::scatterAimPoint(const Vector3& muzzlePos,
+                                 const Vector3& rawAim,
+                                 float spreadScale) {
+    auto nextSigned = [&]() -> float {
+        uint32_t x = fireSpreadRng_ ^ static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this) >> 4);
+        if (x == 0u) x = 0x6d2b79f5u;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        fireSpreadRng_ = x;
+        return (static_cast<float>(x & 0x00ffffffu) / 8388608.0f) - 1.0f;
+    };
+
+    const Vector3 delta = Vector3Subtract(rawAim, muzzlePos);
+    const float dist = Vector3Length(delta);
+    if (dist < 1.0f) return rawAim;
+    const Vector3 dir = Vector3Scale(delta, 1.0f / dist);
+    const Vector3 worldUp =
+        std::fabs(dir.y) > 0.95f ? Vector3{1.0f, 0.0f, 0.0f} : Vector3{0.0f, 1.0f, 0.0f};
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(dir, worldUp));
+    const Vector3 up = Vector3CrossProduct(right, dir);
+
+    // Triangular bell-curved scatter (average of 2 uniform draws) spreads fire
+    // across the target robot's torso, arms, and legs with a slight downward
+    // center-of-mass bias so enemy robots don't repeatedly bullseye the head.
+    const float rx = (nextSigned() + nextSigned()) * 0.5f;
+    const float ry = (nextSigned() + nextSigned()) * 0.5f;
+    const float horizSpan = (1.10f + dist * 0.036f) * spreadScale;
+    const float vertSpan = (0.95f + dist * 0.028f) * spreadScale;
+    const float centerBiasY = -0.32f * spreadScale;
+
+    Vector3 scattered = Vector3Add(rawAim, Vector3Scale(right, rx * horizSpan));
+    scattered = Vector3Add(scattered, Vector3Scale(up, ry * vertSpan + centerBiasY));
+    return scattered;
+}
+
 void AIRobot::fire() {
     if (fireCallbacks_.empty()) return;
 
@@ -1900,10 +1931,22 @@ void AIRobot::fire() {
 
     const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
     const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
+    float spreadScale = 1.0f;
+    if (b.weaponLoadout == WeaponLoadout::DualGatlings) {
+        spreadScale = 1.30f;
+    } else if (b.weaponLoadout == WeaponLoadout::TwoHandedRifle ||
+               b.weaponLoadout == WeaponLoadout::DualRifles) {
+        spreadScale = 0.90f;
+    }
+    const Vector3 leftMuzzle = rig.muzzleWorld(true);
+    const Vector3 rightMuzzle = rig.muzzleWorld(false);
+    const Vector3 refMuzzle =
+        fireRightSlot ? rightMuzzle : (fireLeftSlot ? leftMuzzle : rig.muzzleShoulderWorld(false));
+    const Vector3 scatteredAim = scatterAimPoint(refMuzzle, aimTarget_, spreadScale);
     const LaserShot shot{
-        rig.muzzleWorld(true),
-        rig.muzzleWorld(false),
-        aimTarget_,
+        leftMuzzle,
+        rightMuzzle,
+        scatteredAim,
         this,
         fireLeftSlot,
         fireRightSlot,

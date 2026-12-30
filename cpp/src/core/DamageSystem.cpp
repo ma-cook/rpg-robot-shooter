@@ -73,6 +73,14 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
     if (dmg <= 0.0f) return false;
     entity.lastDamageWasWeaponFire = isWeaponFire;
 
+    // Power-surge shield invulnerability: absorb 100% of incoming weapons fire
+    // with zero shield drain and zero hull bleed-through while flashing shields.
+    if (isWeaponFire && entity.shieldInvulnerableTimer > 0.0f && entity.maxShield > 0.0f) {
+        entity.takeShieldDamage(dmg, hitPoint);
+        entity.takeDamage(0.0f, hitPoint);
+        return true;
+    }
+
     // Shields absorb damage before it reaches any body section. The leftover
     // (if any) carries into the struck part/health.
     float remaining = dmg;
@@ -125,6 +133,11 @@ void DamageSystem::update(float dt) {
 
     for (Damageable* entity : shieldedEntities_) {
         if (entity == nullptr || entity->health <= 0.0f) continue;
+
+        if (entity->shieldInvulnerableTimer > 0.0f) {
+            entity->shieldInvulnerableTimer =
+                std::max(0.0f, entity->shieldInvulnerableTimer - dt);
+        }
 
         // Shield recharge: delayed until the no-damage window elapses.
         if (entity->maxShield > 0.0f) {
