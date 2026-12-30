@@ -213,7 +213,7 @@ void CollapseSystem::damageRobotsUnder(BuildingPiece& piece,
             dmg *= kTitanFallDamageMultiplier;
         }
         damageSystem_.applyDamage(*robot.entity, dmg, piece.center,
-                                  RobotPart::None);
+                                  RobotPart::None, /*isWeaponFire=*/false);
         return;
     }
 }

@@ -87,8 +87,8 @@ constexpr float kRobotShoulderHeight = 2.4f;
 constexpr float kRobotBaseSpeed = 12.0f;
 constexpr float kRobotOneLegSpeedScale = 0.5f;
 constexpr float kRobotNoLegSpeedScale = 0.0f;
-constexpr float kRobotTorsoHealth = 125.0f;  // +25% (was 100)
-constexpr float kRobotShield = 100.0f;
+constexpr float kRobotTorsoHealth = 250.0f;  // 2x (was 125)
+constexpr float kRobotShield = 200.0f;       // 2x (was 100)
 
 /**
  * Shared movement tuning for player and AI robots: dash, jump/jumpjets,
@@ -96,12 +96,17 @@ constexpr float kRobotShield = 100.0f;
  * state machines with these numbers (player parity).
  */
 namespace robotMove {
-constexpr float kDashSpeedScale = 2.5f;    // dash speed multiplier
-constexpr float kDashDuration = 0.70f;     // seconds of dash motion (-30% dash distance: 21u vs 30u)
-constexpr float kDashFuelMax = 1.0f;       // full dash energy bar
-constexpr float kDashFuelCost = 0.30f;     // 30% of dash bar per single dash
-constexpr float kDashCooldown = 3.9f;      // seconds to refill full bar (+30% over 3.0s)
-constexpr float kJumpHeight = 1.45f;       // healthy jump apex (world units)
+constexpr float kDashSpeedScale = 2.5f;       // SR2 baseline dash speed multiplier (12 * 2.5 = 30 u/s)
+constexpr float kNoLegDashSpeedScale = 0.5f;  // half-speed dash when both legs are destroyed
+constexpr float kDashDuration = 0.70f;        // SR2 baseline max dash duration (30 * 0.70 = 21 u)
+constexpr float kDashFuelMax = 1.0f;          // full dash energy bar
+constexpr float kDashFuelCost = 0.30f;        // 30% of dash bar per full-distance dash
+constexpr float kDashCooldown = 3.9f;         // seconds to refill full bar (+30% over 3.0s)
+constexpr float kSr2DashSpeed = kRobotBaseSpeed * kDashSpeedScale;         // 30.0 u/s
+constexpr float kSr2DashDistance = kSr2DashSpeed * kDashDuration;          // 21.0 u
+constexpr float kSr1DashSpeed = kSr2DashSpeed * 1.30f;                     // 39.0 u/s (+30%)
+constexpr float kSr1DashDistance = kSr2DashDistance * 1.30f;               // 27.3 u (+30%)
+constexpr float kJumpHeight = 1.45f;          // healthy jump apex (world units)
 constexpr float kJumpGravity = 22.0f;      // ballistic gravity
 constexpr float kJumpTerminalFall = 30.0f; // max fall speed
 constexpr float kJumpjetFuelMax = 5.0f;    // jumpjet fuel seconds
@@ -128,11 +133,11 @@ struct RobotColors {
     unsigned int accent = 0x3ba4ff;  // electric cyan-blue trim
 };
 
-/** Sectional health values shared by both robots (+25% across all classes). */
+/** Sectional health values shared by both robots (doubled across all classes; head +30%). */
 namespace robotVitals {
-constexpr float kHeadHealth = 37.5f;  // +25% (was 30)
-constexpr float kArmHealth = 50.0f;   // +25% (was 40)
-constexpr float kLegHealth = 62.5f;   // +25% (was 50)
+constexpr float kHeadHealth = 97.5f;   // +30% over 75.0 (was 37.5 -> 75.0 -> 97.5)
+constexpr float kArmHealth = 100.0f;   // 2x (was 50)
+constexpr float kLegHealth = 125.0f;   // 2x (was 62.5)
 }  // namespace robotVitals
 
 /** Robot classes: SR2 small standard mech, medium heavy bird mech, large siege mech, colossal Titan boss, and SR1 agile recon small mech. */
@@ -210,6 +215,110 @@ enum class WeaponLoadout {
     TwoHandedPistol,  // SR1 Small Scout: single tactical handgun gripped with both hands (200u, 5 dmg)
 };
 
+/** Equippable Dash Drive thruster module specification (sets speed, max distance, & energy cost). */
+struct DashPartSpec {
+    const char* name = "NONE";
+    const char* shortLabel = "NONE";
+    float speedUnitsPerSec = 0.0f;   // full healthy dash speed (u/s)
+    float maxDistanceUnits = 0.0f;   // max travel distance per hold-dash burst (u)
+    float energyCost = 0.0f;         // dash energy bar cost for a full-distance dash
+    bool enabled = false;
+};
+
+[[nodiscard]] inline DashPartSpec dashPartSpecNone() {
+    return DashPartSpec{"NONE", "NONE", 0.0f, 0.0f, 0.0f, false};
+}
+
+/** Standard SR2 Dash Drive (also fitted to Medium and Large chassis). */
+[[nodiscard]] inline DashPartSpec dashPartSpecSR2() {
+    return DashPartSpec{
+        "SR2-D2 Dash Drive",
+        "SR2 DASH",
+        robotMove::kSr2DashSpeed,
+        robotMove::kSr2DashDistance,
+        robotMove::kDashFuelCost,
+        true,
+    };
+}
+
+/** High-output SR1 Recon Vector Dash (+30% dash speed & +30% max distance over SR2). */
+[[nodiscard]] inline DashPartSpec dashPartSpecSR1() {
+    return DashPartSpec{
+        "SR1-D1 Vector Dash",
+        "SR1 DASH",
+        robotMove::kSr1DashSpeed,
+        robotMove::kSr1DashDistance,
+        robotMove::kDashFuelCost,
+        true,
+    };
+}
+
+/** Tier 2 SR2 Dash Drive (+20% speed, +20% max distance, -20% energy cost). */
+[[nodiscard]] inline DashPartSpec dashPartSpecSR2T2() {
+    return DashPartSpec{
+        "SR2-D2 Dash Drive T2",
+        "SR2 DASH T2",
+        robotMove::kSr2DashSpeed * 1.20f,
+        robotMove::kSr2DashDistance * 1.20f,
+        robotMove::kDashFuelCost * 0.80f,
+        true,
+    };
+}
+
+/** Tier 2 SR1 Vector Dash (+20% speed, +20% max distance, -20% energy cost). */
+[[nodiscard]] inline DashPartSpec dashPartSpecSR1T2() {
+    return DashPartSpec{
+        "SR1-D1 Vector Dash T2",
+        "SR1 DASH T2",
+        robotMove::kSr1DashSpeed * 1.20f,
+        robotMove::kSr1DashDistance * 1.20f,
+        robotMove::kDashFuelCost * 0.80f,
+        true,
+    };
+}
+
+/**
+ * Per-slot equipment tier levels (1 = Basic Tier 1, 2 = Tier 2: +20% better in all stats).
+ * Shared by PlayerRobot (from MechLoadout), Ally companion (from AllyFactorySystem),
+ * and Small/Medium New Game AI robots (30% chance to spawn/fabricate with Tier 2 parts).
+ */
+struct RobotPartTiers {
+    static constexpr float kTier2StatMult = 1.20f;
+    static constexpr float kTier2CostMult = 0.80f;
+
+    int head = 1;
+    int torso = 1;
+    int armL = 1;
+    int armR = 1;
+    int legL = 1;
+    int legR = 1;
+    int reactor = 1;
+    int jumpJets = 1;
+    int dash = 1;
+    int handWeapon = 1;
+    int shoulderRocket = 1;
+    int shoulderMissile = 1;
+
+    [[nodiscard]] int tier2Count() const {
+        int n = 0;
+        if (head >= 2) ++n;
+        if (torso >= 2) ++n;
+        if (armL >= 2) ++n;
+        if (armR >= 2) ++n;
+        if (legL >= 2) ++n;
+        if (legR >= 2) ++n;
+        if (reactor >= 2) ++n;
+        if (jumpJets >= 2) ++n;
+        if (dash >= 2) ++n;
+        if (handWeapon >= 2) ++n;
+        if (shoulderRocket >= 2) ++n;
+        if (shoulderMissile >= 2) ++n;
+        return n;
+    }
+
+    [[nodiscard]] bool hasAnyTier2() const { return tier2Count() > 0; }
+};
+
 /**
  * Full skeleton + stat profile for one robot class. Every mesh and hit box in
  * the rig is generated from these numbers, so a class change rescales the
@@ -220,6 +329,7 @@ struct RobotBuild {
     WeaponLoadout weaponLoadout = WeaponLoadout::DualPistols;
     RobotColors colors{};
     ChassisPartNames partNames{};
+    DashPartSpec dashPart = dashPartSpecSR2();
 
     // -- Stats --
     float speed = kRobotBaseSpeed;
@@ -243,11 +353,14 @@ struct RobotBuild {
     bool shoulderTurret = false;      // Titan left-shoulder independent dual-rifle tracking turret
 
     // -- Skeleton dimensions (defaults = sleek standard humanoid build) --
+    // Note: thighLen + shinLen == legHeight - footHeight so the standing ankle
+    // sits at y = footHeight and the foot sole rests flush at y = 0.0 (never
+    // buried below ground/roads/floors).
     float legHeight = 1.4f;     // hip pivot height
     float legOffsetX = 0.38f;   // athletic stance
-    float thighLen = 0.75f;
+    float thighLen = 0.64f;
     float thighWidth = 0.38f;
-    float shinLen = 0.65f;
+    float shinLen = 0.56f;
     float shinWidth = 0.30f;
     float footWidth = 0.34f;
     float footHeight = 0.20f;
@@ -267,9 +380,9 @@ struct RobotBuild {
     float lowerArmLen = 0.55f;
     float lowerArmWidth = 0.25f;
     float barrelLength = 0.24f;
-    float headWidth = 0.48f;
-    float headHeight = 0.50f;
-    float headDepth = 0.58f;
+    float headWidth = 0.38f;
+    float headHeight = 0.40f;
+    float headDepth = 0.52f;
     bool bird = false;  // aerodynamic avian cowl/crest head instead of visor helmet
 
     // -- Derived frame (recomputed by heavyBuild(); standard values here) --
@@ -344,6 +457,9 @@ public:
     /** Realistic two-handed weapon horizontal sweep ROM (~45 deg rifle, ~52 deg pistol). */
     static constexpr float kTwoHandRifleMaxYaw = 0.78f;
     static constexpr float kTwoHandPistolMaxYaw = 0.91f;
+    /** Walk-cycle hip swing amplitude (rad) & weighty mech cadence multiplier. */
+    static constexpr float kWalkHipAmplitude = 0.62f;
+    static constexpr float kWalkCadenceScale = 0.58f;
 
     explicit RobotRig(const RobotBuild& build = standardBuild());
     ~RobotRig();
@@ -360,8 +476,11 @@ public:
     /** Route all rig materials through the point-light shader. */
     void setShader(const Shader& shader);
 
-    /** Bind a shared, externally owned detail texture to the body/accent materials. */
-    void setMetalTexture(const Texture2D& texture);
+    /** Bind a shared, externally owned dual-region armor/trim texture (and optional normal map) to chassis materials. */
+    void setMetalTexture(const Texture2D& texture, const Texture2D* normalTexture = nullptr);
+
+    /** Bind a shared, externally owned dedicated weapon alloy texture (and optional normal map) to weapons. */
+    void setWeaponTexture(const Texture2D& texture, const Texture2D* normalTexture = nullptr);
 
     /**
      * Repaint this rig (body + accent) — per-robot variation. Updates the
@@ -377,6 +496,12 @@ public:
         return texture.id != 0 &&
                bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id == texture.id &&
                accentMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id == texture.id;
+    }
+
+    /** True when the dedicated weapon material references this shared weapon texture. */
+    [[nodiscard]] bool usesWeaponTexture(const Texture2D& texture) const {
+        return texture.id != 0 &&
+               weaponMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id == texture.id;
     }
 
     // --- Simulated pose ------------------------------------------------------
@@ -408,6 +533,12 @@ public:
      * whole rig drops by the lost leg height and the feet stay planted.
      */
     float visualYOffset = 0.0f;
+
+    /** Lowest local Y of both intact foot soles (accounting for pitch/abduction). */
+    [[nodiscard]] float minIntactFootBottomLocalY() const;
+    /** Effective vertical rig offset: clamps intact feet >= 0 while grounded so
+     *  feet never sink below ground/roads/foundations/floors during walk/crouch/dash. */
+    [[nodiscard]] float effectiveVisualYOffset() const;
 
     // Walk pose: hip (thigh) X rotations and knee flex (>= 0), plus lateral
     // (Z-axis) abduction used by the aiming side-step shuffle. poseJump()
@@ -522,7 +653,8 @@ public:
      * overlay is the piece geometry slightly inflated, so it stays see-through
      * while clearly tinting every surviving part.
      */
-    void drawShieldOverlay(const Matrix& body, const Matrix& pelvis) const;
+    void drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
+                           RigLod lod = RigLod::Full) const;
 
     /**
      * Compute the walk-cycle phase advance (radians) that locks the planted
@@ -762,7 +894,6 @@ private:
     static constexpr float kMaxShoulderElev = 1.4f;
 
     // Walk-cycle tuning (shared by both robots).
-    static constexpr float kWalkHipAmplitude = 0.55f;
     static constexpr float kWalkKneeAmplitude = 0.9f;
     static constexpr float kWalkSettleRate = 10.0f;
     /** Walk swing/knee reduction at full crouch (keeps the legs in a squat). */
@@ -833,10 +964,17 @@ private:
     Color visorColor_{};
     Shader defaultShader_{};
     Material bodyMaterial_{};
+    Material weaponMaterial_{};  // dedicated weapon alloy texture (guns, rockets, missiles, artillery, turrets)
     Material accentMaterial_{};
     Material visorMaterial_{};   // visor/eye glow (setVisorColor)
     Material detailMaterial_{};  // dark gunmetal mechanical armor trim (cached once)
+    unsigned int robotNormalTexId_ = 0;   // optional chassis normal map (1024x512 dual armor/trim)
+    unsigned int weaponNormalTexId_ = 0;  // optional weapon normal map (512x512 knurled/fluted alloy)
     int useVertexColorLoc_ = -1; // cached location of `useVertexColor` in lighting shader
+
+    mutable LegPose lastLegPoses_[2]{};
+    mutable ArmPose lastArmPoses_[2]{};
+    mutable bool lastPoseCached_ = false;
 
     /**
      * Shared composite meshes per robot class (Standard / Heavy): uploaded

@@ -20,6 +20,37 @@ constexpr Color kPlayerMidColor   = ColorHex(0x88d4ff);
 constexpr Color kAiMidColor       = ColorHex(0xff8468);
 constexpr Color kPlayerCoreColor  = ColorHex(0xf2faff);
 constexpr Color kAiCoreColor      = ColorHex(0xfff1eb);
+// Reactor Power Charge projectile glow overrides:
+// Level 1 (+30% damage) -> vivid orange plasma glow
+// Level 2 (+60% damage) -> vivid purple plasma glow
+constexpr Color kChargeLv1OuterColor = ColorHex(0xff7414);
+constexpr Color kChargeLv1MidColor   = ColorHex(0xffb84d);
+constexpr Color kChargeLv1CoreColor  = ColorHex(0xfff5de);
+constexpr Color kChargeLv2OuterColor = ColorHex(0xa828ff);
+constexpr Color kChargeLv2MidColor   = ColorHex(0xd87eff);
+constexpr Color kChargeLv2CoreColor  = ColorHex(0xfaf0ff);
+
+void boltPalette(bool friendly, int powerTier, Color& outer, Color& mid, Color& core) {
+    if (powerTier >= 2) {
+        outer = kChargeLv2OuterColor;
+        mid = kChargeLv2MidColor;
+        core = kChargeLv2CoreColor;
+    } else if (powerTier == 1) {
+        outer = kChargeLv1OuterColor;
+        mid = kChargeLv1MidColor;
+        core = kChargeLv1CoreColor;
+    } else {
+        outer = friendly ? kPlayerOuterColor : kAiOuterColor;
+        mid = friendly ? kPlayerMidColor : kAiMidColor;
+        core = friendly ? kPlayerCoreColor : kAiCoreColor;
+    }
+}
+
+Vector3 boltLightColor(bool friendly, int powerTier) {
+    if (powerTier >= 2) return Vector3{0.72f, 0.24f, 1.0f};
+    if (powerTier == 1) return Vector3{1.0f, 0.52f, 0.12f};
+    return friendly ? Vector3{0.28f, 0.65f, 1.0f} : Vector3{1.0f, 0.25f, 0.20f};
+}
 
 constexpr unsigned char kOuterAlpha = static_cast<unsigned char>(0.36f * 255.0f);
 constexpr unsigned char kMidAlpha   = static_cast<unsigned char>(0.62f * 255.0f);
@@ -193,19 +224,19 @@ float LaserSystem::fire(const LaserShot& shot) {
     // One shot per surviving, affordable barrel; each runs muzzle -> aimPoint.
     if (fireLeft) {
         totalDamage += fireBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range,
-                                damage, shot.weaponKind);
+                                damage, shot.weaponKind, shot.powerChargeTier);
     }
     if (fireRight) {
         totalDamage += fireBolt(shot.muzzleRight, shot.aimPoint, shot.source, range,
-                                damage, shot.weaponKind);
+                                damage, shot.weaponKind, shot.powerChargeTier);
     }
     if (fireShoulderLeft) {
         totalDamage += fireBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source,
-                                range, damage, shot.weaponKind);
+                                range, damage, shot.weaponKind, shot.powerChargeTier);
     }
     if (fireShoulderRight) {
         totalDamage += fireBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source,
-                                range, damage, shot.weaponKind);
+                                range, damage, shot.weaponKind, shot.powerChargeTier);
     }
     return totalDamage;
 }
@@ -215,25 +246,25 @@ void LaserSystem::fireProjectile(const LaserShot& shot) {
     const float damage = shot.damage > 0.0f ? shot.damage : kBeamDamage;
     if (shot.fireLeft) {
         spawnProjectileBolt(shot.muzzleLeft, shot.aimPoint, shot.source, range, damage,
-                            shot.weaponKind);
+                            shot.weaponKind, shot.powerChargeTier);
     }
     if (shot.fireRight) {
         spawnProjectileBolt(shot.muzzleRight, shot.aimPoint, shot.source, range, damage,
-                            shot.weaponKind);
+                            shot.weaponKind, shot.powerChargeTier);
     }
     if (shot.fireShoulderLeft) {
         spawnProjectileBolt(shot.muzzleShoulderLeft, shot.aimPoint, shot.source, range,
-                            damage, shot.weaponKind);
+                            damage, shot.weaponKind, shot.powerChargeTier);
     }
     if (shot.fireShoulderRight) {
         spawnProjectileBolt(shot.muzzleShoulderRight, shot.aimPoint, shot.source, range,
-                            damage, shot.weaponKind);
+                            damage, shot.weaponKind, shot.powerChargeTier);
     }
 }
 
 void LaserSystem::spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimPoint,
                                       const Damageable* source, float range, float damage,
-                                      LaserWeaponKind weaponKind) {
+                                      LaserWeaponKind weaponKind, int powerChargeTier) {
     Vector3 dir = Vector3Subtract(aimPoint, muzzle);
     if (Vector3LengthSqr(dir) < 1e-8f) return;
     dir = Vector3Normalize(dir);
@@ -253,14 +284,15 @@ void LaserSystem::spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimP
     bolt.damage = damage > 0.0f ? damage : kBeamDamage;
     bolt.source = source;
     bolt.weaponKind = weaponKind;
+    bolt.powerChargeTier = powerChargeTier;
+    lastSpawnedPowerTier_ = powerChargeTier;
     bolts_.push_back(bolt);
 
     if (flashes_.size() < 64) {
-        flashes_.push_back(Flash{muzzle, friendly, true, 0.0f, weaponKind});
+        flashes_.push_back(Flash{muzzle, friendly, true, 0.0f, weaponKind, powerChargeTier});
     }
     if (lighting_ != nullptr && muzzleFlashLightCooldown_ <= 0.0f) {
-        const Vector3 flashColor = friendly ? Vector3{0.28f, 0.65f, 1.0f}
-                                            : Vector3{1.0f, 0.25f, 0.20f};
+        const Vector3 flashColor = boltLightColor(friendly, powerChargeTier);
         lighting_->registerPointLight(muzzle, flashColor, 4.0f, 7.5f, false, 0,
                                       false, kMuzzleFlashLifetime);
         muzzleFlashLightCooldown_ = 0.045f;
@@ -377,7 +409,7 @@ void LaserSystem::playImpactSound(const Damageable& /*target*/, RobotPart part,
 
 float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
                             const Damageable* source, float range, float damage,
-                            LaserWeaponKind weaponKind) {
+                            LaserWeaponKind weaponKind, int powerChargeTier) {
     const float maxRange = range > 0.0f ? range : beamRange_;
     const float boltDamage = damage > 0.0f ? damage : kBeamDamage;
     const bool includeDebris = (source == nullptr || source->teamId == kPlayerTeam);
@@ -401,7 +433,8 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
     // --- Bolt ------------------------------------------------------------------
     const float distance = Vector3Distance(muzzle, end);
     if (distance >= 0.01f) {
-        // Friendly shots (player's team) are blue; hostile shots are red.
+        // Friendly shots (player's team) are blue; hostile shots are red
+        // (overridden to orange for Lv1 power charge or purple for Lv2).
         const bool friendly = source != nullptr && source->teamId == kPlayerTeam;
 
         Bolt bolt{};
@@ -411,19 +444,20 @@ float LaserSystem::fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
         bolt.distance = distance;
         bolt.friendly = friendly;
         bolt.weaponKind = weaponKind;
+        bolt.powerChargeTier = powerChargeTier;
+        lastSpawnedPowerTier_ = powerChargeTier;
         // Anything closer than max range clipped the ray (robot, building
         // piece, arena wall) — burst there when the bolt arrives.
         bolt.impact = trace.distance < maxRange - 0.5f;
         bolts_.push_back(bolt);
 
         if (flashes_.size() < 64) {
-            flashes_.push_back(Flash{muzzle, friendly, true, 0.0f, weaponKind});
+            flashes_.push_back(Flash{muzzle, friendly, true, 0.0f, weaponKind, powerChargeTier});
         }
         // Matching flash light: throttled so 100/s rotary gatling bolts don't
         // spam dynamic point lights every millisecond.
         if (lighting_ != nullptr && muzzleFlashLightCooldown_ <= 0.0f) {
-            const Vector3 flashColor = friendly ? Vector3{0.28f, 0.65f, 1.0f}
-                                                : Vector3{1.0f, 0.25f, 0.20f};
+            const Vector3 flashColor = boltLightColor(friendly, powerChargeTier);
             lighting_->registerPointLight(muzzle, flashColor, 4.0f, 7.5f, false, 0,
                                           false, kMuzzleFlashLifetime);
             muzzleFlashLightCooldown_ = 0.045f;
@@ -483,12 +517,11 @@ void LaserSystem::update(float dt) {
                                       impactPt);
                   }
                   if (flashes_.size() < 64) {
-                      flashes_.push_back(Flash{impactPt, bolt.friendly, false, 0.0f, bolt.weaponKind});
+                      flashes_.push_back(Flash{impactPt, bolt.friendly, false, 0.0f,
+                                               bolt.weaponKind, bolt.powerChargeTier});
                   }
                   if (lighting_ != nullptr && impactFlashLightCooldown_ <= 0.0f) {
-                      const Vector3 flashColor = bolt.friendly
-                                                     ? Vector3{0.28f, 0.65f, 1.0f}
-                                                     : Vector3{1.0f, 0.25f, 0.20f};
+                      const Vector3 flashColor = boltLightColor(bolt.friendly, bolt.powerChargeTier);
                       lighting_->registerPointLight(impactPt, flashColor, 6.0f, 10.5f,
                                                     false, 0, false, kImpactLifetime);
                       impactFlashLightCooldown_ = 0.045f;
@@ -502,13 +535,12 @@ void LaserSystem::update(float dt) {
           if (bolt.traveled >= bolt.distance) {
               if (bolt.impact) {
                   if (flashes_.size() < 64) {
-                      flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f, bolt.weaponKind});
+                      flashes_.push_back(Flash{bolt.end, bolt.friendly, false, 0.0f,
+                                               bolt.weaponKind, bolt.powerChargeTier});
                   }
                   // Impact flash light where the bolt detonates (throttled for gatlings).
                   if (lighting_ != nullptr && impactFlashLightCooldown_ <= 0.0f) {
-                      const Vector3 flashColor = bolt.friendly
-                                                     ? Vector3{0.28f, 0.65f, 1.0f}
-                                                     : Vector3{1.0f, 0.25f, 0.20f};
+                      const Vector3 flashColor = boltLightColor(bolt.friendly, bolt.powerChargeTier);
                       lighting_->registerPointLight(bolt.end, flashColor, 6.0f, 10.5f,
                                                     false, 0, false, kImpactLifetime);
                       impactFlashLightCooldown_ = 0.045f;
@@ -574,16 +606,17 @@ void LaserSystem::draw(const Vector3& cameraPos) const {
             const float coreLen = length * 0.88f;
             const Vector3 coreTail = Vector3Subtract(head, Vector3Scale(bolt.direction, coreLen));
 
-            const Color outerC = bolt.friendly ? kPlayerOuterColor : kAiOuterColor;
-            const Color midC   = bolt.friendly ? kPlayerMidColor   : kAiMidColor;
-            const Color coreC  = bolt.friendly ? kPlayerCoreColor  : kAiCoreColor;
+            Color outerC{}, midC{}, coreC{};
+            boltPalette(bolt.friendly, bolt.powerChargeTier, outerC, midC, coreC);
+            const float auraBoost = bolt.powerChargeTier >= 2 ? 1.08f
+                                    : (bolt.powerChargeTier == 1 ? 1.04f : 1.0f);
 
-            // 1. Wide soft colored bloom sheath
-            emitBeamRibbon(rTail, rHead, cameraPos, dim.glowRadius * 4.6f,
-                           scaleAlpha(outerC, 0.64f));
+            // 1. Soft colored bloom sheath (kept compact on power-charged bolts)
+            emitBeamRibbon(rTail, rHead, cameraPos, dim.glowRadius * 4.6f * auraBoost,
+                           scaleAlpha(outerC, bolt.powerChargeTier > 0 ? 0.60f : 0.64f));
             // 2. Luminous mid plasma sheath
-            emitBeamRibbon(rTail, rHead, cameraPos, dim.glowRadius * 1.95f,
-                           scaleAlpha(midC, 0.82f));
+            emitBeamRibbon(rTail, rHead, cameraPos, dim.glowRadius * 1.95f * auraBoost,
+                           scaleAlpha(midC, 0.86f));
             // 3. Incandescent white-hot inner plasma core (replaces 3 DrawMesh cylinders)
             emitBeamRibbon(coreTail, head, cameraPos, dim.coreRadius * 2.1f,
                            scaleAlpha(coreC, 0.98f));
@@ -611,8 +644,9 @@ void LaserSystem::draw(const Vector3& cameraPos) const {
             const Vector3 right = Vector3Normalize(Vector3CrossProduct(refUp, toCam));
             const Vector3 up = Vector3Normalize(Vector3CrossProduct(toCam, right));
 
-            const Color spikeCol =
-                scaleAlpha(flash.friendly ? kPlayerMidColor : kAiMidColor, starAlpha);
+            Color fOuter{}, fMid{}, fCore{};
+            boltPalette(flash.friendly, flash.powerChargeTier, fOuter, fMid, fCore);
+            const Color spikeCol = scaleAlpha(fMid, starAlpha);
             const float spikeHalfLen = baseR * (flash.muzzle ? 2.15f : 2.35f);
             const float spikeHalfW = baseR * 0.24f;
             emitBillboardQuad(flash.position, right, up, spikeHalfLen, spikeHalfW, spikeCol);
@@ -655,12 +689,15 @@ void LaserSystem::draw(const Vector3& cameraPos) const {
             Vector3 right{}, up{};
             basisFor(head, right, up);
 
-            const Color outerC = bolt.friendly ? kPlayerOuterColor : kAiOuterColor;
-            const Color coreC  = bolt.friendly ? kPlayerCoreColor  : kAiCoreColor;
+            Color outerC{}, midC{}, coreC{};
+            boltPalette(bolt.friendly, bolt.powerChargeTier, outerC, midC, coreC);
+            const float headBoost = bolt.powerChargeTier >= 2 ? 1.06f
+                                    : (bolt.powerChargeTier == 1 ? 1.03f : 1.0f);
 
             // Soft colored comet halo around the leading edge
-            const float outerR = dim.glowRadius * 4.4f;
-            emitBillboardQuad(head, right, up, outerR, outerR, scaleAlpha(outerC, 0.72f));
+            const float outerR = dim.glowRadius * 4.4f * headBoost;
+            emitBillboardQuad(head, right, up, outerR, outerR,
+                              scaleAlpha(outerC, bolt.powerChargeTier > 0 ? 0.62f : 0.78f));
             // Intense white-hot pinpoint flare at the bolt tip
             const float coreR = dim.coreRadius * 4.6f;
             emitBillboardQuad(head, right, up, coreR, coreR, scaleAlpha(coreC, 0.92f));
@@ -681,9 +718,8 @@ void LaserSystem::draw(const Vector3& cameraPos) const {
             Vector3 right{}, up{};
             basisFor(flash.position, right, up);
 
-            const Color outerC = flash.friendly ? kPlayerOuterColor : kAiOuterColor;
-            const Color midC   = flash.friendly ? kPlayerMidColor   : kAiMidColor;
-            const Color coreC  = flash.friendly ? kPlayerCoreColor  : kAiCoreColor;
+            Color outerC{}, midC{}, coreC{};
+            boltPalette(flash.friendly, flash.powerChargeTier, outerC, midC, coreC);
 
             // Wide soft colored bloom -> bright mid halo -> incandescent heart
             emitBillboardQuad(flash.position, right, up, radius * 2.15f, radius * 2.15f,

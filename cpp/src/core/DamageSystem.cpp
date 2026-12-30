@@ -65,12 +65,13 @@ const std::vector<Damageable*>& DamageSystem::raycastCombatEntities() const {
 }
 
 bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& hitPoint,
-                               RobotPart part) {
+                               RobotPart part, bool isWeaponFire) {
     if (!isAlive(entity)) return false;
     const float healthBefore = entity.health;
 
     const float dmg = std::max(0.0f, amount);
     if (dmg <= 0.0f) return false;
+    entity.lastDamageWasWeaponFire = isWeaponFire;
 
     // Shields absorb damage before it reaches any body section. The leftover
     // (if any) carries into the struck part/health.

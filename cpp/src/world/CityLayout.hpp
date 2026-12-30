@@ -32,6 +32,14 @@ struct HillSpec {
     float height = 2.6f;
 };
 
+/** Traversable blasted impact crater dipping below y = 0 with a raised earthen rim. */
+struct CraterSpec {
+    Vector3 position{};
+    float radius = 24.0f;
+    float depth = 8.0f;       // Large craters = 22.2u (Titan Class height)
+    float rimHeight = 1.6f;   // Smooth raised blast lip around the perimeter
+};
+
 /** Circular central ring road encircling the central landmark building. */
 struct CircularRoadSpec {
     bool enabled = false;
@@ -115,6 +123,36 @@ struct BasementSpec {
     float allyRoomMaxZ = 172.0f;                     // adjacent to North side room!
     float allyDoorCenterZ = 128.0f;
     float allyDoorHalfW = 12.0f;                     // 24u wide reinforced archway
+    // Third fortified side room off the -X (West) wall housing heavy industrial
+    // storage racks along both side walls with 10-slot / 10-ton storage containers!
+    bool hasStorageSideRoom = true;
+    float storageRoomMinX = -164.0f;                 // 64u deep west of -halfX
+    float storageRoomMaxX = -100.0f;                 // = -halfX
+    float storageRoomMinZ = 58.0f;                   // 88u wide (matches other side rooms)
+    float storageRoomMaxZ = 146.0f;
+    float storageDoorCenterZ = 102.0f;               // centered cleanly between z=68 & z=136 pillars
+    float storageDoorHalfW = 12.0f;                  // 24u wide reinforced archway
+    // Fourth fortified side room off the +X (East) wall South of the Ally Small Factory:
+    // Command & Monitoring Room with sloped recessed monitor walls, bottom control
+    // panels, and an interactable [E] Journal Console.
+    bool hasCommandSideRoom = true;
+    float commandRoomMinX = 100.0f;                  // = halfX
+    float commandRoomMaxX = 164.0f;                  // 64u deep
+    float commandRoomMinZ = -26.0f;                  // 88u wide (22u buffer below Ally room z=84)
+    float commandRoomMaxZ = 62.0f;
+    float commandDoorCenterZ = 18.0f;
+    float commandDoorHalfW = 12.0f;                  // 24u wide reinforced archway
+    Vector3 commandConsolePos{150.0f, -24.0f, 18.0f};
+    // Fifth fortified side room off the +X (East) wall South of the Command Room:
+    // spacious chamber housing an empty Allied Medium Robot Construction Building.
+    bool hasMediumFactorySideRoom = true;
+    float mediumRoomMinX = 100.0f;                   // = halfX
+    float mediumRoomMaxX = 180.0f;                   // 80u deep (oversized for Medium class)
+    float mediumRoomMinZ = -142.0f;                  // 100u wide (16u buffer below Command room)
+    float mediumRoomMaxZ = -42.0f;
+    float mediumDoorCenterZ = -92.0f;
+    float mediumDoorHalfW = 14.0f;                   // 28u wide x 18.5u tall archway for Medium mechs
+    Vector3 mediumFactoryPos{146.0f, -24.0f, -92.0f};
     float pillarSize = 2.6f;
     std::vector<Vector3> pillars;          // main hall pillar centers at (x, 0, z)
     std::vector<Vector3> sideRoomPillars;  // North side room pillar centers at (x, 0, z)
@@ -150,6 +188,27 @@ struct HighwayRampSpec {
     int segments = 16;
 };
 
+/** One outward diagonal raised highway extension branching from the oval ring
+ *  to the outer edge of the map, with curved corner merge fillets at the ring
+ *  and collapsed broken highway sections where it meets the map boundary. */
+struct HighwaySpurSpec {
+    /** Junction angle on the oval ring (NW=0.25*PI, NE=0.75*PI, SE=1.25*PI, SW=1.75*PI). */
+    float ringAngle = 0.0f;
+    /** Outward unit direction in XZ. */
+    float dirX = 0.70710678f;
+    float dirZ = 0.70710678f;
+    /** Start point on the oval centerline. */
+    Vector3 start{};
+    /** End point at the map outer edge (collapsed terminal end). */
+    Vector3 end{};
+    /** Full deck width (world units). */
+    float width = 20.0f;
+    /** Curved trumpet flare radius where the spur merges into the oval ring. */
+    float flareRadius = 26.0f;
+    /** Length of the collapsed broken highway terminal section at the map edge. */
+    float collapsedEndLength = 34.0f;
+};
+
 /** Oval 4-lane raised highway specification. */
 struct HighwaySpec {
     Vector3 center{};
@@ -165,6 +224,8 @@ struct HighwaySpec {
     /** Indices of destroyed deck segments (rubble gaps). */
     std::vector<int> destroyedSegments;
     std::vector<HighwayRampSpec> ramps;
+    /** Outward diagonal extensions from NW, NE, SE, SW on the oval highway to the map edges. */
+    std::vector<HighwaySpurSpec> spurs;
     /** East-West elevated cross-branch meeting in the middle & intersecting the central tower. */
     bool hasCentralCrossBranch = true;
     float crossBranchWidth = 18.0f;
@@ -271,12 +332,15 @@ struct CityLayout {
     static constexpr float kSurvivalArenaSize = 1200.0f;
     static constexpr float kSurvivalNorthExtension = 360.0f;
     static constexpr float kSurvivalSouthExtension = 280.0f;
+    static constexpr float kSurvivalEastExtension = 600.0f;
 
     float arenaSize = kDefaultArenaSize;
     /** Asymmetric north (+Z) extension beyond +arenaSize/2 (360u in Survival/Skirmish). */
     float northExtension = 0.0f;
     /** Asymmetric south (-Z) extension beyond -arenaSize/2 (280u for South Robot Base). */
     float southExtension = 0.0f;
+    /** Asymmetric east (-X) extension beyond -arenaSize/2 (600u cratered wasteland past Weapons Factory). */
+    float eastExtension = 0.0f;
 
     std::vector<BuildingSpec> buildings;
     std::vector<CityRoad> roads;
@@ -298,6 +362,8 @@ struct CityLayout {
     std::vector<std::vector<PropSpec>> props;
     /** Traversable terrain hills in building-free pockets (see HillSpec). */
     std::vector<HillSpec> hills;
+    /** Traversable blasted impact craters in the East Wasteland extension (small/medium/large). */
+    std::vector<CraterSpec> craters;
     /** Central underground basement arena with 1 ramp access and pillars. */
     BasementSpec basement;
     /** Walk-through robot repair bays (North, South, and Basement side). */
@@ -325,6 +391,11 @@ struct CityLayout {
     /** Survival player starting position and hostile spawn ring. */
     Vector3 survivalPlayerSpawn{};
     std::vector<Vector3> survivalAiSpawns;
+    /** Dedicated New Game Titan Class spawn in the center of the East Cratered Wasteland. */
+    Vector3 survivalTitanSpawn{-900.0f, 0.0f, 0.0f};
+    /** Dedicated New Game Large Robot spawns flanking East & West of the North Robot Base. */
+    Vector3 survivalLargeEastSpawn{-212.0f, 0.0f, 468.0f};
+    Vector3 survivalLargeWestSpawn{212.0f, 0.0f, 468.0f};
 };
 
 /** Destroyed segment indices: four cardinal clusters totaling ~20% of the ring. */

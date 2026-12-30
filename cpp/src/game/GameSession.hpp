@@ -24,6 +24,8 @@
 #include "raylib.h"
 #include "rlgl.h"
 #include "rpg/AllyFactorySystem.hpp"
+#include "rpg/BasementJournalSystem.hpp"
+#include "rpg/BasementStorageSystem.hpp"
 #include "rpg/ExperienceSystem.hpp"
 #include "rpg/Inventory.hpp"
 #include "rpg/RepairBaySystem.hpp"
@@ -182,6 +184,7 @@ inline bool surfaceTexturesValid(const LightingSystem& lighting, const RobotRig&
     const Texture2D& sand = st.sandTexture();
     const Texture2D& facadeTrim = st.facadeTrimTexture();
     const Texture2D& robot = st.robotMetalTexture();
+    const Texture2D& weapon = st.weaponMetalTexture();
     return lighting.surfaceTexturesReady() &&
            concrete.id != 0 && concrete.width >= 256 && concrete.height >= 256 &&
            pillar.id != 0 && pillar.width >= 256 && pillar.height >= 256 &&
@@ -190,9 +193,12 @@ inline bool surfaceTexturesValid(const LightingSystem& lighting, const RobotRig&
            sidewalk.id != 0 && sidewalk.width >= 256 && sidewalk.height >= 256 &&
            sand.id != 0 && sand.width >= 256 && sand.height >= 256 &&
            facadeTrim.id != 0 && facadeTrim.width >= 256 && facadeTrim.height >= 256 &&
-           robot.id != 0 && robot.width >= 256 && robot.height >= 256 &&
+           robot.id != 0 && robot.width == 1024 && robot.height == 512 &&
+           weapon.id != 0 && weapon.width >= 512 && weapon.height >= 512 &&
            concrete.id != pillar.id && concrete.id != robot.id &&
-           pillar.id != robot.id && rig.usesMetalTexture(robot);
+           pillar.id != robot.id && weapon.id != robot.id &&
+           weapon.id != concrete.id && weapon.id != pillar.id &&
+           rig.usesMetalTexture(robot) && rig.usesWeaponTexture(weapon);
 }
 
 /** --smoke-city first-person vantage points for the city showcase captures. */
@@ -281,6 +287,8 @@ struct Game {
     SkillSystem skills;
     RepairBaySystem repairBays;
     AllyFactorySystem allyFactory;
+    BasementJournalSystem basementJournal;
+    BasementStorageSystem basementStorage;
     AIRobot* companionAi_ = nullptr;
     const Damageable* lastPlayerTarget_ = nullptr;
     MilitaryBaseSystem militaryBase;
@@ -312,6 +320,10 @@ struct Game {
     float aiTargetTimer_ = 0.0f;
     MissileLockTracker playerMissileLock_{};
     const AIRobot* playerMissileTargetAi_ = nullptr;
+    // Team Skirmish allied AI formation & [E] command menu state.
+    std::unordered_map<const AIRobot*, AllyCommandMode> skirmishAllyModes_;
+    AIRobot* skirmishAllyMenuTarget_ = nullptr;
+    int skirmishAllyMenuNumber_ = 1;
     int smokeAiBeamFrames_ = 0;
     bool smokeAiBeamDone_ = false;
     bool smokePlayerDamaged_ = false;
@@ -500,6 +512,11 @@ struct Game {
     std::vector<const BuildingPiece*> lightFixtures_;
     std::unordered_map<int64_t, std::vector<const BuildingPiece*>> fixtureCells_;
     std::unordered_map<const BuildingPiece*, int> fixtureLightOf_;
+    struct RankedFixtureRef {
+        float distance;
+        const BuildingPiece* fixture;
+    };
+    std::vector<RankedFixtureRef> fixtureCandidatesScratch_;
     std::vector<int> basementLightIds_;
     float fixtureRefreshTimer_ = 0.0f;
 
@@ -523,6 +540,7 @@ struct Game {
     }
 
     /** Player/allied headlights plus radius-activated enemy headlight spotlights. */
+    bool playerLightsEnabled_ = true;
     int playerHeadlightId_ = -1;
     /** First-person viewmodel arm lights: reserved cone + omni companion. */
     int playerFpArmLightId_ = -1;
@@ -537,7 +555,7 @@ struct Game {
     int loadStage_ = 0;
     size_t loadCursor_ = 0;
     int loadLargeIndex_ = 0;
-    int loadSmallMissileCounter_ = 0;
+    int loadTier2CandidateCounter_ = 0;
     size_t loadFactoryPatrolStart_ = 0;
     std::vector<SpawnPoint> loadSpawnsScratch_;
 
@@ -574,9 +592,15 @@ struct Game {
                 soundSystem.init();
                 laserSystem.setSoundSystem(&soundSystem);
                 rocketSystem.setSoundSystem(&soundSystem);
+                player.onFootstep([this](const Vector3& footPos) {
+                    handleFootstep(footPos, player.rig.build().robotClass, /*isPlayer=*/true);
+                });
 
                 player.rig.setShader(lighting.getShader());
-                player.rig.setMetalTexture(lighting.robotMetalTexture());
+                player.rig.setMetalTexture(lighting.robotMetalTexture(),
+                                           &lighting.robotMetalNormalTexture());
+                player.rig.setWeaponTexture(lighting.weaponMetalTexture(),
+                                            &lighting.weaponMetalNormalTexture());
                 // Player and allied visors glow blue; hostile AI visors glow red.
                 player.rig.setVisorColor(kAllyVisorColor);
                 mechLoadout.resetToStock(player.rig.build().robotClass);
@@ -584,19 +608,29 @@ struct Game {
                 debrisSystem.setShader(lighting.getShader());
                 salvageSystem.setShader(lighting.getShader());
                 salvageSystem.setMetalTexture(lighting.robotMetalTexture());
+                salvageSystem.setWeaponTexture(lighting.weaponMetalTexture());
+                rocketSystem.setWeaponTexture(lighting.weaponMetalTexture());
 
                 buildings.reserve(cityLayout.buildings.size());
                 loadCursor_ = 0;
                 loadStage_ = 2;
                 if (!withinBudget()) return false;
             } else if (loadStage_ == 2) {
-                // Mixed-shape buildings in time-sliced batches so cutscenes stay smooth.
-                while (loadCursor_ < cityLayout.buildings.size()) {
-                    buildings.push_back(
-                        createBuilding(cityLayout.buildings[loadCursor_], damageSystem));
-                    arena.addBuildingPieces(buildings.back().pieces, damageSystem);
-                    ++loadCursor_;
-                    if ((loadCursor_ & 7u) == 0u && !withinBudget()) return false;
+                // Build mixed-shape buildings in parallel across CPU cores!
+                // Synchronous loads build all buildings in one parallel sweep;
+                // cutscene loads build in parallel batches of 32 so frames stay smooth.
+                const size_t totalBlds = cityLayout.buildings.size();
+                const size_t batchSize = (maxStepSec > 0.5) ? totalBlds : 32u;
+                while (loadCursor_ < totalBlds) {
+                    const size_t nextEnd = std::min(totalBlds, loadCursor_ + batchSize);
+                    const size_t beforeCount = buildings.size();
+                    createBuildingsRangeParallel(cityLayout.buildings, loadCursor_,
+                                                 nextEnd, damageSystem, buildings);
+                    for (size_t bi = beforeCount; bi < buildings.size(); ++bi) {
+                        arena.addBuildingPieces(buildings[bi].pieces, damageSystem);
+                    }
+                    loadCursor_ = nextEnd;
+                    if (!withinBudget()) return false;
                 }
                 loadCursor_ = 0;
                 loadStage_ = 3;
@@ -678,7 +712,8 @@ struct Game {
                 if (loadCursor_ == 0) {
                     raisedRailway.configure(cityLayout.railway, &lighting);
                     arena.setRaisedRailway(&raisedRailway);
-                    northFrontier.configure(cityLayout.northFrontier, cityLayout.arenaSize, &lighting);
+                    northFrontier.configure(cityLayout.northFrontier, cityLayout.arenaSize,
+                                            &lighting, cityLayout.eastExtension);
                     arena.setNorthFrontier(&northFrontier);
                     ++loadCursor_;
                     if (!withinBudget()) return false;
@@ -733,7 +768,7 @@ struct Game {
                               weaponsFactory.patrolAssignments().size()
                         : static_cast<size_t>(config.aiCount());
                 loadLargeIndex_ = 0;
-                loadSmallMissileCounter_ = 0;
+                loadTier2CandidateCounter_ = 0;
                 loadCursor_ = 0;
                 loadStage_ = 8;
                 if (!withinBudget()) return false;
@@ -762,6 +797,8 @@ struct Game {
                     } else if (isFactoryPatrol) {
                         const size_t pIdx = static_cast<size_t>(i) - loadFactoryPatrolStart_;
                         robotClass = weaponsFactory.patrolAssignments()[pIdx].robotClass;
+                    } else if (config.isTeamMode() || config.isFfa()) {
+                        robotClass = toRobotClass(config.aiRobotType(i));
                     } else if (config.isSurvival()) {
                         if (i == 0) {
                             robotClass = RobotClass::Titan;
@@ -774,35 +811,60 @@ struct Game {
                         }
                     }
                     auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem, robotClass);
-                    const Vector3 spawn =
+                    Vector3 spawn =
                         isFactoryPatrol
                             ? weaponsFactory.patrolAssignments()[static_cast<size_t>(i) - loadFactoryPatrolStart_].spawnPosition
                             : aiSpawns[static_cast<size_t>(i)];
+                    if (config.isSurvival() && robotClass == RobotClass::Titan) {
+                        spawn = cityLayout.survivalTitanSpawn;
+                    } else if (config.isSurvival() && robotClass == RobotClass::Large) {
+                        spawn = (loadLargeIndex_ == 0) ? cityLayout.survivalLargeEastSpawn
+                                                       : cityLayout.survivalLargeWestSpawn;
+                    }
+                    if (!arena.inBasementHorizontalBounds(spawn.x, spawn.z, 2.0f) ||
+                        spawn.y >= -0.45f) {
+                        spawn.y = arena.terrainGroundHeight(spawn);
+                    }
                     robot->teamId = config.aiTeam(i);
                     robot->position = spawn;
                     if (config.isSurvival() && robotClass == RobotClass::Titan) {
-                        robot->yaw = PI;  // face South out from the North Robot Base front gate
+                        robot->yaw = PI * 0.5f;  // face West (+X) toward the Weapons Factory & city
+                    } else if (config.isSurvival() && robotClass == RobotClass::Large) {
+                        robot->yaw = PI;  // face South guarding either flank of the North Robot Base
                     }
                     robot->rig.position = spawn;
                     robot->rig.yaw = robot->yaw;
                     robot->rig.pelvisYaw = robot->yaw;
                     robot->rig.setShader(lighting.getShader());
-                    robot->rig.setMetalTexture(lighting.robotMetalTexture());
+                    robot->rig.setMetalTexture(lighting.robotMetalTexture(),
+                                               &lighting.robotMetalNormalTexture());
+                    robot->rig.setWeaponTexture(lighting.weaponMetalTexture(),
+                                                &lighting.weaponMetalNormalTexture());
+                    const bool isTeamAlly =
+                        config.isTeamMode() && (robot->teamId == kPlayerTeam);
                     if (robotClass == RobotClass::Titan) {
-                        robot->rig.setColors(0x12151du, 0xe23224u);
+                        robot->rig.setColors(isTeamAlly ? 0x152232u : 0x12151du,
+                                             isTeamAlly ? 0x46c8ffu : 0xe23224u);
                     } else if (robotClass == RobotClass::Large) {
-                        const unsigned int titanBody = (loadLargeIndex_++ % 2 == 0) ? 0x181d25u : 0x1e241fu;
-                        const unsigned int titanAccent = (loadLargeIndex_ % 2 == 1) ? 0xe85a2au : 0xe08a24u;
+                        const unsigned int titanBody =
+                            isTeamAlly ? 0x182636u
+                                       : ((loadLargeIndex_++ % 2 == 0) ? 0x181d25u : 0x1e241fu);
+                        const unsigned int titanAccent =
+                            isTeamAlly ? 0x44beffu
+                                       : ((loadLargeIndex_ % 2 == 1) ? 0xe85a2au : 0xe08a24u);
                         robot->rig.setColors(titanBody, titanAccent);
                     } else if (robotClass == RobotClass::ScoutSR1) {
-                        robot->rig.setColors(0x1b222cu, 0xf0a830u);
+                        robot->rig.setColors(isTeamAlly ? 0x1a2a3cu : 0x1b222cu,
+                                             isTeamAlly ? 0x58d4ffu : 0xf0a830u);
                     } else {
                         robot->rig.setColors(
-                            kAiBodyPalette[static_cast<size_t>(i) % 8u], 0xd88a3a);
+                            kAiBodyPalette[static_cast<size_t>(i) % 8u],
+                            isTeamAlly ? 0x3cb6ffu : 0xd88a3a);
                     }
                     robot->rig.setVisorColor(robot->teamId == kPlayerTeam ? kAllyVisorColor
                                                                           : kEnemyVisorColor);
                     equipAiShoulderMissiles(*robot);
+                    applyNewGameTieredEquipment(*robot);
 
                     Vector3 nearest{};
                     float nearestDistance = 1e30f;
@@ -858,6 +920,9 @@ struct Game {
                     robot->onFireMissile([this, robot](const AIRobot::MissileLaunchEvent& ev) {
                         handleAiMissile(*robot, ev);
                     });
+                    robot->onFootstep([this, robot](const Vector3& footPos) {
+                        handleFootstep(footPos, robot->build().robotClass, /*isPlayer=*/false);
+                    });
                 }
 
                 // Stable robot refs for collapse interaction (falling-damage + stepping).
@@ -898,17 +963,18 @@ struct Game {
                             }
                         }
                     }
+                    // Team Skirmish allied AI robots start by following the player in formation!
+                    syncSkirmishAllies();
                 } else if (config.isSurvival()) {
-                    const MilitaryBaseSpec& mb = cityLayout.militaryBase;
                     for (auto& robot : aiRobots) {
                         if (robot->build().robotClass == RobotClass::Titan) {
-                            // Patrol the northern approaches around the North Robot Military Base.
-                            robot->setSearchCenter(
-                                Vector3{mb.center.x, 0.0f, mb.center.z - mb.halfZ - 28.0f});
-                            robot->setSearchRadius(220.0f);
+                            // Roam the middle of the East Cratered Wasteland.
+                            robot->setSearchCenter(cityLayout.survivalTitanSpawn);
+                            robot->setSearchRadius(240.0f);
                         } else if (robot->build().robotClass == RobotClass::Large) {
-                            robot->setSearchCenter(Vector3{0.0f, 0.0f, 0.0f});
-                            robot->setSearchRadius(420.0f);
+                            // Patrol around each Large robot's North Base flank sector.
+                            robot->setSearchCenter(robot->position);
+                            robot->setSearchRadius(260.0f);
                         } else {
                             robot->setSearchRadius(kSurvivalSearchRadius);
                         }
@@ -966,6 +1032,8 @@ struct Game {
                 basementLightIds_.assign(cityLayout.basement.lights.size(), -1);
                 repairBays.configure(cityLayout.repairBays, &lighting);
                 allyFactory.configure(cityLayout.basement, &lighting);
+                basementJournal.configure(cityLayout.basement);
+                basementStorage.configure(cityLayout.basement);
                 worldMap.configure(cityLayout, buildings);
                 worldMap.setMilitaryBase(&militaryBase);
                 worldMap.setSouthMilitaryBase(&southMilitaryBase);
@@ -981,6 +1049,9 @@ struct Game {
                 visibleFarOrbsScratch_.reserve(128);
 
                 damageSystem.addDeathListener([this](Damageable& entity) { onRobotDeath(entity); });
+                // Pre-bake the static ground/road/pathway/basement VAO tiles
+                // during loading so the first gameplay frame has zero bake hitch.
+                arena.prewarmDrawCaches(&lighting);
                 loadStage_ = kLoadStageDone;
                 return true;
             }
@@ -992,7 +1063,7 @@ struct Game {
         : config(matchConfig.normalized()),
           cityLayout(std::move(prebuiltLayout)),
           arena(cityLayout.arenaSize, cityLayout.northExtension,
-                cityLayout.southExtension) {
+                cityLayout.southExtension, cityLayout.eastExtension) {
         if (!deferredLoad) {
             while (!stepDeferredLoad(1.0e6)) {}
         }
@@ -1011,9 +1082,9 @@ struct Game {
      */
     void refreshFixtureLights(const Vector3& cameraPos) {
         // Tiny 8.5u building wall sconces only visibly light nearby walls;
-        // capping their dynamic point lights at 140u (while their emissive
-        // glow orbs remain visible to 1200u) prevents GPU tile overflow.
-        constexpr float kFixturePointRadius = 140.0f;
+        // capping their dynamic point lights at 90u (while their emissive
+        // glow orbs remain visible to 1200u) keeps GPU light tiles lean.
+        constexpr float kFixturePointRadius = 90.0f;
         const float radiusSq = kFixturePointRadius * kFixturePointRadius;
         const float hysteresis = kFixturePointRadius * LightingSystem::kLightHysteresis;
         const float hysteresisSq = hysteresis * hysteresis;
@@ -1033,11 +1104,7 @@ struct Game {
         }
 
         // Activate in-radius fixtures from nearby spatial cells only, nearest first.
-        struct Ranked {
-            float distance;
-            const BuildingPiece* fixture;
-        };
-        std::vector<Ranked> candidates;
+        fixtureCandidatesScratch_.clear();
         const int minCx = static_cast<int>(
             std::floor((cameraPos.x - kFixturePointRadius) / kFixtureCellSize));
         const int maxCx = static_cast<int>(
@@ -1057,13 +1124,15 @@ struct Game {
                     const float dz = fixture->center.z - cameraPos.z;
                     const float dSq = dx * dx + dz * dz;
                     if (dSq > radiusSq) continue;
-                    candidates.push_back(Ranked{dSq, fixture});
+                    fixtureCandidatesScratch_.push_back(RankedFixtureRef{dSq, fixture});
                 }
             }
         }
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Ranked& a, const Ranked& b) { return a.distance < b.distance; });
-        for (const Ranked& candidate : candidates) {
+        std::sort(fixtureCandidatesScratch_.begin(), fixtureCandidatesScratch_.end(),
+                  [](const RankedFixtureRef& a, const RankedFixtureRef& b) {
+                      return a.distance < b.distance;
+                  });
+        for (const RankedFixtureRef& candidate : fixtureCandidatesScratch_) {
             if (lighting.managedLightCount() >= lighting.managedLightBudget()) break;
             const int id = lighting.registerPointLight(
                 candidate.fixture->center, Vector3{1.0f, 0.85f, 0.54f}, 1.15f, 8.5f,
@@ -1155,12 +1224,30 @@ struct Game {
                                         (lookDir.z / horiz) * cosB});
     }
 
+    [[nodiscard]] bool playerLightsEnabled() const { return playerLightsEnabled_; }
+
+    void setPlayerLightsEnabled(bool enabled, bool showToast = false) {
+        if (playerLightsEnabled_ == enabled) return;
+        playerLightsEnabled_ = enabled;
+        player.rig.setVisorColor(playerLightsEnabled_ ? kAllyVisorColor : ColorHex(0x141d28));
+        updateHeadlights();
+        if (showToast) {
+            salvageToast_ = playerLightsEnabled_ ? "ROBOT LIGHTS: ON [F1]"
+                                                 : "ROBOT LIGHTS: OFF [F1]";
+            salvageToastTimer_ = 2.0f;
+        }
+    }
+
+    void togglePlayerLights(bool showToast = true) {
+        setPlayerLightsEnabled(!playerLightsEnabled_, showToast);
+    }
+
     void updateHeadlights() {
         const Vector3 lampColor{1.0f, 0.78f, 0.46f};  // lightpost amber
         const Vector3 aiRed{1.0f, 0.23f, 0.18f};
 
         // --- Player -------------------------------------------------------
-        if (playerAlive()) {
+        if (playerAlive() && playerLightsEnabled_) {
             const Vector3 aim = cameraController.aimDirection;
             const Vector3 lookDir = Vector3LengthSqr(aim) > 1e-6f
                                         ? Vector3Normalize(aim)
@@ -1275,7 +1362,7 @@ struct Game {
         // body lights sit behind/around the camera and were flooding every
         // screen tile while the dedicated FP arm lights already illuminate
         // the viewmodel arms.
-        if (playerAlive() && !cameraController.firstPerson) {
+        if (playerAlive() && playerLightsEnabled_ && !cameraController.firstPerson) {
             const Color glowColor = kAllyVisorColor;
             const Vector3 tint{glowColor.r / 255.0f * 0.55f,
                                glowColor.g / 255.0f * 0.55f,
@@ -1483,10 +1570,10 @@ struct Game {
                               Vector3{rig.build().torsoWidth * 0.38f, 0.09f * s, 0.04f * s},
                               color, yaw, true, level);
         };
-        if (!cameraController.firstPerson && playerAlive()) {
+        if (!cameraController.firstPerson && playerAlive() && playerLightsEnabled_) {
             glow(player.rig, player.yaw, kAllyVisorColor, true);
         }
-        if (playerAlive()) {
+        if (playerAlive() && playerLightsEnabled_) {
             detailGlows(player.rig, player.yaw, player.rig.pelvisYaw, kAllyVisorColor);
         }
         // Only emit the 9 extra per-limb detail glow strips on near Full-LOD
@@ -1538,7 +1625,7 @@ struct Game {
                                         color, kVolumetricConeOpacity * 1.15f * fogFade);
         };
 
-        if (playerAlive() && !cameraController.firstPerson) {
+        if (playerAlive() && playerLightsEnabled_ && !cameraController.firstPerson) {
             const Vector3 aim = cameraController.aimDirection;
             const Vector3 lookDir = Vector3LengthSqr(aim) > 1e-6f
                                         ? Vector3Normalize(aim)
@@ -1583,9 +1670,11 @@ struct Game {
         if (config.isTeamMode()) {
             playerSpawn = tacticalMap.snapToWalkable(cityLayout.teamSouthSpawns.front())
                               .value_or(cityLayout.teamSouthSpawns.front());
+            const float startYaw = std::atan2(-playerSpawn.x, -playerSpawn.z);
             for (int i = 0; i < config.alliedAiCount; ++i) {
-                const Vector3 req = cityLayout.teamSouthSpawns[static_cast<size_t>(i + 1)];
-                aiSpawns.push_back(tacticalMap.snapToWalkable(req).value_or(req));
+                const RobotClass cls = toRobotClass(config.aiRobotType(i));
+                aiSpawns.push_back(skirmishFormationSlotPos(
+                    i, &playerSpawn, &startYaw, formationClearanceForClass(cls)));
             }
             for (int i = 0; i < config.enemyAiCount; ++i) {
                 const Vector3 req = cityLayout.teamNorthSpawns[static_cast<size_t>(i)];
@@ -1857,8 +1946,29 @@ struct Game {
         repairBays.closeModal();
         allyFactory.closeTerminal();
         allyFactory.closeAllyMenu();
+        basementJournal.closeJournal();
+        basementStorage.closeModal();
 
+        // Restore complete stock chassis/internal parts at the Small Robot Factory
+        // while preserving any upgraded Dash Unit & equipped weapons.
+        auto respawnParts = mechLoadout.captureChassisAndInternalParts();
+        respawnParts[0] = ItemId::PartHead;
+        respawnParts[1] = ItemId::PartTorso;
+        respawnParts[2] = ItemId::PartArm;
+        respawnParts[3] = ItemId::PartArm;
+        respawnParts[4] = ItemId::PartLeg;
+        respawnParts[5] = ItemId::PartLeg;
+        respawnParts[6] = ItemId::PartReactor;
+        respawnParts[7] = ItemId::PartJumpJets;
+        if (!MechLoadout::isDashPartItem(respawnParts[8])) {
+            respawnParts[8] = (player.rig.build().robotClass == RobotClass::ScoutSR1)
+                                  ? ItemId::PartDashSR1
+                                  : ItemId::PartDashSR2;
+        }
+        mechLoadout.restoreChassisAndInternalParts(respawnParts);
         player.respawnAt(factoryPos, respawnYaw, skills);
+        mechLoadout.syncToRobot(player);
+        player.powerCharge.resetAll();
         playerMissileLock_.reset();
         playerMissileTargetAi_ = nullptr;
         cameraController.setSpectatorTarget(nullptr);
@@ -2013,7 +2123,10 @@ struct Game {
         robot->rig.yaw = order.spawnYaw;
         robot->rig.pelvisYaw = order.spawnYaw;
         robot->rig.setShader(lighting.getShader());
-        robot->rig.setMetalTexture(lighting.robotMetalTexture());
+        robot->rig.setMetalTexture(lighting.robotMetalTexture(),
+                                   &lighting.robotMetalNormalTexture());
+        robot->rig.setWeaponTexture(lighting.weaponMetalTexture(),
+                                    &lighting.weaponMetalNormalTexture());
         if (order.robotClass == RobotClass::Titan) {
             robot->rig.setColors(0x12151du, 0xe23224u);
         } else if (order.robotClass == RobotClass::Large) {
@@ -2026,6 +2139,7 @@ struct Game {
         robot->rig.setVisorColor(effectiveTeam == kPlayerTeam ? kAllyVisorColor
                                                               : kEnemyVisorColor);
         equipAiShoulderMissiles(*robot);
+        applyNewGameTieredEquipment(*robot);
         robot->setWorld(&arena, &tacticalMap);
         robot->setHighway(&highway);
         robot->setCollapseSystem(&collapseSystem);
@@ -2049,13 +2163,262 @@ struct Game {
         rawPtr->onFireMissile([this, rawPtr](const AIRobot::MissileLaunchEvent& ev) {
             handleAiMissile(*rawPtr, ev);
         });
+        rawPtr->onFootstep([this, rawPtr](const Vector3& footPos) {
+            handleFootstep(footPos, rawPtr->build().robotClass, /*isPlayer=*/false);
+        });
         aiRobots.push_back(std::move(robot));
         aiTargets.push_back(rawPtr);
         const bool isTitan = rawPtr->build().robotClass == RobotClass::Titan;
         collapseRobots.push_back(CollapseSystem::RobotTarget{
             rawPtr, &rawPtr->position, rawPtr->build().topHeight,
             rawPtr->build().radius, juggernaut, isTitan});
+        if (config.isTeamMode() && effectiveTeam == kPlayerTeam) {
+            skirmishAllyModes_[rawPtr] = AllyCommandMode::Follow;
+            syncSkirmishAllies();
+        }
         return rawPtr;
+    }
+
+    [[nodiscard]] static RobotClass toRobotClass(SkirmishRobotClass cls) {
+        switch (cls) {
+            case SkirmishRobotClass::SR1:    return RobotClass::ScoutSR1;
+            case SkirmishRobotClass::SR2:    return RobotClass::Standard;
+            case SkirmishRobotClass::Medium: return RobotClass::Heavy;
+            case SkirmishRobotClass::Large:  return RobotClass::Large;
+            case SkirmishRobotClass::Titan:  return RobotClass::Titan;
+        }
+        return RobotClass::Standard;
+    }
+
+    [[nodiscard]] static float formationClearanceForClass(RobotClass cls) {
+        if (cls == RobotClass::Titan) return 11.0f;
+        if (cls == RobotClass::Large) return 5.5f;
+        return 0.0f;
+    }
+
+    // --- Team Skirmish Allied AI Formation & [E] Command Menu ----------------
+    [[nodiscard]] Vector3 skirmishFormationSlotPos(int slotIndex,
+                                                   const Vector3* anchorPos = nullptr,
+                                                   const float* anchorYaw = nullptr,
+                                                   float extraClearance = 0.0f) const {
+        const Vector3 origin = (anchorPos != nullptr) ? *anchorPos : player.position;
+        const float yawRef = (anchorYaw != nullptr) ? *anchorYaw : player.yaw;
+        const int row = slotIndex / 2;
+        const float side = (slotIndex % 2 == 0) ? -1.0f : 1.0f;  // alternating left / right wings
+        const float lateral =
+            ((row == 0) ? 10.0f : ((row == 1) ? 15.5f : 8.5f)) + extraClearance * 0.6f;
+        const float back =
+            ((row == 0) ? 10.0f : ((row == 1) ? 18.0f : 24.0f)) + extraClearance;
+        const float sinY = std::sin(yawRef);
+        const float cosY = std::cos(yawRef);
+        const Vector3 fwd{sinY, 0.0f, cosY};
+        const Vector3 right{-cosY, 0.0f, sinY};
+        Vector3 desired{
+            origin.x - fwd.x * back + right.x * (side * lateral),
+            origin.y,
+            origin.z - fwd.z * back + right.z * (side * lateral),
+        };
+        if (desired.y >= -6.0f && tacticalMap.ready()) {
+            if (auto snapped = tacticalMap.snapToWalkable(desired)) {
+                if (distanceXz(*snapped, desired) <= 14.0f) {
+                    desired.x = snapped->x;
+                    desired.z = snapped->z;
+                }
+            }
+            desired.y = arena.terrainGroundHeight(desired);
+        }
+        return desired;
+    }
+
+    [[nodiscard]] AllyCommandMode skirmishAllyMode(const AIRobot* bot) const {
+        if (bot == nullptr) return AllyCommandMode::Follow;
+        const auto it = skirmishAllyModes_.find(bot);
+        return (it != skirmishAllyModes_.end()) ? it->second : AllyCommandMode::Follow;
+    }
+
+    void commandSkirmishAlly(AIRobot* bot, AllyCommandMode mode) {
+        if (bot == nullptr || bot == companionAi_ || bot->teamId != kPlayerTeam) return;
+        const AllyCommandMode eff =
+            (mode == AllyCommandMode::Sentry) ? AllyCommandMode::Sentry : AllyCommandMode::Follow;
+        skirmishAllyModes_[bot] = eff;
+        syncSkirmishAllies();
+    }
+
+    void syncSkirmishAllies() {
+        if (!config.isTeamMode()) return;
+        const bool alive = playerAlive();
+        int followSlot = 0;
+        for (const auto& robotPtr : aiRobots) {
+            AIRobot* bot = robotPtr.get();
+            if (bot == nullptr || bot == companionAi_ || bot->teamId != kPlayerTeam) continue;
+            if (!damageSystem.isAlive(*bot)) continue;
+            if (!alive) {
+                // Player died (spectator mode): release allies to fight autonomously.
+                bot->setCompanionMode(false, AllyCommandMode::Follow, bot->position, nullptr,
+                                      bot->position);
+                continue;
+            }
+            auto it = skirmishAllyModes_.find(bot);
+            if (it == skirmishAllyModes_.end()) {
+                it = skirmishAllyModes_.emplace(bot, AllyCommandMode::Follow).first;
+            }
+            const RobotClass cls = bot->build().robotClass;
+            const float arriveRad =
+                (cls == RobotClass::Titan) ? 7.5f : ((cls == RobotClass::Large) ? 5.2f : 3.2f);
+            if (it->second == AllyCommandMode::Sentry) {
+                bot->setCompanionMode(true, AllyCommandMode::Sentry, bot->position,
+                                      lastPlayerTarget_, bot->position, arriveRad);
+            } else {
+                const Vector3 slotPos = skirmishFormationSlotPos(
+                    followSlot++, nullptr, nullptr, formationClearanceForClass(cls));
+                bot->setCompanionMode(true, AllyCommandMode::Follow, slotPos,
+                                      lastPlayerTarget_, slotPos, arriveRad);
+            }
+        }
+    }
+
+    [[nodiscard]] AIRobot* findNearbySkirmishAlly(int* outAllyNumber = nullptr) const {
+        if (!config.isTeamMode() || !playerAlive() || spectating_) return nullptr;
+        constexpr float kInteractRange = 14.0f;
+        AIRobot* best = nullptr;
+        int bestNum = 1;
+        float bestScore = 1e30f;
+        int allyIdx = 0;
+        for (const auto& robotPtr : aiRobots) {
+            AIRobot* bot = robotPtr.get();
+            if (bot == nullptr || bot == companionAi_ || bot->teamId != kPlayerTeam) continue;
+            ++allyIdx;
+            if (!damageSystem.isAlive(*bot)) continue;
+            const float dist = Vector3Distance(player.position, bot->position);
+            if (dist > kInteractRange) continue;
+            const Vector3 toBot = Vector3Normalize(Vector3Subtract(bot->position, camera.position));
+            const float aimAlign = std::clamp(
+                Vector3DotProduct(cameraController.aimDirection, toBot), -1.0f, 1.0f);
+            const float score = dist - aimAlign * 3.5f;
+            if (score < bestScore) {
+                bestScore = score;
+                best = bot;
+                bestNum = allyIdx;
+            }
+        }
+        if (best != nullptr && outAllyNumber != nullptr) *outAllyNumber = bestNum;
+        return best;
+    }
+
+    void openSkirmishAllyMenu(AIRobot* target, int allyNum = 1) {
+        if (target == nullptr || !damageSystem.isAlive(*target)) return;
+        skirmishAllyMenuTarget_ = target;
+        skirmishAllyMenuNumber_ = std::max(1, allyNum);
+    }
+
+    void closeSkirmishAllyMenu() { skirmishAllyMenuTarget_ = nullptr; }
+
+    [[nodiscard]] bool isSkirmishAllyMenuOpen() const {
+        return skirmishAllyMenuTarget_ != nullptr &&
+               damageSystem.isAlive(*skirmishAllyMenuTarget_);
+    }
+
+    struct SkirmishAllyMenuLayout {
+        Rectangle panel{};
+        Rectangle followBtn{};
+        Rectangle sentryBtn{};
+        Rectangle closeBtn{};
+    };
+
+    [[nodiscard]] SkirmishAllyMenuLayout computeSkirmishAllyMenuLayout() const {
+        const float sw = static_cast<float>(GetScreenWidth());
+        const float sh = static_cast<float>(GetScreenHeight());
+        const float pw = 400.0f;
+        const float ph = 248.0f;
+        const float px = (sw - pw) * 0.5f;
+        const float py = (sh - ph) * 0.5f;
+        SkirmishAllyMenuLayout lay{};
+        lay.panel = Rectangle{px, py, pw, ph};
+        lay.followBtn = Rectangle{px + 20.0f, py + 60.0f, pw - 40.0f, 52.0f};
+        lay.sentryBtn = Rectangle{px + 20.0f, py + 122.0f, pw - 40.0f, 52.0f};
+        lay.closeBtn = Rectangle{px + 120.0f, py + 194.0f, pw - 240.0f, 34.0f};
+        return lay;
+    }
+
+    void updateSkirmishAllyMenu() {
+        if (!isSkirmishAllyMenuOpen()) {
+            skirmishAllyMenuTarget_ = nullptr;
+            return;
+        }
+        const SkirmishAllyMenuLayout lay = computeSkirmishAllyMenuLayout();
+        const Vector2 mouse = GetMousePosition();
+        const bool clicked = InputManager::uiConfirmPressed();
+        if (IsKeyPressed(KEY_ESCAPE) || InputManager::uiBackPressed() ||
+            (clicked && CheckCollisionPointRec(mouse, lay.closeBtn))) {
+            closeSkirmishAllyMenu();
+            return;
+        }
+        if (IsKeyPressed(KEY_ONE) || (clicked && CheckCollisionPointRec(mouse, lay.followBtn))) {
+            commandSkirmishAlly(skirmishAllyMenuTarget_, AllyCommandMode::Follow);
+            salvageToast_ = TextFormat("ALLY #%d: FOLLOWING IN FORMATION", skirmishAllyMenuNumber_);
+            salvageToastTimer_ = 2.6f;
+            closeSkirmishAllyMenu();
+            return;
+        }
+        if (IsKeyPressed(KEY_TWO) || (clicked && CheckCollisionPointRec(mouse, lay.sentryBtn))) {
+            commandSkirmishAlly(skirmishAllyMenuTarget_, AllyCommandMode::Sentry);
+            salvageToast_ = TextFormat("ALLY #%d: HOLDING POSITION (SENTRY)", skirmishAllyMenuNumber_);
+            salvageToastTimer_ = 2.6f;
+            closeSkirmishAllyMenu();
+            return;
+        }
+    }
+
+    void drawSkirmishAllyMenu() const {
+        if (!isSkirmishAllyMenuOpen()) return;
+        const SkirmishAllyMenuLayout lay = computeSkirmishAllyMenuLayout();
+        const Vector2 mouse = GetMousePosition();
+        const AllyCommandMode curMode = skirmishAllyMode(skirmishAllyMenuTarget_);
+        const Color bg{6, 15, 13, 244};
+        const Color hdr{10, 26, 22, 248};
+        const Color border{64, 232, 162, 235};
+        const Color txt{152, 250, 206, 255};
+        const Color muted{86, 162, 132, 215};
+        const Color slotBg{11, 24, 20, 232};
+        const Color slotHov{18, 42, 34, 245};
+        const Color valid{92, 250, 158, 255};
+
+        DrawRectangleRec(lay.panel, bg);
+        DrawRectangleLinesEx(lay.panel, 2.0f, border);
+        DrawRectangle(static_cast<int>(lay.panel.x), static_cast<int>(lay.panel.y),
+                      static_cast<int>(lay.panel.width), 46, hdr);
+        DrawText(TextFormat("// SQUAD ALLY #%d COMMAND", skirmishAllyMenuNumber_),
+                 static_cast<int>(lay.panel.x + 16.0f), static_cast<int>(lay.panel.y + 10.0f),
+                 15, txt);
+        DrawText(TextFormat("STATUS: ONLINE  |  SHIELD %.0f  |  MODE: %s",
+                            skirmishAllyMenuTarget_->shield,
+                            curMode == AllyCommandMode::Sentry ? "SENTRY" : "FOLLOW"),
+                 static_cast<int>(lay.panel.x + 16.0f), static_cast<int>(lay.panel.y + 30.0f),
+                 11, muted);
+
+        auto drawBtn = [&](Rectangle r, const char* title, const char* desc, bool active) {
+            const bool hov = CheckCollisionPointRec(mouse, r);
+            DrawRectangleRec(r, active ? Color{20, 68, 52, 240} : (hov ? slotHov : slotBg));
+            DrawRectangleLinesEx(r, (active || hov) ? 2.0f : 1.0f, active ? valid : border);
+            DrawText(title, static_cast<int>(r.x + 14.0f), static_cast<int>(r.y + 8.0f),
+                     14, active ? valid : txt);
+            DrawText(desc, static_cast<int>(r.x + 14.0f), static_cast<int>(r.y + 28.0f),
+                     10, muted);
+        };
+        drawBtn(lay.followBtn, "[1] FOLLOW IN FORMATION",
+                "Follow player in flanking wedge & engage enemies in range",
+                curMode == AllyCommandMode::Follow);
+        drawBtn(lay.sentryBtn, "[2] STAY & ATTACK (SENTRY)",
+                "Hold current position & fire at any enemy in range",
+                curMode == AllyCommandMode::Sentry);
+
+        const bool closeHov = CheckCollisionPointRec(mouse, lay.closeBtn);
+        DrawRectangleRec(lay.closeBtn, closeHov ? slotHov : slotBg);
+        DrawRectangleLinesEx(lay.closeBtn, 1.0f, muted);
+        const char* cTxt = "CLOSE [ESC]";
+        DrawText(cTxt,
+                 static_cast<int>(lay.closeBtn.x + (lay.closeBtn.width - MeasureText(cTxt, 12)) * 0.5f),
+                 static_cast<int>(lay.closeBtn.y + 10.0f), 12, txt);
     }
 
     /** Power up & spawn the player-assembled SR2 companion from the Basement Ally Factory. */
@@ -2077,7 +2440,10 @@ struct Game {
         robot->rig.yaw = spawnYaw;
         robot->rig.pelvisYaw = spawnYaw;
         robot->rig.setShader(lighting.getShader());
-        robot->rig.setMetalTexture(lighting.robotMetalTexture());
+        robot->rig.setMetalTexture(lighting.robotMetalTexture(),
+                                   &lighting.robotMetalNormalTexture());
+        robot->rig.setWeaponTexture(lighting.weaponMetalTexture(),
+                                    &lighting.weaponMetalNormalTexture());
         robot->rig.setColors(0x223244u, 0x46e896u);
         robot->rig.setVisorColor(kAllyVisorColor);
         allyFactory.applyLoadoutToAlly(*robot);
@@ -2099,6 +2465,9 @@ struct Game {
         });
         rawPtr->onFireMissile([this, rawPtr](const AIRobot::MissileLaunchEvent& ev) {
             handleAiMissile(*rawPtr, ev);
+        });
+        rawPtr->onFootstep([this, rawPtr](const Vector3& footPos) {
+            handleFootstep(footPos, rawPtr->build().robotClass, /*isPlayer=*/false);
         });
 
         aiRobots.push_back(std::move(robot));
@@ -2142,12 +2511,13 @@ struct Game {
         allyFactory.markDocked();
     }
 
-    /** Equip shoulder-mounted 3-cell missile pod on 30% of SR1/SR2 AI in New Game
-     *  and on ALL robots in Skirmish matches (Duel / Team / FFA). */
+    /** Equip shoulder-mounted 3-cell missile pod on ALL robots in Skirmish matches
+     *  (Duel / Team / FFA). Enemy AI robots in New Game (Survival) matches are not
+     *  equipped with missiles. */
     void equipAiShoulderMissiles(AIRobot& robot) {
-        const RobotClass cls = robot.build().robotClass;
         if (!config.isSurvival()) {
             // Skirmish matches: all robots carry shoulder-mounted homing missiles.
+            const RobotClass cls = robot.build().robotClass;
             if (cls == RobotClass::ScoutSR1) {
                 robot.rig.setShoulderMissiles(/*rightSide=*/true, /*leftSide=*/false);
             } else {
@@ -2155,28 +2525,106 @@ struct Game {
             }
             return;
         }
-        // New Game (Survival): 30% of SR1 & SR2 robots carry shoulder-mounted missiles
-        // on their spare shoulder (Right for SR1, Left for SR2).
-        if (cls == RobotClass::ScoutSR1 || cls == RobotClass::Standard) {
-            ++loadSmallMissileCounter_;
-            const bool equip = ((loadSmallMissileCounter_ * 3) / 10) !=
-                               (((loadSmallMissileCounter_ - 1) * 3) / 10);
-            if (equip) {
-                if (cls == RobotClass::ScoutSR1) {
-                    robot.rig.setShoulderMissiles(/*rightSide=*/true, /*leftSide=*/false);
-                } else {
-                    robot.rig.setShoulderMissiles(/*rightSide=*/false, /*leftSide=*/true);
-                }
+        // New Game (Survival): enemy AI robots are not equipped with shoulder missiles.
+        if (robot.teamId != kPlayerTeam) {
+            robot.rig.setShoulderMissiles(/*rightSide=*/false, /*leftSide=*/false);
+        }
+    }
+
+    /**
+     * New Game (Survival) Weapon & Part Tier System:
+     * Small (SR1, SR2) and Medium (Heavy) AI robots start or are fabricated by
+     * robot factories with a 30% chance of carrying higher-tier (Tier 2: +20% all
+     * stats) weapons and/or mech parts, while the remaining 70% carry Basic Tier 1.
+     */
+    void applyNewGameTieredEquipment(AIRobot& robot) {
+        if (!config.isSurvival()) return;
+        const RobotClass cls = robot.build().robotClass;
+        if (cls != RobotClass::Standard && cls != RobotClass::ScoutSR1 &&
+            cls != RobotClass::Heavy) {
+            return;
+        }
+        ++loadTier2CandidateCounter_;
+        // Exact 30% distribution across spawned and factory-fabricated Small & Medium AI:
+        // deterministic per-robot index so initial waves and factory replacements stay
+        // faithfully at 30% Tier 2 / 70% Basic Tier 1.
+        const bool grantTier2 = ((loadTier2CandidateCounter_ * 3) / 10) !=
+                                (((loadTier2CandidateCounter_ - 1) * 3) / 10);
+        if (!grantTier2) return;
+
+        // Pick 1..3 installed weapons/parts to upgrade to Tier 2 (+20% all stats).
+        uint32_t h = static_cast<uint32_t>(loadTier2CandidateCounter_) * 2654435761u ^ 0x71E2u;
+        const auto nextRand = [&]() -> uint32_t {
+            h ^= h >> 16;
+            h *= 0x7feb352du;
+            h ^= h >> 15;
+            h *= 0x846ca68bu;
+            h ^= h >> 16;
+            return h;
+        };
+
+        RobotPartTiers tiers{};
+        int eligibleSlots[12]{};
+        int eligibleCount = 0;
+        // 0=handWeapon, 1=head, 2=torso, 3=armL, 4=armR, 5=legL, 6=legR,
+        // 7=reactor, 8=jumpJets, 9=dash, 10=shoulderRocket, 11=shoulderMissile
+        for (int s = 0; s <= 9; ++s) eligibleSlots[eligibleCount++] = s;
+        if (robot.build().shoulderRocketRight || robot.build().shoulderRocketLeft) {
+            eligibleSlots[eligibleCount++] = 10;
+        }
+        if (robot.hasShoulderMissile()) {
+            eligibleSlots[eligibleCount++] = 11;
+        }
+
+        const int upgradeCount = 1 + static_cast<int>(nextRand() % 3u);  // 1..3 Tier 2 parts/weapons
+        for (int k = 0; k < upgradeCount && eligibleCount > 0; ++k) {
+            const int pickIdx = static_cast<int>(nextRand() % static_cast<uint32_t>(eligibleCount));
+            const int slot = eligibleSlots[pickIdx];
+            eligibleSlots[pickIdx] = eligibleSlots[--eligibleCount];
+            switch (slot) {
+                case 0:  tiers.handWeapon = 2; break;
+                case 1:  tiers.head = 2; break;
+                case 2:  tiers.torso = 2; break;
+                case 3:  tiers.armL = 2; break;
+                case 4:  tiers.armR = 2; break;
+                case 5:  tiers.legL = 2; break;
+                case 6:  tiers.legR = 2; break;
+                case 7:  tiers.reactor = 2; break;
+                case 8:  tiers.jumpJets = 2; break;
+                case 9:  tiers.dash = 2; break;
+                case 10: tiers.shoulderRocket = 2; break;
+                case 11: tiers.shoulderMissile = 2; break;
+                default: break;
             }
         }
+        robot.applyTieredLoadout(tiers);
+    }
+
+    void handleFootstep(const Vector3& footPos, RobotClass cls, bool isPlayer) {
+        float pitch = 1.0f;
+        switch (cls) {
+            case RobotClass::ScoutSR1:
+            case RobotClass::Standard: pitch = 1.00f; break;
+            case RobotClass::Heavy:    pitch = 0.92f; break;
+            case RobotClass::Large:    pitch = 0.82f; break;
+            case RobotClass::Titan:    pitch = 0.72f; break;
+        }
+        soundSystem.playWeapon(WeaponSound::Footstep, footPos, isPlayer, pitch);
     }
 
     void handleAiMissile(AIRobot& robot, const AIRobot::MissileLaunchEvent& ev) {
         broadcastGunshot(robot.position, robot.teamId);
+        const float dmgMult = robot.powerCharge.damageMultiplierFor(ReactorChargeType::Missile);
+        const int tier = robot.powerCharge.tierFor(ReactorChargeType::Missile);
+        const bool mslT2 = robot.partTiers().shoulderMissile >= 2;
         if (rocketSystem.fireMissileSalvo(ev.origins, ev.launchDirection, &robot,
                                           ev.target, ev.targetPos, ev.targetAimHeight,
-                                          /*isPlayer=*/false)) {
-            lighting.registerPointLight(ev.origins[1], Vector3{1.0f, 0.36f, 0.24f},
+                                          /*isPlayer=*/false, dmgMult, tier, mslT2)) {
+            const Vector3 lightCol =
+                (tier >= 2) ? Vector3{0.72f, 0.24f, 1.0f}
+                            : ((tier == 1) ? Vector3{1.0f, 0.52f, 0.12f}
+                                           : Vector3{1.0f, 0.36f, 0.24f});
+            lighting.registerPointLight(ev.origins[1], lightCol,
                                         5.5f, 18.0f, false, 0, false, 0.16f);
             soundSystem.playWeapon(WeaponSound::Rocket, ev.origins[1], false);
         }
@@ -2184,8 +2632,13 @@ struct Game {
 
     void handleAiRocket(AIRobot& robot, const Vector3& origin, const Vector3& dir) {
         broadcastGunshot(robot.position, robot.teamId);
-        if (rocketSystem.fireIndependent(origin, dir, &robot)) {
-            lighting.registerPointLight(origin, Vector3{1.0f, 0.56f, 0.18f},
+        const float dmgMult = robot.powerCharge.damageMultiplierFor(ReactorChargeType::Rocket);
+        const int tier = robot.powerCharge.tierFor(ReactorChargeType::Rocket);
+        const bool rktT2 = robot.partTiers().shoulderRocket >= 2;
+        if (rocketSystem.fireIndependent(origin, dir, &robot, dmgMult, tier, rktT2)) {
+            const Vector3 lightCol =
+                (tier >= 2) ? Vector3{0.72f, 0.24f, 1.0f} : Vector3{1.0f, 0.54f, 0.16f};
+            lighting.registerPointLight(origin, lightCol,
                                         5.5f, 18.0f, false, 0, false, 0.14f);
             soundSystem.playWeapon(WeaponSound::Rocket, origin, false);
         }
@@ -2194,8 +2647,12 @@ struct Game {
     void handleAiArtillery(AIRobot& robot, const Vector3& origin,
                            const Vector3& launchVelocity) {
         broadcastGunshot(robot.position, robot.teamId);
-        if (rocketSystem.fireArtilleryShell(origin, launchVelocity, &robot)) {
-            lighting.registerPointLight(origin, Vector3{1.0f, 0.48f, 0.14f},
+        const float dmgMult = robot.powerCharge.damageMultiplierFor(ReactorChargeType::Rocket);
+        const int tier = robot.powerCharge.tierFor(ReactorChargeType::Rocket);
+        if (rocketSystem.fireArtilleryShell(origin, launchVelocity, &robot, dmgMult, tier)) {
+            const Vector3 lightCol =
+                (tier >= 2) ? Vector3{0.72f, 0.24f, 1.0f} : Vector3{1.0f, 0.48f, 0.14f};
+            lighting.registerPointLight(origin, lightCol,
                                         9.0f, 30.0f, false, 0, false, 0.22f);
             soundSystem.playWeapon(WeaponSound::ArtilleryCannon, origin, false);
         }
@@ -2291,7 +2748,12 @@ struct Game {
         const RobotBuild& pb = player.rig.build();
         const float weaponRange =
             pb.weaponRange * (input.raiseArms() ? skills.aimedRangeMultiplier() : 1.0f);
-        const float weaponDamage = pb.weaponDamage * skills.weaponDamageMultiplier();
+        const float laserPowerMult =
+            player.powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
+        const int laserPowerTier =
+            player.powerCharge.tierFor(ReactorChargeType::Laser);
+        const float weaponDamage =
+            pb.weaponDamage * skills.weaponDamageMultiplier() * laserPowerMult;
         const float energyCost =
             mechLoadout.activeHandEnergyCost() * skills.laserEnergyCostMultiplier();
         const bool playerHasEnergy =
@@ -2301,7 +2763,8 @@ struct Game {
                        Vector3{}, Vector3{}, false, false, weaponRange, weaponDamage,
                        energyCost,
                        mechLoadout.hasTwoHandedRifle() ? LaserWeaponKind::Rifle
-                                                       : LaserWeaponKind::Handgun};
+                                                       : LaserWeaponKind::Handgun,
+                       laserPowerTier};
         laserSystem.fire(shot);
         if (playerHasEnergy) {
             soundSystem.playWeapon(mechLoadout.hasTwoHandedRifle() ? WeaponSound::Rifle
@@ -2382,13 +2845,16 @@ struct Game {
         const AIRobot* trackedAi = nullptr;
         bool trackedValid = false;
 
+        const float maxMslRange =
+            mechLoadout.hasTier2ShoulderMissile() ? RocketSystem::kMissileT2MaxRange
+                                                  : RocketSystem::kMissileMaxRange;
         for (const auto& robotPtr : aiRobots) {
             const AIRobot& bot = *robotPtr;
             if (bot.teamId == player.teamId || !damageSystem.isAlive(bot)) continue;
 
             const Vector3 chest = Vector3Add(bot.position, Vector3{0.0f, bot.build().torsoTopY, 0.0f});
             const float distFromPlayer = Vector3Distance(player.position, bot.position);
-            const bool inRange = distFromPlayer <= RocketSystem::kMissileMaxRange;
+            const bool inRange = distFromPlayer <= maxMslRange;
 
             if (&bot == playerMissileLock_.target) {
                 if (inRange) {
@@ -2400,7 +2866,7 @@ struct Game {
 
             const Vector3 toChest = Vector3Subtract(chest, rayOrigin);
             const float proj = Vector3DotProduct(toChest, rayDir);
-            if (proj <= 1.0f || proj > RocketSystem::kMissileMaxRange + 12.0f) continue;
+            if (proj <= 1.0f || proj > maxMslRange + 12.0f) continue;
 
             // Check either exact ray hit on the robot OR tight crosshair reticle cone.
             const bool directHit = (bot.rayHit(aimRay, proj + bot.build().radius * 2.0f, nullptr) >= 0.0f);
@@ -2464,14 +2930,24 @@ struct Game {
         const Vector3 targetPos = Vector3Add(
             playerMissileTargetAi_->position, Vector3{0.0f, targetH, 0.0f});
 
+        const float missilePowerMult =
+            player.powerCharge.damageMultiplierFor(ReactorChargeType::Missile);
+        const int missilePowerTier =
+            player.powerCharge.tierFor(ReactorChargeType::Missile);
+        const bool mslT2 = mechLoadout.hasTier2ShoulderMissile();
         if (!rocketSystem.fireMissileSalvo(origins, launchDir, &player,
                                            playerMissileTargetAi_, targetPos, targetH,
-                                           /*isPlayer=*/true)) {
+                                           /*isPlayer=*/true, missilePowerMult,
+                                           missilePowerTier, mslT2)) {
             return false;
         }
 
         player.rig.shoulderMissileLoaded = false;
-        lighting.registerPointLight(origins[1], Vector3{1.0f, 0.36f, 0.24f},
+        const Vector3 launchCol =
+            (missilePowerTier >= 2) ? Vector3{0.72f, 0.24f, 1.0f}
+                                    : ((missilePowerTier == 1) ? Vector3{1.0f, 0.52f, 0.12f}
+                                                               : Vector3{1.0f, 0.36f, 0.24f});
+        lighting.registerPointLight(origins[1], launchCol,
                                     5.5f, 18.0f, false, 0, false, 0.16f);
         soundSystem.playWeapon(WeaponSound::Rocket, origins[1], /*isPlayer=*/true);
 
@@ -2512,9 +2988,18 @@ struct Game {
         }
         direction = Vector3Normalize(direction);
         const bool mk2Pod = mechLoadout.hasMk2ShoulderRocket();
-        if (rocketSystem.fire(origin, direction, &player, mk2Pod)) {
+        const bool t2Pod = mechLoadout.hasTier2ShoulderRocket();
+        const float rocketPowerMult =
+            player.powerCharge.damageMultiplierFor(ReactorChargeType::Rocket);
+        const int rocketPowerTier =
+            player.powerCharge.tierFor(ReactorChargeType::Rocket);
+        if (rocketSystem.fire(origin, direction, &player, mk2Pod,
+                              rocketPowerMult, rocketPowerTier, t2Pod)) {
             player.rig.shoulderRocketLoaded = false;
-            lighting.registerPointLight(origin, Vector3{1.0f, 0.56f, 0.18f},
+            const Vector3 launchCol =
+                (rocketPowerTier >= 2) ? Vector3{0.72f, 0.24f, 1.0f}
+                                       : Vector3{1.0f, 0.54f, 0.16f};
+            lighting.registerPointLight(origin, launchCol,
                                         5.0f, 16.0f, false, 0, false, 0.14f);
             soundSystem.playWeapon(WeaponSound::Rocket, origin, /*isPlayer=*/true);
         }
@@ -2549,6 +3034,48 @@ struct Game {
 
         hud.update(player.parts, damageSystem.getShield(player), player.maxShield, target);
 
+        // Top-left following allied companion sectional health icon.
+        HudFollowingAlly followAlly{};
+        if (companionAi_ != nullptr && damageSystem.isAlive(*companionAi_) &&
+            allyFactory.isPoweredUp() &&
+            allyFactory.commandMode() == AllyCommandMode::Follow) {
+            followAlly.visible = true;
+            followAlly.label = "ALLY SR2";
+            followAlly.shield = damageSystem.getShield(*companionAi_);
+            followAlly.maxShield = companionAi_->maxShield;
+            for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+                followAlly.parts[i] = companionAi_->parts[i];
+            }
+        } else if (config.isTeamMode() && playerAlive()) {
+            const AIRobot* nearestFollow = nullptr;
+            int nearestNum = 1;
+            float bestDistSq = 1e30f;
+            int allyIdx = 0;
+            for (const auto& robotPtr : aiRobots) {
+                const AIRobot* bot = robotPtr.get();
+                if (bot == nullptr || bot == companionAi_ || bot->teamId != kPlayerTeam) continue;
+                ++allyIdx;
+                if (!damageSystem.isAlive(*bot)) continue;
+                if (skirmishAllyMode(bot) != AllyCommandMode::Follow) continue;
+                const float dSq = Vector3DistanceSqr(player.position, bot->position);
+                if (dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    nearestFollow = bot;
+                    nearestNum = allyIdx;
+                }
+            }
+            if (nearestFollow != nullptr) {
+                followAlly.visible = true;
+                followAlly.label = TextFormat("ALLY #%d", nearestNum);
+                followAlly.shield = damageSystem.getShield(*nearestFollow);
+                followAlly.maxShield = nearestFollow->maxShield;
+                for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
+                    followAlly.parts[i] = nearestFollow->parts[i];
+                }
+            }
+        }
+        hud.setFollowingAlly(followAlly);
+
         // Minimap sensor frame: moving robots inside the sensor range around
         // the player (or the spectated ally), reusing scratch buffer.
         {
@@ -2573,6 +3100,17 @@ struct Game {
                            player.jumpjetRegenerating());
         hud.setDashFuel(player.dashFuel(), player.maxDashFuel(),
                         player.dashRegenerating());
+        float speedKmh = player.displaySpeedKmh();
+        if (spectating_ && spectatorAi_ != nullptr) {
+            for (size_t i = 0; i < aiRobots.size(); ++i) {
+                if (aiRobots[i].get() == spectatorAi_ &&
+                    i + 1 < lastTargetVelocities_.size()) {
+                    speedKmh = Vector3Length(lastTargetVelocities_[i + 1]) * kUnitsPerSecToKmh;
+                    break;
+                }
+            }
+        }
+        hud.setSpeedKmh(speedKmh);
         hud.setEnergy(player.energy, player.maxEnergy);
         hud.setRocketReady(rocketSystem.cooldownReady());
 
@@ -2610,6 +3148,22 @@ struct Game {
             }
         }
         hud.setMissileLock(mLock);
+        HudPowerCharge pCharge{};
+        pCharge.charging = player.powerCharge.charging;
+        pCharge.chargingType = player.powerCharge.chargingType;
+        pCharge.chargeFrac = player.powerCharge.chargeFraction();
+        pCharge.laserTier = player.powerCharge.tierFor(ReactorChargeType::Laser);
+        pCharge.laserRemaining = player.powerCharge.remainingFor(ReactorChargeType::Laser);
+        pCharge.rocketTier = player.powerCharge.tierFor(ReactorChargeType::Rocket);
+        pCharge.rocketRemaining = player.powerCharge.remainingFor(ReactorChargeType::Rocket);
+        pCharge.missileTier = player.powerCharge.tierFor(ReactorChargeType::Missile);
+        pCharge.missileRemaining = player.powerCharge.remainingFor(ReactorChargeType::Missile);
+        hud.setPowerCharge(pCharge);
+        if (!spectating_) {
+            hud.setHitEdgeGlow(player.shieldEdgeGlow(), player.bodyEdgeGlow());
+        } else {
+            hud.setHitEdgeGlow(0.0f, 0.0f);
+        }
         hud.setExperience(config.isSurvival(), experience.level(),
                           experience.currentExp(), experience.expToNextLevel(),
                           experience.isMaxLevel());
@@ -2619,21 +3173,58 @@ struct Game {
         const RepairBaySystem::PromptInfo bayPrompt =
             (playerAlive() && !spectating_) ? repairBays.queryPrompt(player.position)
                                             : RepairBaySystem::PromptInfo{};
+        const PlayerFactoryPrompt playerFacPrompt =
+            (playerAlive() && !spectating_) ? queryPlayerSmallFactoryPrompt()
+                                            : PlayerFactoryPrompt{};
         const AllyFactorySystem::PromptInfo allyPrompt =
             (playerAlive() && !spectating_)
                 ? allyFactory.queryPrompt(player.position, companionAi_)
                 : AllyFactorySystem::PromptInfo{};
+        const BasementJournalSystem::PromptInfo journalPrompt =
+            (playerAlive() && !spectating_)
+                ? basementJournal.queryPrompt(player.position)
+                : BasementJournalSystem::PromptInfo{};
+        const BasementStorageSystem::PromptInfo storagePrompt =
+            (playerAlive() && !spectating_)
+                ? basementStorage.queryPrompt(player.position, camera.position,
+                                              cameraController.aimDirection)
+                : BasementStorageSystem::PromptInfo{};
+        int skirmishAllyNum = 1;
+        AIRobot* nearbySkirmishAlly = findNearbySkirmishAlly(&skirmishAllyNum);
         const ShippingContainerSystem::PromptInfo cratePrompt =
             (playerAlive() && !spectating_) ? shippingContainers.queryPrompt(player.position)
                                             : ShippingContainerSystem::PromptInfo{};
         if (bayPrompt.visible) {
             hud.setExaminePrompt(bayPrompt.text);
+        } else if (playerFacPrompt.visible) {
+            hud.setExaminePrompt(playerFacPrompt.text);
         } else if (allyPrompt.visible) {
             hud.setExaminePrompt(allyPrompt.text);
+        } else if (nearbySkirmishAlly != nullptr) {
+            const AllyCommandMode curM = skirmishAllyMode(nearbySkirmishAlly);
+            hud.setExaminePrompt(TextFormat(
+                "[E] COMMAND ALLY #%d (%s)", skirmishAllyNum,
+                curM == AllyCommandMode::Sentry ? "SENTRY" : "FOLLOW"));
+        } else if (journalPrompt.visible) {
+            hud.setExaminePrompt(journalPrompt.text);
+        } else if (storagePrompt.visible) {
+            hud.setExaminePrompt(storagePrompt.text);
         } else if (cratePrompt.visible) {
             hud.setExaminePrompt(cratePrompt.text);
         } else if (examineTarget_.has_value() && playerAlive() && !spectating_) {
-            if (examineTarget_->kind == SalvageSystem::PieceKind::DroppedRifle) {
+            if (examineTarget_->lootPartId != ItemId::None) {
+                const ItemDef& pDef = Inventory::itemDef(examineTarget_->lootPartId);
+                if (!inventory.canFitItem(examineTarget_->lootPartId)) {
+                    hud.setExaminePrompt(TextFormat(
+                        "[E] NEED %d SLOTS & %.1ft FOR %s",
+                        pDef.slotCost, pDef.unitWeightTons, pDef.name));
+                } else {
+                    hud.setExaminePrompt(TextFormat(
+                        "[E] LOOT %s (%.1ft | %d SLOT%s)",
+                        pDef.name, pDef.unitWeightTons, pDef.slotCost,
+                        pDef.slotCost == 1 ? "" : "S"));
+                }
+            } else if (examineTarget_->kind == SalvageSystem::PieceKind::DroppedRifle) {
                 const ItemDef& rDef = Inventory::itemDef(ItemId::LaserRifle);
                 if (inventory.usedSlotCount() >= Inventory::kSlotCount ||
                     inventory.remainingCapacityTons() + 1e-4f < rDef.unitWeightTons) {
@@ -2676,6 +3267,48 @@ struct Game {
                          spectatorAi_ != nullptr ? aiNumber(spectatorAi_) : 0);
     }
 
+    struct PlayerFactoryPrompt {
+        bool visible = false;
+        const char* factoryName = "SMALL ROBOT FACTORY";
+        std::string text;
+    };
+
+    /** Query whether the player is standing inside any operational Small Robot Factory. */
+    [[nodiscard]] PlayerFactoryPrompt queryPlayerSmallFactoryPrompt() const {
+        PlayerFactoryPrompt info{};
+        if (cityLayout.basement.enabled && cityLayout.basement.hasSmallRobotFactory) {
+            const Vector3 fp = cityLayout.basement.factorySpawnPos;
+            if (std::fabs(player.position.y - fp.y) < 5.0f &&
+                Vector3Distance(player.position, fp) <= 18.0f) {
+                info.visible = true;
+                info.factoryName = "BASEMENT SMALL ROBOT FACTORY";
+                info.text = "[E] ACCESS SMALL ROBOT FACTORY TERMINAL";
+                return info;
+            }
+        }
+        if (militaryBase.isOperational()) {
+            const Vector3 fp = militaryBase.smallFactoryPad();
+            if (std::fabs(player.position.y - fp.y) < 6.0f &&
+                Vector3Distance(player.position, fp) <= 26.0f) {
+                info.visible = true;
+                info.factoryName = "NORTH SMALL ROBOT FACTORY";
+                info.text = "[E] ACCESS NORTH SMALL ROBOT FACTORY";
+                return info;
+            }
+        }
+        if (southMilitaryBase.isOperational()) {
+            const Vector3 fp = southMilitaryBase.smallFactoryPad();
+            if (std::fabs(player.position.y - fp.y) < 6.0f &&
+                Vector3Distance(player.position, fp) <= 26.0f) {
+                info.visible = true;
+                info.factoryName = "SOUTH SMALL ROBOT FACTORY";
+                info.text = "[E] ACCESS SOUTH SMALL ROBOT FACTORY";
+                return info;
+            }
+        }
+        return info;
+    }
+
     const AIRobot* debugFocusAi() const {
         if (const AIRobot* hit = cameraController.hitRobot()) return hit;
         const AIRobot* nearest = nullptr;
@@ -2697,7 +3330,9 @@ struct Game {
         soundSystem.setListener(camera);
         const bool uiCapturesMouse =
             mechLoadout.isOpen() || repairBays.isModalOpen() ||
-            allyFactory.isAnyModalOpen() || inventory.isOpen();
+            allyFactory.isAnyModalOpen() || isSkirmishAllyMenuOpen() ||
+            basementJournal.isModalOpen() ||
+            basementStorage.isModalOpen() || inventory.isOpen();
         if (!smokeMode) {
             input.update(!uiCapturesMouse, dt);
             if (uiCapturesMouse) InputManager::updateMenuGamepadCursor(dt);
@@ -2713,7 +3348,9 @@ struct Game {
             if (action == Inventory::ContextAction::None) return false;
             std::string toast;
             if (action == Inventory::ContextAction::Equip) {
-                if (mechLoadout.equipBestSlotFromInventory(slotIdx, inventory, player, &toast)) {
+                if (mechLoadout.equipBestSlotFromInventory(
+                        slotIdx, inventory, player, &toast,
+                        mechLoadout.isFactoryTerminalOpen())) {
                     syncSkillsToSystems(/*preserveCurrentHp=*/false);
                 }
             } else if (action == Inventory::ContextAction::Scrap) {
@@ -2788,22 +3425,76 @@ struct Game {
             return;
         }
 
+        // While the Skirmish Allied AI Command Menu is open, freeze combat & handle commands.
+        if (isSkirmishAllyMenuOpen()) {
+            updateSkirmishAllyMenu();
+            salvageToastTimer_ = std::max(0.0f, salvageToastTimer_ - dt);
+            hud.setPointerLocked(true);
+            updateHud();
+            return;
+        }
+
+        // While the Command Room Journal Console menu is open, freeze combat & handle UI.
+        if (basementJournal.isModalOpen()) {
+            basementJournal.updateUi();
+            salvageToastTimer_ = std::max(0.0f, salvageToastTimer_ - dt);
+            hud.setPointerLocked(true);
+            updateHud();
+            return;
+        }
+
+        // While a West Basement Storage Container transfer overlay is open, freeze
+        // combat & let the player transfer items between Cargo Inventory and Storage.
+        if (basementStorage.isModalOpen()) {
+            std::string toast;
+            basementStorage.updateUi(inventory, &toast);
+            if (!toast.empty()) {
+                salvageToast_ = std::move(toast);
+                salvageToastTimer_ = 2.6f;
+            }
+            if (!basementStorage.isModalOpen()) {
+                inventory.setOpen(false);
+            }
+            salvageToastTimer_ = std::max(0.0f, salvageToastTimer_ - dt);
+            hud.setPointerLocked(true);
+            updateHud();
+            return;
+        }
+
+        if (!gameOver && playerAlive() && input.lightsToggled()) {
+            togglePlayerLights(/*showToast=*/true);
+            input.setLightsToggleState(false);
+        }
+
         // Toggle [U] Mech Loadout overlay (auto-opens Inventory side-by-side
         // so weapons can be dragged straight into hand/shoulder slots).
+        // When inside a Small Robot Factory terminal, [U] validates exit cleanly.
         if (!gameOver && input.loadoutToggled()) {
-            const bool nextOpen = !mechLoadout.isOpen();
-            mechLoadout.setOpen(nextOpen);
-            inventory.setOpen(nextOpen);
-            if (nextOpen) {
-                worldMap.setOpen(false);
-                if (!smokeMode) input.releasePointerLock();
+            if (mechLoadout.isFactoryTerminalOpen()) {
+                std::string toast;
+                if (mechLoadout.requestCloseFactoryTerminal(&toast)) {
+                    inventory.setOpen(false);
+                }
+                if (!toast.empty()) {
+                    salvageToast_ = std::move(toast);
+                    salvageToastTimer_ = 2.6f;
+                }
+            } else {
+                const bool nextOpen = !mechLoadout.isOpen();
+                mechLoadout.setOpen(nextOpen);
+                inventory.setOpen(nextOpen);
+                if (nextOpen) {
+                    worldMap.setOpen(false);
+                    if (!smokeMode) input.releasePointerLock();
+                }
             }
         }
 
-        // While [U] Mech Loadout / Skills overlay is open, freeze combat & let
-        // mouse drag weapons, right-click inventory items, switch tabs, or
-        // invest skill points.
+        // While [U] Mech Loadout / Skills overlay or Small Robot Factory Refit Terminal
+        // is open, freeze combat & let mouse drag parts/weapons, right-click inventory
+        // items, switch tabs, or invest skill points.
         if (mechLoadout.isOpen()) {
+            const bool wasFactoryTerm = mechLoadout.isFactoryTerminalOpen();
             const bool dropdownConsumed = handleInventoryDropdown();
             if (!dropdownConsumed) {
                 std::string toast;
@@ -2815,6 +3506,9 @@ struct Game {
                     salvageToast_ = std::move(toast);
                     salvageToastTimer_ = 2.6f;
                 }
+            }
+            if (wasFactoryTerm && !mechLoadout.isFactoryTerminalOpen()) {
+                inventory.setOpen(false);
             }
             salvageToastTimer_ = std::max(0.0f, salvageToastTimer_ - dt);
             hud.setPointerLocked(true);  // hide "CLICK TO PLAY" behind overlay
@@ -2883,7 +3577,7 @@ struct Game {
             fireRocket();
         }
 
-        // Shoulder-mounted homing missile lock-on (3.0s lock, 1.0s re-acquire)
+        // Shoulder-mounted homing missile lock-on (1.0s lock, 1.0s re-acquire)
         // + Middle-mouse click to fire a 3-missile salvo once locked!
         updatePlayerMissileLock(dt);
         if (!gameOver && playerAlive() && !spectating_ && !repairBays.isBusy() &&
@@ -2968,6 +3662,7 @@ struct Game {
                                                player.position, lastPlayerTarget_,
                                                allyFactory.factoryPos());
             }
+            syncSkirmishAllies();
 
             for (const auto& robot : aiRobots) {
                 robot->update(dt, targets);
@@ -2990,16 +3685,21 @@ struct Game {
         }
 
         const double systemsStart = profileEnabled_ ? GetTime() : 0.0;
-        debrisSystem.update(dt, robotPositions());
+        // Build living robot position list ONCE per frame instead of 3x!
+        const auto& cachedRobotPositions = robotPositions();
+        debrisSystem.update(dt, cachedRobotPositions);
         laserSystem.update(dt);
         rocketSystem.setRocketPodUpgraded(mechLoadout.hasMk2ShoulderRocket());
+        rocketSystem.setRocketPodTier2(mechLoadout.hasTier2ShoulderRocket());
+        rocketSystem.setMissilePodTier2(mechLoadout.hasTier2ShoulderMissile());
         rocketSystem.update(dt);
         shippingContainers.update(dt);
         player.rig.shoulderRocketLoaded = rocketSystem.cooldownReady() >= 0.999f;
         player.rig.shoulderMissileLoaded = rocketSystem.missileCooldownReady() >= 0.999f;
         collapseSystem.update(dt, collapseRobots);
         salvageSystem.update(dt, &arena);
-        arena.updateBasement(dt, robotPositions());
+        updateReactorPowerCharges(dt);
+        arena.updateBasement(dt, cachedRobotPositions);
         if ((militaryBase.isOperational() || southMilitaryBase.isOperational()) && !gameOver) {
             turretTargetsScratch_.clear();
             if (playerAlive()) {
@@ -3011,10 +3711,9 @@ struct Game {
                 turretTargetsScratch_.push_back(MilitaryBaseSystem::TurretTarget{
                     r->position, r->teamId, r->build().topHeight * 0.58f});
             }
-            const auto& positions = robotPositions();
             if (militaryBase.isOperational()) {
                 const auto built = militaryBase.update(
-                    dt, player.position, playerAlive(), positions, arena,
+                    dt, player.position, playerAlive(), cachedRobotPositions, arena,
                     &tacticalMap, &laserSystem, &debrisSystem, &lighting, &soundSystem,
                     &turretTargetsScratch_);
                 for (const MilitaryBaseSystem::CompletedOrder& order : built) {
@@ -3023,7 +3722,7 @@ struct Game {
             }
             if (southMilitaryBase.isOperational()) {
                 const auto built = southMilitaryBase.update(
-                    dt, player.position, playerAlive(), positions, arena,
+                    dt, player.position, playerAlive(), cachedRobotPositions, arena,
                     &tacticalMap, &laserSystem, &debrisSystem, &lighting, &soundSystem,
                     &turretTargetsScratch_);
                 for (const MilitaryBaseSystem::CompletedOrder& order : built) {
@@ -3039,8 +3738,15 @@ struct Game {
             if (input.interactPressed()) {
                 const RepairBaySystem::PromptInfo bayPrompt =
                     repairBays.queryPrompt(player.position);
+                const PlayerFactoryPrompt playerFacPrompt =
+                    queryPlayerSmallFactoryPrompt();
                 const AllyFactorySystem::PromptInfo allyPrompt =
                     allyFactory.queryPrompt(player.position, companionAi_);
+                const BasementJournalSystem::PromptInfo journalPrompt =
+                    basementJournal.queryPrompt(player.position);
+                const BasementStorageSystem::PromptInfo storagePrompt =
+                    basementStorage.queryPrompt(player.position, camera.position,
+                                                cameraController.aimDirection);
                 if (bayPrompt.visible) {
                     if (repairBays.tryInteract(player, inventory) && !smokeMode) {
                         input.releasePointerLock();
@@ -3050,6 +3756,11 @@ struct Game {
                         salvageToast_ = std::move(toast);
                         salvageToastTimer_ = 2.8f;
                     }
+                } else if (playerFacPrompt.visible) {
+                    mechLoadout.openFactoryTerminal(playerFacPrompt.factoryName);
+                    inventory.setOpen(true);
+                    worldMap.setOpen(false);
+                    if (!smokeMode) input.releasePointerLock();
                 } else if (allyPrompt.visible) {
                     if (allyPrompt.isAllyRobot) {
                         allyFactory.openAllyMenu();
@@ -3066,6 +3777,18 @@ struct Game {
                         worldMap.setOpen(false);
                         if (!smokeMode) input.releasePointerLock();
                     }
+                } else if (int skAllyNum = 1; AIRobot* skAlly = findNearbySkirmishAlly(&skAllyNum)) {
+                    openSkirmishAllyMenu(skAlly, skAllyNum);
+                    if (!smokeMode) input.releasePointerLock();
+                } else if (journalPrompt.visible) {
+                    basementJournal.openJournal();
+                    worldMap.setOpen(false);
+                    if (!smokeMode) input.releasePointerLock();
+                } else if (storagePrompt.visible) {
+                    basementStorage.openContainer(storagePrompt.containerIndex);
+                    inventory.setOpen(true);
+                    worldMap.setOpen(false);
+                    if (!smokeMode) input.releasePointerLock();
                 } else if (shippingContainers.tryInteract(player.position, inventory,
                                                           &salvageToast_, &lighting)) {
                     salvageToastTimer_ = 3.2f;
@@ -3267,7 +3990,8 @@ struct Game {
         };
         for (const SalvageSystem::SalvageWreck& w : salvageSystem.wrecks()) {
             data.wrecks.push_back(SavedWreck{
-                ownerIndexOf(w.owner), w.deathCause, w.scrapRemaining, w.collected});
+                ownerIndexOf(w.owner), w.deathCause, w.scrapRemaining, w.collected,
+                w.reactorType, w.reactorConsumed, w.lootPartId, w.lootPartCollected});
         }
         for (const SalvageSystem::SalvagePiece& p : salvageSystem.pieces()) {
             data.salvagePieces.push_back(SavedPiece{
@@ -3290,6 +4014,12 @@ struct Game {
         if (data.hasAllyFactoryState) {
             data.allyFactoryState = allyFactory.captureState(companionAi_);
         }
+        data.hasPowerChargeState = true;
+        for (int i = 0; i < 3; ++i) {
+            data.playerPowerTier[i] = player.powerCharge.tier[i];
+            data.playerPowerTimer[i] = player.powerCharge.timer[i];
+        }
+        data.basementStorageContainers = basementStorage.captureState();
         data.mapRevealPoints = worldMap.revealPoints();
         data.playerLevel = experience.level();
         data.playerExp = experience.currentExp();
@@ -3298,6 +4028,10 @@ struct Game {
         data.playerRightHand = mechLoadout.rightHand();
         data.playerLeftShoulder = mechLoadout.leftShoulder();
         data.playerRightShoulder = mechLoadout.rightShoulder();
+        data.hasDashUnit = true;
+        data.playerDashUnit = mechLoadout.dashUnit();
+        data.hasPlayerChassisParts = true;
+        data.playerChassisParts = mechLoadout.captureChassisAndInternalParts();
         if (militaryBase.enabled()) {
             data.baseTurretDestroyed = militaryBase.captureTurretDestroyed();
             for (const MilitaryBaseSystem::ProductionOrder& o : militaryBase.productionQueue()) {
@@ -3342,7 +4076,7 @@ struct Game {
         inventory.clear();
         for (int i = 0; i < Inventory::kSlotCount; ++i) {
             const InventorySlot& s = data.inventorySlots[static_cast<size_t>(i)];
-            inventory.setSlot(i, s.id, s.weightTons);
+            inventory.setSlot(i, s.id, s.weightTons, s.headSlot);
         }
 
         if (companionAi_ != nullptr) {
@@ -3391,7 +4125,8 @@ struct Game {
                     ? aiRobots[static_cast<size_t>(w.ownerIndex)].get()
                     : nullptr;
             restoredWrecks.push_back(SalvageSystem::SalvageWreck{
-                owner, w.deathCause, ItemId::ScrapMetal, w.scrapRemaining, w.collected});
+                owner, w.deathCause, ItemId::ScrapMetal, w.scrapRemaining, w.collected,
+                w.reactorType, w.reactorConsumed, w.lootPartId, w.lootPartCollected});
         }
         std::vector<SalvageSystem::SalvagePiece> restoredPieces;
         restoredPieces.reserve(data.salvagePieces.size());
@@ -3448,7 +4183,19 @@ struct Game {
         levelUpTimer_ = 0.0f;
         mechLoadout.restoreWeapons(data.playerLeftHand, data.playerRightHand,
                                    data.playerLeftShoulder, data.playerRightShoulder);
+        if (data.hasPlayerChassisParts) {
+            mechLoadout.restoreChassisAndInternalParts(data.playerChassisParts);
+        } else if (data.hasDashUnit) {
+            mechLoadout.restoreDashUnit(data.playerDashUnit);
+        } else {
+            mechLoadout.restoreDashUnit(
+                player.rig.build().robotClass == RobotClass::ScoutSR1
+                    ? ItemId::PartDashSR1
+                    : ItemId::PartDashSR2);
+        }
         mechLoadout.syncToRobot(player);
+        syncSkillsToSystems(/*preserveCurrentHp=*/true);
+        player.restoreMobilityFuel(data.jumpjetFuel, data.dashFuel);
         if (militaryBase.enabled() &&
             (!data.baseTurretDestroyed.empty() || !data.factoryOrders.empty())) {
             std::vector<MilitaryBaseSystem::ProductionOrder> restoredOrders;
@@ -3460,8 +4207,152 @@ struct Game {
             militaryBase.restoreState(data.baseTurretDestroyed, restoredOrders);
         }
 
+        if (data.hasPowerChargeState) {
+            player.powerCharge.resetAll();
+            for (int i = 0; i < 3; ++i) {
+                player.powerCharge.tier[i] =
+                    std::clamp(data.playerPowerTier[i], 0, PowerChargeState::kMaxTier);
+                player.powerCharge.timer[i] = std::max(0.0f, data.playerPowerTimer[i]);
+            }
+        }
+        if (!data.basementStorageContainers.empty()) {
+            basementStorage.applyState(data.basementStorageContainers);
+        } else {
+            basementStorage.resetAll();
+        }
         cameraController.syncTransformAndAim();
         updateHud();
+    }
+
+    /**
+     * Advance reactor crouch-charging (3.0s hold -> +30% Lv1 / +60% Lv2 weapon
+     * damage for 60s) and 60s buff countdowns for both the player and AI robots.
+     */
+    void updateReactorPowerCharges(float dt) {
+        if (dt <= 0.0f) return;
+
+        const auto reactorLightCol = [](ReactorChargeType t, int tier) -> Vector3 {
+            if (tier >= 2) return Vector3{0.72f, 0.24f, 1.0f};
+            switch (t) {
+                case ReactorChargeType::Laser:   return Vector3{0.20f, 1.0f, 0.45f};
+                case ReactorChargeType::Rocket:  return Vector3{1.0f, 0.55f, 0.14f};
+                case ReactorChargeType::Missile: return Vector3{1.0f, 0.22f, 0.22f};
+                case ReactorChargeType::None:    break;
+            }
+            return Vector3{1.0f, 0.55f, 0.14f};
+        };
+        const auto weaponLabel = [](ReactorChargeType t) -> const char* {
+            switch (t) {
+                case ReactorChargeType::Laser:   return "LASER";
+                case ReactorChargeType::Rocket:  return "ROCKET";
+                case ReactorChargeType::Missile: return "MISSILE";
+                case ReactorChargeType::None:    break;
+            }
+            return "WEAPON";
+        };
+
+        // 1. Player active buff timers & crouch-channeling over a fallen glowing reactor.
+        player.powerCharge.update(dt);
+        if (playerAlive() && !spectating_ && !repairBays.isBusy() && player.crouched()) {
+            const auto spot = salvageSystem.findReactorUnderRobot(
+                player.position, player.rig.build().radius);
+            if (spot.has_value()) {
+                if (player.powerCharge.charging &&
+                    player.powerCharge.chargingWreckIndex == static_cast<int>(spot->wreckIndex)) {
+                    player.powerCharge.chargeProgress += dt;
+                } else {
+                    player.powerCharge.charging = true;
+                    player.powerCharge.chargingType = spot->type;
+                    player.powerCharge.chargingWreckIndex = static_cast<int>(spot->wreckIndex);
+                    player.powerCharge.chargeProgress = dt;
+                }
+                if (player.powerCharge.chargeProgress >= PowerChargeState::kChargeHoldTime) {
+                    if (salvageSystem.consumeReactor(spot->wreckIndex)) {
+                        player.powerCharge.grantCharge(spot->type);
+                        const int newTier = player.powerCharge.tierFor(spot->type);
+                        lighting.registerPointLight(
+                            Vector3Add(player.position, Vector3{0.0f, 2.2f, 0.0f}),
+                            reactorLightCol(spot->type, newTier),
+                            14.0f, 20.0f, false, 0, false, 0.55f);
+                        salvageToast_ = TextFormat(
+                            "%s POWER CHARGE LV%d (+%d%% DMG - 60s)",
+                            weaponLabel(spot->type), newTier, newTier * 30);
+                        salvageToastTimer_ = 3.2f;
+                    }
+                    player.powerCharge.clearChannel();
+                }
+            } else {
+                player.powerCharge.clearChannel();
+            }
+        } else {
+            player.powerCharge.clearChannel();
+        }
+
+        // 2. AI robots: tick 60s buff timers, seek nearby fallen reactors, and
+        //    crouch-charge over them for 3.0 seconds!
+        const bool anyReactors = salvageSystem.hasActiveReactors();
+        for (const auto& botPtr : aiRobots) {
+            AIRobot& bot = *botPtr;
+            bot.powerCharge.update(dt);
+            if (!damageSystem.isAlive(bot) || !anyReactors) {
+                bot.powerCharge.clearChannel();
+                bot.setReactorSeekTarget(std::nullopt);
+                continue;
+            }
+            const auto under = salvageSystem.findReactorUnderRobot(bot.position, bot.build().radius);
+            if (bot.crouching() && under.has_value()) {
+                if (bot.powerCharge.charging &&
+                    bot.powerCharge.chargingWreckIndex == static_cast<int>(under->wreckIndex)) {
+                    bot.powerCharge.chargeProgress += dt;
+                } else {
+                    bot.powerCharge.charging = true;
+                    bot.powerCharge.chargingType = under->type;
+                    bot.powerCharge.chargingWreckIndex = static_cast<int>(under->wreckIndex);
+                    bot.powerCharge.chargeProgress = dt;
+                }
+                if (bot.powerCharge.chargeProgress >= PowerChargeState::kChargeHoldTime) {
+                    if (salvageSystem.consumeReactor(under->wreckIndex)) {
+                        bot.powerCharge.grantCharge(under->type);
+                        const int newTier = bot.powerCharge.tierFor(under->type);
+                        lighting.registerPointLight(
+                            Vector3Add(bot.position, Vector3{0.0f, 2.4f, 0.0f}),
+                            reactorLightCol(under->type, newTier),
+                            12.0f, 18.0f, false, 0, false, 0.50f);
+                    }
+                    bot.powerCharge.clearChannel();
+                    bot.setReactorSeekTarget(std::nullopt);
+                }
+                continue;
+            }
+            bot.powerCharge.clearChannel();
+
+            // Non-sentry / non-returning AI within 48u can seek a useful glowing reactor.
+            if (bot.isPlayerCompanion() &&
+                (bot.companionMode() == AllyCommandMode::Sentry ||
+                 bot.companionMode() == AllyCommandMode::ReturningToFactory)) {
+                bot.setReactorSeekTarget(std::nullopt);
+                continue;
+            }
+            const RobotBuild& rb = bot.build();
+            const bool wantLaser = bot.powerCharge.tierFor(ReactorChargeType::Laser) < PowerChargeState::kMaxTier;
+            const bool wantRocket =
+                (rb.shoulderRocketRight || rb.shoulderRocketLeft || rb.shoulderArtillery) &&
+                bot.powerCharge.tierFor(ReactorChargeType::Rocket) < PowerChargeState::kMaxTier;
+            const bool wantMissile =
+                bot.hasShoulderMissile() &&
+                bot.powerCharge.tierFor(ReactorChargeType::Missile) < PowerChargeState::kMaxTier;
+            if (wantLaser || wantRocket || wantMissile) {
+                const auto nearR = salvageSystem.findNearestActiveReactor(
+                    bot.position, 48.0f, wantLaser, wantRocket, wantMissile);
+                if (nearR.has_value()) {
+                    bot.setReactorSeekTarget(nearR->position);
+                } else {
+                    bot.setReactorSeekTarget(std::nullopt);
+                }
+            } else {
+                bot.setReactorSeekTarget(std::nullopt);
+            }
+        }
     }
 
     void draw(const PauseMenu* overlayMenu = nullptr) {

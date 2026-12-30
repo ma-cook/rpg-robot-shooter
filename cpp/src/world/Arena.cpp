@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <future>
+#include <thread>
+#include <unordered_map>
 
 namespace {
 constexpr float kMinObstacleFootprint = 0.5f;
@@ -34,34 +37,41 @@ constexpr unsigned int kColWall     = 0x7a8088;  // concrete perimeter wall
 constexpr unsigned int kColSand     = 0xb49670;  // warm brownish wasteland sand
 }  // namespace
 
-Arena::Arena(float arenaSize, float northExtension, float southExtension)
+Arena::Arena(float arenaSize, float northExtension, float southExtension,
+             float eastExtension)
     : arenaSize_(std::max(24.0f, arenaSize)),
       northExtension_(std::max(0.0f, northExtension)),
       southExtension_(std::max(0.0f, southExtension)),
-      gridDim_(gridDimension(arenaSize_)),
-      grid_(static_cast<size_t>(gridDim_) * static_cast<size_t>(gridDim_)) {
-    rayGrid_.resize(static_cast<size_t>(gridDim_) * static_cast<size_t>(gridDim_));
+      eastExtension_(std::max(0.0f, eastExtension)),
+      gridCols_(gridDimension(arenaSize_ + eastExtension_)),
+      gridRows_(gridDimension(arenaSize_ + northExtension_ + southExtension_)),
+      gridOriginX_(-arenaSize_ * 0.5f - eastExtension_),
+      gridOriginZ_(-arenaSize_ * 0.5f - southExtension_),
+      grid_(static_cast<size_t>(gridCols_) * static_cast<size_t>(gridRows_)) {
+    rayGrid_.resize(static_cast<size_t>(gridCols_) * static_cast<size_t>(gridRows_));
     const float half = arenaSize_ * 0.5f;
+    const float xMin = -half - eastExtension_;
+    const float xMax = half;
     const float zMin = -half - southExtension_;
     const float zMax = half + northExtension_;
 
     // --- Boundary walls ------------------------------------------------------
-    const float wallLenX = arenaSize_ + kWallThickness * 2.0f;
-    const float wallOff = half + kWallThickness * 0.5f;
-    const float southWallOff = -zMin + kWallThickness * 0.5f;
+    const float eastWallOff = xMin - kWallThickness * 0.5f;
+    const float westWallOff = xMax + kWallThickness * 0.5f;
+    const float southWallOff = zMin - kWallThickness * 0.5f;
     const float northWallOff = zMax + kWallThickness * 0.5f;
     obstacles_.push_back(BoundingBox{
-        Vector3{-wallLenX * 0.5f, 0.0f, -southWallOff - kWallThickness * 0.5f},
-        Vector3{wallLenX * 0.5f, kWallHeight, -southWallOff + kWallThickness * 0.5f}});
+        Vector3{eastWallOff - kWallThickness * 0.5f, 0.0f, southWallOff - kWallThickness * 0.5f},
+        Vector3{westWallOff + kWallThickness * 0.5f, kWallHeight, southWallOff + kWallThickness * 0.5f}});
     obstacles_.push_back(BoundingBox{
-        Vector3{-wallLenX * 0.5f, 0.0f, northWallOff - kWallThickness * 0.5f},
-        Vector3{wallLenX * 0.5f, kWallHeight, northWallOff + kWallThickness * 0.5f}});
+        Vector3{eastWallOff - kWallThickness * 0.5f, 0.0f, northWallOff - kWallThickness * 0.5f},
+        Vector3{westWallOff + kWallThickness * 0.5f, kWallHeight, northWallOff + kWallThickness * 0.5f}});
     obstacles_.push_back(BoundingBox{
-        Vector3{-wallOff - kWallThickness * 0.5f, 0.0f, -southWallOff - kWallThickness * 0.5f},
-        Vector3{-wallOff + kWallThickness * 0.5f, kWallHeight, northWallOff + kWallThickness * 0.5f}});
+        Vector3{eastWallOff - kWallThickness * 0.5f, 0.0f, southWallOff - kWallThickness * 0.5f},
+        Vector3{eastWallOff + kWallThickness * 0.5f, kWallHeight, northWallOff + kWallThickness * 0.5f}});
     obstacles_.push_back(BoundingBox{
-        Vector3{wallOff - kWallThickness * 0.5f, 0.0f, -southWallOff - kWallThickness * 0.5f},
-        Vector3{wallOff + kWallThickness * 0.5f, kWallHeight, northWallOff + kWallThickness * 0.5f}});
+        Vector3{westWallOff - kWallThickness * 0.5f, 0.0f, southWallOff - kWallThickness * 0.5f},
+        Vector3{westWallOff + kWallThickness * 0.5f, kWallHeight, northWallOff + kWallThickness * 0.5f}});
 }
 
 Arena::~Arena() = default;
@@ -73,7 +83,9 @@ void Arena::init(LightingSystem* /*lighting*/) {
 void Arena::configureLayout(const CityLayout& layout) {
     roads_.clear();
     grassPatches_.clear();
+    buildingPathFootprints_.clear();
     hills_ = layout.hills;
+    craters_ = layout.craters;
     basement_ = layout.basement;
     basementGateOpenFrac_ = 0.0f;
     circularRoad_ = layout.circularRoad;
@@ -88,6 +100,15 @@ void Arena::configureLayout(const CityLayout& layout) {
     }
     for (const CityGrassPatch& patch : layout.grass) {
         grassPatches_.push_back(GrassPatch{patch.center, patch.half});
+    }
+    buildingPathFootprints_.reserve(layout.buildings.size());
+    for (const BuildingSpec& b : layout.buildings) {
+        if (b.isLandmark) continue;
+        const float sx = b.footprintScaleX > 0.1f ? b.footprintScaleX : 1.0f;
+        const float sz = b.footprintScaleZ > 0.1f ? b.footprintScaleZ : 1.0f;
+        buildingPathFootprints_.push_back(BuildingPathFootprint{
+            b.position, b.yaw, 7.0f * sx, 7.0f * sz,
+            static_cast<uint32_t>(b.seed) ^ 0x4B1D9u});
     }
 }
 
@@ -105,6 +126,48 @@ bool Arena::inBasementAllySideRoom(float x, float z, float margin) const {
            x <= basement_.allyRoomMaxX + margin &&
            z >= basement_.allyRoomMinZ - margin &&
            z <= basement_.allyRoomMaxZ + margin;
+}
+
+bool Arena::inBasementStorageRoom(float x, float z, float margin) const {
+    if (!basement_.enabled || !basement_.hasStorageSideRoom) return false;
+    return x >= basement_.storageRoomMinX - margin &&
+           x <= basement_.storageRoomMaxX + margin &&
+           z >= basement_.storageRoomMinZ - margin &&
+           z <= basement_.storageRoomMaxZ + margin;
+}
+
+bool Arena::inBasementCommandRoom(float x, float z, float margin) const {
+    if (!basement_.enabled || !basement_.hasCommandSideRoom) return false;
+    return x >= basement_.commandRoomMinX - margin &&
+           x <= basement_.commandRoomMaxX + margin &&
+           z >= basement_.commandRoomMinZ - margin &&
+           z <= basement_.commandRoomMaxZ + margin;
+}
+
+bool Arena::inBasementMediumFactoryRoom(float x, float z, float margin) const {
+    if (!basement_.enabled || !basement_.hasMediumFactorySideRoom) return false;
+    return x >= basement_.mediumRoomMinX - margin &&
+           x <= basement_.mediumRoomMaxX + margin &&
+           z >= basement_.mediumRoomMinZ - margin &&
+           z <= basement_.mediumRoomMaxZ + margin;
+}
+
+bool Arena::inBasementHorizontalBounds(float x, float z, float margin) const {
+    if (!basement_.enabled) return false;
+    const float xMin = basement_.center.x - basement_.halfX;
+    const float xMax = basement_.center.x + basement_.halfX;
+    const float zMin = basement_.center.z - basement_.halfZ;
+    const float zMax = basement_.center.z + basement_.halfZ;
+    if (x >= xMin - margin && x <= xMax + margin &&
+        z >= zMin - margin && z <= zMax + margin) {
+        return true;
+    }
+    return inBasementRampOpening(x, z, margin) ||
+           inBasementSideRoom(x, z, margin) ||
+           inBasementAllySideRoom(x, z, margin) ||
+           inBasementStorageRoom(x, z, margin) ||
+           inBasementCommandRoom(x, z, margin) ||
+           inBasementMediumFactoryRoom(x, z, margin);
 }
 
 void Arena::updateBasement(float dt, const std::vector<Vector3>& robotPositions) {
@@ -176,6 +239,7 @@ float Arena::basementGroundHeight(const Vector3& pos, float bodyY, float stepUp,
         return northFrontier_->groundHeight(pos, bodyY, stepUp);
     }
     if (!basement_.enabled) return 0.0f;
+    if (!inBasementHorizontalBounds(pos.x, pos.z, 6.0f)) return 0.0f;
 
     const bool onRampFootprint =
         pos.z >= basement_.rampTopZ - 0.35f &&
@@ -217,6 +281,7 @@ float Arena::basementCeilingAbove(const Vector3& pos, float fromY) const {
         best = std::min(best, northFrontier_->ceilingAbove(pos, fromY));
     }
     if (!basement_.enabled) return best;
+    if (!inBasementHorizontalBounds(pos.x, pos.z, 2.0f)) return best;
     if (fromY >= basement_.ceilingY) return best;
     if (inBasementRampOpening(pos.x, pos.z, -0.15f)) return best;
     return std::min(best, basement_.ceilingY);
@@ -294,6 +359,16 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
             bestNormal = scN;
         }
     }
+    // East Wasteland cratered terrain heightfield raycast (laser/rocket/LOS accuracy).
+    if (!craters_.empty()) {
+        float terrT = bestT;
+        Vector3 terrN{0.0f, 1.0f, 0.0f};
+        if (rayHitTerrain(ray, bestT, terrT, &terrN) && terrT < bestT) {
+            hit = true;
+            bestT = terrT;
+            bestNormal = terrN;
+        }
+    }
 
     if (!basement_.enabled) {
         if (hit) {
@@ -314,13 +389,17 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
     const float rz0 = basement_.rampTopZ;
     const float rz1 = basement_.rampBottomZ;
 
-    // Fast compound AABB early-out (includes both side rooms when enabled).
-    const float boundMaxX =
-        basement_.hasAllySideRoom ? std::max(xMax, basement_.allyRoomMaxX) : xMax;
+    // Fast compound AABB early-out (includes all excavated side rooms when enabled).
+    const float boundMinX =
+        basement_.hasStorageSideRoom ? std::min(xMin, basement_.storageRoomMinX) : xMin;
+    float boundMaxX = xMax;
+    if (basement_.hasAllySideRoom) boundMaxX = std::max(boundMaxX, basement_.allyRoomMaxX);
+    if (basement_.hasCommandSideRoom) boundMaxX = std::max(boundMaxX, basement_.commandRoomMaxX);
+    if (basement_.hasMediumFactorySideRoom) boundMaxX = std::max(boundMaxX, basement_.mediumRoomMaxX);
     const float boundMaxZ =
         basement_.hasSideRoom ? std::max(zMax, basement_.sideRoomMaxZ) : zMax;
     const BoundingBox basementBounds{
-        Vector3{xMin - 2.0f, fy - 2.0f, zMin - 2.0f},
+        Vector3{boundMinX - 2.0f, fy - 2.0f, zMin - 2.0f},
         Vector3{boundMaxX + 2.0f, 1.5f, boundMaxZ + 2.0f}};
     if (geom::rayAabb(ray.position, ray.direction, basementBounds, bestT) < 0.0f) {
         if (hit) {
@@ -365,18 +444,73 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
     testBox(BoundingBox{Vector3{rx0, cy, rz1}, Vector3{rx1, 0.0f, zMax}});
 
     // 3. Four concrete perimeter walls (North wall split around North side-room archway;
-    //    +X wall split around Ally side-room archway).
+    //    +X wall split around Ally side-room archway; -X wall split around West Storage room).
     constexpr float kWallT = 1.5f;
-    testBox(BoundingBox{Vector3{xMin - kWallT, fy, zMin}, Vector3{xMin, 0.0f, zMax}});
+    if (basement_.hasStorageSideRoom) {
+        const float sd0 = basement_.storageDoorCenterZ - basement_.storageDoorHalfW;
+        const float sd1 = basement_.storageDoorCenterZ + basement_.storageDoorHalfW;
+        const float stMinX = basement_.storageRoomMinX;
+        const float stMinZ = basement_.storageRoomMinZ;
+        const float stMaxZ = basement_.storageRoomMaxZ;
+        testBox(BoundingBox{Vector3{xMin - kWallT, fy, zMin}, Vector3{xMin, 0.0f, sd0}});
+        testBox(BoundingBox{Vector3{xMin - kWallT, fy, sd1}, Vector3{xMin, 0.0f, zMax}});
+        testBox(BoundingBox{Vector3{xMin - kWallT, fy + 16.5f, sd0}, Vector3{xMin, 0.0f, sd1}});
+        // Storage room floor, ceiling, outer walls, and both North/South storage racks.
+        testBox(BoundingBox{Vector3{stMinX, fy - 1.5f, stMinZ}, Vector3{xMin, fy, stMaxZ}});
+        testBox(BoundingBox{Vector3{stMinX, cy, stMinZ}, Vector3{xMin, 0.0f, stMaxZ}});
+        testBox(BoundingBox{Vector3{stMinX, fy, stMinZ - kWallT}, Vector3{xMin, 0.0f, stMinZ}});
+        testBox(BoundingBox{Vector3{stMinX, fy, stMaxZ}, Vector3{xMin, 0.0f, stMaxZ + kWallT}});
+        testBox(BoundingBox{Vector3{stMinX - kWallT, fy, stMinZ}, Vector3{stMinX, 0.0f, stMaxZ}});
+        // Industrial steel storage racks lining both South (stMinZ) and North (stMaxZ) walls.
+        testBox(BoundingBox{Vector3{stMinX + 6.0f, fy, stMinZ + 0.5f},
+                            Vector3{xMin - 6.0f, fy + 14.5f, stMinZ + 9.0f}});
+        testBox(BoundingBox{Vector3{stMinX + 6.0f, fy, stMaxZ - 9.0f},
+                            Vector3{xMin - 6.0f, fy + 14.5f, stMaxZ - 0.5f}});
+    } else {
+        testBox(BoundingBox{Vector3{xMin - kWallT, fy, zMin}, Vector3{xMin, 0.0f, zMax}});
+    }
+    // +X dividing wall split cleanly around all enabled East wing archways
+    // (South->North: Medium Factory Room, Command/Journal Room, Ally Small Factory Room).
+    struct EastOpening { float z0; float z1; float archH; };
+    EastOpening eastDoors[3]{};
+    int eastDoorCount = 0;
+    if (basement_.hasMediumFactorySideRoom) {
+        eastDoors[eastDoorCount++] = {
+            basement_.mediumDoorCenterZ - basement_.mediumDoorHalfW,
+            basement_.mediumDoorCenterZ + basement_.mediumDoorHalfW,
+            18.5f};
+    }
+    if (basement_.hasCommandSideRoom) {
+        eastDoors[eastDoorCount++] = {
+            basement_.commandDoorCenterZ - basement_.commandDoorHalfW,
+            basement_.commandDoorCenterZ + basement_.commandDoorHalfW,
+            16.5f};
+    }
     if (basement_.hasAllySideRoom) {
-        const float ad0 = basement_.allyDoorCenterZ - basement_.allyDoorHalfW;
-        const float ad1 = basement_.allyDoorCenterZ + basement_.allyDoorHalfW;
+        eastDoors[eastDoorCount++] = {
+            basement_.allyDoorCenterZ - basement_.allyDoorHalfW,
+            basement_.allyDoorCenterZ + basement_.allyDoorHalfW,
+            16.5f};
+    }
+    {
+        float curZ = zMin;
+        for (int i = 0; i < eastDoorCount; ++i) {
+            if (eastDoors[i].z0 > curZ + 0.1f) {
+                testBox(BoundingBox{Vector3{xMax, fy, curZ},
+                                    Vector3{xMax + kWallT, 0.0f, eastDoors[i].z0}});
+            }
+            testBox(BoundingBox{Vector3{xMax, fy + eastDoors[i].archH, eastDoors[i].z0},
+                                Vector3{xMax + kWallT, 0.0f, eastDoors[i].z1}});
+            curZ = std::max(curZ, eastDoors[i].z1);
+        }
+        if (zMax > curZ + 0.1f) {
+            testBox(BoundingBox{Vector3{xMax, fy, curZ}, Vector3{xMax + kWallT, 0.0f, zMax}});
+        }
+    }
+    if (basement_.hasAllySideRoom) {
         const float arMaxX = basement_.allyRoomMaxX;
         const float arMinZ = basement_.allyRoomMinZ;
         const float arMaxZ = basement_.allyRoomMaxZ;
-        testBox(BoundingBox{Vector3{xMax, fy, zMin}, Vector3{xMax + kWallT, 0.0f, ad0}});
-        testBox(BoundingBox{Vector3{xMax, fy, ad1}, Vector3{xMax + kWallT, 0.0f, zMax}});
-        testBox(BoundingBox{Vector3{xMax, fy + 16.5f, ad0}, Vector3{xMax + kWallT, 0.0f, ad1}});
         // Ally side-room floor, ceiling, outer walls, pillars, and second Small Robot Factory.
         testBox(BoundingBox{Vector3{xMax, fy - 1.5f, arMinZ}, Vector3{arMaxX, fy, arMaxZ}});
         testBox(BoundingBox{Vector3{xMax, cy, arMinZ}, Vector3{arMaxX, 0.0f, arMaxZ}});
@@ -396,8 +530,44 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
                             Vector3{fx + 16.0f, fy + 15.0f, fz - 9.2f}});
         testBox(BoundingBox{Vector3{fx - 4.0f, fy, fz + 9.2f},
                             Vector3{fx + 16.0f, fy + 15.0f, fz + 11.8f}});
-    } else {
-        testBox(BoundingBox{Vector3{xMax, fy, zMin}, Vector3{xMax + kWallT, 0.0f, zMax}});
+    }
+    if (basement_.hasCommandSideRoom) {
+        const float crMaxX = basement_.commandRoomMaxX;
+        const float crMinZ = basement_.commandRoomMinZ;
+        const float crMaxZ = basement_.commandRoomMaxZ;
+        // Command & Monitor Room floor, ceiling, outer walls, and sloped console banks.
+        testBox(BoundingBox{Vector3{xMax, fy - 1.5f, crMinZ}, Vector3{crMaxX, fy, crMaxZ}});
+        testBox(BoundingBox{Vector3{xMax, cy, crMinZ}, Vector3{crMaxX, 0.0f, crMaxZ}});
+        testBox(BoundingBox{Vector3{xMax, fy, crMinZ - kWallT}, Vector3{crMaxX, 0.0f, crMinZ}});
+        testBox(BoundingBox{Vector3{xMax, fy, crMaxZ}, Vector3{crMaxX, 0.0f, crMaxZ + kWallT}});
+        testBox(BoundingBox{Vector3{crMaxX, fy, crMinZ}, Vector3{crMaxX + kWallT, 0.0f, crMaxZ}});
+        // East, North, and South operator control panels along the bottom of the walls.
+        testBox(BoundingBox{Vector3{crMaxX - 8.5f, fy, crMinZ + 4.0f},
+                            Vector3{crMaxX, fy + 4.5f, crMaxZ - 4.0f}});
+        testBox(BoundingBox{Vector3{xMax + 6.0f, fy, crMinZ},
+                            Vector3{crMaxX - 4.0f, fy + 4.5f, crMinZ + 8.5f}});
+        testBox(BoundingBox{Vector3{xMax + 6.0f, fy, crMaxZ - 8.5f},
+                            Vector3{crMaxX - 4.0f, fy + 4.5f, crMaxZ}});
+    }
+    if (basement_.hasMediumFactorySideRoom) {
+        const float mrMaxX = basement_.mediumRoomMaxX;
+        const float mrMinZ = basement_.mediumRoomMinZ;
+        const float mrMaxZ = basement_.mediumRoomMaxZ;
+        const float mx = basement_.mediumFactoryPos.x;
+        const float mz = basement_.mediumFactoryPos.z;
+        // Allied Medium Robot Construction Room floor, ceiling, outer walls, and building hull.
+        testBox(BoundingBox{Vector3{xMax, fy - 1.5f, mrMinZ}, Vector3{mrMaxX, fy, mrMaxZ}});
+        testBox(BoundingBox{Vector3{xMax, cy, mrMinZ}, Vector3{mrMaxX, 0.0f, mrMaxZ}});
+        testBox(BoundingBox{Vector3{xMax, fy, mrMinZ - kWallT}, Vector3{mrMaxX, 0.0f, mrMinZ}});
+        testBox(BoundingBox{Vector3{xMax, fy, mrMaxZ}, Vector3{mrMaxX, 0.0f, mrMaxZ + kWallT}});
+        testBox(BoundingBox{Vector3{mrMaxX, fy, mrMinZ}, Vector3{mrMaxX + kWallT, 0.0f, mrMaxZ}});
+        // Medium Robot Construction Building: rear fabrication core & North/South enclosure walls.
+        testBox(BoundingBox{Vector3{mx + 20.0f, fy, mz - 30.0f},
+                            Vector3{mx + 30.0f, fy + 19.6f, mz + 30.0f}});
+        testBox(BoundingBox{Vector3{mx - 24.0f, fy, mz - 30.0f},
+                            Vector3{mx + 28.0f, fy + 19.6f, mz - 24.0f}});
+        testBox(BoundingBox{Vector3{mx - 24.0f, fy, mz + 24.0f},
+                            Vector3{mx + 28.0f, fy + 19.6f, mz + 30.0f}});
     }
     testBox(BoundingBox{Vector3{xMin, fy, zMin - kWallT}, Vector3{xMax, 0.0f, zMin}});
     if (basement_.hasSideRoom) {
@@ -528,6 +698,102 @@ float Arena::hillGroundHeight(const Vector3& pos) const {
     return height;
 }
 
+float Arena::craterGroundDelta(const Vector3& pos) const {
+    if (craters_.empty()) return 0.0f;
+    const float eastEdge = -arenaSize_ * 0.5f;
+    if (pos.x > eastEdge + 24.0f) return 0.0f;
+    float minBowl = 0.0f;
+    float maxRim = 0.0f;
+    for (const CraterSpec& c : craters_) {
+        const float dx = pos.x - c.position.x;
+        const float dz = pos.z - c.position.z;
+        const float rOuter = c.radius * 1.28f;
+        const float distSq = dx * dx + dz * dz;
+        if (distSq >= rOuter * rOuter) continue;
+        const float u = std::sqrt(distSq) / std::max(1.0f, c.radius);
+        if (u < 1.0f) {
+            const float bowl = -c.depth * 0.5f * (1.0f + std::cos(PI * u));
+            minBowl = std::min(minBowl, bowl);
+        }
+        if (u > 0.80f && u < 1.28f && c.rimHeight > 0.0f) {
+            const float rt = (u - 0.80f) / 0.48f;
+            const float s = std::sin(PI * rt);
+            maxRim = std::max(maxRim, c.rimHeight * s * s);
+        }
+    }
+    return minBowl + maxRim;
+}
+
+float Arena::terrainGroundHeight(const Vector3& pos) const {
+    return hillGroundHeight(pos) + craterGroundDelta(pos);
+}
+
+bool Arena::rayHitTerrain(const Ray& ray, float maxDistance, float& hitDistOut,
+                          Vector3* normalOut) const {
+    if (craters_.empty() || maxDistance <= 0.0f) return false;
+    const float half = arenaSize_ * 0.5f;
+    const BoundingBox wasteBox{
+        Vector3{minX() - 2.0f, -26.0f, -half - 2.0f},
+        Vector3{-half + 2.0f, 5.0f, half + 2.0f}};
+    // Compute exact ray interval [t0, t1] inside the East Wasteland terrain box.
+    float t0 = 0.0f;
+    float t1 = maxDistance;
+    auto clipAxis = [&](float o, float d, float bMin, float bMax) {
+        if (std::fabs(d) < 1e-7f) return o >= bMin && o <= bMax;
+        float invD = 1.0f / d;
+        float a = (bMin - o) * invD;
+        float b = (bMax - o) * invD;
+        if (a > b) std::swap(a, b);
+        t0 = std::max(t0, a);
+        t1 = std::min(t1, b);
+        return t0 <= t1;
+    };
+    if (!clipAxis(ray.position.x, ray.direction.x, wasteBox.min.x, wasteBox.max.x) ||
+        !clipAxis(ray.position.y, ray.direction.y, wasteBox.min.y, wasteBox.max.y) ||
+        !clipAxis(ray.position.z, ray.direction.z, wasteBox.min.z, wasteBox.max.z)) {
+        return false;
+    }
+
+    constexpr float kStep = 3.0f;
+    float prevT = t0;
+    Vector3 prevP = Vector3Add(ray.position, Vector3Scale(ray.direction, prevT));
+    float prevDiff = prevP.y - terrainGroundHeight(prevP);
+    if (prevDiff <= 0.0f && t0 > 0.0f) {
+        hitDistOut = t0;
+        if (normalOut != nullptr) *normalOut = Vector3{0.0f, 1.0f, 0.0f};
+        return true;
+    }
+    for (float t = t0 + kStep; t <= t1 + kStep; t += kStep) {
+        const float ct = std::min(t, t1);
+        const Vector3 p = Vector3Add(ray.position, Vector3Scale(ray.direction, ct));
+        const float diff = p.y - terrainGroundHeight(p);
+        if (diff <= 0.0f && prevDiff > 0.0f) {
+            float lo = prevT;
+            float hi = ct;
+            for (int it = 0; it < 6; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                const Vector3 mp = Vector3Add(ray.position, Vector3Scale(ray.direction, mid));
+                if (mp.y - terrainGroundHeight(mp) > 0.0f) lo = mid;
+                else hi = mid;
+            }
+            hitDistOut = 0.5f * (lo + hi);
+            if (normalOut != nullptr) {
+                const Vector3 hp = Vector3Add(ray.position, Vector3Scale(ray.direction, hitDistOut));
+                const float hx = terrainGroundHeight(Vector3{hp.x + 0.5f, 0.0f, hp.z}) -
+                                 terrainGroundHeight(Vector3{hp.x - 0.5f, 0.0f, hp.z});
+                const float hz = terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z + 0.5f}) -
+                                 terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z - 0.5f});
+                *normalOut = Vector3Normalize(Vector3{-hx, 1.0f, -hz});
+            }
+            return true;
+        }
+        prevT = ct;
+        prevDiff = diff;
+        if (ct >= t1) break;
+    }
+    return false;
+}
+
 void Arena::rebuildGrid() {
     for (auto& cell : grid_) cell.clear();
     visitStamp_.assign(buildingBoxes_.size(), 0);
@@ -541,20 +807,23 @@ void Arena::registerBoxInGrid(size_t index) {
     if (visitStamp_.size() < buildingBoxes_.size()) {
         visitStamp_.resize(buildingBoxes_.size(), 0);
     }
-    const float half = arenaSize_ * 0.5f;
     const float ex = std::fabs(box.cosYaw) * box.half.x + std::fabs(box.sinYaw) * box.half.z;
     const float ez = std::fabs(box.sinYaw) * box.half.x + std::fabs(box.cosYaw) * box.half.z;
-    const auto cellIndex = [&](float v) {
-        return std::clamp(static_cast<int>(std::floor((v + half) / kGridCellSize)), 0,
-                          gridDim_ - 1);
+    const auto cellX = [&](float v) {
+        return std::clamp(static_cast<int>(std::floor((v - gridOriginX_) / kGridCellSize)), 0,
+                          gridCols_ - 1);
     };
-    const int x0 = cellIndex(box.center.x - ex);
-    const int x1 = cellIndex(box.center.x + ex);
-    const int z0 = cellIndex(box.center.z - ez);
-    const int z1 = cellIndex(box.center.z + ez);
+    const auto cellZ = [&](float v) {
+        return std::clamp(static_cast<int>(std::floor((v - gridOriginZ_) / kGridCellSize)), 0,
+                          gridRows_ - 1);
+    };
+    const int x0 = cellX(box.center.x - ex);
+    const int x1 = cellX(box.center.x + ex);
+    const int z0 = cellZ(box.center.z - ez);
+    const int z1 = cellZ(box.center.z + ez);
     for (int z = z0; z <= z1; ++z) {
         for (int x = x0; x <= x1; ++x) {
-            grid_[static_cast<size_t>(z * gridDim_ + x)].push_back(index);
+            grid_[static_cast<size_t>(z * gridCols_ + x)].push_back(index);
         }
     }
 }
@@ -568,19 +837,21 @@ const std::vector<size_t>& Arena::queryCandidates(const Vector3& pos, float radi
         ++queryStamp_;
     }
 
-    const float half = arenaSize_ * 0.5f;
-    const auto cellIndex = [&](float v) {
-        return static_cast<int>(std::floor((v + half) / kGridCellSize));
+    const auto cellX = [&](float v) {
+        return static_cast<int>(std::floor((v - gridOriginX_) / kGridCellSize));
     };
-    const int x0 = std::max(cellIndex(pos.x - radius), 0);
-    const int x1 = std::min(cellIndex(pos.x + radius), gridDim_ - 1);
-    const int z0 = std::max(cellIndex(pos.z - radius), 0);
-    const int z1 = std::min(cellIndex(pos.z + radius), gridDim_ - 1);
+    const auto cellZ = [&](float v) {
+        return static_cast<int>(std::floor((v - gridOriginZ_) / kGridCellSize));
+    };
+    const int x0 = std::max(cellX(pos.x - radius), 0);
+    const int x1 = std::min(cellX(pos.x + radius), gridCols_ - 1);
+    const int z0 = std::max(cellZ(pos.z - radius), 0);
+    const int z1 = std::min(cellZ(pos.z + radius), gridRows_ - 1);
     if (x0 > x1 || z0 > z1) return queryScratch_;
 
     for (int z = z0; z <= z1; ++z) {
         for (int x = x0; x <= x1; ++x) {
-            for (size_t index : grid_[static_cast<size_t>(z * gridDim_ + x)]) {
+            for (size_t index : grid_[static_cast<size_t>(z * gridCols_ + x)]) {
                 if (index >= visitStamp_.size()) continue;
                 if (visitStamp_[index] == queryStamp_) continue;
                 visitStamp_[index] = queryStamp_;
@@ -602,10 +873,13 @@ bool Arena::circleTouchesObb(const Vector3& pos, float radius, const PieceBox& b
 void Arena::addRayOnlyPieces(
     const std::vector<std::unique_ptr<BuildingPiece>>& pieces,
     DamageSystem& damageSystem) {
-    const float half = arenaSize_ * 0.5f;
-    const auto rayCell = [&](float value) {
-        return std::clamp(static_cast<int>(std::floor((value + half) / kGridCellSize)),
-                          0, gridDim_ - 1);
+    const auto rayCellX = [&](float value) {
+        return std::clamp(static_cast<int>(std::floor((value - gridOriginX_) / kGridCellSize)),
+                          0, gridCols_ - 1);
+    };
+    const auto rayCellZ = [&](float value) {
+        return std::clamp(static_cast<int>(std::floor((value - gridOriginZ_) / kGridCellSize)),
+                          0, gridRows_ - 1);
     };
     for (const auto& piece : pieces) {
         if (!piece) continue;
@@ -619,13 +893,13 @@ void Arena::addRayOnlyPieces(
                                 std::fabs(std::sin(piece->yaw)) * piece->half.z + rayMargin;
             const float rayEz = std::fabs(std::sin(piece->yaw)) * piece->half.x +
                                 std::fabs(std::cos(piece->yaw)) * piece->half.z + rayMargin;
-            const int x0 = rayCell(piece->center.x - rayEx);
-            const int x1 = rayCell(piece->center.x + rayEx);
-            const int z0 = rayCell(piece->center.z - rayEz);
-            const int z1 = rayCell(piece->center.z + rayEz);
+            const int x0 = rayCellX(piece->center.x - rayEx);
+            const int x1 = rayCellX(piece->center.x + rayEx);
+            const int z0 = rayCellZ(piece->center.z - rayEz);
+            const int z1 = rayCellZ(piece->center.z + rayEz);
             for (int z = z0; z <= z1; ++z) {
                 for (int x = x0; x <= x1; ++x) {
-                    rayGrid_[static_cast<size_t>(z * gridDim_ + x)].push_back(rayIndex);
+                    rayGrid_[static_cast<size_t>(z * gridCols_ + x)].push_back(rayIndex);
                 }
             }
         }
@@ -646,19 +920,23 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
                                 std::fabs(std::sin(piece->yaw)) * piece->half.z + rayMargin;
             const float rayEz = std::fabs(std::sin(piece->yaw)) * piece->half.x +
                                 std::fabs(std::cos(piece->yaw)) * piece->half.z + rayMargin;
-            const float half = arenaSize_ * 0.5f;
-            const auto rayCell = [&](float value) {
-                return std::clamp(static_cast<int>(std::floor((value + half) /
+            const auto rayCellX = [&](float value) {
+                return std::clamp(static_cast<int>(std::floor((value - gridOriginX_) /
                                                                kGridCellSize)),
-                                  0, gridDim_ - 1);
+                                  0, gridCols_ - 1);
             };
-            const int x0 = rayCell(piece->center.x - rayEx);
-            const int x1 = rayCell(piece->center.x + rayEx);
-            const int z0 = rayCell(piece->center.z - rayEz);
-            const int z1 = rayCell(piece->center.z + rayEz);
+            const auto rayCellZ = [&](float value) {
+                return std::clamp(static_cast<int>(std::floor((value - gridOriginZ_) /
+                                                               kGridCellSize)),
+                                  0, gridRows_ - 1);
+            };
+            const int x0 = rayCellX(piece->center.x - rayEx);
+            const int x1 = rayCellX(piece->center.x + rayEx);
+            const int z0 = rayCellZ(piece->center.z - rayEz);
+            const int z1 = rayCellZ(piece->center.z + rayEz);
             for (int z = z0; z <= z1; ++z) {
                 for (int x = x0; x <= x1; ++x) {
-                    rayGrid_[static_cast<size_t>(z * gridDim_ + x)].push_back(rayIndex);
+                    rayGrid_[static_cast<size_t>(z * gridCols_ + x)].push_back(rayIndex);
                 }
             }
         }
@@ -715,6 +993,9 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
         box.bottom = piece->center.y - piece->half.y;
         box.navOnly = isRamp;
         box.floorSlab = isFloorSlab;
+        box.walkableTop = isFloorSlab ||
+                          piece->type == PieceType::Foundation ||
+                          piece->type == PieceType::FoundationStep;
         box.sideSolid = isSideSolid;
         buildingBoxes_.push_back(box);
         registerBoxInGrid(buildingBoxes_.size() - 1);
@@ -751,11 +1032,10 @@ const std::vector<BuildingPiece*>& Arena::rayCandidates(
     // Pieces are inserted into rayGrid_ with a 12u (half-cell) padding, so
     // visiting each traversed cell directly covers nearby edge geometry while
     // eliminating ~80% of the redundant 3x3 cell lookups of fixed stepping.
-    const float half = arenaSize_ * 0.5f;
     const float invCell = 1.0f / kGridCellSize;
     const auto emitCell = [&](int gx, int gz) {
-        if (gx < 0 || gx >= gridDim_ || gz < 0 || gz >= gridDim_) return;
-        for (size_t index : rayGrid_[static_cast<size_t>(gz * gridDim_ + gx)]) {
+        if (gx < 0 || gx >= gridCols_ || gz < 0 || gz >= gridRows_) return;
+        for (size_t index : rayGrid_[static_cast<size_t>(gz * gridCols_ + gx)]) {
             if (index >= rayVisitStamp_.size() ||
                 rayVisitStamp_[index] == rayQueryStamp_) continue;
             rayVisitStamp_[index] = rayQueryStamp_;
@@ -763,10 +1043,10 @@ const std::vector<BuildingPiece*>& Arena::rayCandidates(
         }
     };
 
-    const float startX = origin.x + half;
-    const float startZ = origin.z + half;
-    const float endX = origin.x + direction.x * maxDistance + half;
-    const float endZ = origin.z + direction.z * maxDistance + half;
+    const float startX = origin.x - gridOriginX_;
+    const float startZ = origin.z - gridOriginZ_;
+    const float endX = origin.x + direction.x * maxDistance - gridOriginX_;
+    const float endZ = origin.z + direction.z * maxDistance - gridOriginZ_;
     int cx = static_cast<int>(std::floor(startX * invCell));
     int cz = static_cast<int>(std::floor(startZ * invCell));
     const int endCx = static_cast<int>(std::floor(endX * invCell));
@@ -796,7 +1076,7 @@ const std::vector<BuildingPiece*>& Arena::rayCandidates(
     }
 
     emitCell(cx, cz);
-    const int maxSteps = gridDim_ * 3 + 4;
+    const int maxSteps = (gridCols_ + gridRows_) * 2 + 4;
     for (int iter = 0; iter < maxSteps; ++iter) {
         if (cx == endCx && cz == endCz) break;
         if (tMaxX < tMaxZ) {
@@ -825,17 +1105,19 @@ const std::vector<BuildingPiece*>& Arena::piecesInRadius(
     }
     if (radius <= 0.0f || rayGrid_.empty()) return rayScratch_;
 
-    const float half = arenaSize_ * 0.5f;
-    const auto cellIndex = [&](float v) {
-        return static_cast<int>(std::floor((v + half) / kGridCellSize));
+    const auto cellX = [&](float v) {
+        return static_cast<int>(std::floor((v - gridOriginX_) / kGridCellSize));
     };
-    const int x0 = std::max(cellIndex(center.x - radius), 0);
-    const int x1 = std::min(cellIndex(center.x + radius), gridDim_ - 1);
-    const int z0 = std::max(cellIndex(center.z - radius), 0);
-    const int z1 = std::min(cellIndex(center.z + radius), gridDim_ - 1);
+    const auto cellZ = [&](float v) {
+        return static_cast<int>(std::floor((v - gridOriginZ_) / kGridCellSize));
+    };
+    const int x0 = std::max(cellX(center.x - radius), 0);
+    const int x1 = std::min(cellX(center.x + radius), gridCols_ - 1);
+    const int z0 = std::max(cellZ(center.z - radius), 0);
+    const int z1 = std::min(cellZ(center.z + radius), gridRows_ - 1);
     for (int gz = z0; gz <= z1; ++gz) {
         for (int gx = x0; gx <= x1; ++gx) {
-            for (size_t index : rayGrid_[static_cast<size_t>(gz * gridDim_ + gx)]) {
+            for (size_t index : rayGrid_[static_cast<size_t>(gz * gridCols_ + gx)]) {
                 if (index >= rayVisitStamp_.size() ||
                     rayVisitStamp_[index] == rayQueryStamp_) continue;
                 rayVisitStamp_[index] = rayQueryStamp_;
@@ -849,11 +1131,12 @@ const std::vector<BuildingPiece*>& Arena::piecesInRadius(
 BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) const {
     const float half = arenaSize_ * 0.5f;
 
-    // 1. Boundary walls: clamp inside the inner faces (supporting north & south extensions).
-    const float limit = half - kWallThickness * 0.5f - radius;
+    // 1. Boundary walls: clamp inside the inner faces (supporting east, north & south extensions).
+    const float limitEast = half + eastExtension_ - kWallThickness * 0.5f - radius;
+    const float limitWest = half - kWallThickness * 0.5f - radius;
     const float limitSouth = half + southExtension_ - kWallThickness * 0.5f - radius;
     const float limitNorth = half + northExtension_ - kWallThickness * 0.5f - radius;
-    position.x = std::max(-limit, std::min(limit, position.x));
+    position.x = std::max(-limitEast, std::min(limitWest, position.x));
     position.z = std::max(-limitSouth, std::min(limitNorth, position.z));
 
     // 2. Standing building pieces: least-penetration push-out in the piece's
@@ -927,23 +1210,59 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         const float rhw = basement_.rampHalfWidth;
         constexpr float kWallHalf = 0.4f;
 
-        if (position.y < basement_.ceilingY + 0.35f) {
-            // Underground: stay inside the main basement hall OR either excavated side room.
+        if (position.y < basement_.ceilingY + 0.35f &&
+            inBasementHorizontalBounds(position.x, position.z, 10.0f)) {
+            // Underground: stay inside the main basement hall OR any excavated side room.
             if (basement_.hasSideRoom && position.z > zMax) {
                 position.x = std::clamp(position.x, basement_.sideRoomMinX + radius,
                                         basement_.sideRoomMaxX - radius);
                 position.z = std::clamp(position.z, zMax, basement_.sideRoomMaxZ - radius);
-            } else if (basement_.hasAllySideRoom && position.x > xMax) {
-                position.x = std::clamp(position.x, xMax, basement_.allyRoomMaxX - radius);
-                position.z = std::clamp(position.z, basement_.allyRoomMinZ + radius,
-                                        basement_.allyRoomMaxZ - radius);
+            } else if (position.x > xMax &&
+                       (basement_.hasAllySideRoom || basement_.hasCommandSideRoom ||
+                        basement_.hasMediumFactorySideRoom)) {
+                if (basement_.hasAllySideRoom && position.z >= basement_.allyRoomMinZ - 4.0f) {
+                    position.x = std::clamp(position.x, xMax, basement_.allyRoomMaxX - radius);
+                    position.z = std::clamp(position.z, basement_.allyRoomMinZ + radius,
+                                            basement_.allyRoomMaxZ - radius);
+                } else if (basement_.hasCommandSideRoom &&
+                           position.z >= basement_.commandRoomMinZ - 4.0f &&
+                           position.z <= basement_.commandRoomMaxZ + 4.0f) {
+                    position.x = std::clamp(position.x, xMax, basement_.commandRoomMaxX - radius);
+                    position.z = std::clamp(position.z, basement_.commandRoomMinZ + radius,
+                                            basement_.commandRoomMaxZ - radius);
+                } else if (basement_.hasMediumFactorySideRoom &&
+                           position.z <= basement_.mediumRoomMaxZ + 4.0f) {
+                    position.x = std::clamp(position.x, xMax, basement_.mediumRoomMaxX - radius);
+                    position.z = std::clamp(position.z, basement_.mediumRoomMinZ + radius,
+                                            basement_.mediumRoomMaxZ - radius);
+                } else {
+                    position.x = xMax - radius;
+                }
+            } else if (basement_.hasStorageSideRoom && position.x < xMin) {
+                position.x = std::clamp(position.x, basement_.storageRoomMinX + radius, xMin);
+                position.z = std::clamp(position.z, basement_.storageRoomMinZ + radius,
+                                        basement_.storageRoomMaxZ - radius);
             } else {
-                const float eastClamp =
-                    (basement_.hasAllySideRoom &&
-                     std::fabs(position.z - basement_.allyDoorCenterZ) <= basement_.allyDoorHalfW)
-                        ? (basement_.allyRoomMaxX - radius)
-                        : (xMax - radius);
-                position.x = std::clamp(position.x, xMin + radius, eastClamp);
+                const float westClamp =
+                    (basement_.hasStorageSideRoom &&
+                     std::fabs(position.z - basement_.storageDoorCenterZ) <=
+                         basement_.storageDoorHalfW)
+                        ? (basement_.storageRoomMinX + radius)
+                        : (xMin + radius);
+                float eastClamp = xMax - radius;
+                if (basement_.hasAllySideRoom &&
+                    std::fabs(position.z - basement_.allyDoorCenterZ) <= basement_.allyDoorHalfW) {
+                    eastClamp = basement_.allyRoomMaxX - radius;
+                } else if (basement_.hasCommandSideRoom &&
+                           std::fabs(position.z - basement_.commandDoorCenterZ) <=
+                               basement_.commandDoorHalfW) {
+                    eastClamp = basement_.commandRoomMaxX - radius;
+                } else if (basement_.hasMediumFactorySideRoom &&
+                           std::fabs(position.z - basement_.mediumDoorCenterZ) <=
+                               basement_.mediumDoorHalfW) {
+                    eastClamp = basement_.mediumRoomMaxX - radius;
+                }
+                position.x = std::clamp(position.x, westClamp, eastClamp);
                 const float northClamp =
                     (basement_.hasSideRoom &&
                      std::fabs(position.x) <= basement_.sideDoorHalfW)
@@ -952,24 +1271,80 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                 position.z = std::clamp(position.z, zMin + radius, northClamp);
             }
 
-            // +X dividing wall segments flanking the 24u Ally side-room archway + factory bay.
-            if (basement_.hasAllySideRoom) {
-                const float ad0 = basement_.allyDoorCenterZ - basement_.allyDoorHalfW;
-                const float ad1 = basement_.allyDoorCenterZ + basement_.allyDoorHalfW;
-                const float southLen = ad0 - zMin;
-                const float northLen = zMax - ad1;
+            // -X dividing wall segments flanking the 24u West Storage room archway + side-wall racks.
+            if (basement_.hasStorageSideRoom) {
+                const float sd0 = basement_.storageDoorCenterZ - basement_.storageDoorHalfW;
+                const float sd1 = basement_.storageDoorCenterZ + basement_.storageDoorHalfW;
+                const float southLen = sd0 - zMin;
+                const float northLen = zMax - sd1;
                 if (southLen > 0.5f) {
                     geom::pushOutCircleObbXz(
                         position, radius,
-                        Vector3{xMax + 0.6f, 0.0f, zMin + southLen * 0.5f},
+                        Vector3{xMin - 0.6f, 0.0f, zMin + southLen * 0.5f},
                         Vector3{0.6f, 0.0f, southLen * 0.5f}, 0.0f);
                 }
                 if (northLen > 0.5f) {
                     geom::pushOutCircleObbXz(
                         position, radius,
-                        Vector3{xMax + 0.6f, 0.0f, ad1 + northLen * 0.5f},
+                        Vector3{xMin - 0.6f, 0.0f, sd1 + northLen * 0.5f},
                         Vector3{0.6f, 0.0f, northLen * 0.5f}, 0.0f);
                 }
+                // Heavy steel storage racks lining both South and North walls of the Storage Room.
+                const float rackMidX =
+                    (basement_.storageRoomMinX + 6.0f + xMin - 6.0f) * 0.5f;
+                const float rackHalfX =
+                    ((xMin - 6.0f) - (basement_.storageRoomMinX + 6.0f)) * 0.5f;
+                geom::pushOutCircleObbXz(
+                    position, radius,
+                    Vector3{rackMidX, 0.0f, basement_.storageRoomMinZ + 4.75f},
+                    Vector3{rackHalfX, 0.0f, 4.25f}, 0.0f);
+                geom::pushOutCircleObbXz(
+                    position, radius,
+                    Vector3{rackMidX, 0.0f, basement_.storageRoomMaxZ - 4.75f},
+                    Vector3{rackHalfX, 0.0f, 4.25f}, 0.0f);
+            }
+
+            // +X dividing wall segments flanking all enabled East wing archways.
+            {
+                struct EastDoorSpan { float z0; float z1; };
+                EastDoorSpan doors[3]{};
+                int dCount = 0;
+                if (basement_.hasMediumFactorySideRoom) {
+                    doors[dCount++] = {basement_.mediumDoorCenterZ - basement_.mediumDoorHalfW,
+                                       basement_.mediumDoorCenterZ + basement_.mediumDoorHalfW};
+                }
+                if (basement_.hasCommandSideRoom) {
+                    doors[dCount++] = {basement_.commandDoorCenterZ - basement_.commandDoorHalfW,
+                                       basement_.commandDoorCenterZ + basement_.commandDoorHalfW};
+                }
+                if (basement_.hasAllySideRoom) {
+                    doors[dCount++] = {basement_.allyDoorCenterZ - basement_.allyDoorHalfW,
+                                       basement_.allyDoorCenterZ + basement_.allyDoorHalfW};
+                }
+                if (dCount > 0) {
+                    float curZ = zMin;
+                    for (int i = 0; i < dCount; ++i) {
+                        const float segLen = doors[i].z0 - curZ;
+                        if (segLen > 0.5f) {
+                            geom::pushOutCircleObbXz(
+                                position, radius,
+                                Vector3{xMax + 0.6f, 0.0f, curZ + segLen * 0.5f},
+                                Vector3{0.6f, 0.0f, segLen * 0.5f}, 0.0f);
+                        }
+                        curZ = std::max(curZ, doors[i].z1);
+                    }
+                    const float tailLen = zMax - curZ;
+                    if (tailLen > 0.5f) {
+                        geom::pushOutCircleObbXz(
+                            position, radius,
+                            Vector3{xMax + 0.6f, 0.0f, curZ + tailLen * 0.5f},
+                            Vector3{0.6f, 0.0f, tailLen * 0.5f}, 0.0f);
+                    }
+                }
+            }
+
+            // Ally side-room pillars & second Small Robot Factory bay collision.
+            if (basement_.hasAllySideRoom) {
                 const float apHalf = basement_.pillarSize * 0.5f;
                 for (const Vector3& pillar : basement_.allyRoomPillars) {
                     geom::pushOutCircleObbXz(position, radius, pillar,
@@ -987,6 +1362,43 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                 // Assembly terminal console pedestal beside the front-south gantry pylon.
                 geom::pushOutCircleObbXz(position, radius, Vector3{fx - 10.0f, 0.0f, fz - 10.5f},
                                          Vector3{1.4f, 0.0f, 1.4f}, 0.0f);
+            }
+
+            // Command & Monitor Room bottom console banks along East, North, and South walls.
+            if (basement_.hasCommandSideRoom) {
+                const float crMaxX = basement_.commandRoomMaxX;
+                const float crMinZ = basement_.commandRoomMinZ;
+                const float crMaxZ = basement_.commandRoomMaxZ;
+                const float crMidZ = (crMinZ + crMaxZ) * 0.5f;
+                const float crHalfZ = (crMaxZ - crMinZ) * 0.5f - 4.0f;
+                geom::pushOutCircleObbXz(position, radius,
+                                         Vector3{crMaxX - 4.25f, 0.0f, crMidZ},
+                                         Vector3{4.25f, 0.0f, crHalfZ}, 0.0f);
+                const float sideMidX = (xMax + 6.0f + crMaxX - 4.0f) * 0.5f;
+                const float sideHalfX = ((crMaxX - 4.0f) - (xMax + 6.0f)) * 0.5f;
+                geom::pushOutCircleObbXz(position, radius,
+                                         Vector3{sideMidX, 0.0f, crMinZ + 4.25f},
+                                         Vector3{sideHalfX, 0.0f, 4.25f}, 0.0f);
+                geom::pushOutCircleObbXz(position, radius,
+                                         Vector3{sideMidX, 0.0f, crMaxZ - 4.25f},
+                                         Vector3{sideHalfX, 0.0f, 4.25f}, 0.0f);
+            }
+
+            // Allied Medium Robot Construction Room: exterior enclosure walls of the
+            // empty construction building (leaving its 28u-wide center bay wide open!).
+            if (basement_.hasMediumFactorySideRoom) {
+                const float mx = basement_.mediumFactoryPos.x;
+                const float mz = basement_.mediumFactoryPos.z;
+                geom::pushOutCircleObbXz(position, radius, Vector3{mx + 25.0f, 0.0f, mz},
+                                         Vector3{5.0f, 0.0f, 30.0f}, 0.0f);
+                geom::pushOutCircleObbXz(position, radius, Vector3{mx + 2.0f, 0.0f, mz - 27.0f},
+                                         Vector3{26.0f, 0.0f, 3.0f}, 0.0f);
+                geom::pushOutCircleObbXz(position, radius, Vector3{mx + 2.0f, 0.0f, mz + 27.0f},
+                                         Vector3{26.0f, 0.0f, 3.0f}, 0.0f);
+                geom::pushOutCircleObbXz(position, radius, Vector3{mx - 22.5f, 0.0f, mz - 21.0f},
+                                         Vector3{1.8f, 0.0f, 7.0f}, 0.0f);
+                geom::pushOutCircleObbXz(position, radius, Vector3{mx - 22.5f, 0.0f, mz + 21.0f},
+                                         Vector3{1.8f, 0.0f, 7.0f}, 0.0f);
             }
 
             // North dividing wall segments flanking the 24u side-room archway.
@@ -1136,8 +1548,69 @@ void Arena::shatterFragileAt(const Vector3& position, float radius, float bodyTo
     }
 }
 
+float Arena::roadSidewalkHeight(const Vector3& pos) const {
+    if (roads_.empty() && !circularRoad_.enabled) return 0.0f;
+    if (inBasementRampOpening(pos.x, pos.z, 0.35f)) return 0.0f;
+    // Hills and blasted craters follow their own sloped terrain surface.
+    if (std::fabs(terrainGroundHeight(pos)) > 0.10f) return 0.0f;
+
+    constexpr float kSidewalkW = 2.6f;
+    constexpr float kSidewalkTop = 0.166f;  // matches kSidewalkH * 1.04f curb top
+    constexpr float kRoadTop = 0.038f;      // matches asphalt + road striping top
+    constexpr float kRingTop = 0.044f;      // matches circular roundabout asphalt + stripes
+    const float half = arenaSize_ * 0.5f;
+
+    bool onRoad = false;
+    bool onSidewalk = false;
+
+    for (const RoadSegment& r : roads_) {
+        const bool alongX = r.half.x >= r.half.z;
+        const float dx = std::fabs(pos.x - r.center.x);
+        const float dz = std::fabs(pos.z - r.center.z);
+        if (dx <= r.half.x + 0.05f && dz <= r.half.z + 0.05f) {
+            onRoad = true;
+            continue;
+        }
+        // Destroyed East Wasteland roads have no raised concrete sidewalks.
+        if (r.center.x + r.half.x < -half + 4.0f) continue;
+        if (alongX) {
+            if (dx <= r.half.x && dz > r.half.z && dz <= r.half.z + kSidewalkW) {
+                onSidewalk = true;
+            }
+        } else {
+            if (dz <= r.half.z && dx > r.half.x && dx <= r.half.x + kSidewalkW) {
+                onSidewalk = true;
+            }
+        }
+    }
+
+    if (circularRoad_.enabled && circularRoad_.radius > 8.0f) {
+        const float rIn = circularRoad_.radius - circularRoad_.halfWidth;
+        const float rOut = circularRoad_.radius + circularRoad_.halfWidth;
+        const float dx = pos.x - circularRoad_.center.x;
+        const float dz = pos.z - circularRoad_.center.z;
+        const float rad = std::sqrt(dx * dx + dz * dz);
+        if (rad >= rIn - 0.05f && rad <= rOut + 0.05f) {
+            onRoad = true;
+        } else if ((rad >= rIn - kSidewalkW * 0.9f && rad < rIn) ||
+                   (rad > rOut && rad <= rOut + kSidewalkW * 0.9f)) {
+            onSidewalk = true;
+        }
+    }
+
+    // Crossing roads cut straight through sidewalks, matching rendered geometry.
+    if (onRoad) return circularRoad_.enabled ? kRingTop : kRoadTop;
+    if (onSidewalk) return kSidewalkTop;
+    return 0.0f;
+}
+
 float Arena::floorGroundHeight(const Vector3& pos, float bodyY, float stepUp) const {
+    const float reach = bodyY + stepUp;
     float ground = 0.0f;
+    const float surfY = roadSidewalkHeight(pos);
+    if (surfY > 0.0f && surfY <= reach + 1.0e-4f) {
+        ground = surfY;
+    }
     if (militaryBase_ != nullptr && militaryBase_->enabled()) {
         ground = std::max(ground, militaryBase_->groundHeight(pos, bodyY, stepUp, nullptr));
     }
@@ -1153,11 +1626,10 @@ float Arena::floorGroundHeight(const Vector3& pos, float bodyY, float stepUp) co
     if (raisedRailway_ != nullptr && raisedRailway_->enabled()) {
         ground = std::max(ground, raisedRailway_->groundHeight(pos, bodyY, stepUp));
     }
-    const float reach = bodyY + stepUp;
     const std::vector<size_t>& candidates = queryCandidates(pos, kFloorSurfaceMargin);
     for (size_t index : candidates) {
         const PieceBox& entry = buildingBoxes_[index];
-        if (!entry.floorSlab) continue;
+        if (!entry.walkableTop) continue;
         const BuildingPiece& piece = *entry.piece;
         if (piece.health <= 0.0f || piece.state != PieceState::Standing) continue;
         const float top = piece.center.y + piece.half.y;
@@ -1198,10 +1670,11 @@ float Arena::floorUndersideAbove(const Vector3& pos, float fromY,
 
 bool Arena::isBlockedXZ(const Vector3& position, float radius, float bodyTop) const {
     const float half = arenaSize_ * 0.5f;
-    const float limit = half - kWallThickness * 0.5f - radius;
+    const float limitEast = half + eastExtension_ - kWallThickness * 0.5f - radius;
+    const float limitWest = half - kWallThickness * 0.5f - radius;
     const float limitSouth = half + southExtension_ - kWallThickness * 0.5f - radius;
     const float limitNorth = half + northExtension_ - kWallThickness * 0.5f - radius;
-    if (position.x < -limit || position.x > limit || position.z < -limitSouth ||
+    if (position.x < -limitEast || position.x > limitWest || position.z < -limitSouth ||
         position.z > limitNorth) {
         return true;
     }
@@ -1251,10 +1724,11 @@ bool Arena::isBlockedXZ(const Vector3& position, float radius, float bodyTop) co
 bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY,
                           float bodyTop) const {
     const float half = arenaSize_ * 0.5f;
-    const float limit = half - kWallThickness * 0.5f - radius;
+    const float limitEast = half + eastExtension_ - kWallThickness * 0.5f - radius;
+    const float limitWest = half - kWallThickness * 0.5f - radius;
     const float limitSouth = half + southExtension_ - kWallThickness * 0.5f - radius;
     const float limitNorth = half + northExtension_ - kWallThickness * 0.5f - radius;
-    if (position.x < -limit || position.x > limit || position.z < -limitSouth ||
+    if (position.x < -limitEast || position.x > limitWest || position.z < -limitSouth ||
         position.z > limitNorth) {
         return true;
     }
@@ -1305,16 +1779,165 @@ bool Arena::isBlockedXZAt(const Vector3& position, float radius, float levelY,
     return false;
 }
 
-void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
-                 const geom::Frustum* frustum) const {
-    const float half = arenaSize_ * 0.5f;
+void Arena::fillGroundWalkableGrid(std::vector<uint8_t>& walkable,
+                                   int cellsX, int cellsZ,
+                                   float navMinX, float navMinZ, float cellSize,
+                                   float radius, float bodyTop) const {
+    const size_t total = static_cast<size_t>(cellsX) * static_cast<size_t>(cellsZ);
+    walkable.assign(total, 0);
+    if (cellsX <= 0 || cellsZ <= 0 || cellSize <= 1e-4f) return;
 
-    // Spatially tiled ground cache (~300u tiles) + separate underground
-    // basement cache: frustum & fog culling skips ~75-85% of the expanded
-    // 1200x1560 ground surface AND skips underground basement geometry when
-    // exploring far from the central ramp above ground.
-    if (lighting != nullptr && lighting->isReady()) {
-        if (!drawCachesBuilt_) {
+    const float half = arenaSize_ * 0.5f;
+    const float limitEast = half + eastExtension_ - kWallThickness * 0.5f - radius;
+    const float limitWest = half - kWallThickness * 0.5f - radius;
+    const float limitSouth = half + southExtension_ - kWallThickness * 0.5f - radius;
+    const float limitNorth = half + northExtension_ - kWallThickness * 0.5f - radius;
+
+    const float invCell = 1.0f / cellSize;
+    const int minCx = std::clamp(
+        static_cast<int>(std::ceil((-limitEast - navMinX) * invCell - 0.5f)), 0, cellsX);
+    const int maxCx = std::clamp(
+        static_cast<int>(std::floor((limitWest - navMinX) * invCell - 0.5f)), -1, cellsX - 1);
+    const int minCz = std::clamp(
+        static_cast<int>(std::ceil((-limitSouth - navMinZ) * invCell - 0.5f)), 0, cellsZ);
+    const int maxCz = std::clamp(
+        static_cast<int>(std::floor((limitNorth - navMinZ) * invCell - 0.5f)), -1, cellsZ - 1);
+
+    // 1. Mark all interior cells walkable initially (boundary walls stay 0).
+    for (int cz = minCz; cz <= maxCz; ++cz) {
+        const float z = navMinZ + (static_cast<float>(cz) + 0.5f) * cellSize;
+        if (z < -limitSouth || z > limitNorth) continue;
+        uint8_t* row = walkable.data() + static_cast<size_t>(cz) * static_cast<size_t>(cellsX);
+        for (int cx = minCx; cx <= maxCx; ++cx) {
+            const float x = navMinX + (static_cast<float>(cx) + 0.5f) * cellSize;
+            if (x >= -limitEast && x <= limitWest) row[cx] = 1;
+        }
+    }
+
+    // 2. Directly rasterize standing ground-blocking building pieces onto ONLY
+    //    the tiny cell rects their rotated footprints overlap.
+    for (const PieceBox& entry : buildingBoxes_) {
+        if (entry.piece->health <= 0.0f) continue;
+        if (entry.floorSlab) continue;
+        if (entry.sideSolid) {
+            if (entry.piece->state != PieceState::Standing) continue;
+            if (entry.top <= 0.1f || entry.bottom >= bodyTop - 0.05f) continue;
+        }
+        const float ex = std::fabs(entry.cosYaw) * entry.half.x +
+                         std::fabs(entry.sinYaw) * entry.half.z + radius;
+        const float ez = std::fabs(entry.sinYaw) * entry.half.x +
+                         std::fabs(entry.cosYaw) * entry.half.z + radius;
+        const int x0 = std::max(minCx, static_cast<int>(std::floor((entry.center.x - ex - navMinX) * invCell)));
+        const int x1 = std::min(maxCx, static_cast<int>(std::floor((entry.center.x + ex - navMinX) * invCell)));
+        const int z0 = std::max(minCz, static_cast<int>(std::floor((entry.center.z - ez - navMinZ) * invCell)));
+        const int z1 = std::min(maxCz, static_cast<int>(std::floor((entry.center.z + ez - navMinZ) * invCell)));
+        for (int cz = z0; cz <= z1; ++cz) {
+            const float z = navMinZ + (static_cast<float>(cz) + 0.5f) * cellSize;
+            uint8_t* row = walkable.data() + static_cast<size_t>(cz) * static_cast<size_t>(cellsX);
+            for (int cx = x0; cx <= x1; ++cx) {
+                if (row[cx] == 0) continue;
+                const Vector3 pt{navMinX + (static_cast<float>(cx) + 0.5f) * cellSize, 0.0f, z};
+                if (circleTouchesObb(pt, radius, entry)) row[cx] = 0;
+            }
+        }
+    }
+
+    // 3. Directly rasterize shipping containers onto their local cell rects
+    //    (eliminating ~45x per-cell scans across 220k cells).
+    if (shippingContainers_ != nullptr) {
+        const float pad = ShippingContainerSystem::kHalfLength +
+                          ShippingContainerSystem::kHalfWidth + radius + 1.5f;
+        for (const auto& c : shippingContainers_->containers()) {
+            if (0.0f >= c.position.y + ShippingContainerSystem::kHeight - 0.1f) continue;
+            if (bodyTop <= c.position.y + 0.1f) continue;
+            const int x0 = std::max(minCx, static_cast<int>(std::floor((c.position.x - pad - navMinX) * invCell)));
+            const int x1 = std::min(maxCx, static_cast<int>(std::floor((c.position.x + pad - navMinX) * invCell)));
+            const int z0 = std::max(minCz, static_cast<int>(std::floor((c.position.z - pad - navMinZ) * invCell)));
+            const int z1 = std::min(maxCz, static_cast<int>(std::floor((c.position.z + pad - navMinZ) * invCell)));
+            for (int cz = z0; cz <= z1; ++cz) {
+                const float z = navMinZ + (static_cast<float>(cz) + 0.5f) * cellSize;
+                uint8_t* row = walkable.data() + static_cast<size_t>(cz) * static_cast<size_t>(cellsX);
+                for (int cx = x0; cx <= x1; ++cx) {
+                    if (row[cx] == 0) continue;
+                    const Vector3 pt{navMinX + (static_cast<float>(cx) + 0.5f) * cellSize, 0.0f, z};
+                    if (geom::pointNearObbXz(pt, radius, c.position,
+                                             Vector3{ShippingContainerSystem::kHalfWidth, 0.0f,
+                                                     ShippingContainerSystem::kHalfLength},
+                                             c.yaw)) {
+                        row[cx] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Evaluate the AABB-guarded major facilities across remaining walkable
+    //    cells in parallel row bands (all facility isBlockedXZ methods are const).
+    const bool anyFacility =
+        (militaryBase_ != nullptr && militaryBase_->enabled()) ||
+        (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled()) ||
+        (centralTower_ != nullptr && centralTower_->enabled()) ||
+        (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) ||
+        (raisedRailway_ != nullptr && raisedRailway_->enabled()) ||
+        (northFrontier_ != nullptr && northFrontier_->enabled());
+    if (!anyFacility || minCz > maxCz || minCx > maxCx) return;
+
+    auto scanRows = [&](int rz0, int rz1) {
+        for (int cz = rz0; cz < rz1; ++cz) {
+            const float z = navMinZ + (static_cast<float>(cz) + 0.5f) * cellSize;
+            uint8_t* row = walkable.data() + static_cast<size_t>(cz) * static_cast<size_t>(cellsX);
+            for (int cx = minCx; cx <= maxCx; ++cx) {
+                if (row[cx] == 0) continue;
+                const Vector3 pt{navMinX + (static_cast<float>(cx) + 0.5f) * cellSize, 0.0f, z};
+                if ((militaryBase_ != nullptr && militaryBase_->enabled() &&
+                     militaryBase_->isBlockedXZ(pt, radius, 0.0f, bodyTop)) ||
+                    (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled() &&
+                     southMilitaryBase_->isBlockedXZ(pt, radius, 0.0f, bodyTop)) ||
+                    (centralTower_ != nullptr && centralTower_->enabled() &&
+                     centralTower_->isBlockedXZ(pt, radius, 0.0f, bodyTop)) ||
+                    (weaponsFactory_ != nullptr && weaponsFactory_->enabled() &&
+                     weaponsFactory_->isBlockedXZ(pt, radius, 0.0f, bodyTop)) ||
+                    (raisedRailway_ != nullptr && raisedRailway_->enabled() &&
+                     raisedRailway_->isBlockedXZ(pt, radius, 0.0f, bodyTop)) ||
+                    (northFrontier_ != nullptr && northFrontier_->enabled() &&
+                     northFrontier_->isBlockedXZ(pt, radius, 0.0f, bodyTop))) {
+                    row[cx] = 0;
+                }
+            }
+        }
+    };
+
+    const int rowCount = maxCz - minCz + 1;
+    const int threads = (rowCount >= 64)
+        ? static_cast<int>(std::max<size_t>(2, std::min<size_t>(4, std::thread::hardware_concurrency())))
+        : 1;
+    if (threads <= 1) {
+        scanRows(minCz, maxCz + 1);
+    } else {
+        std::vector<std::future<void>> futs;
+        futs.reserve(static_cast<size_t>(threads - 1));
+        const int slice = (rowCount + threads - 1) / threads;
+        for (int t = 1; t < threads; ++t) {
+            const int r0 = minCz + t * slice;
+            const int r1 = std::min(maxCz + 1, r0 + slice);
+            if (r0 < r1) {
+                futs.push_back(std::async(std::launch::async, scanRows, r0, r1));
+            }
+        }
+        scanRows(minCz, std::min(maxCz + 1, minCz + slice));
+        for (auto& f : futs) f.get();
+    }
+}
+
+void Arena::prewarmDrawCaches(const LightingSystem* lighting) const {
+    ensureDrawCaches(lighting);
+}
+
+void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
+    if (drawCachesBuilt_ || lighting == nullptr || !lighting->isReady()) return;
+    const float half = arenaSize_ * 0.5f;
+    {
+        {
             drawCachesBuilt_ = true;
             struct MeshAccum {
                 std::vector<float> pos;
@@ -1331,16 +1954,18 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
             };
 
             constexpr float kGroundTileSize = 300.0f;
+            const float xEastMin = -half - eastExtension_;
+            const float xWestMax = half;
             const float zSouthMin = -half - southExtension_;
             const float zNorthMax = half + northExtension_;
-            const int tileCols = std::max(1, static_cast<int>(std::ceil(arenaSize_ / kGroundTileSize)));
+            const int tileCols = std::max(1, static_cast<int>(std::ceil((xWestMax - xEastMin) / kGroundTileSize)));
             const int tileRows = std::max(1, static_cast<int>(std::ceil((zNorthMax - zSouthMin) / kGroundTileSize)));
             std::vector<BucketAccum> tileBuckets(static_cast<size_t>(tileCols * tileRows));
             BucketAccum basementBucket;
 
             const auto tileBucketFor = [&](float x, float z) -> BucketAccum& {
                 const int tx = std::clamp(
-                    static_cast<int>(std::floor((x + half) / kGroundTileSize)),
+                    static_cast<int>(std::floor((x - xEastMin) / kGroundTileSize)),
                     0, tileCols - 1);
                 const int tz = std::clamp(
                     static_cast<int>(std::floor((z - zSouthMin) / kGroundTileSize)),
@@ -1377,19 +2002,21 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
 
             const auto appendBoxTo = [&](BucketAccum& b, SurfaceKind sk,
                                          const Vector3& center, const Vector3& size,
-                                         Color color, float yaw = 0.0f, float taper = 1.0f) {
+                                         Color color, float yaw = 0.0f, float taper = 1.0f,
+                                         float pitch = 0.0f, float roll = 0.0f) {
                 MeshAccum& a = b.acc[static_cast<int>(sk)];
                 if (a.pos.size() / 3 + LightingSystem::kCubeVertexCount >= 65500) return;
                 const float tile = LightingSystem::tileSizeFor(sk);
                 const float bottomY = center.y - size.y * 0.5f;
-                const uint8_t mask = (bottomY <= 0.08f && bottomY >= -0.25f)
+                const uint8_t mask = (bottomY <= 0.08f && bottomY >= -0.25f &&
+                                      pitch == 0.0f && roll == 0.0f)
                                          ? LightingSystem::kFaceNoBottom
                                          : LightingSystem::kFaceAll;
                 Vector3 p[LightingSystem::kCubeVertexCount];
                 Vector3 n[LightingSystem::kCubeVertexCount];
                 Vector2 t[LightingSystem::kCubeVertexCount];
                 const int vCount = LightingSystem::writeCubeVerticesMasked(
-                    center, size, yaw, 0.0f, 0.0f, tile, taper, mask, p, n, t);
+                    center, size, yaw, pitch, roll, tile, taper, mask, p, n, t);
                 const unsigned short base = static_cast<unsigned short>(a.pos.size() / 3);
                 for (int i = 0; i < vCount; ++i) {
                     const float baseGrime =
@@ -1563,14 +2190,88 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                     }
                 }
 
-                // Northern & Southern frontier sand plateaus.
+                // East Cratered Wasteland continuous heightfield ground mesh (x in [xEastMin, -half],
+                // z in [-half, +half]), baked cleanly into the 300u spatial tiles with smooth normals
+                // and depth-darkened blast crater shading (zero flat y=0 lid covering craters!).
+                if (eastExtension_ > 1.0f) {
+                    const float tile = LightingSystem::tileSizeFor(SurfaceKind::Sand);
+                    constexpr float kCell = 10.0f;
+                    const int eastTileCols = std::max(1, static_cast<int>(std::ceil(eastExtension_ / kGroundTileSize)));
+                    const int eastTileRows = std::max(1, static_cast<int>(std::ceil(arenaSize_ / kGroundTileSize)));
+                    for (int tr = 0; tr < eastTileRows; ++tr) {
+                        const float tz0 = -half + static_cast<float>(tr) * kGroundTileSize;
+                        const float tz1 = std::min(half, tz0 + kGroundTileSize);
+                        if (tz1 - tz0 <= 0.5f) continue;
+                        for (int tc = 0; tc < eastTileCols; ++tc) {
+                            const float tx0 = xEastMin + static_cast<float>(tc) * kGroundTileSize;
+                            const float tx1 = std::min(-half, tx0 + kGroundTileSize);
+                            if (tx1 - tx0 <= 0.5f) continue;
+                            const int nx = std::max(1, static_cast<int>(std::round((tx1 - tx0) / kCell)));
+                            const int nz = std::max(1, static_cast<int>(std::round((tz1 - tz0) / kCell)));
+                            const float dx = (tx1 - tx0) / static_cast<float>(nx);
+                            const float dz = (tz1 - tz0) / static_cast<float>(nz);
+                            BucketAccum& wb = tileBucketFor((tx0 + tx1) * 0.5f, (tz0 + tz1) * 0.5f);
+                            auto& sandAcc = wb.acc[static_cast<int>(SurfaceKind::Sand)];
+                            const int vertNeed = (nx + 1) * (nz + 1);
+                            if (sandAcc.pos.size() / 3 + static_cast<size_t>(vertNeed) >= 65500u) continue;
+                            const unsigned short baseV =
+                                static_cast<unsigned short>(sandAcc.pos.size() / 3);
+                            for (int iz = 0; iz <= nz; ++iz) {
+                                const float z = (iz == nz) ? tz1 : (tz0 + static_cast<float>(iz) * dz);
+                                for (int ix = 0; ix <= nx; ++ix) {
+                                    const float x = (ix == nx) ? tx1 : (tx0 + static_cast<float>(ix) * dx);
+                                    const float h = terrainGroundHeight(Vector3{x, 0.0f, z});
+                                    const float hx = terrainGroundHeight(Vector3{x + 1.0f, 0.0f, z}) -
+                                                     terrainGroundHeight(Vector3{x - 1.0f, 0.0f, z});
+                                    const float hz = terrainGroundHeight(Vector3{x, 0.0f, z + 1.0f}) -
+                                                     terrainGroundHeight(Vector3{x, 0.0f, z - 1.0f});
+                                    const Vector3 n = Vector3Normalize(Vector3{-hx * 0.5f, 1.0f, -hz * 0.5f});
+                                    // Scorched darker ash/basalt tint inside deep blast craters,
+                                    // dusty weathered earth on rims and flat wasteland.
+                                    Color baseC = sandColorAt(x, z);
+                                    float shade = 0.86f;
+                                    if (h < -0.25f) {
+                                        const float depthFrac = std::clamp(-h / 22.2f, 0.0f, 1.0f);
+                                        shade = 0.86f - 0.44f * depthFrac;
+                                        baseC.r = static_cast<unsigned char>(baseC.r * (1.0f - 0.16f * depthFrac));
+                                        baseC.g = static_cast<unsigned char>(baseC.g * (1.0f - 0.12f * depthFrac));
+                                        baseC.b = static_cast<unsigned char>(baseC.b * (1.0f - 0.06f * depthFrac));
+                                    } else if (h > 0.25f) {
+                                        shade = 0.88f + 0.14f * std::clamp(h / 2.5f, 0.0f, 1.0f);
+                                    }
+                                    const Color c{
+                                        static_cast<unsigned char>(std::clamp(baseC.r * shade, 0.0f, 255.0f)),
+                                        static_cast<unsigned char>(std::clamp(baseC.g * shade, 0.0f, 255.0f)),
+                                        static_cast<unsigned char>(std::clamp(baseC.b * shade, 0.0f, 255.0f)),
+                                        255};
+                                    pushVertTo(wb, SurfaceKind::Sand, {x, h, z}, n,
+                                               x / tile, z / tile, c);
+                                }
+                            }
+                            const int stride = nx + 1;
+                            for (int iz = 0; iz < nz; ++iz) {
+                                for (int ix = 0; ix < nx; ++ix) {
+                                    const unsigned short v00 = static_cast<unsigned short>(baseV + iz * stride + ix);
+                                    const unsigned short v10 = static_cast<unsigned short>(v00 + 1);
+                                    const unsigned short v01 = static_cast<unsigned short>(v00 + stride);
+                                    const unsigned short v11 = static_cast<unsigned short>(v01 + 1);
+                                    sandAcc.idx.push_back(v01); sandAcc.idx.push_back(v11); sandAcc.idx.push_back(v10);
+                                    sandAcc.idx.push_back(v01); sandAcc.idx.push_back(v10); sandAcc.idx.push_back(v00);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Northern & Southern frontier sand plateaus (spanning full [xEastMin, xWestMax]).
                 if (northExtension_ > 1.0f || southExtension_ > 1.0f) {
                     const auto emitSandBand = [&](float bz0, float bz1) {
                         if (bz1 - bz0 <= 0.5f) return;
-                        constexpr int kBandX = 24;
-                        const float dx = arenaSize_ / static_cast<float>(kBandX);
-                        for (int ix = 0; ix < kBandX; ++ix) {
-                            const float bx0 = -half + static_cast<float>(ix) * dx;
+                        const float spanX = xWestMax - xEastMin;
+                        const int bandX = std::max(24, static_cast<int>(std::ceil(spanX / 50.0f)));
+                        const float dx = spanX / static_cast<float>(bandX);
+                        for (int ix = 0; ix < bandX; ++ix) {
+                            const float bx0 = xEastMin + static_cast<float>(ix) * dx;
                             const float bx1 = bx0 + dx;
                             appendTopQuad(SurfaceKind::Sand, bx0, bx1, bz0, bz1, 0.0f,
                                           sandColorAt((bx0 + bx1) * 0.5f, (bz0 + bz1) * 0.5f));
@@ -1697,6 +2398,10 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                         }
                     }
                 }
+
+                // Skip intact concrete sidewalks on destroyed East Wasteland roads
+                // so shattered asphalt blends organically into the scorched rubble.
+                if (road.center.x + road.half.x < -half + 4.0f) continue;
 
                 // Continuous raised beveled concrete sidewalks + curbstones
                 // along both sides of the road, cleanly trimmed at crossing
@@ -1829,26 +2534,189 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                 }
             }
 
-            // 4. Concrete perimeter boundary walls (extended north & south when active;
+            // 3c. Broken cracked concrete pathways wrapping around general buildings
+            //     and linking neighboring buildings where there are no roads!
+            //     Baked directly into the spatial ground tiles (0 extra draw calls).
+            if (!buildingPathFootprints_.empty()) {
+                const auto pathHash = [](uint32_t x) -> uint32_t {
+                    x ^= x >> 16;
+                    x *= 0x7feb352du;
+                    x ^= x >> 15;
+                    x *= 0x846ca68bu;
+                    x ^= x >> 16;
+                    return x;
+                };
+                const auto pathRand = [&](uint32_t s, float lo, float hi) -> float {
+                    return lo + (static_cast<float>(pathHash(s) & 0xFFFFu) / 65535.0f) * (hi - lo);
+                };
+                const auto blockedForPath = [&](float px, float pz, float pad) -> bool {
+                    if (inOtherRoad(px, pz, pad, nullptr)) return true;
+                    if (inBasementRampOpening(px, pz, pad + 1.5f)) return true;
+                    if (circularRoad_.enabled && circularRoad_.radius > 8.0f) {
+                        const float r = std::hypot(px - circularRoad_.center.x,
+                                                   pz - circularRoad_.center.z);
+                        if (r >= circularRoad_.radius - circularRoad_.halfWidth - 2.8f - pad &&
+                            r <= circularRoad_.radius + circularRoad_.halfWidth + 2.8f + pad) {
+                            return true;
+                        }
+                    }
+                    if (std::fabs(terrainGroundHeight(Vector3{px, 0.0f, pz})) > 0.14f) return true;
+                    return false;
+                };
+
+                const Color pathBaseA = ColorHex(0x9a968e);  // weathered cracked concrete
+                const Color pathBaseB = ColorHex(0x848078);  // darker aged paving slab
+
+                // (i) Broken perimeter aprons around each general building where no road abuts.
+                for (const BuildingPathFootprint& bf : buildingPathFootprints_) {
+                    const float cY = std::cos(bf.yaw);
+                    const float sY = std::sin(bf.yaw);
+                    const auto toWorld = [&](float lx, float lz) -> Vector2 {
+                        return Vector2{
+                            bf.position.x + lx * cY + lz * sY,
+                            bf.position.z - lx * sY + lz * cY,
+                        };
+                    };
+                    // Four sides around the building perimeter (width ~2.6u outside foundation).
+                    const float margin = 2.55f;
+                    struct SideWalkDef { float sx, sz, tx, tz, len, ang; };
+                    const SideWalkDef sides[4] = {
+                        { 0.0f, -(bf.halfZ + margin),  1.0f,  0.0f, (bf.halfX + margin) * 2.0f, bf.yaw},
+                        { 0.0f,  (bf.halfZ + margin),  1.0f,  0.0f, (bf.halfX + margin) * 2.0f, bf.yaw},
+                        {-(bf.halfX + margin), 0.0f,   0.0f,  1.0f, (bf.halfZ + 1.2f) * 2.0f,   bf.yaw + PI * 0.5f},
+                        { (bf.halfX + margin), 0.0f,   0.0f,  1.0f, (bf.halfZ + 1.2f) * 2.0f,   bf.yaw + PI * 0.5f},
+                    };
+                    for (int sIdx = 0; sIdx < 4; ++sIdx) {
+                        const SideWalkDef& sd = sides[sIdx];
+                        const int slabs = std::max(3, static_cast<int>(std::round(sd.len / 2.85f)));
+                        const float stepL = sd.len / static_cast<float>(slabs);
+                        for (int k = 0; k < slabs; ++k) {
+                            const uint32_t ps = pathHash(bf.seed ^ (static_cast<uint32_t>(sIdx) * 911u +
+                                                                     static_cast<uint32_t>(k) * 137u));
+                            // Leave ~26% shattered missing-slab gaps so sand/dirt breaks through!
+                            if ((ps % 100u) < 26u) continue;
+                            const float along = -sd.len * 0.5f + (static_cast<float>(k) + 0.5f) * stepL;
+                            const float jitLat = pathRand(ps ^ 0x11u, -0.26f, 0.26f);
+                            const float lx = sd.sx + sd.tx * along + sd.tz * jitLat;
+                            const float lz = sd.sz + sd.tz * along - sd.tx * jitLat;
+                            const Vector2 wp = toWorld(lx, lz);
+                            if (blockedForPath(wp.x, wp.y, 2.2f)) continue;
+                            const float slabW = stepL * pathRand(ps ^ 0x12u, 0.68f, 0.90f);
+                            const float slabD = pathRand(ps ^ 0x13u, 1.85f, 2.55f);
+                            const float slabH = pathRand(ps ^ 0x14u, 0.055f, 0.095f);
+                            const float slabYaw = sd.ang + pathRand(ps ^ 0x15u, -0.14f, 0.14f);
+                            const Color col = ((ps & 1u) == 0u) ? pathBaseA : pathBaseB;
+                            appendBox(((ps & 3u) == 0u) ? SurfaceKind::Concrete : SurfaceKind::Sidewalk,
+                                      Vector3{wp.x, slabH * 0.5f, wp.y},
+                                      Vector3{slabW, slabH, slabD}, col, slabYaw, 0.88f);
+                            // Occasional cracked broken corner shard beside a slab.
+                            if ((ps % 5u) == 0u) {
+                                const float cxS = wp.x + pathRand(ps ^ 0x21u, -1.1f, 1.1f);
+                                const float czS = wp.y + pathRand(ps ^ 0x22u, -1.1f, 1.1f);
+                                if (!blockedForPath(cxS, czS, 1.4f)) {
+                                    appendBox(SurfaceKind::Concrete,
+                                              Vector3{cxS, 0.035f, czS},
+                                              Vector3{pathRand(ps ^ 0x23u, 0.55f, 1.1f), 0.07f,
+                                                      pathRand(ps ^ 0x24u, 0.55f, 1.0f)},
+                                              pathBaseB, slabYaw + 0.45f, 0.80f);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (ii) Broken alleyway footpaths connecting neighboring buildings where
+                //      no road separates them! Spatially bucketed (50u cells) for O(N).
+                const size_t nB = buildingPathFootprints_.size();
+                constexpr float kAlleyCell = 50.0f;
+                const auto alleyKey = [](int cx, int cz) -> int64_t {
+                    return (static_cast<int64_t>(cx) << 32) ^
+                           static_cast<int64_t>(static_cast<uint32_t>(cz));
+                };
+                std::unordered_map<int64_t, std::vector<size_t>> alleyGrid;
+                alleyGrid.reserve(nB);
+                for (size_t i = 0; i < nB; ++i) {
+                    const int cx = static_cast<int>(std::floor(buildingPathFootprints_[i].position.x / kAlleyCell));
+                    const int cz = static_cast<int>(std::floor(buildingPathFootprints_[i].position.z / kAlleyCell));
+                    alleyGrid[alleyKey(cx, cz)].push_back(i);
+                }
+                for (size_t i = 0; i < nB; ++i) {
+                    const BuildingPathFootprint& a = buildingPathFootprints_[i];
+                    const int acx = static_cast<int>(std::floor(a.position.x / kAlleyCell));
+                    const int acz = static_cast<int>(std::floor(a.position.z / kAlleyCell));
+                    int linksMade = 0;
+                    for (int dzC = -1; dzC <= 1 && linksMade < 2; ++dzC) {
+                        for (int dxC = -1; dxC <= 1 && linksMade < 2; ++dxC) {
+                            const auto it = alleyGrid.find(alleyKey(acx + dxC, acz + dzC));
+                            if (it == alleyGrid.end()) continue;
+                            for (size_t j : it->second) {
+                                if (j <= i || linksMade >= 2) continue;
+                                const BuildingPathFootprint& b = buildingPathFootprints_[j];
+                                const float dx = b.position.x - a.position.x;
+                                const float dz = b.position.z - a.position.z;
+                                const float distSq = dx * dx + dz * dz;
+                                if (distSq < 17.0f * 17.0f || distSq > 46.0f * 46.0f) continue;
+                                const float dist = std::sqrt(distSq);
+                                const float rA = std::max(a.halfX, a.halfZ) + 2.4f;
+                                const float rB = std::max(b.halfX, b.halfZ) + 2.4f;
+                                const float span = dist - rA - rB;
+                                if (span < 3.5f) continue;
+                                const float ux = dx / dist;
+                                const float uz = dz / dist;
+                                const float midX = a.position.x + ux * (rA + span * 0.5f);
+                                const float midZ = a.position.z + uz * (rA + span * 0.5f);
+                                if (blockedForPath(midX, midZ, 2.5f)) continue;
+
+                                const float linkYaw = std::atan2(ux, uz);
+                                const int steps = std::max(2, static_cast<int>(std::round(span / 2.75f)));
+                                const float stepD = span / static_cast<float>(steps);
+                                for (int s = 0; s < steps; ++s) {
+                                    const uint32_t ls = pathHash(a.seed ^ b.seed ^ (static_cast<uint32_t>(s) * 263u));
+                                    if ((ls % 100u) < 24u) continue;  // broken gaps along footpath
+                                    const float dAlong = rA + (static_cast<float>(s) + 0.5f) * stepD;
+                                    const float perpJit = pathRand(ls ^ 0x31u, -0.35f, 0.35f);
+                                    const float px = a.position.x + ux * dAlong - uz * perpJit;
+                                    const float pz = a.position.z + uz * dAlong + ux * perpJit;
+                                    if (blockedForPath(px, pz, 1.8f)) continue;
+                                    const float slabW = pathRand(ls ^ 0x32u, 2.0f, 2.75f);
+                                    const float slabL = stepD * pathRand(ls ^ 0x33u, 0.66f, 0.88f);
+                                    const float slabH = pathRand(ls ^ 0x34u, 0.055f, 0.090f);
+                                    const float slabYaw = linkYaw + pathRand(ls ^ 0x35u, -0.16f, 0.16f);
+                                    appendBox(((ls & 1u) == 0u) ? SurfaceKind::Sidewalk : SurfaceKind::Concrete,
+                                              Vector3{px, slabH * 0.5f, pz},
+                                              Vector3{slabW, slabH, slabL},
+                                              ((ls & 2u) == 0u) ? pathBaseA : pathBaseB,
+                                              slabYaw, 0.86f);
+                                }
+                                ++linksMade;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Concrete perimeter boundary walls (extended east, north & south when active;
             //    auto-split into <=150u pieces by appendBox for per-tile culling).
-            const float wallLenX = arenaSize_ + kWallThickness * 2.0f;
+            const float wallLenX = (xWestMax - xEastMin) + kWallThickness * 2.0f;
+            const float wallMidX = (xWestMax + xEastMin) * 0.5f;
             const float wallLenZ = (zNorthMax - zSouthMin) + kWallThickness * 2.0f;
             const float wallMidZ = (zNorthMax + zSouthMin) * 0.5f;
-            const float wallOff = half + kWallThickness * 0.5f;
+            const float eastWallX = xEastMin - kWallThickness * 0.5f;
+            const float westWallX = xWestMax + kWallThickness * 0.5f;
             const float southWallOff = -zSouthMin + kWallThickness * 0.5f;
             const float northWallOff = zNorthMax + kWallThickness * 0.5f;
             const Color wallColor = ColorHex(kColWall);
             appendBox(SurfaceKind::Concrete,
-                      Vector3{0.0f, kWallHeight * 0.5f, -southWallOff},
+                      Vector3{wallMidX, kWallHeight * 0.5f, -southWallOff},
                       Vector3{wallLenX, kWallHeight, kWallThickness}, wallColor);
             appendBox(SurfaceKind::Concrete,
-                      Vector3{0.0f, kWallHeight * 0.5f, northWallOff},
+                      Vector3{wallMidX, kWallHeight * 0.5f, northWallOff},
                       Vector3{wallLenX, kWallHeight, kWallThickness}, wallColor);
             appendBox(SurfaceKind::Concrete,
-                      Vector3{-wallOff, kWallHeight * 0.5f, wallMidZ},
+                      Vector3{eastWallX, kWallHeight * 0.5f, wallMidZ},
                       Vector3{kWallThickness, kWallHeight, wallLenZ}, wallColor);
             appendBox(SurfaceKind::Concrete,
-                      Vector3{wallOff, kWallHeight * 0.5f, wallMidZ},
+                      Vector3{westWallX, kWallHeight * 0.5f, wallMidZ},
                       Vector3{kWallThickness, kWallHeight, wallLenZ}, wallColor);
 
             // 5. Central 4-block underground basement baked into its own dedicated
@@ -1856,8 +2724,9 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
             if (basement_.enabled) {
                 const auto appendBBox = [&](SurfaceKind sk, const Vector3& center,
                                             const Vector3& size, Color color,
-                                            float yaw = 0.0f, float taper = 1.0f) {
-                    appendBoxTo(basementBucket, sk, center, size, color, yaw, taper);
+                                            float yaw = 0.0f, float taper = 1.0f,
+                                            float pitch = 0.0f, float roll = 0.0f) {
+                    appendBoxTo(basementBucket, sk, center, size, color, yaw, taper, pitch, roll);
                 };
                 const auto appendBTopQuad = [&](SurfaceKind sk, float x0, float x1,
                                                 float z0, float z1, float y, Color c) {
@@ -1930,13 +2799,171 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                     }
                 }
 
-                // Four concrete perimeter walls (North wall split around 24u side-room archway).
+                // Four concrete perimeter walls (North wall split around 24u side-room archway;
+                // -X wall split around 24u West Storage room archway; +X around East Ally room).
                 const float totalWallH = -fy;
                 const float wallMidY = fy * 0.5f;
-                appendBBox(SurfaceKind::Concrete,
-                           Vector3{xMin - 0.6f, wallMidY, basement_.center.z},
-                           Vector3{1.2f, totalWallH, basement_.halfZ * 2.0f + 2.4f},
-                           wallCol);
+                if (basement_.hasStorageSideRoom) {
+                    const float sd0 = basement_.storageDoorCenterZ - basement_.storageDoorHalfW;
+                    const float sd1 = basement_.storageDoorCenterZ + basement_.storageDoorHalfW;
+                    const float stMinX = basement_.storageRoomMinX;
+                    const float stMinZ = basement_.storageRoomMinZ;
+                    const float stMaxZ = basement_.storageRoomMaxZ;
+                    const float stD = xMin - stMinX;
+                    const float stW = stMaxZ - stMinZ;
+                    const float stMidX = (stMinX + xMin) * 0.5f;
+                    const float stMidZ = (stMinZ + stMaxZ) * 0.5f;
+                    const float southLen = sd0 - zMin;
+                    const float northLen = zMax - sd1;
+                    // -X wall flanking the 24u West Storage room archway + lintel + steel jambs.
+                    appendBBox(SurfaceKind::Concrete,
+                               Vector3{xMin - 0.6f, wallMidY, zMin + southLen * 0.5f},
+                               Vector3{1.2f, totalWallH, southLen}, wallCol);
+                    appendBBox(SurfaceKind::Concrete,
+                               Vector3{xMin - 0.6f, wallMidY, sd1 + northLen * 0.5f},
+                               Vector3{1.2f, totalWallH, northLen}, wallCol);
+                    const float archTopY = std::min(cy, fy + 16.5f);
+                    appendBBox(SurfaceKind::Metal,
+                               Vector3{xMin - 0.6f, (archTopY + cy) * 0.5f, basement_.storageDoorCenterZ},
+                               Vector3{2.2f, cy - archTopY, basement_.storageDoorHalfW * 2.0f + 2.0f}, ribCol);
+                    for (const float jz : {sd0 - 0.8f, sd1 + 0.8f}) {
+                        appendBBox(SurfaceKind::Metal,
+                                   Vector3{xMin - 0.6f, fy + clearH * 0.5f, jz},
+                                   Vector3{2.6f, clearH, 1.8f}, ColorHex(0x4c5460));
+                    }
+                    // Excavated West Storage Vault floor, ceiling, outer walls, beam, & center aisle.
+                    appendBTopQuad(SurfaceKind::Concrete, stMinX, xMin, stMinZ, stMaxZ, fy, floorCol);
+                    appendBBottomQuad(SurfaceKind::Concrete, stMinX, xMin, stMinZ, stMaxZ, cy, ceilCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{stMidX, wallMidY, stMinZ - 0.6f},
+                               Vector3{stD + 1.2f, totalWallH, 1.2f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{stMidX, wallMidY, stMaxZ + 0.6f},
+                               Vector3{stD + 1.2f, totalWallH, 1.2f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{stMinX - 0.6f, wallMidY, stMidZ},
+                               Vector3{1.2f, totalWallH, stW + 2.4f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{stMidX, cy - 0.35f, stMidZ},
+                               Vector3{1.2f, 0.7f, stW}, ribCol);
+                    appendBTopQuad(SurfaceKind::Default, stMinX + 6.0f, xMin + 2.0f,
+                                   sd0 + 1.0f, sd1 - 1.0f, fy + 0.015f, laneCol);
+
+                    // --- Heavy Industrial 3-Tier Steel Storage Racks along South & North walls ---
+                    const Color rackSteel = ColorHex(0x3a4654);
+                    const Color rackBeam  = ColorHex(0x526274);
+                    const Color rackAmber = ColorHex(0xe89c2c);
+                    const Color rackDeck  = ColorHex(0x2d3540);
+                    const float rackMinX = stMinX + 6.0f;   // -158
+                    const float rackMaxX = xMin - 6.0f;     // -106
+                    const float rackLen  = rackMaxX - rackMinX;
+                    const float rackMidX = (rackMinX + rackMaxX) * 0.5f;
+                    const float rackH    = 14.2f;
+
+                    for (const bool northWall : {false, true}) {
+                        const float zCenter = northWall ? (stMaxZ - 4.75f) : (stMinZ + 4.75f);
+                        const float zFront  = northWall ? (stMaxZ - 8.85f) : (stMinZ + 8.85f);
+                        const float zBack   = northWall ? (stMaxZ - 0.85f) : (stMinZ + 0.85f);
+                        const float floorStripZ = northWall ? (stMaxZ - 9.4f) : (stMinZ + 9.4f);
+
+                        // Painted safety floor loading line parallel to each rack front
+                        appendBTopQuad(SurfaceKind::Default, rackMinX - 1.0f, rackMaxX + 1.0f,
+                                       floorStripZ - 0.35f, floorStripZ + 0.35f,
+                                       fy + 0.03f, rackAmber);
+
+                        // 5 pairs of vertical H-frame steel rack uprights (4 x 12u container bays)
+                        for (int p = 0; p < 5; ++p) {
+                            const float ux = rackMaxX - 2.0f - static_cast<float>(p) * 12.0f;
+                            appendBBox(SurfaceKind::Metal, Vector3{ux, fy + rackH * 0.5f, zFront},
+                                       Vector3{0.62f, rackH, 0.62f}, rackSteel);
+                            appendBBox(SurfaceKind::Metal, Vector3{ux, fy + rackH * 0.5f, zBack},
+                                       Vector3{0.62f, rackH, 0.62f}, rackSteel);
+                            // Footplates bolted to concrete floor
+                            appendBBox(SurfaceKind::Metal, Vector3{ux, fy + 0.14f, zFront},
+                                       Vector3{1.15f, 0.28f, 1.15f}, rackBeam);
+                            appendBBox(SurfaceKind::Metal, Vector3{ux, fy + 0.14f, zBack},
+                                       Vector3{1.15f, 0.28f, 1.15f}, rackBeam);
+                            // Cross-ties linking front and back uprights at each shelf level
+                            for (const float sy : {0.55f, 5.75f, 10.85f, rackH - 0.3f}) {
+                                appendBBox(SurfaceKind::Metal, Vector3{ux, fy + sy, zCenter},
+                                           Vector3{0.44f, 0.42f, 7.8f}, rackBeam);
+                            }
+                        }
+
+                        // 3 horizontal steel shelf levels + amber front load rails
+                        for (const float sy : {0.55f, 5.75f, 10.85f}) {
+                            // Main shelf deck plate
+                            appendBBox(SurfaceKind::Metal, Vector3{rackMidX, fy + sy, zCenter},
+                                       Vector3{rackLen, 0.38f, 7.8f}, rackDeck);
+                            // Front safety-amber horizontal load beam
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{rackMidX, fy + sy, zFront + (northWall ? -0.26f : 0.26f)},
+                                       Vector3{rackLen, 0.46f, 0.24f}, rackAmber);
+                            // Back structural load beam
+                            appendBBox(SurfaceKind::Metal, Vector3{rackMidX, fy + sy, zBack},
+                                       Vector3{rackLen, 0.48f, 0.34f}, rackBeam);
+                        }
+                    }
+                } else {
+                    appendBBox(SurfaceKind::Concrete,
+                               Vector3{xMin - 0.6f, wallMidY, basement_.center.z},
+                               Vector3{1.2f, totalWallH, basement_.halfZ * 2.0f + 2.4f},
+                               wallCol);
+                }
+                // +X perimeter wall split cleanly around all enabled East wing archways
+                // (South->North: Medium Construction Room, Command/Journal Room, Ally Small Factory).
+                {
+                    struct EastArch { float centerZ; float halfW; float archH; Color accent; };
+                    EastArch arches[3]{};
+                    int archCount = 0;
+                    if (basement_.hasMediumFactorySideRoom) {
+                        arches[archCount++] = {basement_.mediumDoorCenterZ, basement_.mediumDoorHalfW,
+                                               18.5f, ColorHex(0x46e896)};
+                    }
+                    if (basement_.hasCommandSideRoom) {
+                        arches[archCount++] = {basement_.commandDoorCenterZ, basement_.commandDoorHalfW,
+                                               16.5f, ColorHex(0x38dcff)};
+                    }
+                    if (basement_.hasAllySideRoom) {
+                        arches[archCount++] = {basement_.allyDoorCenterZ, basement_.allyDoorHalfW,
+                                               16.5f, ColorHex(0x46e896)};
+                    }
+                    if (archCount == 0) {
+                        appendBBox(SurfaceKind::Concrete,
+                                   Vector3{xMax + 0.6f, wallMidY, basement_.center.z},
+                                   Vector3{1.2f, totalWallH, basement_.halfZ * 2.0f + 2.4f},
+                                   wallCol);
+                    } else {
+                        float curZ = zMin;
+                        for (int i = 0; i < archCount; ++i) {
+                            const float d0 = arches[i].centerZ - arches[i].halfW;
+                            const float d1 = arches[i].centerZ + arches[i].halfW;
+                            const float segLen = d0 - curZ;
+                            if (segLen > 0.25f) {
+                                appendBBox(SurfaceKind::Concrete,
+                                           Vector3{xMax + 0.6f, wallMidY, curZ + segLen * 0.5f},
+                                           Vector3{1.2f, totalWallH, segLen}, wallCol);
+                            }
+                            const float archTopY = std::min(cy, fy + arches[i].archH);
+                            appendBBox(SurfaceKind::Metal,
+                                       Vector3{xMax + 0.6f, (archTopY + cy) * 0.5f, arches[i].centerZ},
+                                       Vector3{2.2f, cy - archTopY, arches[i].halfW * 2.0f + 2.0f}, ribCol);
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{xMax - 0.55f, archTopY + 0.55f, arches[i].centerZ},
+                                       Vector3{0.18f, 0.36f, arches[i].halfW * 1.6f},
+                                       Color{arches[i].accent.r, arches[i].accent.g, arches[i].accent.b, 0});
+                            for (const float jz : {d0 - 0.8f, d1 + 0.8f}) {
+                                appendBBox(SurfaceKind::Metal,
+                                           Vector3{xMax + 0.6f, fy + clearH * 0.5f, jz},
+                                           Vector3{2.6f, clearH, 1.8f}, ColorHex(0x4c5460));
+                            }
+                            curZ = std::max(curZ, d1);
+                        }
+                        const float tailLen = zMax - curZ;
+                        if (tailLen > 0.25f) {
+                            appendBBox(SurfaceKind::Concrete,
+                                       Vector3{xMax + 0.6f, wallMidY, curZ + tailLen * 0.5f},
+                                       Vector3{1.2f, totalWallH, tailLen}, wallCol);
+                        }
+                    }
+                }
+
                 if (basement_.hasAllySideRoom) {
                     const float ad0 = basement_.allyDoorCenterZ - basement_.allyDoorHalfW;
                     const float ad1 = basement_.allyDoorCenterZ + basement_.allyDoorHalfW;
@@ -1947,24 +2974,6 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                     const float arW = arMaxZ - arMinZ;
                     const float arMidX = (xMax + arMaxX) * 0.5f;
                     const float arMidZ = (arMinZ + arMaxZ) * 0.5f;
-                    const float southLen = ad0 - zMin;
-                    const float northLen = zMax - ad1;
-                    // +X wall flanking the 24u Ally side-room archway + overhead lintel.
-                    appendBBox(SurfaceKind::Concrete,
-                               Vector3{xMax + 0.6f, wallMidY, zMin + southLen * 0.5f},
-                               Vector3{1.2f, totalWallH, southLen}, wallCol);
-                    appendBBox(SurfaceKind::Concrete,
-                               Vector3{xMax + 0.6f, wallMidY, ad1 + northLen * 0.5f},
-                               Vector3{1.2f, totalWallH, northLen}, wallCol);
-                    const float archTopY = std::min(cy, fy + 16.5f);
-                    appendBBox(SurfaceKind::Metal,
-                               Vector3{xMax + 0.6f, (archTopY + cy) * 0.5f, basement_.allyDoorCenterZ},
-                               Vector3{2.2f, cy - archTopY, basement_.allyDoorHalfW * 2.0f + 2.0f}, ribCol);
-                    for (const float jz : {ad0 - 0.8f, ad1 + 0.8f}) {
-                        appendBBox(SurfaceKind::Metal,
-                                   Vector3{xMax + 0.6f, fy + clearH * 0.5f, jz},
-                                   Vector3{2.6f, clearH, 1.8f}, ColorHex(0x4c5460));
-                    }
                     // Excavated Ally Side Room floor, ceiling, outer walls, beam, lane, & 2 pillars.
                     appendBTopQuad(SurfaceKind::Concrete, xMax, arMaxX, arMinZ, arMaxZ, fy, floorCol);
                     appendBBottomQuad(SurfaceKind::Concrete, xMax, arMaxX, arMinZ, arMaxZ, cy, ceilCol);
@@ -2075,11 +3084,330 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                         appendBBox(SurfaceKind::Default, Vector3{fx + 8.0f, fy + 3.7f, fz + czCrate},
                                    Vector3{8.2f, 0.25f, 4.6f}, facAmber);
                     }
-                } else {
-                    appendBBox(SurfaceKind::Concrete,
-                               Vector3{xMax + 0.6f, wallMidY, basement_.center.z},
-                               Vector3{1.2f, totalWallH, basement_.halfZ * 2.0f + 2.4f},
-                               wallCol);
+                }
+
+                // =============================================================
+                // EAST COMMAND & MONITOR CONSOLE ROOM (Sloped Recessed Walls,
+                // Wall-Mounted Tactical Monitors, & Bottom Control Panels)
+                // =============================================================
+                if (basement_.hasCommandSideRoom) {
+                    const float crMaxX = basement_.commandRoomMaxX;
+                    const float crMinZ = basement_.commandRoomMinZ;
+                    const float crMaxZ = basement_.commandRoomMaxZ;
+                    const float crD = crMaxX - xMax;
+                    const float crW = crMaxZ - crMinZ;
+                    const float crMidX = (xMax + crMaxX) * 0.5f;
+                    const float crMidZ = (crMinZ + crMaxZ) * 0.5f;
+                    const float cd0 = basement_.commandDoorCenterZ - basement_.commandDoorHalfW;
+                    const float cd1 = basement_.commandDoorCenterZ + basement_.commandDoorHalfW;
+
+                    // Room floor, ceiling, outer walls, ceiling structural ribs, & entry lane.
+                    appendBTopQuad(SurfaceKind::Concrete, xMax, crMaxX, crMinZ, crMaxZ, fy, floorCol);
+                    appendBBottomQuad(SurfaceKind::Concrete, xMax, crMaxX, crMinZ, crMaxZ, cy, ceilCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{crMidX, wallMidY, crMinZ - 0.6f},
+                               Vector3{crD + 1.2f, totalWallH, 1.2f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{crMidX, wallMidY, crMaxZ + 0.6f},
+                               Vector3{crD + 1.2f, totalWallH, 1.2f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{crMaxX + 0.6f, wallMidY, crMidZ},
+                               Vector3{1.2f, totalWallH, crW + 2.4f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{crMidX, cy - 0.35f, crMidZ},
+                               Vector3{1.2f, 0.7f, crW}, ribCol);
+                    appendBTopQuad(SurfaceKind::Default, xMax - 2.0f, crMaxX - 10.0f,
+                                   cd0 + 1.0f, cd1 - 1.0f, fy + 0.015f, laneCol);
+
+                    const Color alcoveDark  = ColorHex(0x1e2530);
+                    const Color slopeSteel  = ColorHex(0x465264);
+                    const Color consoleBody = ColorHex(0x2c3644);
+                    const Color consoleTop  = ColorHex(0x3a485a);
+                    const Color bezelDark   = ColorHex(0x141a22);
+                    const Color scrCyan     = Color{46, 212, 248, 0};   // emissive monitor glow
+                    const Color scrTeal     = Color{48, 224, 176, 0};   // emissive tactical screen
+                    const Color scrAmber    = Color{248, 178, 62, 0};   // emissive status telemetry
+                    const Color keyCyan     = Color{84, 232, 255, 0};
+                    const Color keyAmber    = Color{252, 190, 74, 0};
+                    const Color keyGreen    = Color{82, 242, 152, 0};
+
+                    // --- EAST BACK WALL (x = crMaxX): 3 Sloped Recessed Monitor Bays + Full Control Desk ---
+                    {
+                        const float wallX = crMaxX;
+                        // Dark recessed monitor alcove backing plate along the East wall.
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 0.6f, fy + 10.0f, crMidZ},
+                                   Vector3{1.0f, 11.2f, crW - 8.0f}, alcoveDark);
+                        // Sloped upper overhanging wall fascia (angled ~26 deg inward toward ceiling!)
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 3.6f, fy + 18.6f, crMidZ},
+                                   Vector3{2.4f, 9.6f, crW - 2.0f}, slopeSteel, 0.0f, 1.0f, 0.0f, 0.48f);
+                        // Sloped lower wall soffit connecting control desk back up into recessed wall
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 3.4f, fy + 4.9f, crMidZ},
+                                   Vector3{2.0f, 3.4f, crW - 4.0f}, slopeSteel, 0.0f, 1.0f, 0.0f, -0.52f);
+                        // 4 vertical angled structural divider ribs creating 3 distinct recessed alcoves
+                        for (const float rz : {crMinZ + 5.0f, crMidZ - 14.5f, crMidZ + 14.5f, crMaxZ - 5.0f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 3.2f, fy + 11.6f, rz},
+                                       Vector3{6.4f, 22.8f, 2.2f}, slopeSteel);
+                            appendBBox(SurfaceKind::Default, Vector3{wallX - 6.45f, fy + 11.6f, rz},
+                                       Vector3{0.18f, 12.0f, 0.35f}, scrCyan);
+                        }
+
+                        // 3 Large Recessed Panoramic Wall Monitors (angled gently downward toward operator)
+                        const float monZs[3] = {crMidZ - 26.5f, crMidZ, crMidZ + 26.5f};
+                        const float monWs[3] = {20.0f, 24.5f, 20.0f};
+                        const Color monCols[3] = {scrTeal, scrCyan, scrAmber};
+                        for (int m = 0; m < 3; ++m) {
+                            const float mz = monZs[m];
+                            const float mw = monWs[m];
+                            const float mh = (m == 1) ? 8.6f : 7.4f;
+                            const float my = fy + 10.6f;
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 2.2f, my, mz},
+                                       Vector3{0.9f, mh, mw}, bezelDark, 0.0f, 1.0f, 0.0f, 0.14f);
+                            appendBBox(SurfaceKind::Default, Vector3{wallX - 2.68f, my, mz},
+                                       Vector3{0.16f, mh - 1.1f, mw - 1.4f},
+                                       Color{static_cast<unsigned char>(monCols[m].r / 4),
+                                             static_cast<unsigned char>(monCols[m].g / 4),
+                                             static_cast<unsigned char>(monCols[m].b / 4), 0},
+                                       0.0f, 1.0f, 0.0f, 0.14f);
+                            appendBBox(SurfaceKind::Default, Vector3{wallX - 2.82f, my + mh * 0.34f, mz},
+                                       Vector3{0.12f, 0.32f, mw - 2.4f}, monCols[m], 0.0f, 1.0f, 0.0f, 0.14f);
+                            appendBBox(SurfaceKind::Default, Vector3{wallX - 2.82f, my - mh * 0.34f, mz},
+                                       Vector3{0.12f, 0.24f, mw - 2.4f}, monCols[m], 0.0f, 1.0f, 0.0f, 0.14f);
+                            for (int b = -2; b <= 2; ++b) {
+                                const float barH = 1.2f + static_cast<float>((std::abs(b * 3 + m)) % 4) * 0.75f;
+                                appendBBox(SurfaceKind::Default,
+                                           Vector3{wallX - 2.84f, my - 0.8f + barH * 0.35f,
+                                                   mz + static_cast<float>(b) * (mw * 0.15f)},
+                                           Vector3{0.12f, barH, mw * 0.09f}, monCols[m],
+                                           0.0f, 1.0f, 0.0f, 0.14f);
+                            }
+                        }
+
+                        // Continuous Sloped Bottom Control Panel Desk along the East wall!
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.0f, fy + 1.65f, crMidZ},
+                                   Vector3{7.2f, 3.3f, crW - 8.5f}, consoleBody);
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.5f, fy + 3.55f, crMidZ},
+                                   Vector3{6.4f, 0.55f, crW - 9.0f}, consoleTop,
+                                   0.0f, 1.0f, 0.0f, -0.46f);
+                        appendBBox(SurfaceKind::Default, Vector3{wallX - 7.7f, fy + 2.35f, crMidZ},
+                                   Vector3{0.20f, 0.26f, crW - 10.0f}, keyCyan);
+                        for (int k = 0; k < 9; ++k) {
+                            const float kz = crMinZ + 11.0f + static_cast<float>(k) * 8.2f;
+                            const Color kc = (k == 4) ? keyCyan : ((k % 3 == 0) ? keyAmber : keyGreen);
+                            appendBBox(SurfaceKind::Default, Vector3{wallX - 4.85f, fy + 3.72f, kz},
+                                       Vector3{2.4f, 0.16f, 4.6f}, kc,
+                                       0.0f, 1.0f, 0.0f, -0.46f);
+                        }
+                        // Highlighted center Journal Console hood at commandConsolePos (z = 18)
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 5.2f, fy + 4.35f, crMidZ},
+                                   Vector3{2.2f, 1.1f, 8.2f}, bezelDark);
+                        appendBBox(SurfaceKind::Default, Vector3{wallX - 6.32f, fy + 4.42f, crMidZ},
+                                   Vector3{0.16f, 0.68f, 6.8f}, keyCyan);
+                    }
+
+                    // --- NORTH (z = crMaxZ) & SOUTH (z = crMinZ) SLOPED RECESSED MONITOR WALLS ---
+                    for (const float side : {-1.0f, 1.0f}) {
+                        const float wz = (side > 0.0f) ? crMaxZ : crMinZ;
+                        const float inward = -side;  // +1 from South wall, -1 from North wall
+                        const float spanX = crD - 14.0f;
+                        const float midX = xMax + 7.0f + spanX * 0.5f;
+
+                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 10.0f, wz + inward * 0.6f},
+                                   Vector3{spanX, 11.2f, 1.0f}, alcoveDark);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{midX, fy + 18.6f, wz + inward * 3.6f},
+                                   Vector3{spanX + 4.0f, 9.6f, 2.4f}, slopeSteel,
+                                   0.0f, 1.0f, inward * 0.48f, 0.0f);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{midX, fy + 4.9f, wz + inward * 3.4f},
+                                   Vector3{spanX + 2.0f, 3.4f, 2.0f}, slopeSteel,
+                                   0.0f, 1.0f, -inward * 0.52f, 0.0f);
+                        for (const float rxRib : {xMax + 8.5f, midX, crMaxX - 9.5f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{rxRib, fy + 11.6f, wz + inward * 3.2f},
+                                       Vector3{2.2f, 22.8f, 6.4f}, slopeSteel);
+                            appendBBox(SurfaceKind::Default, Vector3{rxRib, fy + 11.6f, wz + inward * 6.45f},
+                                       Vector3{0.35f, 12.0f, 0.18f}, scrTeal);
+                        }
+
+                        // 2 Wide Recessed Tactical Monitors per side wall
+                        for (int m = 0; m < 2; ++m) {
+                            const float mx = (m == 0) ? (xMax + 20.5f) : (xMax + 43.0f);
+                            const float mw = 17.5f;
+                            const float mh = 7.2f;
+                            const float my = fy + 10.6f;
+                            const Color mc = ((m + (side > 0.0f ? 1 : 0)) % 2 == 0) ? scrCyan : scrTeal;
+                            appendBBox(SurfaceKind::Metal, Vector3{mx, my, wz + inward * 2.2f},
+                                       Vector3{mw, mh, 0.9f}, bezelDark,
+                                       0.0f, 1.0f, inward * 0.14f, 0.0f);
+                            appendBBox(SurfaceKind::Default, Vector3{mx, my, wz + inward * 2.68f},
+                                       Vector3{mw - 1.4f, mh - 1.1f, 0.16f},
+                                       Color{static_cast<unsigned char>(mc.r / 4),
+                                             static_cast<unsigned char>(mc.g / 4),
+                                             static_cast<unsigned char>(mc.b / 4), 0},
+                                       0.0f, 1.0f, inward * 0.14f, 0.0f);
+                            appendBBox(SurfaceKind::Default, Vector3{mx, my + mh * 0.34f, wz + inward * 2.82f},
+                                       Vector3{mw - 2.4f, 0.28f, 0.12f}, mc,
+                                       0.0f, 1.0f, inward * 0.14f, 0.0f);
+                            for (int l = -1; l <= 1; ++l) {
+                                appendBBox(SurfaceKind::Default,
+                                           Vector3{mx + static_cast<float>(l) * 4.5f, my - 0.5f,
+                                                   wz + inward * 2.84f},
+                                           Vector3{3.2f, 2.2f + static_cast<float>(l + 1) * 0.7f, 0.12f},
+                                           mc, 0.0f, 1.0f, inward * 0.14f, 0.0f);
+                            }
+                        }
+
+                        // Continuous Sloped Bottom Control Panel Desk along North & South walls
+                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 1.65f, wz + inward * 4.0f},
+                                   Vector3{spanX, 3.3f, 7.2f}, consoleBody);
+                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 3.55f, wz + inward * 4.5f},
+                                   Vector3{spanX - 0.6f, 0.55f, 6.4f}, consoleTop,
+                                   0.0f, 1.0f, -inward * 0.46f, 0.0f);
+                        appendBBox(SurfaceKind::Default, Vector3{midX, fy + 2.35f, wz + inward * 7.7f},
+                                   Vector3{spanX - 2.0f, 0.24f, 0.20f}, keyGreen);
+                        for (int k = 0; k < 5; ++k) {
+                            const float kx = xMax + 12.0f + static_cast<float>(k) * 9.6f;
+                            const Color kc = (k % 2 == 0) ? keyCyan : keyAmber;
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{kx, fy + 3.72f, wz + inward * 4.85f},
+                                       Vector3{5.0f, 0.16f, 2.4f}, kc,
+                                       0.0f, 1.0f, -inward * 0.46f, 0.0f);
+                        }
+                    }
+                }
+
+                // =============================================================
+                // SOUTH-EAST ALLIED MEDIUM ROBOT CONSTRUCTION ROOM
+                // (Spacious Chamber Housing an Empty Medium Robot Building)
+                // =============================================================
+                if (basement_.hasMediumFactorySideRoom) {
+                    const float mrMaxX = basement_.mediumRoomMaxX;
+                    const float mrMinZ = basement_.mediumRoomMinZ;
+                    const float mrMaxZ = basement_.mediumRoomMaxZ;
+                    const float mrD = mrMaxX - xMax;
+                    const float mrW = mrMaxZ - mrMinZ;
+                    const float mrMidX = (xMax + mrMaxX) * 0.5f;
+                    const float mrMidZ = (mrMinZ + mrMaxZ) * 0.5f;
+                    const float md0 = basement_.mediumDoorCenterZ - basement_.mediumDoorHalfW;
+                    const float md1 = basement_.mediumDoorCenterZ + basement_.mediumDoorHalfW;
+
+                    // Excavated Chamber floor, ceiling, outer walls, heavy trusses, & entry lane.
+                    appendBTopQuad(SurfaceKind::Concrete, xMax, mrMaxX, mrMinZ, mrMaxZ, fy, floorCol);
+                    appendBBottomQuad(SurfaceKind::Concrete, xMax, mrMaxX, mrMinZ, mrMaxZ, cy, ceilCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{mrMidX, wallMidY, mrMinZ - 0.6f},
+                               Vector3{mrD + 1.2f, totalWallH, 1.2f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{mrMidX, wallMidY, mrMaxZ + 0.6f},
+                               Vector3{mrD + 1.2f, totalWallH, 1.2f}, wallCol);
+                    appendBBox(SurfaceKind::Concrete, Vector3{mrMaxX + 0.6f, wallMidY, mrMidZ},
+                               Vector3{1.2f, totalWallH, mrW + 2.4f}, wallCol);
+                    for (const float tx : {xMax + 22.0f, xMax + 54.0f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{tx, cy - 0.45f, mrMidZ},
+                                   Vector3{1.6f, 0.9f, mrW}, ribCol);
+                    }
+                    appendBTopQuad(SurfaceKind::Default, xMax - 2.0f, mrMaxX - 12.0f,
+                                   md0 + 1.0f, md1 - 1.0f, fy + 0.015f, laneCol);
+
+                    // --- Empty Allied Medium Robot Construction Building (centered at mediumFactoryPos) ---
+                    const float mx = basement_.mediumFactoryPos.x;  // 146
+                    const float mz = basement_.mediumFactoryPos.z;  // -92
+                    const Color bldHull  = ColorHex(0x36424e);
+                    const Color bldArmor = ColorHex(0x4c5a6a);
+                    const Color bldTrim  = ColorHex(0x6e7d8e);
+                    const Color bldDark  = ColorHex(0x242c36);
+                    const Color allyGlow = Color{70, 234, 152, 0};   // allied emerald-green emissive
+                    const Color cyanGlow = Color{56, 220, 255, 0};   // diagnostic cyan emissive
+                    const Color ambGlow  = Color{246, 174, 58, 0};   // industrial amber emissive
+                    const float bldH = 19.6f;
+
+                    // 1. Oversized Empty Medium-Class Assembly Floor Cradle Pad (flush at floorY)
+                    appendBTopQuad(SurfaceKind::Metal, mx - 14.0f, mx + 14.0f,
+                                   mz - 14.0f, mz + 14.0f, fy + 0.04f, bldDark);
+                    appendBTopQuad(SurfaceKind::Metal, mx - 11.0f, mx + 11.0f,
+                                   mz - 11.0f, mz + 11.0f, fy + 0.06f, bldHull);
+                    appendBTopQuad(SurfaceKind::Default, mx - 13.5f, mx - 12.6f,
+                                   mz - 13.2f, mz + 13.2f, fy + 0.08f, ambGlow);
+                    appendBTopQuad(SurfaceKind::Default, mx + 12.6f, mx + 13.5f,
+                                   mz - 13.2f, mz + 13.2f, fy + 0.08f, ambGlow);
+                    appendBTopQuad(SurfaceKind::Default, mx - 12.0f, mx + 12.0f,
+                                   mz - 12.4f, mz - 11.6f, fy + 0.08f, allyGlow);
+                    appendBTopQuad(SurfaceKind::Default, mx - 12.0f, mx + 12.0f,
+                                   mz + 11.6f, mz + 12.4f, fy + 0.08f, allyGlow);
+                    for (const float sx : {-5.5f, 5.5f}) {
+                        for (const float sz : {-6.5f, 6.5f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{mx + sx, fy + 0.45f, mz + sz},
+                                       Vector3{2.4f, 0.9f, 2.4f}, bldTrim);
+                        }
+                    }
+
+                    // 2. Self-Contained Medium Robot Construction Building Structure
+                    for (const float side : {-1.0f, 1.0f}) {
+                        const float wz = mz + side * 27.0f;
+                        appendBBox(SurfaceKind::IndustrialWall, Vector3{mx + 2.0f, fy + bldH * 0.5f, wz},
+                                   Vector3{52.0f, bldH, 4.4f}, bldHull);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{mx + 2.0f, fy + bldH + 0.6f, wz},
+                                   Vector3{53.6f, 1.4f, 5.4f}, bldTrim, 0.0f, 0.90f);
+                        for (const float px : {mx - 22.0f, mx - 8.0f, mx + 6.0f, mx + 20.0f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{px, fy + bldH * 0.5f, wz},
+                                       Vector3{2.8f, bldH, 6.0f}, bldArmor);
+                        }
+                        const float innerFaceZ = wz - side * 2.3f;
+                        appendBBox(SurfaceKind::Default, Vector3{mx + 1.0f, fy + 11.5f, innerFaceZ},
+                                   Vector3{42.0f, 0.55f, 0.22f}, allyGlow);
+                        appendBBox(SurfaceKind::Default, Vector3{mx + 1.0f, fy + 3.2f, innerFaceZ},
+                                   Vector3{42.0f, 0.35f, 0.22f}, ambGlow);
+
+                        // Elevated Interior Inspection Catwalk along each side wall (height 9.2u)
+                        const float catZ = wz - side * 5.2f;
+                        appendBBox(SurfaceKind::Metal, Vector3{mx + 1.0f, fy + 9.2f, catZ},
+                                   Vector3{42.0f, 0.65f, 5.4f}, bldDark);
+                        appendBBox(SurfaceKind::Metal, Vector3{mx + 1.0f, fy + 10.6f, catZ - side * 2.4f},
+                                   Vector3{42.0f, 0.28f, 0.28f}, bldTrim);
+
+                        // Front West Building Portal Wall framing the 28u-wide open rollout bay
+                        appendBBox(SurfaceKind::IndustrialWall,
+                                   Vector3{mx - 22.5f, fy + bldH * 0.5f, mz + side * 21.0f},
+                                   Vector3{3.6f, bldH, 14.0f}, bldArmor);
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{mx - 24.4f, fy + 10.0f, mz + side * 14.6f},
+                                   Vector3{0.22f, 14.0f, 0.55f}, allyGlow);
+                    }
+                    // Heavy Front Header Beam over the 28u Medium-Mech Bay Entrance
+                    appendBBox(SurfaceKind::Metal, Vector3{mx - 22.5f, fy + 17.8f, mz},
+                               Vector3{4.4f, 3.6f, 34.0f}, bldArmor);
+                    appendBBox(SurfaceKind::Default, Vector3{mx - 24.75f, fy + 17.6f, mz},
+                               Vector3{0.22f, 0.75f, 24.0f}, allyGlow);
+
+                    // 3. Overhead Heavy Bridge-Crane Gantry + 4 Parked Hydraulic Assembly Arms
+                    for (const float bx : {mx - 14.0f, mx, mx + 14.0f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{bx, fy + 18.6f, mz},
+                                   Vector3{2.8f, 2.0f, 52.0f}, bldHull);
+                        appendBBox(SurfaceKind::Default, Vector3{bx, fy + 17.4f, mz},
+                                   Vector3{0.65f, 0.32f, 28.0f}, cyanGlow);
+                    }
+                    for (const float side : {-1.0f, 1.0f}) {
+                        for (const float ax : {mx - 7.0f, mx + 7.0f}) {
+                            const float az = mz + side * 15.5f;
+                            appendBBox(SurfaceKind::Metal, Vector3{ax, fy + 16.5f, az},
+                                       Vector3{2.2f, 2.4f, 2.6f}, bldTrim);
+                            appendBBox(SurfaceKind::Metal, Vector3{ax, fy + 14.4f, az - side * 3.4f},
+                                       Vector3{1.1f, 1.2f, 7.2f}, bldArmor, 0.0f, 1.0f, side * 0.42f, 0.0f);
+                            appendBBox(SurfaceKind::Default, Vector3{ax, fy + 13.0f, az - side * 6.4f},
+                                       Vector3{0.75f, 0.75f, 0.9f}, ambGlow);
+                        }
+                    }
+
+                    // 4. Rear Medium-Class Fabrication Core Wall (East back of bay, 4 glowing reactor tubes)
+                    appendBBox(SurfaceKind::Metal, Vector3{mx + 25.0f, fy + bldH * 0.5f, mz},
+                               Vector3{10.0f, bldH, 56.0f}, bldHull);
+                    appendBBox(SurfaceKind::FacadeTrim, Vector3{mx + 24.4f, fy + bldH + 0.6f, mz},
+                               Vector3{11.0f, 1.6f, 57.6f}, bldTrim, 0.0f, 0.90f);
+                    for (const float rzCore : {-16.5f, -5.5f, 5.5f, 16.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{mx + 19.6f, fy + 9.8f, mz + rzCore},
+                                   Vector3{1.2f, 15.2f, 4.4f}, bldDark);
+                        appendBBox(SurfaceKind::Default, Vector3{mx + 18.9f, fy + 9.8f, mz + rzCore},
+                                   Vector3{0.48f, 12.4f, 2.2f}, allyGlow);
+                    }
+
+                    // 5. Standby Construction Console Pedestal by the front-south portal
+                    appendBBox(SurfaceKind::Metal, Vector3{mx - 20.5f, fy + 2.2f, mz - 12.5f},
+                               Vector3{2.4f, 4.4f, 2.4f}, bldHull);
+                    appendBBox(SurfaceKind::Metal, Vector3{mx - 21.0f, fy + 4.6f, mz - 12.5f},
+                               Vector3{1.8f, 2.2f, 3.0f}, bldDark);
+                    appendBBox(SurfaceKind::Default, Vector3{mx - 21.95f, fy + 4.7f, mz - 12.5f},
+                               Vector3{0.18f, 1.55f, 2.4f}, ambGlow);
                 }
                 appendBBox(SurfaceKind::Concrete,
                            Vector3{basement_.center.x, wallMidY, zMin - 0.6f},
@@ -2249,10 +3577,19 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                     }
                 }
                 for (float bz = zMin + 15.0f; bz <= zMax - 15.0f; bz += 20.0f) {
-                    appendBBox(SurfaceKind::Concrete, Vector3{xMin + 0.35f, fy + clearH * 0.5f, bz},
-                               Vector3{0.7f, clearH, 1.0f}, ribCol);
-                    if (!basement_.hasAllySideRoom ||
-                        std::fabs(bz - basement_.allyDoorCenterZ) > basement_.allyDoorHalfW + 1.5f) {
+                    if (!basement_.hasStorageSideRoom ||
+                        std::fabs(bz - basement_.storageDoorCenterZ) > basement_.storageDoorHalfW + 1.5f) {
+                        appendBBox(SurfaceKind::Concrete, Vector3{xMin + 0.35f, fy + clearH * 0.5f, bz},
+                                   Vector3{0.7f, clearH, 1.0f}, ribCol);
+                    }
+                    const bool inEastDoor =
+                        (basement_.hasAllySideRoom &&
+                         std::fabs(bz - basement_.allyDoorCenterZ) <= basement_.allyDoorHalfW + 1.5f) ||
+                        (basement_.hasCommandSideRoom &&
+                         std::fabs(bz - basement_.commandDoorCenterZ) <= basement_.commandDoorHalfW + 1.5f) ||
+                        (basement_.hasMediumFactorySideRoom &&
+                         std::fabs(bz - basement_.mediumDoorCenterZ) <= basement_.mediumDoorHalfW + 1.5f);
+                    if (!inEastDoor) {
                         appendBBox(SurfaceKind::Concrete, Vector3{xMax - 0.35f, fy + clearH * 0.5f, bz},
                                    Vector3{0.7f, clearH, 1.0f}, ribCol);
                     }
@@ -2414,6 +3751,21 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                 basementCache_ = uploadBucket(basementBucket);
             }
         }
+    }
+}
+
+void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
+                 const geom::Frustum* frustum, bool flushImmediately) const {
+    const float half = arenaSize_ * 0.5f;
+
+    // Spatially tiled ground cache (~300u tiles) + separate underground
+    // basement cache: frustum & fog culling skips ~75-85% of the expanded
+    // 1200x1560 ground surface AND skips underground basement geometry when
+    // exploring far from the central ramp above ground.
+    if (lighting != nullptr && lighting->isReady()) {
+        if (!drawCachesBuilt_) {
+            ensureDrawCaches(lighting);
+        }
 
         if (!groundTiles_.empty() || basementCache_ != nullptr) {
             const float fogMax = LightingSystem::kFogEnd + 16.0f;
@@ -2471,9 +3823,12 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                 }
             }
 
-            // Flush all visible ground & basement tiles grouped by SurfaceKind
-            // (<= 8 PBR/normal binds total across all visible tiles!).
-            lighting->flushStaticCubeMeshes();
+            // Flush immediately when called standalone (e.g., cutscenes/tests);
+            // WorldRenderer passes flushImmediately=false so Arena ground &
+            // basement participate in the unified Z-Prepass + PBR pass!
+            if (flushImmediately) {
+                lighting->flushStaticCubeMeshes();
+            }
 
             // Dynamic fortified twin-leaf blast gate at the bottom of the South basement ramp.
             if (basement_.enabled && basement_.hasGate) {

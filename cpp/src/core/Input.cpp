@@ -152,8 +152,9 @@ void InputManager::applyGamepadSnapshot(const GamepadSnapshot& snap, float dt,
     prevRtDown_ = rtDown;
     prevLtDown_ = ltDown;
 
-    // 5. Bumpers: RB dashes, LB raises arms to shoulder aim.
+    // 5. Bumpers: RB dashes (hold to control dash length), LB raises arms to shoulder aim.
     if (snap.rightBumperPressed) dashPressed_ = true;
+    if (snap.rightBumperDown || snap.rightBumperPressed) dashHeld_ = true;
     if (snap.leftBumper) raiseArms_ = true;
 
     // 6. Right Thumbstick Click (R3): toggle crouch.
@@ -213,6 +214,7 @@ void InputManager::update(bool allowPointerLock, float dt) {
     worldMapToggled_ = false;
     loadoutToggled_ = false;
     viewToggled_ = false;
+    lightsToggled_ = false;
     menuPressed_ = false;
 
     // Window lost focus: clear every pressed key/button and pending look delta.
@@ -236,11 +238,13 @@ void InputManager::update(bool allowPointerLock, float dt) {
     jumpjetHeld_ = jumpHeld_;
     crouchHeld_ = IsKeyDown(KEY_C) || crouchToggled_;
     dashPressed_ = IsKeyPressed(KEY_LEFT_CONTROL) || IsKeyPressed(KEY_RIGHT_CONTROL);
+    dashHeld_ = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     interactPressed_ = IsKeyPressed(KEY_E);
     inventoryToggled_ = IsKeyPressed(KEY_I);
     worldMapToggled_ = IsKeyPressed(KEY_M);
     loadoutToggled_ = IsKeyPressed(KEY_U);
     viewToggled_ = IsKeyPressed(KEY_V);
+    lightsToggled_ = IsKeyPressed(KEY_F1);
     menuPressed_ = IsKeyPressed(KEY_ESCAPE);
 
     // Mouse pointer lock & fire/rocket buttons.
@@ -289,6 +293,7 @@ void InputManager::update(bool allowPointerLock, float dt) {
         snap.rightTriggerButton = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2);
         snap.leftBumper = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
         snap.rightBumperPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1);
+        snap.rightBumperDown = IsGamepadButtonDown(pad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1);
         snap.aPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
         snap.yPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_UP);
         snap.xPressed = IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
@@ -337,6 +342,7 @@ void InputManager::reset() {
     crouchHeld_ = false;
     crouchToggled_ = false;
     dashPressed_ = false;
+    dashHeld_ = false;
     mouseFire_ = false;
     fire_ = false;
     firePressed_ = false;
@@ -347,6 +353,7 @@ void InputManager::reset() {
     worldMapToggled_ = false;
     loadoutToggled_ = false;
     viewToggled_ = false;
+    lightsToggled_ = false;
     menuPressed_ = false;
     prevRtDown_ = false;
     prevLtDown_ = false;

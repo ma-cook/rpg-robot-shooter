@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <future>
+#include <mutex>
 
 namespace {
 
@@ -14,7 +17,8 @@ bool resolveSoundPath(const char* filename, char* outPath, size_t outSize) {
     };
     for (const char* prefix : kPrefixes) {
         std::snprintf(outPath, outSize, "%s%s", prefix, filename);
-        if (FileExists(outPath)) return true;
+        std::error_code ec;
+        if (std::filesystem::exists(outPath, ec)) return true;
     }
     return false;
 }
@@ -65,6 +69,48 @@ void applyTailFadeOut(Wave& wave) {
     }
 }
 
+/**
+ * Apply a brief smooth linear fade-in on the leading ~2% (<= 160 frames) of a
+ * mid-file cropped Wave (e.g., last half of footsteps.ogg) to prevent click/pop.
+ */
+void applyHeadFadeIn(Wave& wave) {
+    if (wave.data == nullptr || wave.frameCount == 0 || wave.channels == 0) return;
+    const unsigned int fadeFrames =
+        std::max(1u, std::min(160u, std::min(wave.frameCount, wave.frameCount / 40u)));
+    const unsigned int ch = wave.channels;
+
+    if (wave.sampleSize == 16) {
+        auto* samples = static_cast<short*>(wave.data);
+        for (unsigned int f = 0; f < fadeFrames; ++f) {
+            const float gain = static_cast<float>(f) / static_cast<float>(fadeFrames);
+            for (unsigned int c = 0; c < ch; ++c) {
+                const size_t idx = static_cast<size_t>(f) * ch + c;
+                samples[idx] = static_cast<short>(std::lround(samples[idx] * gain));
+            }
+        }
+    } else if (wave.sampleSize == 32) {
+        auto* samples = static_cast<float*>(wave.data);
+        for (unsigned int f = 0; f < fadeFrames; ++f) {
+            const float gain = static_cast<float>(f) / static_cast<float>(fadeFrames);
+            for (unsigned int c = 0; c < ch; ++c) {
+                const size_t idx = static_cast<size_t>(f) * ch + c;
+                samples[idx] *= gain;
+            }
+        }
+    } else if (wave.sampleSize == 8) {
+        auto* samples = static_cast<unsigned char*>(wave.data);
+        for (unsigned int f = 0; f < fadeFrames; ++f) {
+            const float gain = static_cast<float>(f) / static_cast<float>(fadeFrames);
+            for (unsigned int c = 0; c < ch; ++c) {
+                const size_t idx = static_cast<size_t>(f) * ch + c;
+                const float centered = (static_cast<float>(samples[idx]) - 128.0f) * gain;
+                samples[idx] = static_cast<unsigned char>(
+                    std::clamp(centered + 128.0f, 0.0f, 255.0f));
+            }
+        }
+    }
+}
+
 float maxAudibleRangeFor(WeaponSound kind) {
     switch (kind) {
         case WeaponSound::Handgun:              return 220.0f;
@@ -82,6 +128,7 @@ float maxAudibleRangeFor(WeaponSound kind) {
         case WeaponSound::MediumRobotDestroyed: return 400.0f;
         case WeaponSound::LargeRobotDestroyed:  return 480.0f;
         case WeaponSound::TitanRobotDestroyed:  return 580.0f;
+        case WeaponSound::Footstep:             return 160.0f;
         case WeaponSound::Count:                break;
     }
     return 240.0f;
@@ -104,6 +151,7 @@ float baseVolumeFor(WeaponSound kind, bool isPlayer) {
         case WeaponSound::MediumRobotDestroyed: return 0.86f;
         case WeaponSound::LargeRobotDestroyed:  return 0.92f;
         case WeaponSound::TitanRobotDestroyed:  return 0.98f;
+        case WeaponSound::Footstep:             return isPlayer ? 0.52f : 0.60f;
         case WeaponSound::Count:                break;
     }
     return 0.65f;
@@ -119,6 +167,8 @@ double minIntervalFor(WeaponSound kind) {
         case WeaponSound::RifleShieldHit:
         case WeaponSound::RifleRobotHit:
             return 0.030;
+        case WeaponSound::Footstep:
+            return 0.065;
         case WeaponSound::ArtilleryCannon:
         case WeaponSound::RocketExplosion:
         case WeaponSound::ArtilleryExplosion:
@@ -136,101 +186,132 @@ double minIntervalFor(WeaponSound kind) {
     return 0.025;
 }
 
-}  // namespace
+struct PreparedWaves {
+    std::array<Wave, SoundSystem::kSoundKindCount> waves{};
+    unsigned int footstepSourceFrames = 0u;
+};
 
-SoundSystem::~SoundSystem() { shutdown(); }
+struct SharedAudioBank {
+    Sound base{};
+    std::array<Sound, SoundSystem::kVoicesPerSound> voices{};
+    bool loaded = false;
+};
 
-void SoundSystem::init() {
-    if (ready_) return;
-    shutdown();
-    lastPlayTime_.fill(-10.0);
+struct SharedAudioCache {
+    std::array<SharedAudioBank, SoundSystem::kSoundKindCount> banks{};
+    std::array<unsigned int, SoundSystem::kSoundKindCount> frameCounts{};
+    unsigned int footstepSourceFrames = 0u;
+    bool ready = false;
+    bool deviceReady = false;
+    bool populated = false;
+};
 
-    const bool deviceReady = IsAudioDeviceReady();
+std::mutex gAudioPrewarmMutex;
+std::future<PreparedWaves> gAudioPrewarmFuture;
+bool gAudioPrewarmStarted = false;
+SharedAudioCache gSharedAudio{};
 
-    auto loadBankFromWave = [&](WeaponSound kind, const Wave& wave) {
-        const int idx = static_cast<int>(kind);
-        frameCounts_[idx] = wave.frameCount;
-        if (!deviceReady || wave.frameCount == 0 || wave.data == nullptr) return;
+void unloadPreparedWaves(PreparedWaves& pw) {
+    for (Wave& w : pw.waves) {
+        if (w.data != nullptr) UnloadWave(w);
+        w = Wave{};
+    }
+}
 
-        SoundBank& bank = banks_[idx];
-        bank.base = LoadSoundFromWave(wave);
-        if (bank.base.frameCount == 0) return;
-        for (int v = 0; v < kVoicesPerSound; ++v) {
-            bank.voices[v] = LoadSoundAlias(bank.base);
-        }
-        bank.nextVoice = 0;
-        bank.loaded = true;
+PreparedWaves decodeAllWavesParallel() {
+    struct ClipDef {
+        WeaponSound kind;
+        const char* file;
+    };
+    static constexpr ClipDef kClips[13] = {
+        {WeaponSound::Rifle,                "rifle.ogg"},
+        {WeaponSound::Rocket,               "rocket.ogg"},
+        {WeaponSound::ArtilleryCannon,      "artillery_cannon.ogg"},
+        {WeaponSound::RocketExplosion,      "rocket_explosion.ogg"},
+        {WeaponSound::ArtilleryExplosion,   "artillery_shell_explosion.ogg"},
+        {WeaponSound::HandgunShieldHit,     "handgun_shield_hits.ogg"},
+        {WeaponSound::RifleShieldHit,       "rifle_shield_hits.ogg"},
+        {WeaponSound::HandgunRobotHit,      "handgun_robot_hits.ogg"},
+        {WeaponSound::RifleRobotHit,        "rifle_robot_hits.ogg"},
+        {WeaponSound::SmallRobotDestroyed,  "small_robot_destroyed.ogg"},
+        {WeaponSound::MediumRobotDestroyed, "medium_robot_destroyed.ogg"},
+        {WeaponSound::LargeRobotDestroyed,  "Large_robot_destroyed.ogg"},
+        {WeaponSound::TitanRobotDestroyed,  "titan_robot_destroyed.ogg"},
     };
 
-    char path[256];
+    const auto decodeRange = [](int start, int end) {
+        std::array<Wave, 13> res{};
+        char path[256];
+        for (int i = start; i < end; ++i) {
+            if (resolveSoundPath(kClips[i].file, path, sizeof(path))) {
+                res[i] = LoadWave(path);
+            }
+        }
+        return res;
+    };
 
-    // 1. handgun.ogg -> Handgun + half-length Gatling clip
+    auto fA = std::async(std::launch::async, [&]() { return decodeRange(0, 4); });
+    auto fB = std::async(std::launch::async, [&]() { return decodeRange(4, 9); });
+    auto fC = std::async(std::launch::async, [&]() { return decodeRange(9, 13); });
+
+    // Current thread decodes handgun.ogg + half-length Gatling copy and
+    // footsteps.ogg cropped strictly to its last half for all robot footsteps.
+    PreparedWaves out;
+    char path[256];
     if (resolveSoundPath("handgun.ogg", path, sizeof(path))) {
         Wave handgunWave = LoadWave(path);
         if (handgunWave.frameCount > 0 && handgunWave.data != nullptr) {
-            loadBankFromWave(WeaponSound::Handgun, handgunWave);
-
-            // Gatling gun uses handgun.ogg cropped to exactly half its length!
             Wave gatlingWave = WaveCopy(handgunWave);
             const int halfFrames =
                 std::max(1, static_cast<int>(gatlingWave.frameCount / 2u));
             WaveCrop(&gatlingWave, 0, halfFrames);
             applyTailFadeOut(gatlingWave);
-            loadBankFromWave(WeaponSound::Gatling, gatlingWave);
-            UnloadWave(gatlingWave);
-            UnloadWave(handgunWave);
+            out.waves[static_cast<int>(WeaponSound::Handgun)] = handgunWave;
+            out.waves[static_cast<int>(WeaponSound::Gatling)] = gatlingWave;
+        }
+    }
+    if (resolveSoundPath("footsteps.ogg", path, sizeof(path))) {
+        Wave footWave = LoadWave(path);
+        if (footWave.frameCount > 0 && footWave.data != nullptr) {
+            out.footstepSourceFrames = footWave.frameCount;
+            const int totalFrames = static_cast<int>(footWave.frameCount);
+            const int startFrame = totalFrames / 2;
+            WaveCrop(&footWave, startFrame, totalFrames);
+            applyHeadFadeIn(footWave);
+            out.waves[static_cast<int>(WeaponSound::Footstep)] = footWave;
         }
     }
 
-    auto loadSoundFile = [&](WeaponSound kind, const char* filename) {
-        if (!resolveSoundPath(filename, path, sizeof(path))) return;
-        Wave wave = LoadWave(path);
-        if (wave.frameCount > 0 && wave.data != nullptr) {
-            loadBankFromWave(kind, wave);
-            UnloadWave(wave);
-        }
-    };
-
-    // 2. Remaining single-file weapon, impact, explosion & destruction clips
-    loadSoundFile(WeaponSound::Rifle,                "rifle.ogg");
-    loadSoundFile(WeaponSound::Rocket,               "rocket.ogg");
-    loadSoundFile(WeaponSound::ArtilleryCannon,      "artillery_cannon.ogg");
-    loadSoundFile(WeaponSound::RocketExplosion,      "rocket_explosion.ogg");
-    loadSoundFile(WeaponSound::ArtilleryExplosion,   "artillery_shell_explosion.ogg");
-    loadSoundFile(WeaponSound::HandgunShieldHit,     "handgun_shield_hits.ogg");
-    loadSoundFile(WeaponSound::RifleShieldHit,       "rifle_shield_hits.ogg");
-    loadSoundFile(WeaponSound::HandgunRobotHit,      "handgun_robot_hits.ogg");
-    loadSoundFile(WeaponSound::RifleRobotHit,        "rifle_robot_hits.ogg");
-    loadSoundFile(WeaponSound::SmallRobotDestroyed,  "small_robot_destroyed.ogg");
-    loadSoundFile(WeaponSound::MediumRobotDestroyed, "medium_robot_destroyed.ogg");
-    loadSoundFile(WeaponSound::LargeRobotDestroyed,  "Large_robot_destroyed.ogg");
-    loadSoundFile(WeaponSound::TitanRobotDestroyed,  "titan_robot_destroyed.ogg");
-
-    ready_ = true;
-    for (int i = 0; i < kSoundKindCount; ++i) {
-        if (frameCounts_[i] == 0u) {
-            ready_ = false;
-            break;
-        }
-    }
-
-    if (ready_) {
-        TraceLog(LOG_INFO,
-                 "AUDIO: all %d SFX banks ready (device=%d handgun=%u gatling=%u rifle=%u rocket=%u artillery=%u)",
-                 kSoundKindCount,
-                 deviceReady ? 1 : 0,
-                 frameCounts_[static_cast<int>(WeaponSound::Handgun)],
-                 frameCounts_[static_cast<int>(WeaponSound::Gatling)],
-                 frameCounts_[static_cast<int>(WeaponSound::Rifle)],
-                 frameCounts_[static_cast<int>(WeaponSound::Rocket)],
-                 frameCounts_[static_cast<int>(WeaponSound::ArtilleryCannon)]);
-    } else {
-        TraceLog(LOG_WARNING, "AUDIO: one or more .ogg sound clips failed to load");
-    }
+    auto rA = fA.get();
+    auto rB = fB.get();
+    auto rC = fC.get();
+    for (int i = 0; i < 4; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rA[i];
+    for (int i = 4; i < 9; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rB[i];
+    for (int i = 9; i < 13; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rC[i];
+    return out;
 }
 
-void SoundSystem::shutdown() {
-    for (SoundBank& bank : banks_) {
+}  // namespace
+
+SoundSystem::~SoundSystem() { shutdown(); }
+
+void SoundSystem::startBackgroundPrewarm() {
+    std::lock_guard<std::mutex> lock(gAudioPrewarmMutex);
+    if (gSharedAudio.populated || gAudioPrewarmStarted) return;
+    gAudioPrewarmStarted = true;
+    gAudioPrewarmFuture = std::async(std::launch::async, decodeAllWavesParallel);
+}
+
+void SoundSystem::releaseProcessCache() {
+    {
+        std::lock_guard<std::mutex> lock(gAudioPrewarmMutex);
+        if (gAudioPrewarmStarted && gAudioPrewarmFuture.valid()) {
+            PreparedWaves unused = gAudioPrewarmFuture.get();
+            unloadPreparedWaves(unused);
+        }
+        gAudioPrewarmStarted = false;
+    }
+    for (SharedAudioBank& bank : gSharedAudio.banks) {
         if (bank.loaded) {
             for (Sound& alias : bank.voices) {
                 if (alias.frameCount > 0) {
@@ -246,9 +327,101 @@ void SoundSystem::shutdown() {
             }
         }
         bank.loaded = false;
+    }
+    gSharedAudio.frameCounts.fill(0u);
+    gSharedAudio.footstepSourceFrames = 0u;
+    gSharedAudio.ready = false;
+    gSharedAudio.deviceReady = false;
+    gSharedAudio.populated = false;
+}
+
+void SoundSystem::init() {
+    if (ready_) return;
+    shutdown();
+    lastPlayTime_.fill(-10.0);
+
+    const bool deviceReady = IsAudioDeviceReady();
+
+    if (!gSharedAudio.populated || gSharedAudio.deviceReady != deviceReady) {
+        if (gSharedAudio.populated) releaseProcessCache();
+        startBackgroundPrewarm();
+        PreparedWaves pw;
+        {
+            std::lock_guard<std::mutex> lock(gAudioPrewarmMutex);
+            if (gAudioPrewarmFuture.valid()) {
+                pw = gAudioPrewarmFuture.get();
+            } else {
+                pw = decodeAllWavesParallel();
+            }
+            gAudioPrewarmStarted = false;
+        }
+
+        gSharedAudio.footstepSourceFrames = pw.footstepSourceFrames;
+        for (int idx = 0; idx < kSoundKindCount; ++idx) {
+            const Wave& wave = pw.waves[idx];
+            gSharedAudio.frameCounts[idx] = wave.frameCount;
+            if (!deviceReady || wave.frameCount == 0 || wave.data == nullptr) continue;
+            SharedAudioBank& bank = gSharedAudio.banks[idx];
+            bank.base = LoadSoundFromWave(wave);
+            if (bank.base.frameCount == 0) continue;
+            for (int v = 0; v < kVoicesPerSound; ++v) {
+                bank.voices[v] = LoadSoundAlias(bank.base);
+            }
+            bank.loaded = true;
+        }
+        unloadPreparedWaves(pw);
+
+        gSharedAudio.ready = true;
+        for (int i = 0; i < kSoundKindCount; ++i) {
+            if (gSharedAudio.frameCounts[i] == 0u) {
+                gSharedAudio.ready = false;
+                break;
+            }
+        }
+        gSharedAudio.deviceReady = deviceReady;
+        gSharedAudio.populated = true;
+
+        if (gSharedAudio.ready) {
+            TraceLog(LOG_INFO,
+                     "AUDIO: all %d SFX banks ready (device=%d handgun=%u gatling=%u rifle=%u rocket=%u artillery=%u)",
+                     kSoundKindCount,
+                     deviceReady ? 1 : 0,
+                     gSharedAudio.frameCounts[static_cast<int>(WeaponSound::Handgun)],
+                     gSharedAudio.frameCounts[static_cast<int>(WeaponSound::Gatling)],
+                     gSharedAudio.frameCounts[static_cast<int>(WeaponSound::Rifle)],
+                     gSharedAudio.frameCounts[static_cast<int>(WeaponSound::Rocket)],
+                     gSharedAudio.frameCounts[static_cast<int>(WeaponSound::ArtilleryCannon)]);
+        } else {
+            TraceLog(LOG_WARNING, "AUDIO: one or more .ogg sound clips failed to load");
+        }
+    }
+
+    for (int i = 0; i < kSoundKindCount; ++i) {
+        banks_[i].base = gSharedAudio.banks[i].base;
+        banks_[i].voices = gSharedAudio.banks[i].voices;
+        banks_[i].nextVoice = 0;
+        banks_[i].loaded = gSharedAudio.banks[i].loaded;
+        frameCounts_[i] = gSharedAudio.frameCounts[i];
+    }
+    footstepSourceFrames_ = gSharedAudio.footstepSourceFrames;
+    ready_ = gSharedAudio.ready;
+}
+
+void SoundSystem::shutdown() {
+    for (SoundBank& bank : banks_) {
+        if (bank.loaded) {
+            for (Sound& alias : bank.voices) {
+                if (alias.frameCount > 0) StopSound(alias);
+                alias = Sound{};
+            }
+            if (bank.base.frameCount > 0) StopSound(bank.base);
+            bank.base = Sound{};
+        }
+        bank.loaded = false;
         bank.nextVoice = 0;
     }
     frameCounts_.fill(0u);
+    footstepSourceFrames_ = 0u;
     ready_ = false;
 }
 

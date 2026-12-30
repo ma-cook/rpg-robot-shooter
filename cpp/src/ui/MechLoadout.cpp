@@ -42,6 +42,31 @@ constexpr Color kSlotWeaponBorder{84, 154, 225, 230};
 constexpr Color kValidDropBorder{92, 245, 148, 255};
 constexpr Color kInvalidDropBorder{235, 92, 92, 235};
 
+// Retro-CRT palette matching AllyFactorySystem for the Small Robot Factory Refit Terminal.
+constexpr Color kTermBg{6, 15, 13, 244};
+constexpr Color kTermHeader{10, 26, 22, 248};
+constexpr Color kTermBorder{64, 232, 162, 235};
+constexpr Color kTermText{152, 250, 206, 255};
+constexpr Color kTermMuted{86, 162, 132, 215};
+constexpr Color kTermSlotBg{11, 24, 20, 232};
+constexpr Color kTermSlotHover{18, 42, 34, 245};
+constexpr Color kTermMissingBorder{236, 112, 68, 220};
+constexpr Color kTermAmber{252, 192, 68, 255};
+constexpr Color kTermDanger{245, 78, 76, 255};
+constexpr Color kTermValid{92, 250, 158, 255};
+
+int robotPartIndexForSlot(MechLoadout::Slot slot) {
+    switch (slot) {
+        case MechLoadout::Slot::Head:     return static_cast<int>(RobotPart::Head);
+        case MechLoadout::Slot::Torso:    return static_cast<int>(RobotPart::Torso);
+        case MechLoadout::Slot::LeftArm:  return static_cast<int>(RobotPart::ArmL);
+        case MechLoadout::Slot::RightArm: return static_cast<int>(RobotPart::ArmR);
+        case MechLoadout::Slot::LeftLeg:  return static_cast<int>(RobotPart::LegL);
+        case MechLoadout::Slot::RightLeg: return static_cast<int>(RobotPart::LegR);
+        default:                          return -1;
+    }
+}
+
 const char* slotTitle(MechLoadout::Slot slot) {
     switch (slot) {
         case MechLoadout::Slot::Head:          return "HEAD";
@@ -52,6 +77,7 @@ const char* slotTitle(MechLoadout::Slot slot) {
         case MechLoadout::Slot::RightLeg:      return "RIGHT LEG";
         case MechLoadout::Slot::Reactor:       return "REACTOR";
         case MechLoadout::Slot::JumpJets:      return "JUMP JETS";
+        case MechLoadout::Slot::DashDrive:     return "DASH UNIT";
         case MechLoadout::Slot::LeftShoulder:  return "L. SHOULDER";
         case MechLoadout::Slot::RightShoulder: return "R. SHOULDER";
         case MechLoadout::Slot::LeftHand:      return "LEFT HAND";
@@ -82,39 +108,55 @@ void drawWeaponIcon(ItemId id, Rectangle r, Color accent) {
     switch (id) {
         case ItemId::LaserPistol:
         case ItemId::LaserPistolMk2:
+        case ItemId::LaserPistolT2:
             ui::drawPistolIcon(ix, iy, sz, accent);
             break;
         case ItemId::LaserRifle:
         case ItemId::LaserRifleMk2:
+        case ItemId::LaserRifleT2:
             ui::drawRifleIcon(ix, iy, sz, accent);
             break;
         case ItemId::ShoulderRocketPod:
         case ItemId::ShoulderRocketPodMk2:
+        case ItemId::ShoulderRocketPodT2:
             ui::drawRocketPodIcon(ix, iy, sz, accent);
             break;
         case ItemId::ShoulderMissilePod:
+        case ItemId::ShoulderMissilePodT2:
             ui::drawMissilePodIcon(ix, iy, sz, accent);
             break;
         case ItemId::Steel:
             ui::drawSteelIcon(ix, iy, sz, accent);
             break;
         case ItemId::PartHead:
+        case ItemId::PartHeadT2:
             ui::drawMechPartIcon(0, ix, iy, sz, accent);
             break;
         case ItemId::PartTorso:
+        case ItemId::PartTorsoT2:
             ui::drawMechPartIcon(1, ix, iy, sz, accent);
             break;
         case ItemId::PartArm:
+        case ItemId::PartArmT2:
             ui::drawMechPartIcon(2, ix, iy, sz, accent);
             break;
         case ItemId::PartLeg:
+        case ItemId::PartLegT2:
             ui::drawMechPartIcon(3, ix, iy, sz, accent);
             break;
         case ItemId::PartReactor:
+        case ItemId::PartReactorT2:
             ui::drawMechPartIcon(4, ix, iy, sz, accent);
             break;
         case ItemId::PartJumpJets:
+        case ItemId::PartJumpJetsT2:
             ui::drawMechPartIcon(5, ix, iy, sz, accent);
+            break;
+        case ItemId::PartDashSR2:
+        case ItemId::PartDashSR1:
+        case ItemId::PartDashSR2T2:
+        case ItemId::PartDashSR1T2:
+            ui::drawMechPartIcon(6, ix, iy, sz, accent);
             break;
         case ItemId::ScrapMetal:
             ui::drawScrapMetalIcon(ix, iy, sz, accent);
@@ -221,6 +263,14 @@ void MechLoadout::ensurePortraitTextures() const {
 }
 
 void MechLoadout::resetToStock(RobotClass chassis) {
+    headPart_ = ItemId::PartHead;
+    torsoPart_ = ItemId::PartTorso;
+    leftArmPart_ = ItemId::PartArm;
+    rightArmPart_ = ItemId::PartArm;
+    leftLegPart_ = ItemId::PartLeg;
+    rightLegPart_ = ItemId::PartLeg;
+    reactorPart_ = ItemId::PartReactor;
+    jumpJetsPart_ = ItemId::PartJumpJets;
     if (chassis == RobotClass::ScoutSR1) {
         // SR1 Recon starts with a single handgun gripped with both hands,
         // a left-shoulder mounted rocket pod, and a right-shoulder 3-cell missile pod.
@@ -228,14 +278,20 @@ void MechLoadout::resetToStock(RobotClass chassis) {
         rightHand_ = ItemId::LaserPistol;
         leftShoulder_ = ItemId::ShoulderRocketPod;
         rightShoulder_ = ItemId::ShoulderMissilePod;
+        dashUnit_ = ItemId::PartDashSR1;
     } else {
         // SR2 Standard starts with dual pistols, a right-shoulder rocket pod,
-        // and a left-shoulder 3-cell homing missile pod.
+        // a left-shoulder 3-cell homing missile pod, and the SR2 Dash Drive.
         leftHand_ = ItemId::LaserPistol;
         rightHand_ = ItemId::LaserPistol;
         leftShoulder_ = ItemId::ShoulderMissilePod;
         rightShoulder_ = ItemId::ShoulderRocketPod;
+        dashUnit_ = (chassis == RobotClass::Titan) ? ItemId::None : ItemId::PartDashSR2;
     }
+    factoryTerminalMode_ = false;
+    factoryWarningOpen_ = false;
+    factoryStatus_.clear();
+    factoryStatusError_ = false;
     dragSource_ = DragSource::None;
     dragItem_ = ItemId::None;
     dragInventoryIndex_ = -1;
@@ -243,11 +299,134 @@ void MechLoadout::resetToStock(RobotClass chassis) {
 
 void MechLoadout::setOpen(bool open) {
     open_ = open;
+    factoryTerminalMode_ = false;
+    factoryWarningOpen_ = false;
     if (!open_) {
         dragSource_ = DragSource::None;
         dragItem_ = ItemId::None;
         dragInventoryIndex_ = -1;
     }
+}
+
+void MechLoadout::openFactoryTerminal(const char* factoryTitle) {
+    open_ = true;
+    factoryTerminalMode_ = true;
+    factoryWarningOpen_ = false;
+    activeTab_ = Tab::Loadout;
+    factoryTitle_ = (factoryTitle != nullptr && factoryTitle[0] != '\0')
+                        ? factoryTitle
+                        : "SMALL ROBOT FACTORY";
+    factoryStatus_.clear();
+    factoryStatusError_ = false;
+    dragSource_ = DragSource::None;
+    dragItem_ = ItemId::None;
+    dragInventoryIndex_ = -1;
+}
+
+void MechLoadout::closeFactoryTerminal() {
+    open_ = false;
+    factoryTerminalMode_ = false;
+    factoryWarningOpen_ = false;
+    dragSource_ = DragSource::None;
+    dragItem_ = ItemId::None;
+    dragInventoryIndex_ = -1;
+}
+
+bool MechLoadout::hasRequiredCoreParts() const {
+    return isHeadPartItem(headPart_) &&
+           isTorsoPartItem(torsoPart_) &&
+           isReactorPartItem(reactorPart_);
+}
+
+std::string MechLoadout::missingCorePartsSummary() const {
+    static constexpr Slot kCore[3] = {Slot::Head, Slot::Torso, Slot::Reactor};
+    std::string out;
+    for (Slot s : kCore) {
+        if (partInSlot(s) == ItemId::None) {
+            if (!out.empty()) out += ", ";
+            out += slotTitle(s);
+        }
+    }
+    return out;
+}
+
+bool MechLoadout::hasMissingOptionalParts() const {
+    static constexpr Slot kOpt[10] = {
+        Slot::LeftArm, Slot::RightArm, Slot::LeftLeg, Slot::RightLeg,
+        Slot::JumpJets, Slot::DashDrive,
+        Slot::LeftShoulder, Slot::RightShoulder, Slot::LeftHand, Slot::RightHand,
+    };
+    for (Slot s : kOpt) {
+        if (partInSlot(s) == ItemId::None) return true;
+    }
+    return false;
+}
+
+std::string MechLoadout::missingOptionalPartsSummary() const {
+    static constexpr Slot kOpt[10] = {
+        Slot::LeftArm, Slot::RightArm, Slot::LeftLeg, Slot::RightLeg,
+        Slot::JumpJets, Slot::DashDrive,
+        Slot::LeftShoulder, Slot::RightShoulder, Slot::LeftHand, Slot::RightHand,
+    };
+    std::string out;
+    for (Slot s : kOpt) {
+        if (partInSlot(s) == ItemId::None) {
+            if (!out.empty()) out += ", ";
+            out += slotTitle(s);
+        }
+    }
+    return out;
+}
+
+bool MechLoadout::requestCloseFactoryTerminal(std::string* messageOut) {
+    if (!factoryTerminalMode_) {
+        setOpen(false);
+        return true;
+    }
+    if (!hasRequiredCoreParts()) {
+        factoryStatusError_ = true;
+        factoryStatus_ = "MISSING CORE PARTS: " + missingCorePartsSummary();
+        factoryWarningOpen_ = false;
+        if (messageOut != nullptr) *messageOut = factoryStatus_;
+        return false;
+    }
+    if (hasMissingOptionalParts()) {
+        factoryWarningOpen_ = true;
+        factoryStatusError_ = false;
+        factoryStatus_ = "OPTIONAL PARTS MISSING - CONFIRM PROCEED";
+        if (messageOut != nullptr) *messageOut = factoryStatus_;
+        return false;
+    }
+    closeFactoryTerminal();
+    return true;
+}
+
+bool MechLoadout::confirmCloseFactoryTerminal() {
+    factoryWarningOpen_ = false;
+    if (!hasRequiredCoreParts()) return false;
+    closeFactoryTerminal();
+    return true;
+}
+
+ItemId MechLoadout::partInSlot(Slot slot) const {
+    return weaponInSlot(slot);
+}
+
+std::array<ItemId, 9> MechLoadout::captureChassisAndInternalParts() const {
+    return {headPart_, torsoPart_, leftArmPart_, rightArmPart_,
+            leftLegPart_, rightLegPart_, reactorPart_, jumpJetsPart_, dashUnit_};
+}
+
+void MechLoadout::restoreChassisAndInternalParts(const std::array<ItemId, 9>& parts) {
+    headPart_     = isHeadPartItem(parts[0]) ? parts[0] : ItemId::None;
+    torsoPart_    = isTorsoPartItem(parts[1]) ? parts[1] : ItemId::None;
+    leftArmPart_  = isArmPartItem(parts[2]) ? parts[2] : ItemId::None;
+    rightArmPart_ = isArmPartItem(parts[3]) ? parts[3] : ItemId::None;
+    leftLegPart_  = isLegPartItem(parts[4]) ? parts[4] : ItemId::None;
+    rightLegPart_ = isLegPartItem(parts[5]) ? parts[5] : ItemId::None;
+    reactorPart_  = isReactorPartItem(parts[6]) ? parts[6] : ItemId::None;
+    jumpJetsPart_ = isJumpJetsPartItem(parts[7]) ? parts[7] : ItemId::None;
+    dashUnit_     = isDashPartItem(parts[8]) ? parts[8] : ItemId::None;
 }
 
 void MechLoadout::setActiveTab(Tab tab) {
@@ -304,12 +483,96 @@ void MechLoadout::syncToRobot(PlayerRobot& player) const {
     player.rig.setEquippedHandWeapons(rightPistol, leftPistol, rifle, range, damage);
     player.rig.setShoulderRockets(isRocketPodItem(rightShoulder_),
                                   isRocketPodItem(leftShoulder_));
-    player.rig.setShoulderMissiles(rightShoulder_ == ItemId::ShoulderMissilePod,
-                                   leftShoulder_ == ItemId::ShoulderMissilePod);
+    player.rig.setShoulderMissiles(isMissilePodItem(rightShoulder_),
+                                   isMissilePodItem(leftShoulder_));
+    player.setDashPart(dashPartSpecForItem(dashUnit_));
+    player.setJumpJetsInstalled(isJumpJetsPartItem(jumpJetsPart_));
+
+    // Apply Tier 1 / Tier 2 (+20% all stats) bonuses from installed chassis & internal parts.
+    RobotPartTiers tiers{};
+    tiers.head = Inventory::isTier2Item(headPart_) ? 2 : 1;
+    tiers.torso = Inventory::isTier2Item(torsoPart_) ? 2 : 1;
+    tiers.armL = Inventory::isTier2Item(leftArmPart_) ? 2 : 1;
+    tiers.armR = Inventory::isTier2Item(rightArmPart_) ? 2 : 1;
+    tiers.legL = Inventory::isTier2Item(leftLegPart_) ? 2 : 1;
+    tiers.legR = Inventory::isTier2Item(rightLegPart_) ? 2 : 1;
+    tiers.reactor = Inventory::isTier2Item(reactorPart_) ? 2 : 1;
+    tiers.jumpJets = Inventory::isTier2Item(jumpJetsPart_) ? 2 : 1;
+    tiers.dash = Inventory::isTier2Item(dashUnit_) ? 2 : 1;
+    tiers.handWeapon =
+        (Inventory::isTier2Item(leftHand_) || Inventory::isTier2Item(rightHand_)) ? 2 : 1;
+    tiers.shoulderRocket = (hasTier2ShoulderRocket() || hasMk2ShoulderRocket()) ? 2 : 1;
+    tiers.shoulderMissile = hasTier2ShoulderMissile() ? 2 : 1;
+    player.setPartTierBonuses(tiers, /*preserveCurrentHp=*/false);
+
+    // Sync removable chassis parts (arms, legs, head, torso) onto the live rig & vitals.
+    player.rig.partHidden[static_cast<int>(RobotPart::Head)] = (headPart_ == ItemId::None);
+    player.rig.partHidden[static_cast<int>(RobotPart::Torso)] = (torsoPart_ == ItemId::None);
+
+    const auto syncLimb = [&](ItemId partItem, RobotPart rp, bool isArm, int sideIdx) {
+        const int idx = static_cast<int>(rp);
+        if (partItem == ItemId::None) {
+            player.rig.partHidden[idx] = true;
+            if (isArm) player.rig.armDestroyed[sideIdx] = true;
+            else       player.rig.legDestroyed[sideIdx] = true;
+            player.parts[idx].health = 0.0f;
+            player.parts[idx].destroyed = true;
+        } else if (player.rig.partHidden[idx]) {
+            // Re-installed after removal at a Small Robot Factory: restore full HP.
+            player.rig.partHidden[idx] = false;
+            if (isArm) player.rig.armDestroyed[sideIdx] = false;
+            else       player.rig.legDestroyed[sideIdx] = false;
+            player.parts[idx].health = player.parts[idx].max;
+            player.parts[idx].destroyed = false;
+        }
+    };
+    syncLimb(leftArmPart_, RobotPart::ArmL, true, 0);
+    syncLimb(rightArmPart_, RobotPart::ArmR, true, 1);
+    syncLimb(leftLegPart_, RobotPart::LegL, false, 0);
+    syncLimb(rightLegPart_, RobotPart::LegR, false, 1);
+}
+
+void MechLoadout::applyInstalledPartVitals(Slot slot, PlayerRobot& player) {
+    const int pIdx = robotPartIndexForSlot(slot);
+    if (pIdx < 0) return;
+    player.rig.partHidden[pIdx] = false;
+    player.parts[pIdx].health = player.parts[pIdx].max;
+    player.parts[pIdx].destroyed = false;
+    if (slot == Slot::LeftArm)  player.rig.armDestroyed[0] = false;
+    if (slot == Slot::RightArm) player.rig.armDestroyed[1] = false;
+    if (slot == Slot::LeftLeg)  player.rig.legDestroyed[0] = false;
+    if (slot == Slot::RightLeg) player.rig.legDestroyed[1] = false;
+    if (slot == Slot::Torso && player.health > 0.0f) {
+        player.health = player.parts[pIdx].max;
+    }
 }
 
 bool MechLoadout::isWeaponSlot(Slot slot) {
     return isHandWeaponSlot(slot) || isShoulderWeaponSlot(slot);
+}
+
+bool MechLoadout::isChassisPartSlot(Slot slot) {
+    return slot == Slot::Head || slot == Slot::Torso ||
+           slot == Slot::LeftArm || slot == Slot::RightArm ||
+           slot == Slot::LeftLeg || slot == Slot::RightLeg;
+}
+
+bool MechLoadout::isInternalPartSlot(Slot slot) {
+    return slot == Slot::Reactor || slot == Slot::JumpJets || slot == Slot::DashDrive;
+}
+
+bool MechLoadout::isFactoryOnlySlot(Slot slot) {
+    return isChassisPartSlot(slot) || isInternalPartSlot(slot);
+}
+
+bool MechLoadout::isEquippableSlot(Slot slot) {
+    return isWeaponSlot(slot) || isFactoryOnlySlot(slot);
+}
+
+bool MechLoadout::canEditSlotNow(Slot slot, bool allowFactoryParts) const {
+    if (isWeaponSlot(slot)) return true;
+    if (isFactoryOnlySlot(slot)) return factoryTerminalMode_ || allowFactoryParts;
+    return false;
 }
 
 bool MechLoadout::isHandWeaponSlot(Slot slot) {
@@ -327,7 +590,41 @@ bool MechLoadout::weaponFitsSlot(ItemId item, Slot slot) {
     return isHandWeaponSlot(slot);
 }
 
+bool MechLoadout::itemFitsSlot(ItemId item, Slot slot) {
+    switch (slot) {
+        case Slot::Head:      return isHeadPartItem(item);
+        case Slot::Torso:     return isTorsoPartItem(item);
+        case Slot::LeftArm:
+        case Slot::RightArm:  return isArmPartItem(item);
+        case Slot::LeftLeg:
+        case Slot::RightLeg:  return isLegPartItem(item);
+        case Slot::Reactor:   return isReactorPartItem(item);
+        case Slot::JumpJets:  return isJumpJetsPartItem(item);
+        case Slot::DashDrive: return isDashPartItem(item);
+        default:              return weaponFitsSlot(item, slot);
+    }
+}
+
 MechLoadout::Slot MechLoadout::bestEquipSlotFor(ItemId item) const {
+    if (isHeadPartItem(item)) return Slot::Head;
+    if (isTorsoPartItem(item)) return Slot::Torso;
+    if (isArmPartItem(item)) {
+        if (leftArmPart_ == ItemId::None) return Slot::LeftArm;
+        if (rightArmPart_ == ItemId::None) return Slot::RightArm;
+        if (!Inventory::isTier2Item(leftArmPart_) && Inventory::isTier2Item(item)) return Slot::LeftArm;
+        if (!Inventory::isTier2Item(rightArmPart_) && Inventory::isTier2Item(item)) return Slot::RightArm;
+        return Slot::LeftArm;
+    }
+    if (isLegPartItem(item)) {
+        if (leftLegPart_ == ItemId::None) return Slot::LeftLeg;
+        if (rightLegPart_ == ItemId::None) return Slot::RightLeg;
+        if (!Inventory::isTier2Item(leftLegPart_) && Inventory::isTier2Item(item)) return Slot::LeftLeg;
+        if (!Inventory::isTier2Item(rightLegPart_) && Inventory::isTier2Item(item)) return Slot::RightLeg;
+        return Slot::LeftLeg;
+    }
+    if (isReactorPartItem(item)) return Slot::Reactor;
+    if (isJumpJetsPartItem(item)) return Slot::JumpJets;
+    if (isDashPartItem(item)) return Slot::DashDrive;
     const ItemDef& def = Inventory::itemDef(item);
     if (def.shoulderWeapon) {
         if (rightShoulder_ == ItemId::None) return Slot::RightShoulder;
@@ -347,6 +644,22 @@ MechLoadout::Slot MechLoadout::bestEquipSlotFor(ItemId item) const {
 
 const char* MechLoadout::equipActionLabelFor(ItemId item) const {
     const ItemDef& def = Inventory::itemDef(item);
+    if (def.isMechPart || isDashPartItem(item)) {
+        if (!factoryTerminalMode_) return "FACTORY ONLY [E]";
+        const Slot target = bestEquipSlotFor(item);
+        switch (target) {
+            case Slot::Head:      return "INSTALL (HEAD)";
+            case Slot::Torso:     return "INSTALL (TORSO)";
+            case Slot::LeftArm:   return "INSTALL (LEFT ARM)";
+            case Slot::RightArm:  return "INSTALL (RIGHT ARM)";
+            case Slot::LeftLeg:   return "INSTALL (LEFT LEG)";
+            case Slot::RightLeg:  return "INSTALL (RIGHT LEG)";
+            case Slot::Reactor:   return "INSTALL (REACTOR)";
+            case Slot::JumpJets:  return "INSTALL (JUMP JETS)";
+            case Slot::DashDrive: return "INSTALL (DASH UNIT)";
+            default:              return "INSTALL PART";
+        }
+    }
     if (!def.isWeapon) return "EQUIP";
     if (def.twoHanded) return "EQUIP (BOTH HANDS)";
     const Slot target = bestEquipSlotFor(item);
@@ -361,12 +674,33 @@ const char* MechLoadout::equipActionLabelFor(ItemId item) const {
 
 bool MechLoadout::equipBestSlotFromInventory(int invSlotIdx, Inventory& inventory,
                                              PlayerRobot& player,
-                                             std::string* messageOut) {
-    if (invSlotIdx < 0 || invSlotIdx >= Inventory::kSlotCount) return false;
-    const InventorySlot src = inventory.slots()[static_cast<size_t>(invSlotIdx)];
+                                             std::string* messageOut,
+                                             bool allowFactoryParts) {
+    const int headIdx = inventory.resolveHeadSlot(invSlotIdx);
+    if (headIdx < 0) return false;
+    const InventorySlot src = inventory.slots()[static_cast<size_t>(headIdx)];
     if (src.empty()) return false;
-    const Slot target = bestEquipSlotFor(src.id);
-    const bool ok = equipFromInventorySlot(invSlotIdx, target, inventory, messageOut);
+    Slot target = bestEquipSlotFor(src.id);
+    // Prefer replacing a combat-destroyed arm/leg when installing a spare limb!
+    if (isArmPartItem(src.id)) {
+        if (leftArmPart_ == ItemId::None ||
+            player.parts[static_cast<int>(RobotPart::ArmL)].destroyed) {
+            target = Slot::LeftArm;
+        } else if (rightArmPart_ == ItemId::None ||
+                   player.parts[static_cast<int>(RobotPart::ArmR)].destroyed) {
+            target = Slot::RightArm;
+        }
+    } else if (isLegPartItem(src.id)) {
+        if (leftLegPart_ == ItemId::None ||
+            player.parts[static_cast<int>(RobotPart::LegL)].destroyed) {
+            target = Slot::LeftLeg;
+        } else if (rightLegPart_ == ItemId::None ||
+                   player.parts[static_cast<int>(RobotPart::LegR)].destroyed) {
+            target = Slot::RightLeg;
+        }
+    }
+    const bool ok = equipFromInventorySlot(headIdx, target, inventory, messageOut,
+                                           allowFactoryParts, &player);
     if (ok) {
         syncToRobot(player);
     }
@@ -375,33 +709,68 @@ bool MechLoadout::equipBestSlotFromInventory(int invSlotIdx, Inventory& inventor
 
 ItemId MechLoadout::weaponInSlot(Slot slot) const {
     switch (slot) {
+        case Slot::Head:          return headPart_;
+        case Slot::Torso:         return torsoPart_;
+        case Slot::LeftArm:       return leftArmPart_;
+        case Slot::RightArm:      return rightArmPart_;
+        case Slot::LeftLeg:       return leftLegPart_;
+        case Slot::RightLeg:      return rightLegPart_;
+        case Slot::Reactor:       return reactorPart_;
+        case Slot::JumpJets:      return jumpJetsPart_;
+        case Slot::DashDrive:     return dashUnit_;
         case Slot::LeftHand:      return leftHand_;
         case Slot::RightHand:     return rightHand_;
         case Slot::LeftShoulder:  return leftShoulder_;
         case Slot::RightShoulder: return rightShoulder_;
-        default:                  return ItemId::None;
+        case Slot::Count:         break;
     }
+    return ItemId::None;
 }
 
 void MechLoadout::setWeaponInSlot(Slot slot, ItemId item) {
     switch (slot) {
+        case Slot::Head:          headPart_ = item; break;
+        case Slot::Torso:         torsoPart_ = item; break;
+        case Slot::LeftArm:       leftArmPart_ = item; break;
+        case Slot::RightArm:      rightArmPart_ = item; break;
+        case Slot::LeftLeg:       leftLegPart_ = item; break;
+        case Slot::RightLeg:      rightLegPart_ = item; break;
+        case Slot::Reactor:       reactorPart_ = item; break;
+        case Slot::JumpJets:      jumpJetsPart_ = item; break;
+        case Slot::DashDrive:     dashUnit_ = item; break;
         case Slot::LeftHand:      leftHand_ = item; break;
         case Slot::RightHand:     rightHand_ = item; break;
         case Slot::LeftShoulder:  leftShoulder_ = item; break;
         case Slot::RightShoulder: rightShoulder_ = item; break;
-        default: break;
+        case Slot::Count:         break;
     }
 }
 
 bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
                                          Inventory& inventory,
-                                         std::string* messageOut) {
-    if (invSlotIdx < 0 || invSlotIdx >= Inventory::kSlotCount) return false;
-    const InventorySlot src = inventory.slots()[static_cast<size_t>(invSlotIdx)];
+                                         std::string* messageOut,
+                                         bool allowFactoryParts,
+                                         PlayerRobot* player) {
+    const int headIdx = inventory.resolveHeadSlot(invSlotIdx);
+    if (headIdx < 0) return false;
+    const InventorySlot src = inventory.slots()[static_cast<size_t>(headIdx)];
     if (src.empty()) return false;
-    if (!weaponFitsSlot(src.id, targetSlot)) {
+
+    if (!canEditSlotNow(targetSlot, allowFactoryParts)) {
         if (messageOut != nullptr) {
-            *messageOut = "INCOMPATIBLE WEAPON SLOT";
+            *messageOut = "VISIT A SMALL ROBOT FACTORY [E] TO CHANGE PARTS";
+        }
+        return false;
+    }
+    if (!itemFitsSlot(src.id, targetSlot)) {
+        if (messageOut != nullptr) {
+            *messageOut = isFactoryOnlySlot(targetSlot)
+                              ? "PART DOES NOT FIT THIS SLOT"
+                              : "INCOMPATIBLE WEAPON SLOT";
+        }
+        if (factoryTerminalMode_) {
+            factoryStatusError_ = true;
+            factoryStatus_ = "PART DOES NOT FIT THIS SLOT";
         }
         return false;
     }
@@ -409,7 +778,7 @@ bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
     const ItemId newItem = src.id;
     const ItemDef& newDef = Inventory::itemDef(newItem);
 
-    // Gather displaced weapons that must return to Inventory.
+    // Gather displaced items that must return to Inventory.
     ItemId displaced[2] = {ItemId::None, ItemId::None};
     int displacedCount = 0;
 
@@ -434,24 +803,39 @@ bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
         }
     } else {
         const ItemId cur = weaponInSlot(targetSlot);
-        if (cur != ItemId::None) displaced[displacedCount++] = cur;
+        // Do not salvage a combat-destroyed limb back into Inventory when replacing it.
+        bool destroyedLimb = false;
+        const int pIdx = robotPartIndexForSlot(targetSlot);
+        if (player != nullptr && pIdx >= 0 && !player->rig.partHidden[pIdx] &&
+            player->parts[pIdx].destroyed) {
+            destroyedLimb = true;
+        }
+        if (cur != ItemId::None && !destroyedLimb) {
+            displaced[displacedCount++] = cur;
+        }
     }
 
-    // Temporarily vacate source slot and verify Inventory can hold displaced items.
+    // Temporarily vacate source slot (and all its multi-slot continuations) and
+    // verify Inventory has enough free slots & weight for the displaced item(s).
     const float srcWeight = src.weightTons;
-    inventory.clearSlot(invSlotIdx);
+    inventory.clearSlot(headIdx);
 
+    int displacedSlots = 0;
     float displacedWeight = 0.0f;
     for (int i = 0; i < displacedCount; ++i) {
-        displacedWeight += Inventory::itemDef(displaced[i]).unitWeightTons;
+        const ItemDef& d = Inventory::itemDef(displaced[i]);
+        displacedSlots += std::max(1, d.slotCost);
+        displacedWeight += d.unitWeightTons;
     }
-    const int freeSlots = Inventory::kSlotCount - inventory.usedSlotCount();
-    if (displacedCount > freeSlots ||
+    if (displacedSlots > inventory.freeSlotCount() ||
         displacedWeight > inventory.remainingCapacityTons() + 1e-4f) {
         // Revert cleanly so nothing is lost.
-        inventory.setSlot(invSlotIdx, src.id, srcWeight);
-        if (messageOut != nullptr) {
-            *messageOut = "NEED FREE INVENTORY SPACE TO SWAP WEAPON";
+        inventory.addItem(src.id, srcWeight);
+        const char* err = "NEED FREE INVENTORY SPACE TO SWAP PART";
+        if (messageOut != nullptr) *messageOut = err;
+        if (factoryTerminalMode_) {
+            factoryStatusError_ = true;
+            factoryStatus_ = err;
         }
         return false;
     }
@@ -473,30 +857,59 @@ bool MechLoadout::equipFromInventorySlot(int invSlotIdx, Slot targetSlot,
         }
     } else {
         setWeaponInSlot(targetSlot, newItem);
-    }
-
-    if (messageOut != nullptr) {
-        if (newDef.twoHanded) {
-            *messageOut = TextFormat("EQUIPPED %s (BOTH HANDS)", newDef.shortLabel);
-        } else {
-            *messageOut = TextFormat("EQUIPPED %s -> %s", newDef.shortLabel, slotTitle(targetSlot));
+        if (player != nullptr && isChassisPartSlot(targetSlot)) {
+            applyInstalledPartVitals(targetSlot, *player);
         }
     }
+
+    factoryWarningOpen_ = false;
+    factoryStatusError_ = false;
+    const std::string okMsg =
+        newDef.twoHanded
+            ? std::string(TextFormat("INSTALLED %s (BOTH HANDS)", newDef.shortLabel))
+            : std::string(TextFormat("INSTALLED %s -> %s", newDef.shortLabel, slotTitle(targetSlot)));
+    if (factoryTerminalMode_) factoryStatus_ = okMsg;
+    if (messageOut != nullptr) *messageOut = okMsg;
     return true;
 }
 
 bool MechLoadout::unequipToInventory(Slot sourceSlot, Inventory& inventory,
-                                     std::string* messageOut) {
-    if (!isWeaponSlot(sourceSlot)) return false;
+                                     std::string* messageOut,
+                                     bool allowFactoryParts,
+                                     PlayerRobot* player) {
+    if (!isEquippableSlot(sourceSlot)) return false;
+    if (!canEditSlotNow(sourceSlot, allowFactoryParts)) {
+        if (messageOut != nullptr) {
+            *messageOut = "VISIT A SMALL ROBOT FACTORY [E] TO CHANGE PARTS";
+        }
+        return false;
+    }
     const ItemId item = weaponInSlot(sourceSlot);
     if (item == ItemId::None) return false;
 
-    const ItemDef& def = Inventory::itemDef(item);
-    if (inventory.usedSlotCount() >= Inventory::kSlotCount ||
-        inventory.remainingCapacityTons() + 1e-4f < def.unitWeightTons) {
-        if (messageOut != nullptr) {
-            *messageOut = "CARGO FULL - CANNOT UNEQUIP WEAPON";
+    const int pIdx = robotPartIndexForSlot(sourceSlot);
+    if (player != nullptr && pIdx >= 0 && !player->rig.partHidden[pIdx] &&
+        player->parts[pIdx].destroyed) {
+        const char* err = "CANNOT REMOVE DESTROYED PART - INSTALL A REPLACEMENT";
+        if (factoryTerminalMode_) {
+            factoryStatusError_ = true;
+            factoryStatus_ = err;
         }
+        if (messageOut != nullptr) *messageOut = err;
+        return false;
+    }
+
+    const ItemDef& def = Inventory::itemDef(item);
+    if (!inventory.canFitItem(item)) {
+        const std::string err =
+            TextFormat("NEED %d SLOT%s & %.1ft TO REMOVE %s",
+                       def.slotCost, def.slotCost == 1 ? "" : "S",
+                       def.unitWeightTons, def.shortLabel);
+        if (factoryTerminalMode_) {
+            factoryStatusError_ = true;
+            factoryStatus_ = err;
+        }
+        if (messageOut != nullptr) *messageOut = err;
         return false;
     }
 
@@ -508,19 +921,24 @@ bool MechLoadout::unequipToInventory(Slot sourceSlot, Inventory& inventory,
         setWeaponInSlot(sourceSlot, ItemId::None);
     }
 
-    if (messageOut != nullptr) {
-        *messageOut = TextFormat("STORED %s IN INVENTORY", def.shortLabel);
-    }
+    factoryWarningOpen_ = false;
+    factoryStatusError_ = false;
+    const std::string okMsg = TextFormat("REMOVED %s TO INVENTORY", def.shortLabel);
+    if (factoryTerminalMode_) factoryStatus_ = okMsg;
+    if (messageOut != nullptr) *messageOut = okMsg;
     return true;
 }
 
 bool MechLoadout::swapWeaponSlots(Slot fromSlot, Slot toSlot, std::string* messageOut) {
-    if (fromSlot == toSlot || !isWeaponSlot(fromSlot) || !isWeaponSlot(toSlot)) return false;
+    if (fromSlot == toSlot || !canEditSlotNow(fromSlot, false) || !canEditSlotNow(toSlot, false)) {
+        return false;
+    }
     const ItemId fromItem = weaponInSlot(fromSlot);
-    if (fromItem == ItemId::None || !weaponFitsSlot(fromItem, toSlot)) return false;
+    if (fromItem == ItemId::None || !itemFitsSlot(fromItem, toSlot)) return false;
     if (isHandWeaponSlot(fromSlot) && hasTwoHandedRifle()) return false;  // already occupies both
 
     const ItemId toItem = weaponInSlot(toSlot);
+    if (toItem != ItemId::None && !itemFitsSlot(toItem, fromSlot)) return false;
     setWeaponInSlot(toSlot, fromItem);
     setWeaponInSlot(fromSlot, toItem);
     if (messageOut != nullptr) {
@@ -552,20 +970,23 @@ MechLoadout::Layout MechLoadout::computeLayout() const {
 
     const float colW = std::clamp(panelW * 0.275f, 192.0f, 248.0f);
     const float topY = panelY + 58.0f;
-    const float usableH = panelH - 84.0f;
-    const float gap = 8.0f;
-    const float slotH = (usableH - gap * 5.0f) / 6.0f;
+    const float bottomReserve = factoryTerminalMode_ ? 124.0f : 84.0f;
+    const float usableH = panelH - bottomReserve;
+    const float gap = 7.0f;
+    const float leftSlotH = (usableH - gap * 6.0f) / 7.0f;
+    const float rightSlotH = (usableH - gap * 5.0f) / 6.0f;
 
     const float leftX = panelX + 16.0f;
     const float rightX = panelX + panelW - 16.0f - colW;
 
-    // Left column (6 slots): Chassis + Internals
-    const Slot leftCol[6] = {
-        Slot::Head, Slot::Torso, Slot::LeftArm, Slot::LeftLeg, Slot::Reactor, Slot::JumpJets
+    // Left column (7 slots): Chassis + Internals (including Dash Unit slot)
+    const Slot leftCol[7] = {
+        Slot::Head, Slot::Torso, Slot::LeftArm, Slot::LeftLeg,
+        Slot::Reactor, Slot::JumpJets, Slot::DashDrive
     };
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         lay.slots[static_cast<int>(leftCol[i])] =
-            Rectangle{leftX, topY + static_cast<float>(i) * (slotH + gap), colW, slotH};
+            Rectangle{leftX, topY + static_cast<float>(i) * (leftSlotH + gap), colW, leftSlotH};
     }
 
     // Right column (6 slots): Right Chassis + Shoulder & Hand Weapon Hardpoints
@@ -576,12 +997,25 @@ MechLoadout::Layout MechLoadout::computeLayout() const {
     };
     for (int i = 0; i < 6; ++i) {
         lay.slots[static_cast<int>(rightCol[i])] =
-            Rectangle{rightX, topY + static_cast<float>(i) * (slotH + gap), colW, slotH};
+            Rectangle{rightX, topY + static_cast<float>(i) * (rightSlotH + gap), colW, rightSlotH};
     }
 
     const float mechX = leftX + colW + 14.0f;
     const float mechW = std::max(160.0f, rightX - mechX - 14.0f);
     lay.mechViewport = Rectangle{mechX, topY, mechW, usableH};
+
+    // Small Robot Factory CRT terminal buttons & missing-optional-parts modal.
+    lay.factoryCloseBtn = Rectangle{panelX + panelW - 106.0f, panelY + 10.0f, 90.0f, 28.0f};
+    lay.factoryExitBtn = Rectangle{panelX + panelW * 0.5f - 126.0f,
+                                   panelY + panelH - 48.0f, 252.0f, 36.0f};
+    const float mw = 480.0f;
+    const float mh = 196.0f;
+    lay.warnModal = Rectangle{panelX + (panelW - mw) * 0.5f,
+                              panelY + (panelH - mh) * 0.5f, mw, mh};
+    lay.warnProceedBtn = Rectangle{lay.warnModal.x + 36.0f,
+                                   lay.warnModal.y + mh - 52.0f, 182.0f, 36.0f};
+    lay.warnCancelBtn = Rectangle{lay.warnModal.x + mw - 218.0f,
+                                  lay.warnModal.y + mh - 52.0f, 182.0f, 36.0f};
 
     // Skills tab layout: summary banner + 9 full-width skill upgrade rows.
     const float innerW = panelW - 32.0f;
@@ -621,66 +1055,123 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
     const Vector2 mouse = GetMousePosition();
     dragMouse_ = mouse;
 
-    // Top-bar Loadout / Skills tab switching.
-    if (InputManager::uiConfirmPressed()) {
-        if (CheckCollisionPointRec(mouse, layout.loadoutTab)) {
-            setActiveTab(Tab::Loadout);
+    // Small Robot Factory CRT Refit Terminal mode: handles ESC/exit validation,
+    // missing-parts confirmation dialog, and full chassis + internal + weapon swapping!
+    if (factoryTerminalMode_) {
+        if (InputManager::uiBackPressed()) {
+            if (factoryWarningOpen_) {
+                factoryWarningOpen_ = false;
+            } else {
+                requestCloseFactoryTerminal(messageOut);
+            }
             return false;
         }
-        if (CheckCollisionPointRec(mouse, layout.skillsTab)) {
-            setActiveTab(Tab::Skills);
+        if (factoryWarningOpen_) {
+            if (InputManager::uiConfirmPressed()) {
+                if (CheckCollisionPointRec(mouse, layout.warnProceedBtn)) {
+                    confirmCloseFactoryTerminal();
+                    return false;
+                }
+                if (CheckCollisionPointRec(mouse, layout.warnCancelBtn)) {
+                    factoryWarningOpen_ = false;
+                    return false;
+                }
+            }
             return false;
         }
-    }
-
-    // Skills tab interaction: click [+] on any skill row to invest 1 point.
-    if (activeTab_ == Tab::Skills) {
-        if (skills != nullptr && InputManager::uiConfirmReleased()) {
-            for (int i = 0; i < SkillSystem::kSkillCount; ++i) {
-                if (!CheckCollisionPointRec(mouse, layout.skillPlusBtns[i])) continue;
-                const SkillId id = static_cast<SkillId>(i);
-                if (skills->investPoint(id)) {
-                    if (messageOut != nullptr) {
-                        *messageOut = TextFormat("UPGRADED %s -> RANK %d",
-                                                 SkillSystem::skillDef(id).name,
-                                                 skills->points(id));
-                    }
-                    return true;
-                }
-                if (messageOut != nullptr) {
-                    *messageOut = skills->unspentPoints() <= 0
-                                      ? "NO SKILL POINTS AVAILABLE (LEVEL UP FOR +5)"
-                                      : "SKILL ALREADY AT MAXIMUM RANK";
-                }
+        if (InputManager::uiConfirmPressed()) {
+            if (CheckCollisionPointRec(mouse, layout.factoryCloseBtn) ||
+                CheckCollisionPointRec(mouse, layout.factoryExitBtn)) {
+                requestCloseFactoryTerminal(messageOut);
                 return false;
             }
         }
-        return false;
+    } else {
+        // Normal [U] Loadout overlay: top-bar Loadout / Skills tab switching.
+        if (InputManager::uiConfirmPressed()) {
+            if (CheckCollisionPointRec(mouse, layout.loadoutTab)) {
+                setActiveTab(Tab::Loadout);
+                return false;
+            }
+            if (CheckCollisionPointRec(mouse, layout.skillsTab)) {
+                setActiveTab(Tab::Skills);
+                return false;
+            }
+        }
+
+        // Skills tab interaction: click [+] on any skill row to invest 1 point.
+        if (activeTab_ == Tab::Skills) {
+            if (skills != nullptr && InputManager::uiConfirmReleased()) {
+                for (int i = 0; i < SkillSystem::kSkillCount; ++i) {
+                    if (!CheckCollisionPointRec(mouse, layout.skillPlusBtns[i])) continue;
+                    const SkillId id = static_cast<SkillId>(i);
+                    if (skills->investPoint(id)) {
+                        if (messageOut != nullptr) {
+                            *messageOut = TextFormat("UPGRADED %s -> RANK %d",
+                                                     SkillSystem::skillDef(id).name,
+                                                     skills->points(id));
+                        }
+                        return true;
+                    }
+                    if (messageOut != nullptr) {
+                        *messageOut = skills->unspentPoints() <= 0
+                                          ? "NO SKILL POINTS AVAILABLE (LEVEL UP FOR +5)"
+                                          : "SKILL ALREADY AT MAXIMUM RANK";
+                    }
+                    return false;
+                }
+            }
+            return false;
+        }
     }
 
     bool changed = false;
 
-    // Begin drag on left-mouse press over a weapon in Inventory or a weapon slot.
+    // Right-click an installed slot inside the Small Robot Factory terminal to
+    // remove that part/weapon directly to Inventory (matching Ally Factory UX).
+    if (factoryTerminalMode_ && InputManager::uiSecondaryPressed()) {
+        const int slotHit = hitTestLoadoutSlot(layout, mouse);
+        if (slotHit >= 0) {
+            changed = unequipToInventory(static_cast<Slot>(slotHit), inventory,
+                                         messageOut, true, &player);
+            if (changed) {
+                syncToRobot(player);
+            }
+            return changed;
+        }
+    }
+
+    // Begin drag on left-mouse press over an allowed item in Inventory or loadout slot.
     if (InputManager::uiConfirmPressed()) {
-        const int invHit = inventory.hitTestSlot(mouse);
+        const int rawInvHit = inventory.hitTestSlot(mouse);
+        const int invHit = (rawInvHit >= 0) ? inventory.resolveHeadSlot(rawInvHit) : -1;
         if (invHit >= 0) {
             const InventorySlot s = inventory.slots()[static_cast<size_t>(invHit)];
-            if (!s.empty() && Inventory::itemDef(s.id).isWeapon) {
-                dragSource_ = DragSource::InventorySlot;
-                dragInventoryIndex_ = invHit;
-                dragItem_ = s.id;
+            if (!s.empty()) {
+                const ItemDef& def = Inventory::itemDef(s.id);
+                if (def.isWeapon || (factoryTerminalMode_ && (def.isMechPart || isDashPartItem(s.id)))) {
+                    dragSource_ = DragSource::InventorySlot;
+                    dragInventoryIndex_ = invHit;
+                    dragItem_ = s.id;
+                } else if (!factoryTerminalMode_ && (def.isMechPart || isDashPartItem(s.id))) {
+                    if (messageOut != nullptr) {
+                        *messageOut = "VISIT A SMALL ROBOT FACTORY [E] TO CHANGE PARTS";
+                    }
+                }
             }
         } else {
             const int slotHit = hitTestLoadoutSlot(layout, mouse);
             if (slotHit >= 0) {
                 const Slot slot = static_cast<Slot>(slotHit);
-                if (isWeaponSlot(slot)) {
+                if (canEditSlotNow(slot, false)) {
                     const ItemId item = weaponInSlot(slot);
                     if (item != ItemId::None) {
                         dragSource_ = DragSource::LoadoutSlot;
                         dragLoadoutSlot_ = slot;
                         dragItem_ = item;
                     }
+                } else if (isFactoryOnlySlot(slot) && messageOut != nullptr) {
+                    *messageOut = "VISIT A SMALL ROBOT FACTORY [E] TO CHANGE PARTS";
                 }
             }
         }
@@ -695,11 +1186,13 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
         if (dragSource_ == DragSource::InventorySlot) {
             if (slotHit >= 0) {
                 changed = equipFromInventorySlot(
-                    dragInventoryIndex_, static_cast<Slot>(slotHit), inventory, messageOut);
+                    dragInventoryIndex_, static_cast<Slot>(slotHit), inventory,
+                    messageOut, factoryTerminalMode_, &player);
             }
         } else if (dragSource_ == DragSource::LoadoutSlot) {
             if (overInventory) {
-                changed = unequipToInventory(dragLoadoutSlot_, inventory, messageOut);
+                changed = unequipToInventory(dragLoadoutSlot_, inventory, messageOut,
+                                             factoryTerminalMode_, &player);
             } else if (slotHit >= 0) {
                 changed = swapWeaponSlots(dragLoadoutSlot_, static_cast<Slot>(slotHit), messageOut);
             }
@@ -1006,8 +1499,17 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
                                const SkillSystem* skills, bool hovered, bool dragSource,
                                bool dragValidTarget, bool dragInvalidTarget) const {
     const bool weaponSlot = isWeaponSlot(slot);
-    Color bg = hovered ? kSlotHoverBg : (weaponSlot ? kSlotWeaponBg : kSlotBg);
-    Color border = weaponSlot ? kSlotWeaponBorder : kSlotBorder;
+    const bool factoryOnly = isFactoryOnlySlot(slot);
+    const bool editable = canEditSlotNow(slot, false);
+    const ItemId installed = weaponInSlot(slot);
+    const bool isCoreSlot = (slot == Slot::Head || slot == Slot::Torso || slot == Slot::Reactor);
+
+    Color bg = factoryTerminalMode_
+                   ? (hovered ? kTermSlotHover : kTermSlotBg)
+                   : (hovered ? kSlotHoverBg : (weaponSlot ? kSlotWeaponBg : kSlotBg));
+    Color border = factoryTerminalMode_
+                       ? ((installed == ItemId::None && isCoreSlot) ? kTermMissingBorder : kTermBorder)
+                       : (weaponSlot ? kSlotWeaponBorder : kSlotBorder);
     float borderW = hovered ? 2.0f : 1.2f;
 
     if (dragValidTarget) {
@@ -1022,19 +1524,55 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
     DrawRectangleRec(r, bg);
     DrawRectangleLinesEx(r, borderW, border);
 
-    // Slot title header bar.
+    // Slot title header bar (plus subtle [FACTORY] lock badge when viewing [U] in the field).
+    const Color titleCol =
+        factoryTerminalMode_
+            ? ((installed == ItemId::None && isCoreSlot) ? kTermMissingBorder : kTermText)
+            : (weaponSlot ? Color{124, 214, 255, 255} : Color{148, 172, 202, 235});
     DrawText(slotTitle(slot), static_cast<int>(r.x + 8.0f), static_cast<int>(r.y + 6.0f),
-             11, weaponSlot ? Color{124, 214, 255, 255} : Color{148, 172, 202, 235});
+             11, titleCol);
+    if (!factoryTerminalMode_ && factoryOnly) {
+        const char* lockTag = "FACTORY [E]";
+        const int lw = MeasureText(lockTag, 9);
+        DrawText(lockTag, static_cast<int>(r.x + r.width - lw - 6.0f),
+                 static_cast<int>(r.y + 6.0f), 9, Color{138, 166, 192, 165});
+    } else if (factoryTerminalMode_ && installed != ItemId::None) {
+        const char* rmHint = "[RMB] REM";
+        const int rw = MeasureText(rmHint, 9);
+        DrawText(rmHint, static_cast<int>(r.x + r.width - rw - 6.0f),
+                 static_cast<int>(r.y + 6.0f), 9, kTermMuted);
+    }
 
     // Icon box on the left.
-    const float iconSz = std::min(44.0f, r.height - 26.0f);
-    const Rectangle iconBox{r.x + 8.0f, r.y + r.height - iconSz - 6.0f, iconSz, iconSz};
-    DrawRectangleRec(iconBox, Color{12, 17, 26, 220});
-    DrawRectangleLinesEx(iconBox, 1.0f, Color{54, 72, 98, 180});
+    const float iconSz = std::min(44.0f, r.height - 24.0f);
+    const Rectangle iconBox{r.x + 8.0f, r.y + r.height - iconSz - 5.0f, iconSz, iconSz};
+    DrawRectangleRec(iconBox, factoryTerminalMode_ ? Color{7, 16, 13, 228} : Color{12, 17, 26, 220});
+    DrawRectangleLinesEx(iconBox, 1.0f,
+                         factoryTerminalMode_ ? Color{48, 146, 108, 175} : Color{54, 72, 98, 180});
 
     const int textX = static_cast<int>(iconBox.x + iconBox.width + 8.0f);
-    const int nameY = static_cast<int>(r.y + 24.0f);
-    const int subY = static_cast<int>(r.y + 42.0f);
+    const int nameY = static_cast<int>(r.y + 22.0f);
+    const int subY = static_cast<int>(r.y + 39.0f);
+
+    if (slot == Slot::DashDrive) {
+        if (dashUnit_ == ItemId::None) {
+            DrawText("EMPTY", textX, nameY, 13, Color{96, 114, 140, 195});
+            DrawText(editable ? "DROP DASH UNIT" : "FACTORY [E] TO INSTALL",
+                     textX, subY, 10, Color{82, 102, 128, 185});
+        } else {
+            const ItemDef& def = Inventory::itemDef(dashUnit_);
+            const DashPartSpec spec = dashPartSpecForItem(dashUnit_);
+            const Color iconTint = dragSource ? Fade(def.accent, 0.35f) : def.accent;
+            drawWeaponIcon(dashUnit_, iconBox, iconTint);
+            DrawText(def.shortLabel, textX, nameY, 12,
+                     dragSource ? Color{140, 152, 168, 160} : Color{236, 244, 255, 255});
+            DrawText(TextFormat("%.0fu/s | %.1fu | %.0f%%",
+                                spec.speedUnitsPerSec, spec.maxDistanceUnits,
+                                spec.energyCost * 100.0f),
+                     textX, subY, 10, def.accent);
+        }
+        return;
+    }
 
     if (weaponSlot) {
         const ItemId item = weaponInSlot(slot);
@@ -1060,7 +1598,15 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
         return;
     }
 
-    // Stock mech parts (Chassis + Reactor + Jump Jets).
+    // Chassis & Internal parts (Head, Torso, Arms, Legs, Reactor, Jump Jets).
+    if (installed == ItemId::None) {
+        DrawText(isCoreSlot ? "MISSING (CORE)" : "EMPTY", textX, nameY, 12,
+                 isCoreSlot ? kTermMissingBorder : Color{96, 114, 140, 195});
+        DrawText(editable ? "DROP PART HERE" : "FACTORY [E] TO INSTALL",
+                 textX, subY, 10, isCoreSlot ? kTermAmber : Color{82, 102, 128, 185});
+        return;
+    }
+
     Color accent{92, 188, 255, 255};
     const char* subText = "";
     switch (slot) {
@@ -1114,9 +1660,9 @@ void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot&
             break;
     }
 
-    drawStockPartIcon(slot, iconBox, accent);
+    drawStockPartIcon(slot, iconBox, dragSource ? Fade(accent, 0.35f) : accent);
     DrawText(stockPartName(slot, player.rig.build().partNames), textX, nameY, 12,
-             Color{226, 236, 248, 255});
+             dragSource ? Color{140, 152, 168, 160} : Color{226, 236, 248, 255});
     DrawText(subText, textX, subY, 11, accent);
 }
 
@@ -1225,31 +1771,37 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
     const auto fillWeaponTooltip = [&](ItemId item) {
         const ItemDef& def = Inventory::itemDef(item);
         title = def.name;
+        const bool isT2 = def.tier >= 2;
         subtitle = def.shoulderWeapon
-                       ? "SHOULDER WEAPON"
-                       : (def.twoHanded ? "TWO-HANDED WEAPON (BOTH HANDS)" : "ONE-HANDED WEAPON");
+                       ? (isT2 ? "TIER 2 SHOULDER WEAPON (+20%)" : "SHOULDER WEAPON")
+                       : (def.twoHanded ? (isT2 ? "TIER 2 TWO-HANDED (+20%)" : "TWO-HANDED WEAPON (BOTH HANDS)")
+                                        : (isT2 ? "TIER 2 ONE-HANDED (+20%)" : "ONE-HANDED WEAPON"));
         accent = def.accent;
         if (isRocketPodItem(item)) {
             const bool mk2 = (item == ItemId::ShoulderRocketPodMk2);
+            const bool t2 = (item == ItemId::ShoulderRocketPodT2);
             const float dmg =
                 def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float splash =
-                (mk2 ? 14.0f : 10.0f) * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+                (mk2 ? 14.0f : (t2 ? 12.0f : 10.0f)) *
+                (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float cd =
-                (mk2 ? 2.5f : 3.0f) * (skills ? skills->kineticReloadMultiplier() : 1.0f);
+                (mk2 ? 2.5f : (t2 ? 2.4f : 3.0f)) *
+                (skills ? skills->kineticReloadMultiplier() : 1.0f);
             lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
             lines[lineCount++] = TextFormat("DAMAGE: %.1f DIRECT (+%.1f SPLASH)", dmg, splash);
             lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
-        } else if (item == ItemId::ShoulderMissilePod) {
+        } else if (isMissilePodItem(item)) {
+            const bool t2 = (item == ItemId::ShoulderMissilePodT2);
             const float dmg =
                 def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float splash =
-                8.0f * (skills ? skills->weaponDamageMultiplier() : 1.0f);
+                (t2 ? 9.6f : 8.0f) * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float cd =
-                6.0f * (skills ? skills->kineticReloadMultiplier() : 1.0f);
+                (t2 ? 4.8f : 6.0f) * (skills ? skills->kineticReloadMultiplier() : 1.0f);
             lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
             lines[lineCount++] = TextFormat("DAMAGE: %.1f x 3 SALVO (+%.1f SPLASH)", dmg, splash);
-            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS  (3.0s LOCK-ON)", def.weaponRange);
+            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS  (1.0s LOCK-ON)", def.weaponRange);
             lines[lineCount++] = "FIRE: MIDDLE MOUSE CLICK (LOCKED)";
         } else {
             const float cost =
@@ -1285,19 +1837,39 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
             lines[lineCount++] = TextFormat("REPAIR VALUE: %.2f SCRAP TONS (2X)",
                                             s.weightTons * Inventory::kSteelScrapMultiplier);
             lines[lineCount++] = "COUNTS DOUBLE AT REPAIR BAYS";
+        } else if (isDashPartItem(s.id)) {
+            const DashPartSpec spec = dashPartSpecForItem(s.id);
+            title = def.name;
+            subtitle = "DASH THRUSTER MODULE";
+            accent = def.accent;
+            lines[lineCount++] = TextFormat("DASH SPEED: %.1f u/s", spec.speedUnitsPerSec);
+            lines[lineCount++] = TextFormat("MAX DISTANCE: %.1f UNITS", spec.maxDistanceUnits);
+            lines[lineCount++] = TextFormat("ENERGY COST: %.0f%% DASH BAR", spec.energyCost * 100.0f);
+            lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS (1 SLOT)", def.unitWeightTons);
         } else if (def.isMechPart) {
             title = def.name;
-            subtitle = "ALLY FACTORY MECH PART";
+            subtitle = (def.tier >= 2) ? "TIER 2 MECH PART (+20% ALL STATS)"
+                                       : "SMALL ROBOT FACTORY MECH PART";
             accent = def.accent;
-            if (s.id == ItemId::PartReactor) {
-                lines[lineCount++] = "MAX ENERGY: 50 | REGEN: 7.0/s";
-            } else if (s.id == ItemId::PartJumpJets) {
-                lines[lineCount++] = "JUMP FUEL: 5.0s | THRUST: 34 u/s^2";
+            if (isReactorPartItem(s.id)) {
+                lines[lineCount++] = TextFormat("MAX ENERGY: %.0f | REGEN: %.1f/s",
+                                                def.weaponEnergyUse, def.weaponDamage);
+            } else if (isJumpJetsPartItem(s.id)) {
+                lines[lineCount++] = TextFormat("JUMP FUEL: %.1fs | THRUST: %.1f u/s^2",
+                                                def.weaponEnergyUse, def.weaponDamage);
+            } else if (isTorsoPartItem(s.id)) {
+                lines[lineCount++] = TextFormat("HIT POINTS: %.0f HP | SHIELD: %.0f",
+                                                def.weaponDamage, def.weaponDamage);
+            } else if (isLegPartItem(s.id) && def.tier >= 2) {
+                lines[lineCount++] = TextFormat("HIT POINTS: %.1f HP | +10%% SPEED",
+                                                def.weaponDamage);
             } else {
-                lines[lineCount++] = TextFormat("HIT POINTS: %.0f HP", def.weaponDamage);
+                lines[lineCount++] = TextFormat("HIT POINTS: %.1f HP", def.weaponDamage);
             }
-            lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS", def.unitWeightTons);
-            lines[lineCount++] = "INSTALL AT BASEMENT ALLY FACTORY";
+            lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS (%d SLOT%s)",
+                                            def.unitWeightTons, def.slotCost,
+                                            def.slotCost == 1 ? "" : "S");
+            lines[lineCount++] = "INSTALL AT ANY SMALL ROBOT FACTORY [E]";
         } else {
             title = def.name;
             subtitle = "SALVAGE MATERIAL";
@@ -1308,7 +1880,34 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
         }
     } else {
         const Slot slot = static_cast<Slot>(hoverLoadout);
-        if (isWeaponSlot(slot)) {
+        if (slot == Slot::DashDrive) {
+            if (dashUnit_ == ItemId::None) {
+                title = "DASH UNIT";
+                subtitle = "EMPTY THRUSTER SLOT";
+                lines[lineCount++] = "DASH DISABLED (NO UNIT EQUIPPED)";
+                lines[lineCount++] = factoryTerminalMode_
+                                         ? "DRAG SR1 OR SR2 DASH PART FROM CARGO"
+                                         : "VISIT SMALL ROBOT FACTORY [E] TO INSTALL";
+            } else {
+                const ItemDef& def = Inventory::itemDef(dashUnit_);
+                const DashPartSpec spec = dashPartSpecForItem(dashUnit_);
+                title = def.name;
+                subtitle = factoryTerminalMode_
+                               ? "DASH UNIT  ([RMB] OR DRAG TO REMOVE)"
+                               : "DASH UNIT  (CHANGE AT FACTORY [E])";
+                accent = def.accent;
+                lines[lineCount++] = TextFormat("DASH SPEED: %.1f u/s",
+                                                spec.speedUnitsPerSec * player.moveSpeedMultiplier());
+                lines[lineCount++] = TextFormat("MAX DISTANCE: %.1f UNITS",
+                                                spec.maxDistanceUnits * player.moveSpeedMultiplier());
+                lines[lineCount++] = TextFormat("ENERGY COST: %.0f%% MAX  (PROPORTIONAL)",
+                                                spec.energyCost * 100.0f);
+                lines[lineCount++] = TextFormat("FUEL: %.0f%% / %.0f%%  |  WEIGHT: %.1ft",
+                                                player.dashFuel() * 100.0f,
+                                                player.maxDashFuel() * 100.0f,
+                                                def.unitWeightTons);
+            }
+        } else if (isWeaponSlot(slot)) {
             const ItemId item = weaponInSlot(slot);
             if (item == ItemId::None) {
                 title = slotTitle(slot);
@@ -1320,43 +1919,66 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                 fillWeaponTooltip(item);
             }
         } else {
-            title = stockPartName(slot, player.rig.build().partNames);
-            subtitle = slotTitle(slot);
-            const auto fillLimb = [&](RobotPart part) {
-                const PartVitals& pv = player.parts[static_cast<int>(part)];
-                accent = partHealthColor(pv);
-                lines[lineCount++] = TextFormat("HIT POINTS: %.0f / %.0f HP", pv.health, pv.max);
-                lines[lineCount++] = pv.destroyed
-                                         ? "STATUS: DESTROYED (NEEDS REPAIR)"
-                                         : (pv.health < pv.max ? "STATUS: DAMAGED" : "STATUS: OPERATIONAL");
-            };
-            switch (slot) {
-                case Slot::Head:     fillLimb(RobotPart::Head); break;
-                case Slot::Torso:    fillLimb(RobotPart::Torso); break;
-                case Slot::LeftArm:  fillLimb(RobotPart::ArmL); break;
-                case Slot::RightArm: fillLimb(RobotPart::ArmR); break;
-                case Slot::LeftLeg:  fillLimb(RobotPart::LegL); break;
-                case Slot::RightLeg: fillLimb(RobotPart::LegR); break;
-                case Slot::Reactor:
-                    accent = Color{98, 225, 255, 255};
-                    lines[lineCount++] = TextFormat("MAX ENERGY: %.0f", player.maxEnergy);
-                    lines[lineCount++] = TextFormat("ENERGY REGEN SPEED: %.1f / SEC",
-                                                    player.energyRegenRate);
-                    lines[lineCount++] = TextFormat("CURRENT CHARGE: %.0f / %.0f",
-                                                    player.energy, player.maxEnergy);
-                    break;
-                case Slot::JumpJets:
-                    accent = Color{245, 184, 82, 255};
-                    lines[lineCount++] = TextFormat("JUMP FUEL AMOUNT: %.1f SEC",
-                                                    player.maxJumpjetFuel());
-                    lines[lineCount++] = TextFormat("PROPULSION POWER: %.1f u/s^2",
-                                                    PlayerRobot::kJumpjetThrust);
-                    lines[lineCount++] = TextFormat("CURRENT FUEL: %.1f / %.1f SEC",
-                                                    player.jumpjetFuel(),
-                                                    player.maxJumpjetFuel());
-                    break;
-                default:
-                    break;
+            const ItemId installed = weaponInSlot(slot);
+            title = installed != ItemId::None
+                        ? stockPartName(slot, player.rig.build().partNames)
+                        : slotTitle(slot);
+            subtitle = factoryTerminalMode_
+                           ? (installed != ItemId::None ? "FACTORY REFIT SLOT  ([RMB] TO REMOVE)"
+                                                        : "EMPTY FACTORY SLOT  (DRAG PART HERE)")
+                           : "LOCKED IN FIELD  (CHANGE AT SMALL ROBOT FACTORY [E])";
+            if (installed == ItemId::None) {
+                accent = kTermMissingBorder;
+                lines[lineCount++] = "STATUS: NOT INSTALLED";
+                lines[lineCount++] = factoryTerminalMode_
+                                         ? "DRAG COMPATIBLE PART FROM INVENTORY"
+                                         : "VISIT SMALL ROBOT FACTORY [E] TO INSTALL";
+            } else {
+                const auto fillLimb = [&](RobotPart part) {
+                    const PartVitals& pv = player.parts[static_cast<int>(part)];
+                    accent = partHealthColor(pv);
+                    lines[lineCount++] = TextFormat("HIT POINTS: %.0f / %.0f HP", pv.health, pv.max);
+                    lines[lineCount++] = pv.destroyed
+                                             ? "STATUS: DESTROYED (REPLACE AT FACTORY / REPAIR BAY)"
+                                             : (pv.health < pv.max ? "STATUS: DAMAGED" : "STATUS: OPERATIONAL");
+                    lines[lineCount++] = factoryTerminalMode_
+                                             ? "[RMB] REMOVE OR DRAG REPLACEMENT PART"
+                                             : "VISIT SMALL ROBOT FACTORY [E] TO CHANGE";
+                };
+                switch (slot) {
+                    case Slot::Head:     fillLimb(RobotPart::Head); break;
+                    case Slot::Torso:    fillLimb(RobotPart::Torso); break;
+                    case Slot::LeftArm:  fillLimb(RobotPart::ArmL); break;
+                    case Slot::RightArm: fillLimb(RobotPart::ArmR); break;
+                    case Slot::LeftLeg:  fillLimb(RobotPart::LegL); break;
+                    case Slot::RightLeg: fillLimb(RobotPart::LegR); break;
+                    case Slot::Reactor:
+                        accent = Color{98, 225, 255, 255};
+                        lines[lineCount++] = TextFormat("MAX ENERGY: %.0f", player.maxEnergy);
+                        lines[lineCount++] = TextFormat("ENERGY REGEN SPEED: %.1f / SEC",
+                                                        player.energyRegenRate);
+                        lines[lineCount++] = TextFormat("CURRENT CHARGE: %.0f / %.0f",
+                                                        player.energy, player.maxEnergy);
+                        lines[lineCount++] = factoryTerminalMode_
+                                                 ? "REQUIRED CORE PART  ([RMB] TO REMOVE)"
+                                                 : "CHANGE AT SMALL ROBOT FACTORY [E]";
+                        break;
+                    case Slot::JumpJets:
+                        accent = Color{245, 184, 82, 255};
+                        lines[lineCount++] = TextFormat("JUMP FUEL AMOUNT: %.1f SEC",
+                                                        player.maxJumpjetFuel());
+                        lines[lineCount++] = TextFormat("PROPULSION POWER: %.1f u/s^2",
+                                                        PlayerRobot::kJumpjetThrust);
+                        lines[lineCount++] = TextFormat("CURRENT FUEL: %.1f / %.1f SEC",
+                                                        player.jumpjetFuel(),
+                                                        player.maxJumpjetFuel());
+                        lines[lineCount++] = factoryTerminalMode_
+                                                 ? "[RMB] REMOVE OR DRAG REPLACEMENT PART"
+                                                 : "CHANGE AT SMALL ROBOT FACTORY [E]";
+                        break;
+                    default:
+                        break;
+                }
             }
         }
     }
@@ -1398,56 +2020,84 @@ void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory,
     const Vector2 mouse = GetMousePosition();
     const int unspent = skills != nullptr ? skills->unspentPoints() : 0;
 
-    // Main panel frame + top tab bar ([LOADOUT] / [SKILLS]).
-    DrawRectangleRec(layout.panel, kPanelBg);
-    DrawRectangleLinesEx(layout.panel, 2.0f, kPanelBorder);
+    if (factoryTerminalMode_) {
+        // Retro-CRT Small Robot Factory Refit Terminal (matching AllyFactorySystem style).
+        DrawRectangleRec(layout.panel, kTermBg);
+        DrawRectangle(static_cast<int>(layout.panel.x), static_cast<int>(layout.panel.y),
+                      static_cast<int>(layout.panel.width), 46, kTermHeader);
+        for (int sy = static_cast<int>(layout.panel.y) + 4;
+             sy < static_cast<int>(layout.panel.y + layout.panel.height); sy += 4) {
+            DrawLine(static_cast<int>(layout.panel.x + 2.0f), sy,
+                     static_cast<int>(layout.panel.x + layout.panel.width - 2.0f), sy,
+                     Color{40, 150, 108, 15});
+        }
+        DrawRectangleLinesEx(layout.panel, 2.2f, kTermBorder);
+        DrawLine(static_cast<int>(layout.panel.x), static_cast<int>(layout.panel.y + 46.0f),
+                 static_cast<int>(layout.panel.x + layout.panel.width),
+                 static_cast<int>(layout.panel.y + 46.0f), kTermBorder);
 
-    const auto drawTabBtn = [&](const Rectangle& r, const char* label, bool active,
-                                bool highlight) {
-        const bool hot = CheckCollisionPointRec(mouse, r);
-        const Color bg = active ? Color{36, 72, 114, 248}
-                                : (hot ? Color{26, 44, 70, 238} : Color{16, 23, 35, 230});
-        const Color border = active
-                                 ? Color{118, 214, 255, 255}
-                                 : (highlight ? Color{245, 194, 86, 240}
-                                              : (hot ? kSlotWeaponBorder : kSlotBorder));
-        const Color txtCol = active ? WHITE
-                                    : (highlight ? Color{255, 214, 108, 255}
-                                                 : Color{176, 198, 226, 230});
-        DrawRectangleRec(r, bg);
-        DrawRectangleLinesEx(r, active ? 2.0f : 1.2f, border);
-        const int tw = MeasureText(label, 14);
-        DrawText(label, static_cast<int>(r.x + (r.width - tw) * 0.5f),
-                 static_cast<int>(r.y + (r.height - 14.0f) * 0.5f), 14, txtCol);
-    };
+        DrawText(TextFormat("%s  //  PLAYER MECH REFIT TERMINAL", factoryTitle_.c_str()),
+                 static_cast<int>(layout.panel.x + 16.0f),
+                 static_cast<int>(layout.panel.y + 14.0f), 16, kTermText);
 
-    drawTabBtn(layout.loadoutTab, "LOADOUT", activeTab_ == Tab::Loadout, false);
-    const char* skillsLabel =
-        unspent > 0 ? TextFormat("SKILLS (%d)", unspent) : "SKILLS";
-    drawTabBtn(layout.skillsTab, skillsLabel, activeTab_ == Tab::Skills, unspent > 0);
+        const bool closeHot = CheckCollisionPointRec(mouse, layout.factoryCloseBtn);
+        DrawRectangleRec(layout.factoryCloseBtn,
+                         closeHot ? Color{36, 78, 62, 245} : kTermSlotBg);
+        DrawRectangleLinesEx(layout.factoryCloseBtn, 1.4f, kTermBorder);
+        DrawText("[X] EXIT", static_cast<int>(layout.factoryCloseBtn.x + 16.0f),
+                 static_cast<int>(layout.factoryCloseBtn.y + 8.0f), 12, kTermText);
+    } else {
+        // Main [U] Loadout / Skills panel frame + top tab bar.
+        DrawRectangleRec(layout.panel, kPanelBg);
+        DrawRectangleLinesEx(layout.panel, 2.0f, kPanelBorder);
 
-    const char* hint = activeTab_ == Tab::Loadout
-                           ? "[U] / [ESC] CLOSE  |  DRAG WEAPONS  |  HOVER PARTS FOR STATS"
-                           : "[U] / [ESC] CLOSE  |  CLICK [+ 10%] TO INVEST SKILL POINTS";
-    const int hintW = MeasureText(hint, 12);
-    DrawText(hint, static_cast<int>(layout.panel.x + layout.panel.width - hintW - 18.0f),
-             static_cast<int>(layout.panel.y + 19.0f), 12, Color{156, 186, 218, 220});
-    DrawLine(static_cast<int>(layout.panel.x + 14.0f), static_cast<int>(layout.panel.y + 46.0f),
-             static_cast<int>(layout.panel.x + layout.panel.width - 14.0f),
-             static_cast<int>(layout.panel.y + 46.0f), Color{58, 96, 146, 180});
+        const auto drawTabBtn = [&](const Rectangle& r, const char* label, bool active,
+                                    bool highlight) {
+            const bool hot = CheckCollisionPointRec(mouse, r);
+            const Color bg = active ? Color{36, 72, 114, 248}
+                                    : (hot ? Color{26, 44, 70, 238} : Color{16, 23, 35, 230});
+            const Color border = active
+                                     ? Color{118, 214, 255, 255}
+                                     : (highlight ? Color{245, 194, 86, 240}
+                                                  : (hot ? kSlotWeaponBorder : kSlotBorder));
+            const Color txtCol = active ? WHITE
+                                        : (highlight ? Color{255, 214, 108, 255}
+                                                     : Color{176, 198, 226, 230});
+            DrawRectangleRec(r, bg);
+            DrawRectangleLinesEx(r, active ? 2.0f : 1.2f, border);
+            const int tw = MeasureText(label, 14);
+            DrawText(label, static_cast<int>(r.x + (r.width - tw) * 0.5f),
+                     static_cast<int>(r.y + (r.height - 14.0f) * 0.5f), 14, txtCol);
+        };
 
-    if (activeTab_ == Tab::Skills) {
-        drawSkillsView(layout, skills, mouse);
-        DrawText("PILOT & CHASSIS UPGRADES", static_cast<int>(layout.panel.x + 18.0f),
-                 static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
-                 11, Color{124, 152, 186, 200});
-        const char* rightFoot = "+5 SKILL POINTS PER LEVEL UP";
-        DrawText(rightFoot,
-                 static_cast<int>(layout.panel.x + layout.panel.width - 18.0f -
-                                  MeasureText(rightFoot, 11)),
-                 static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
-                 11, Color{245, 198, 96, 220});
-        return;
+        drawTabBtn(layout.loadoutTab, "LOADOUT", activeTab_ == Tab::Loadout, false);
+        const char* skillsLabel =
+            unspent > 0 ? TextFormat("SKILLS (%d)", unspent) : "SKILLS";
+        drawTabBtn(layout.skillsTab, skillsLabel, activeTab_ == Tab::Skills, unspent > 0);
+
+        const char* hint = activeTab_ == Tab::Loadout
+                               ? "[U] / [ESC] CLOSE  |  DRAG WEAPONS  |  PARTS AT FACTORY [E]"
+                               : "[U] / [ESC] CLOSE  |  CLICK [+ 10%] TO INVEST SKILL POINTS";
+        const int hintW = MeasureText(hint, 12);
+        DrawText(hint, static_cast<int>(layout.panel.x + layout.panel.width - hintW - 18.0f),
+                 static_cast<int>(layout.panel.y + 19.0f), 12, Color{156, 186, 218, 220});
+        DrawLine(static_cast<int>(layout.panel.x + 14.0f), static_cast<int>(layout.panel.y + 46.0f),
+                 static_cast<int>(layout.panel.x + layout.panel.width - 14.0f),
+                 static_cast<int>(layout.panel.y + 46.0f), Color{58, 96, 146, 180});
+
+        if (activeTab_ == Tab::Skills) {
+            drawSkillsView(layout, skills, mouse);
+            DrawText("PILOT & CHASSIS UPGRADES", static_cast<int>(layout.panel.x + 18.0f),
+                     static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+                     11, Color{124, 152, 186, 200});
+            const char* rightFoot = "+5 SKILL POINTS PER LEVEL UP";
+            DrawText(rightFoot,
+                     static_cast<int>(layout.panel.x + layout.panel.width - 18.0f -
+                                      MeasureText(rightFoot, 11)),
+                     static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+                     11, Color{245, 198, 96, 220});
+            return;
+        }
     }
 
     const int hoverSlot = hitTestLoadoutSlot(layout, mouse);
@@ -1455,7 +2105,7 @@ void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory,
     // Center 2D robot image schematic.
     drawMechSchematic(layout.mechViewport, player);
 
-    // Draw all 12 slots (6 left, 6 right).
+    // Draw all 13 slots (7 left, 6 right).
     const bool dragging = dragSource_ != DragSource::None && dragItem_ != ItemId::None;
     for (int i = 0; i < static_cast<int>(Slot::Count); ++i) {
         const Slot slot = static_cast<Slot>(i);
@@ -1463,8 +2113,9 @@ void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory,
             dragSource_ == DragSource::LoadoutSlot &&
             (dragLoadoutSlot_ == slot ||
              (isHandWeaponSlot(slot) && isHandWeaponSlot(dragLoadoutSlot_) && hasTwoHandedRifle()));
-        const bool validTarget = dragging && isWeaponSlot(slot) && weaponFitsSlot(dragItem_, slot);
-        const bool invalidTarget = dragging && isWeaponSlot(slot) && !weaponFitsSlot(dragItem_, slot);
+        const bool canEdit = canEditSlotNow(slot, false);
+        const bool validTarget = dragging && canEdit && itemFitsSlot(dragItem_, slot);
+        const bool invalidTarget = dragging && canEdit && !itemFitsSlot(dragItem_, slot);
 
         drawSlotCard(layout.slots[i], slot, player, skills, hoverSlot == i,
                      isSrc, validTarget, invalidTarget);
@@ -1482,25 +2133,91 @@ void MechLoadout::draw(const PlayerRobot& player, const Inventory& inventory,
         DrawLineEx(Vector2{bx, y1}, Vector2{rh.x, y1}, 2.5f, Color{102, 232, 255, 235});
     }
 
-    // Footer legend.
-    DrawText("STOCK CHASSIS & INTERNALS", static_cast<int>(layout.panel.x + 18.0f),
-             static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
-             11, Color{124, 152, 186, 200});
-    const char* rightFoot = "ARMOR & WEAPON HARDPOINTS";
-    DrawText(rightFoot,
-             static_cast<int>(layout.panel.x + layout.panel.width - 18.0f - MeasureText(rightFoot, 11)),
-             static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
-             11, Color{124, 204, 248, 210});
+    if (factoryTerminalMode_) {
+        // Terminal instruction / live status line + [CONFIRM & EXIT] button.
+        const std::string statusLine =
+            !factoryStatus_.empty()
+                ? factoryStatus_
+                : "DRAG PARTS FROM INVENTORY TO INSTALL  |  [RMB] OR DRAG SLOT TO REMOVE";
+        const int stW = MeasureText(statusLine.c_str(), 11);
+        DrawText(statusLine.c_str(),
+                 static_cast<int>(layout.panel.x + (layout.panel.width - stW) * 0.5f),
+                 static_cast<int>(layout.factoryExitBtn.y - 18.0f), 11,
+                 factoryStatusError_ ? kTermDanger : kTermMuted);
 
-    // Floating weapon card while dragging with mouse.
+        const bool ready = hasRequiredCoreParts();
+        const bool exitHot = CheckCollisionPointRec(mouse, layout.factoryExitBtn);
+        const Color btnBg = ready
+                                ? (exitHot ? Color{28, 128, 86, 250} : Color{18, 92, 62, 245})
+                                : Color{48, 22, 22, 235};
+        const Color btnBorder = ready ? kTermValid : kTermDanger;
+        DrawRectangleRec(layout.factoryExitBtn, btnBg);
+        DrawRectangleLinesEx(layout.factoryExitBtn, 2.0f, btnBorder);
+        const char* btnLabel = ready ? "CONFIRM REFIT & EXIT" : "INSTALL CORE PARTS";
+        const int bw = MeasureText(btnLabel, 14);
+        DrawText(btnLabel,
+                 static_cast<int>(layout.factoryExitBtn.x + (layout.factoryExitBtn.width - bw) * 0.5f),
+                 static_cast<int>(layout.factoryExitBtn.y + 11.0f), 14,
+                 ready ? WHITE : kTermDanger);
+    } else {
+        // Footer legend for normal [U] field Loadout view.
+        DrawText("CHASSIS & INTERNALS  (CHANGE AT SMALL ROBOT FACTORY [E])",
+                 static_cast<int>(layout.panel.x + 18.0f),
+                 static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+                 11, Color{124, 152, 186, 200});
+        const char* rightFoot = "WEAPON HARDPOINTS (FIELD SWAPPABLE)";
+        DrawText(rightFoot,
+                 static_cast<int>(layout.panel.x + layout.panel.width - 18.0f - MeasureText(rightFoot, 11)),
+                 static_cast<int>(layout.panel.y + layout.panel.height - 20.0f),
+                 11, Color{124, 204, 248, 210});
+    }
+
+    // Floating card while dragging with mouse.
     if (dragging) {
         const ItemDef& def = Inventory::itemDef(dragItem_);
         const Rectangle dragRect{dragMouse_.x - 30.0f, dragMouse_.y - 30.0f, 60.0f, 60.0f};
-        DrawRectangleRec(dragRect, Color{18, 28, 44, 240});
+        DrawRectangleRec(dragRect, factoryTerminalMode_ ? kTermSlotHover : Color{18, 28, 44, 240});
         DrawRectangleLinesEx(dragRect, 2.0f, def.accent);
         drawWeaponIcon(dragItem_, dragRect, def.accent);
         DrawText(def.shortLabel, static_cast<int>(dragRect.x),
                  static_cast<int>(dragRect.y + dragRect.height + 4.0f), 11, WHITE);
+    }
+
+    // Missing optional parts confirmation dialog inside Small Robot Factory terminal.
+    if (factoryTerminalMode_ && factoryWarningOpen_) {
+        DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 145});
+        DrawRectangleRec(layout.warnModal, Color{12, 22, 18, 252});
+        DrawRectangleLinesEx(layout.warnModal, 2.2f, kTermAmber);
+        DrawText("WARNING: MISSING OPTIONAL PARTS",
+                 static_cast<int>(layout.warnModal.x + 22.0f),
+                 static_cast<int>(layout.warnModal.y + 18.0f), 16, kTermAmber);
+        const std::string miss = missingOptionalPartsSummary();
+        DrawText("Your mech is missing:",
+                 static_cast<int>(layout.warnModal.x + 22.0f),
+                 static_cast<int>(layout.warnModal.y + 48.0f), 13, kTermText);
+        DrawText(miss.c_str(),
+                 static_cast<int>(layout.warnModal.x + 22.0f),
+                 static_cast<int>(layout.warnModal.y + 70.0f), 12, kTermMissingBorder);
+        DrawText("Do you want to proceed and exit anyway?",
+                 static_cast<int>(layout.warnModal.x + 22.0f),
+                 static_cast<int>(layout.warnModal.y + 104.0f), 13, WHITE);
+
+        const bool pHot = CheckCollisionPointRec(mouse, layout.warnProceedBtn);
+        const bool cHot = CheckCollisionPointRec(mouse, layout.warnCancelBtn);
+        DrawRectangleRec(layout.warnProceedBtn,
+                         pHot ? Color{40, 140, 92, 250} : Color{22, 92, 62, 245});
+        DrawRectangleLinesEx(layout.warnProceedBtn, 1.8f, kTermValid);
+        DrawText("PROCEED",
+                 static_cast<int>(layout.warnProceedBtn.x + 54.0f),
+                 static_cast<int>(layout.warnProceedBtn.y + 11.0f), 14, WHITE);
+
+        DrawRectangleRec(layout.warnCancelBtn,
+                         cHot ? Color{92, 38, 38, 250} : Color{56, 26, 26, 245});
+        DrawRectangleLinesEx(layout.warnCancelBtn, 1.8f, kTermDanger);
+        DrawText("CANCEL",
+                 static_cast<int>(layout.warnCancelBtn.x + 58.0f),
+                 static_cast<int>(layout.warnCancelBtn.y + 11.0f), 14, WHITE);
+        return;
     }
 
     // Hover stat tooltip rendered on top of everything.

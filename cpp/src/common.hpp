@@ -63,6 +63,8 @@ struct PartVitals {
 constexpr float kSensorRange = 75.0f;            // world units (minimap & AI-vs-AI sensor)
 constexpr float kPlayerDetectionRange = 125.0f;  // world units (AI detection of human players)
 constexpr float kMovingThreshold = 0.5f;         // speed (u/s) that counts as moving
+/** World distance scale: 1 world unit = 1 meter -> (units/s) * 3.6 = km/h. */
+constexpr float kUnitsPerSecToKmh = 3.6f;
 
 /**
  * Laser energy pool shared by every robot (see LaserSystem::fire): bolts cost
@@ -79,4 +81,95 @@ enum class AllyCommandMode {
     Follow,              // Following player & attacking player's target or nearby hostiles
     Sentry,              // Holding current position & firing at enemies in range
     ReturningToFactory,  // Navigating back to Basement Ally Factory to dock for part changes
+};
+
+/** Exposed reactor core type cracked open on head-destroyed robot wrecks. */
+enum class ReactorChargeType : uint8_t {
+    None = 0,
+    Laser,    // Green reactor -> +30% / +60% laser weapon damage
+    Rocket,   // Orange reactor -> +30% / +60% rocket & artillery damage
+    Missile,  // Red reactor -> +30% / +60% homing missile damage
+};
+
+/** Per-robot active reactor power-charge state (shared by PlayerRobot & AIRobot). */
+struct PowerChargeState {
+    static constexpr float kChargeHoldTime = 3.0f;  // crouch hold duration (seconds)
+    static constexpr float kBuffDuration = 60.0f;   // buff duration (seconds)
+    static constexpr float kDamagePerTier = 0.30f;  // +30% Lv1, +60% Lv2
+    static constexpr int kMaxTier = 2;
+
+    int tier[3] = {0, 0, 0};            // [0]=Laser, [1]=Rocket, [2]=Missile (0..2)
+    float timer[3] = {0.0f, 0.0f, 0.0f};
+
+    bool charging = false;
+    ReactorChargeType chargingType = ReactorChargeType::None;
+    float chargeProgress = 0.0f;        // 0 .. kChargeHoldTime
+    int chargingWreckIndex = -1;
+
+    [[nodiscard]] static int indexFor(ReactorChargeType type) {
+        switch (type) {
+            case ReactorChargeType::Laser:   return 0;
+            case ReactorChargeType::Rocket:  return 1;
+            case ReactorChargeType::Missile: return 2;
+            case ReactorChargeType::None:    break;
+        }
+        return -1;
+    }
+
+    void update(float dt) {
+        if (dt <= 0.0f) return;
+        for (int i = 0; i < 3; ++i) {
+            if (tier[i] > 0) {
+                timer[i] = std::max(0.0f, timer[i] - dt);
+                if (timer[i] <= 0.0f) {
+                    tier[i] = 0;
+                    timer[i] = 0.0f;
+                }
+            }
+        }
+    }
+
+    void grantCharge(ReactorChargeType type) {
+        const int idx = indexFor(type);
+        if (idx < 0) return;
+        tier[idx] = std::min(kMaxTier, tier[idx] + 1);
+        timer[idx] = kBuffDuration;
+    }
+
+    [[nodiscard]] int tierFor(ReactorChargeType type) const {
+        const int idx = indexFor(type);
+        return (idx >= 0) ? tier[idx] : 0;
+    }
+
+    [[nodiscard]] float remainingFor(ReactorChargeType type) const {
+        const int idx = indexFor(type);
+        return (idx >= 0) ? timer[idx] : 0.0f;
+    }
+
+    [[nodiscard]] float damageMultiplierFor(ReactorChargeType type) const {
+        return 1.0f + kDamagePerTier * static_cast<float>(tierFor(type));
+    }
+
+    [[nodiscard]] float chargeFraction() const {
+        return std::clamp(chargeProgress / kChargeHoldTime, 0.0f, 1.0f);
+    }
+
+    [[nodiscard]] bool hasAnyBuff() const {
+        return tier[0] > 0 || tier[1] > 0 || tier[2] > 0;
+    }
+
+    void clearChannel() {
+        charging = false;
+        chargingType = ReactorChargeType::None;
+        chargeProgress = 0.0f;
+        chargingWreckIndex = -1;
+    }
+
+    void resetAll() {
+        for (int i = 0; i < 3; ++i) {
+            tier[i] = 0;
+            timer[i] = 0.0f;
+        }
+        clearChannel();
+    }
 };

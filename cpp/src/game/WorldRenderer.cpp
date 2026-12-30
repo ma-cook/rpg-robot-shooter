@@ -35,48 +35,93 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     const float aspect = static_cast<float>(renderW) / static_cast<float>(renderH);
     const geom::Frustum frustum = geom::Frustum::fromCamera(game.camera, aspect);
-    BeginMode3D(game.camera);
-    // Procedural starry night sky dome + Milky Way + moon drawn behind all
-    // world geometry with depth test/write disabled (default unlit shader).
-    game.lighting.drawSky(game.camera);
-    game.lighting.beginLighting(game.camera, &frustum, renderW, renderH);
-
     const Vector3 camPos = game.camera.position;
+
+    // Underground / outdoor portal visibility: when sealed deep inside the
+    // concrete basement with the open South ramp skylight out of view, skip
+    // all surface city chunks, facilities, outdoor lights, and the sky dome.
+    // Conversely, when outdoors above ground, skip sealed subterranean rooms.
+    const BasementSpec& bm = game.cityLayout.basement;
+    const bool inBasementBox =
+        bm.enabled && game.arena.inBasementHorizontalBounds(camPos.x, camPos.z, 2.0f);
+    // Only consider the open South ramp skylight potentially visible when the
+    // camera is actually near the ramp trench (beyond ~38u into the basement
+    // halls or side rooms, the -11u concrete ceiling completely blocks the sky).
+    bool rampSkylightVisible = false;
+    if (bm.enabled && camPos.y < -1.0f &&
+        camPos.z <= bm.rampBottomZ + 38.0f &&
+        std::fabs(camPos.x - bm.rampX) <= bm.rampHalfWidth + 32.0f) {
+        const Vector3 rampSkyCenter{bm.rampX, -2.0f, (bm.rampTopZ + bm.rampBottomZ) * 0.5f};
+        const float rampSkyRadius = std::hypot(
+            bm.rampHalfWidth + 6.0f, std::fabs(bm.rampBottomZ - bm.rampTopZ) * 0.55f + 12.0f);
+        rampSkylightVisible = frustum.intersectsSphere(rampSkyCenter, rampSkyRadius);
+    }
+    const bool deepUnderground =
+        inBasementBox && camPos.y < -3.0f &&
+        !game.arena.inBasementRampOpening(camPos.x, camPos.z, 18.0f) &&
+        !rampSkylightVisible;
+    const bool hideBasementRooms =
+        !bm.enabled ||
+        (camPos.y >= 1.5f && !game.arena.inBasementRampOpening(camPos.x, camPos.z, 24.0f));
+
+    BeginMode3D(game.camera);
+    game.lighting.beginLighting(game.camera, &frustum, renderW, renderH, deepUnderground);
+
     beginBuildingCacheFrame();  // budget static-mesh bakes across frames
 
-    // 1. Render all city buildings through merged 150u x 150u static VBO
-    //    chunks (sorted front-to-back for Early-Z), automatically switching
-    //    distant blocks (>= 155u) to textured Mid-LOD shells and detaching
-    //    damaged/collapsing buildings to their exact per-piece path.
-    game.lastFrameCachedBuildings_ =
-        game.cityChunks.draw(game.buildings, game.lighting, &frustum, camPos);
+    // 1. Render city buildings, surface facilities, roads, and basement.
+    if (!deepUnderground) {
+        game.lastFrameCachedBuildings_ =
+            game.cityChunks.draw(game.buildings, game.lighting, &frustum, camPos);
 
-    // Street props, 8-sector oval highway, North Military Base, East Weapons
-    // Factory, chunked south railway & north frontier, repair bays, and lamps.
-    for (const Building& props : game.propsBuildings) {
-        props.draw(&game.lighting, &frustum, &camPos);
+        // Street props, 8-sector oval highway, North/South Military Bases, East
+        // Weapons Factory, chunked south railway & north frontier, and lamps.
+        for (const Building& props : game.propsBuildings) {
+            props.draw(&game.lighting, &frustum, &camPos);
+        }
+        game.highway.draw(&game.lighting, &frustum, &camPos);
+        game.centralTower.draw(game.lighting, &frustum, camPos);
+        game.militaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
+        game.southMilitaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
+        game.weaponsFactory.draw(game.lighting, &frustum, camPos, game.lighting.time());
+        game.shippingContainers.draw(game.lighting, &frustum, camPos, game.lighting.time());
+        game.raisedRailway.draw(game.lighting, &frustum, camPos, game.lighting.time());
+        game.northFrontier.draw(game.lighting, &frustum, camPos, game.lighting.time());
+        game.streetLights.draw(&frustum, &camPos);
+        game.billboards.queueFrames(game.lighting, &frustum, &camPos);
+    } else {
+        game.lastFrameCachedBuildings_ = 0;
     }
-    game.highway.draw(&game.lighting, &frustum, &camPos);
-    game.centralTower.draw(game.lighting, &frustum, camPos);
-    game.militaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
-    game.southMilitaryBase.draw(game.lighting, &frustum, camPos, game.lighting.time());
-    game.weaponsFactory.draw(game.lighting, &frustum, camPos, game.lighting.time());
-    game.shippingContainers.draw(game.lighting, &frustum, camPos, game.lighting.time());
-    game.raisedRailway.draw(game.lighting, &frustum, camPos, game.lighting.time());
-    game.northFrontier.draw(game.lighting, &frustum, camPos, game.lighting.time());
-    game.repairBays.draw(game.lighting, &frustum, game.lighting.time());
-    game.allyFactory.drawScaffolding(game.lighting, game.lighting.time());
-    game.streetLights.draw(&frustum, &camPos);
-    game.billboards.queueFrames(game.lighting, &frustum, &camPos);
 
-    // Flush all queued foreground static meshes grouped by SurfaceKind (<= 8
-    // PBR/normal-map binds total) and GPU-instanced sculpted street props
-    // (<= 10 DrawMeshInstanced calls) BEFORE drawing the spatially tiled Arena
-    // ground so hardware Early-Z skips ground pixels hidden behind buildings!
+    game.repairBays.draw(game.lighting, &frustum, game.lighting.time(), &camPos);
+    bool allyFactoryVisible = false;
+    if (!hideBasementRooms) {
+        allyFactoryVisible =
+            frustum.intersectsSphere(game.allyFactory.factoryPos(), 28.0f);
+        if (allyFactoryVisible) {
+            game.allyFactory.drawScaffolding(game.lighting, game.lighting.time());
+        }
+        const Vector3 storageCenter{
+            (bm.storageRoomMinX + (bm.center.x - bm.halfX)) * 0.5f,
+            bm.floorY + 6.0f,
+            (bm.storageRoomMinZ + bm.storageRoomMaxZ) * 0.5f};
+        if (!bm.hasStorageSideRoom || frustum.intersectsSphere(storageCenter, 46.0f)) {
+            game.basementStorage.drawWorld(game.lighting, game.lighting.time());
+        }
+    }
+
+    // Queue Arena ground & basement tiles BEFORE flushStaticCubeMeshes() so
+    // ALL static opaque world geometry (city chunks, facilities, roads, terrain,
+    // and basement) shares ONE unified Hardware Depth-Only Z-Prepass + Direct-VAO
+    // Zero-Overdraw PBR Pass!
+    game.arena.draw(&game.lighting, &camPos, &frustum, /*flushImmediately=*/false);
     game.lighting.flushStaticCubeMeshes();
-    game.instancedProps.draw(game.lighting, &frustum, camPos);
-    game.arena.draw(&game.lighting, &camPos, &frustum);
-    game.billboards.drawFaces(game.lighting, &frustum, camPos, game.lighting.time());
+    if (!deepUnderground) {
+        game.instancedProps.draw(game.lighting, &frustum, camPos);
+    }
+    if (!deepUnderground) {
+        game.billboards.drawFaces(game.lighting, &frustum, camPos, game.lighting.time());
+    }
 
     game.drawPlayerJumpjet();
     game.drawDashTrails();
@@ -144,6 +189,14 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     }
     game.visibleRobotsScratch_.resize(writeIdx);
 
+    // Flush opaque world geometry first, then render the depth-tested sky dome
+    // so hardware Early-Z rejects all occluded sky/star pixels behind buildings
+    // and ground, then flush additive fixture/visor orbs cleanly over the sky!
+    game.lighting.flushOpaqueWorldPass();
+    if (!deepUnderground) {
+        game.lighting.drawSky(game.camera);
+        rlSetShader(game.lighting.getShader().id, game.lighting.getShader().locs);
+    }
     game.lighting.endWorldPass();
     if (game.profileEnabled_) {
         const double now = GetTime();
@@ -158,7 +211,9 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     for (const Game::VisibleRobotRef& vr : game.visibleRobotsScratch_) {
         vr.robot->draw(vr.lod);
     }
-    game.allyFactory.drawRig();
+    if (!hideBasementRooms && allyFactoryVisible) {
+        game.allyFactory.drawRig();
+    }
     game.salvageSystem.draw(&frustum, &camPos);
 
     game.lighting.clearNormalMap();
@@ -181,12 +236,28 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     // 3. Unlit additive world effects (lasers, explosions, beacons, base coils, torch cones).
     game.laserSystem.draw(camPos);
     game.salvageSystem.drawEffects(game.player.position, game.lighting.time());
-    game.shippingContainers.drawEffects(camPos, game.lighting.time());
-    game.repairBays.drawEffects(game.lighting.time());
-    game.allyFactory.drawEffects(game.lighting.time());
-    game.militaryBase.drawEffects(camPos, game.lighting.time());
-    game.southMilitaryBase.drawEffects(camPos, game.lighting.time());
-    game.northFrontier.drawEffects(camPos, game.lighting.time());
+    if (!deepUnderground) {
+        game.shippingContainers.drawEffects(camPos, game.lighting.time());
+    }
+    game.repairBays.drawEffects(game.lighting.time(), &camPos);
+    if (!hideBasementRooms) {
+        game.allyFactory.drawEffects(game.lighting.time());
+        game.basementJournal.drawEffects(game.lighting.time());
+        game.basementStorage.drawEffects(game.lighting.time());
+    }
+    if (!deepUnderground) {
+        if (game.militaryBase.enabled() &&
+            Vector3DistanceSqr(camPos, game.militaryBase.spec().center) < 420.0f * 420.0f) {
+            game.militaryBase.drawEffects(camPos, game.lighting.time());
+        }
+        if (game.southMilitaryBase.enabled() &&
+            Vector3DistanceSqr(camPos, game.southMilitaryBase.spec().center) < 420.0f * 420.0f) {
+            game.southMilitaryBase.drawEffects(camPos, game.lighting.time());
+        }
+        if (game.northFrontier.enabled() && camPos.z > 180.0f) {
+            game.northFrontier.drawEffects(camPos, game.lighting.time());
+        }
+    }
     game.drawVolumetricHeadlightCones(frustum);
 
     EndMode3D();
@@ -228,6 +299,9 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     game.worldMap.draw(game.player.position, game.player.yaw, game.repairBays);
     game.repairBays.drawUi(game.player, game.inventory);
     game.allyFactory.drawUi(game.inventory, game.companionAi_);
+    game.drawSkirmishAllyMenu();
+    game.basementJournal.drawUi();
+    game.basementStorage.drawUi(game.inventory);
     if (overlayMenu != nullptr && overlayMenu->isOpen()) {
         overlayMenu->draw();
     }

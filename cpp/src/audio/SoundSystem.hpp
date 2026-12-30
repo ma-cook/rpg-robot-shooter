@@ -18,6 +18,7 @@
  *   - medium_robot_destroyed.ogg   -> MediumRobotDestroyed
  *   - Large_robot_destroyed.ogg    -> LargeRobotDestroyed
  *   - titan_robot_destroyed.ogg    -> TitanRobotDestroyed
+ *   - footsteps.ogg                -> Footstep (last half of clip, all robot footsteps)
  *
  * Uses Sound aliases (LoadSoundAlias) for overlapping polyphony, 3D distance
  * attenuation + stereo panning relative to the camera listener, and rate
@@ -47,6 +48,7 @@ enum class WeaponSound : int {
     MediumRobotDestroyed,
     LargeRobotDestroyed,
     TitanRobotDestroyed,
+    Footstep,
     Count
 };
 
@@ -67,8 +69,13 @@ public:
 
     /** Load all weapon sound effects (safe to call even if audio device unavailable). */
     void init();
-    /** Unload all sound aliases and base sample buffers before CloseAudioDevice(). */
+    /** Stop active voices and detach from the shared sound bank cache. */
     void shutdown();
+
+    /** Begin decoding .ogg sound files across worker threads (pure CPU). */
+    static void startBackgroundPrewarm();
+    /** Unload process-wide cached sound banks once before CloseAudioDevice(). */
+    static void releaseProcessCache();
 
     /** Update 3D listener pose from the active camera each frame. */
     void setListener(const Camera3D& camera);
@@ -91,6 +98,8 @@ public:
         const int idx = static_cast<int>(kind);
         return (idx >= 0 && idx < kSoundKindCount) ? frameCounts_[idx] : 0u;
     }
+    /** Uncropped source frame count of footsteps.ogg (for verifying last-half crop). */
+    [[nodiscard]] unsigned int footstepSourceFrames() const { return footstepSourceFrames_; }
     [[nodiscard]] uint64_t playCount(WeaponSound kind) const {
         const int idx = static_cast<int>(kind);
         return (idx >= 0 && idx < kSoundKindCount) ? playCounts_[idx] : 0u;
@@ -107,6 +116,7 @@ private:
 
     std::array<SoundBank, kSoundKindCount> banks_{};
     std::array<unsigned int, kSoundKindCount> frameCounts_{};
+    unsigned int footstepSourceFrames_ = 0u;
     std::array<uint64_t, kSoundKindCount> playCounts_{};
     std::array<double, kSoundKindCount> lastPlayTime_{};
 

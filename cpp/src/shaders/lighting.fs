@@ -49,14 +49,13 @@ layout(std140) uniform LightBlock {
 };
 uniform int numPointLights;
 
-// Screen-space 16x12 tiled light culling block (std140, 16128 bytes — fits
-// within the GL 3.3 spec minimum of 16 KB while halving per-tile pixel area
-// vs 12x8 at 1920x1080). Each tile stores up to 20 light indices; a negative
-// count marks tile overflow and falls back seamlessly to the full active prefix.
+// Screen-space 16x12 tiled light culling block (std140, 9984 bytes — fits
+// comfortably in the GL 3.3 16 KB UBO budget). Each tile stores up to 12
+// highest-priority/nearest light indices for tight GPU fragment loop bounds.
 #define LIGHT_TILE_COLS 16
 #define LIGHT_TILE_ROWS 12
 #define LIGHT_TILE_COUNT 192
-#define LIGHT_TILE_SLOTS_VEC4 5
+#define LIGHT_TILE_SLOTS_VEC4 3
 layout(std140) uniform LightTileBlock {
     ivec4 tileCounts[48];                         // 192 counts (4 per ivec4)
     ivec4 tileIndices[LIGHT_TILE_COUNT * LIGHT_TILE_SLOTS_VEC4];
@@ -121,12 +120,13 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * (f2 * f2 * f);
 }
 
-float pointLightAttenuation(float dist, float radius) {
-    if (dist >= radius) return 0.0;
+float pointLightAttenuation(float dist, float distSq, float invRadius) {
+    float nd = dist * invRadius;
+    if (nd >= 1.0) return 0.0;
 
-    float attenuation = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
-    attenuation *= 1.0 - smoothstep(radius * 0.75, radius, dist);
-    return attenuation;
+    float inv = 1.0 / (1.0 + 0.09 * dist + 0.032 * distSq);
+    float edge = 1.0 - nd * nd;
+    return inv * edge * edge;
 }
 
 // Smooth collimated torch falloff for spotlights: normalized by radius so a
@@ -195,90 +195,17 @@ void main() {
         return;
     }
 
-    vec3 geomN = normalize(Normal);
-    vec3 V = viewDelta / max(fragDist, 0.0001);
-
-    // World-space macro variation breakup for lit static world surfaces:
-    // low-frequency tonal drift breaks repeating texture tile seams across
-    // wide sand dunes, asphalt avenues, and tall facades at ~2 ALU ops.
-    if (useVertexColor == 1) {
+    // World-space macro variation breakup for nearby static world surfaces
+    // (skipped past 120u where fog already softens distant tile contrast).
+    if (useVertexColor == 1 && fragDist < 120.0) {
         float macro = 0.92 + 0.05 * sin(FragPos.x * 0.043 + FragPos.z * 0.031)
                            + 0.04 * cos(FragPos.x * 0.017 - FragPos.z * 0.053 + FragPos.y * 0.08);
         albedo *= macro;
     }
 
-    // Distance-gated analytic normal perturbation: smooth fade from 52u..88u so
-    // looking up a tall 10-12 story building right in front of the player keeps
-    // full crisp normal-map wall detail from ground to roof without popping!
-    vec3 N = geomN;
-    if (fragDist < 88.0 && useNormalMap != 0) {
-        vec3 pN = perturbNormal(geomN, TexCoord);
-        float nFade = 1.0 - smoothstep(52.0, 88.0, fragDist);
-        N = normalize(mix(geomN, pN, nFade));
-    }
-
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    // Shiny robot metal (>= 0.70) uses a high-contrast dark-anodized chrome
-    // reflection model: minimal diffuse floor so dark armor stays deeply dark
-    // (clearly separated from matte concrete buildings), paired with crisp
-    // mirror-satin skyline reflections and sharp dual-lobe specular highlights.
-    bool isShinyMetal = (metallic >= 0.70);
-    float diffuseWeight = isShinyMetal ? 0.09 : (1.0 - metallic);
-    vec3 kD_base = (vec3(1.0) - F0) * diffuseWeight;
-    vec3 baseDiffuse = kD_base * albedo * (1.0 / PI);
-
-    // Per-fragment GGX constants (roughness-only): hoisted out of the light
-    // loop so each light skips the pow/r² chain. Matte surfaces (concrete,
-    // brick, asphalt, sidewalk, sand: roughness > 0.78, metallic < 0.05) skip
-    // the ~25-op Cook-Torrance specular block entirely, saving massive ALU on
-    // ~85% of screen pixels while keeping crisp PBR highlights on metal & mechs.
-    float specMaxDist = isShinyMetal ? 155.0 : 48.0;
-    bool allowSpecular = (metallic >= 0.05 || roughness <= 0.78) && fragDist < specMaxDist;
-    float effRough = isShinyMetal ? max(roughness * 0.78, 0.10) : roughness;
-    float a = effRough * effRough;
-    float a2 = a * a;
-    float rk = effRough + 1.0;
-    float k = (rk * rk) / 8.0;
-    float kSpecularRadiusFraction = isShinyMetal ? 0.95 : 0.55;
-
-    // Near-black night sky fill. Point lights do nearly all of the work.
-    vec3 Lo = ambientColor * ambientIntensity * albedo * (isShinyMetal ? 0.35 : (1.0 - metallic));
-    float NdotV = clamp(dot(N, V), 0.0, 1.0);
-
-    // Procedural night-city metallic IBL / skyline environment reflection.
-    // Gated exclusively to shiny metal (>= 0.70, i.e. robot skins & salvage)
-    // so world buildings/streets pay zero ALU cost.
-    if (isShinyMetal) {
-        vec3 R = reflect(-V, N);
-        float gloss = clamp(1.0 - effRough, 0.0, 1.0);
-        // Deep dark night-sky metallic reflection with crisp lunar glint:
-        // dark armor stays dark and glossy instead of washing out to grey.
-        vec3 skyRefl = mix(vec3(0.025, 0.045, 0.090), vec3(0.32, 0.46, 0.74),
-                           pow(clamp(R.y, 0.0, 1.0), 0.90));
-        float moonSpec = pow(max(dot(R, normalize(vec3(-0.38, 0.54, 0.75))), 0.0), 28.0);
-        skyRefl += vec3(1.60, 1.75, 2.05) * moonSpec * (0.45 + 0.55 * gloss);
-        // Deep obsidian ground reflection for strong metallic contrast.
-        vec3 groundRefl = mix(vec3(0.012, 0.014, 0.018), vec3(0.055, 0.050, 0.045),
-                              clamp(1.0 + R.y * 1.5, 0.0, 1.0));
-        vec3 envRefl = mix(groundRefl, skyRefl, smoothstep(-0.10, 0.12, R.y));
-
-        // Razor-sharp gleaming city-horizon specular ribbon across angled bevels.
-        float horizBand = exp(-abs(R.y) * 13.0);
-        float upperStripe = exp(-abs(R.y - 0.36) * 20.0);
-        float azWave = 0.45 + 0.55 * sin(R.x * 4.6 + R.z * 3.1) * cos(R.z * 3.6 - R.x * 2.5);
-        vec3 cityRibbon = mix(vec3(0.38, 0.70, 1.05), vec3(0.95, 0.68, 0.36),
-                              0.5 + 0.5 * sin(R.x * 2.6 - R.z * 3.4));
-        envRefl += cityRibbon * (horizBand * (0.65 + 0.95 * azWave) + upperStripe * 0.55) * gloss;
-
-        // Fresnel-weighted metallic mirror reflection + crisp silver grazing edge rim.
-        vec3 F_env = fresnelSchlick(NdotV, F0);
-        float rimPow = pow(max(1.0 - NdotV, 0.0), 3.6);
-        vec3 rimSheen = mix(F0, vec3(0.92, 0.96, 1.0), 0.72) * rimPow * (0.38 + 0.36 * horizBand);
-        Lo += envRefl * F_env * (0.55 + 0.55 * gloss) * metallic + rimSheen;
-    }
-
-    // Screen-space tiled light lookup: iterate only lights overlapping this
-    // pixel's tile (falls back to all active lights if disabled or overflowed).
+    // Screen-space tiled light lookup BEFORE normal-map fetch & PBR setup:
+    // completely unlit dark tiles (loopCount == 0) skip normal sampling, F0,
+    // GGX constants, and the light loop with identical visual output.
     int loopCount = numPointLights;
     bool useTile = false;
     int tileBase = 0;
@@ -296,18 +223,72 @@ void main() {
         }
     }
 
-    // 2.5D radial depth slice (16 slices over [0, fogEnd]) packed in the upper
-    // 16 bits of each tile entry so foreground fragments skip distant lights
-    // sharing the same screen tile in 1 integer bitwise AND.
+    // Near-black night sky fill shared identically by world geometry and robot
+    // meshes — actual map lights (streetlights, fixtures, headlights, lasers,
+    // explosions) perform all illumination with no self-lit robot ambient/IBL.
+    vec3 Lo = ambientColor * ambientIntensity * albedo * (1.0 - metallic);
+    if (loopCount == 0) {
+        vec3 color = Lo / (Lo + vec3(1.0));
+        color = sqrt(max(color, vec3(0.0)));
+        gl_FragColor = vec4(mix(color * ao, fogColor, fogFactor), 1.0);
+        return;
+    }
+
+    vec3 geomN = normalize(Normal);
+    vec3 V = viewDelta / max(fragDist, 0.0001);
+
+    // Distance-gated analytic normal perturbation: smooth fade from 36u..64u
+    // keeps close/mid walls crisp while saving normal-map fetches at range.
+    vec3 N = geomN;
+    if (fragDist < 64.0 && useNormalMap != 0) {
+        vec3 pN = perturbNormal(geomN, TexCoord);
+        float nFade = 1.0 - smoothstep(36.0, 64.0, fragDist);
+        N = normalize(mix(geomN, pN, nFade));
+    }
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    // Shiny robot metal (>= 0.70) responds strictly to actual lights in the
+    // map (no fake ambient/IBL fill): balanced anodized diffuse weight plus
+    // crisp dual-lobe metallic specular and light-driven grazing edge sheen.
+    bool isShinyMetal = (metallic >= 0.70);
+    float diffuseWeight = isShinyMetal ? 0.28 : (1.0 - metallic);
+    vec3 albedoInvPiDiff = albedo * (diffuseWeight * (1.0 / PI));
+    vec3 baseDiffuse = (vec3(1.0) - F0) * albedoInvPiDiff;
+
+    // Per-fragment GGX constants (roughness-only & view-only) hoisted out of
+    // the light loop so each light skips redundant pow/div chains. Matte
+    // surfaces (concrete, brick, asphalt, sidewalk, sand: roughness > 0.78,
+    // metallic < 0.05) skip Cook-Torrance specular completely.
+    float specMaxDist = isShinyMetal ? 155.0 : 48.0;
+    bool allowSpecular = (metallic >= 0.05 || roughness <= 0.78) && fragDist < specMaxDist;
+    float effRough = isShinyMetal ? max(roughness * 0.78, 0.10) : roughness;
+    float a = effRough * effRough;
+    float a2 = a * a;
+    float rk = effRough + 1.0;
+    float k = (rk * rk) / 8.0;
+    float oneMinusK = 1.0 - k;
+    float kSpecularRadiusFraction = isShinyMetal ? 0.95 : 0.55;
+
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+    float gV = NdotV / (NdotV * oneMinusK + k);
+    vec3 rimTerm = vec3(0.0);
+    if (isShinyMetal && allowSpecular) {
+        float edgeRim = pow(max(1.0 - NdotV, 0.0), 3.2);
+        rimTerm = mix(F0, vec3(0.90, 0.95, 1.0), 0.45) * (edgeRim * 0.22);
+    }
+
+    // 2.5D radial depth slice (20 slices over [0, fogEnd]) packed in the upper
+    // 20 bits (bits 12..31) of each tile entry so foreground fragments reject
+    // distant lights sharing the same screen tile in 1 integer bitwise AND.
     uint fragSliceBit =
-        1u << uint(clamp(int(fragDist * (16.0 / max(fogEnd, 1.0))), 0, 15) + 16);
+        1u << uint(clamp(int(fragDist * (20.0 / max(fogEnd, 1.0))), 0, 19) + 12);
 
     for (int iter = 0; iter < loopCount; iter++) {
         int i = iter;
         if (useTile) {
-            int entry = tileIndices[tileBase + (iter >> 2)][iter & 3];
-            if ((uint(entry) & fragSliceBit) == 0u) continue;
-            i = entry & 0xFFFF;
+            uint uEntry = uint(tileIndices[tileBase + (iter >> 2)][iter & 3]);
+            if ((uEntry & fragSliceBit) == 0u) continue;
+            i = int(uEntry & 0xFFFu);
         }
         vec4 posRadius = lights[i].posRadius;
         vec4 spotCosActive = lights[i].spotCosActive;
@@ -333,7 +314,7 @@ void main() {
 
         float baseAtten = isSpot
             ? spotLightAttenuation(dist, spotCosActive.z)
-            : pointLightAttenuation(dist, posRadius.w);
+            : pointLightAttenuation(dist, distSq, spotCosActive.z);
         float attenuation = baseAtten * spotDirFlicker.w * cone;
         if (attenuation <= 0.0) continue;
 
@@ -354,20 +335,20 @@ void main() {
             float VdotH = max(dot(V, H), 0.0);
 
             float D = DistributionGGX(NdotH, a2);
-            float G = GeometrySmith(NdotV, NdotL, k);
+            float gL = NdotL / (NdotL * oneMinusK + k);
+            float G = gV * gL;
             vec3 F = fresnelSchlick(VdotH, F0);
 
-            vec3 specular = (D * G * F) /
-                            (4.0 * NdotV * NdotL + 0.001);
+            float invDenom = 1.0 / (4.0 * NdotV * NdotL + 0.001);
+            vec3 specular = (D * G * invDenom) * F;
             if (isShinyMetal) {
-                // Dual-lobe polished+brushed metallic highlight: keeps razor-sharp
-                // mirror-chrome specular glints plus a sleek satin sheen.
-                float D_broad = DistributionGGX(NdotH, 0.11);
-                vec3 broadSpec = (D_broad * G * F) / (4.0 * NdotV * NdotL + 0.001);
-                specular = specular * 1.48 + broadSpec * 0.38;
+                // Dual-lobe polished+brushed metallic highlight plus hoisted
+                // light-driven grazing edge sheen.
+                float D_broad = DistributionGGX(NdotH, 0.16);
+                vec3 broadSpec = (D_broad * G * invDenom) * F;
+                specular = specular * 1.55 + broadSpec * 0.52 + rimTerm;
             }
-            vec3 kD = (vec3(1.0) - F) * diffuseWeight;
-            Lo += (kD * albedo * (1.0 / PI)) * radiance * effectiveNdotL +
+            Lo += ((vec3(1.0) - F) * albedoInvPiDiff) * radiance * effectiveNdotL +
                   specular * radiance * NdotL;
         } else {
             Lo += baseDiffuse * radiance * effectiveNdotL;

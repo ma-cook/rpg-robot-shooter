@@ -20,12 +20,12 @@ void TacticalMap::configure(const Arena* arena, const std::vector<Building>* bui
     arena_ = arena;
     buildings_ = buildings;
     highway_ = highway;
-    navHalfExtent_ = arena != nullptr ? arena->size() * 0.5f : 300.0f;
-    navMinZ_ = arena != nullptr ? arena->minZ() : -navHalfExtent_;
-    navMaxZ_ = arena != nullptr ? arena->maxZ() : navHalfExtent_;
-    // Keep about 400 nav cells across X at all world sizes. The large world
-    // uses 3 m cells; physical collision remains at full precision.
-    cellSize_ = arena != nullptr ? std::max(kCellSize, arena->size() / 400.0f)
+    navMinX_ = arena != nullptr ? arena->minX() : -300.0f;
+    navMaxX_ = arena != nullptr ? arena->maxX() : 300.0f;
+    navMinZ_ = arena != nullptr ? arena->minZ() : -300.0f;
+    navMaxZ_ = arena != nullptr ? arena->maxZ() : 300.0f;
+    // Keep ~400-450 nav cells across X at all world sizes so extended maps stay fast.
+    cellSize_ = arena != nullptr ? std::max(kCellSize, (navMaxX_ - navMinX_) / 450.0f)
                                  : kCellSize;
     ready_ = false;
     navigationRevision_ = std::numeric_limits<uint64_t>::max();
@@ -46,13 +46,13 @@ bool TacticalMap::deckWalkableCell(int cx, int cz) const {
 }
 
 Vector3 TacticalMap::cellCenter(int cx, int cz) const {
-    return Vector3{-navHalfExtent_ + (static_cast<float>(cx) + 0.5f) * cellSize_, 0.0f,
+    return Vector3{navMinX_ + (static_cast<float>(cx) + 0.5f) * cellSize_, 0.0f,
                    navMinZ_ + (static_cast<float>(cz) + 0.5f) * cellSize_};
 }
 
 bool TacticalMap::isWalkable(const Vector3& point) const {
     if (!ready_ || !arena_) return false;
-    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cx = static_cast<int>(std::floor((point.x - navMinX_) / cellSize_));
     const int cz = static_cast<int>(std::floor((point.z - navMinZ_) / cellSize_));
     if (!walkableCell(cx, cz)) return false;
     return !arena_->isBlockedXZ(point, kAgentRadius);
@@ -64,7 +64,7 @@ bool TacticalMap::isElevatedPosition(const Vector3& point) const {
 
 bool TacticalMap::isWalkableElevated(const Vector3& point) const {
     if (!ready_ || !arena_ || !hasElevated_) return false;
-    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cx = static_cast<int>(std::floor((point.x - navMinX_) / cellSize_));
     const int cz = static_cast<int>(std::floor((point.z - navMinZ_) / cellSize_));
     if (!deckWalkableCell(cx, cz)) return false;
     const float surface = cellHeight_[static_cast<size_t>(index(cx, cz))];
@@ -73,7 +73,7 @@ bool TacticalMap::isWalkableElevated(const Vector3& point) const {
 
 std::optional<Vector3> TacticalMap::snapToWalkable(const Vector3& point) const {
     if (!ready_) return std::nullopt;
-    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cx = static_cast<int>(std::floor((point.x - navMinX_) / cellSize_));
     const int cz = static_cast<int>(std::floor((point.z - navMinZ_) / cellSize_));
     const auto cell = nearestWalkableCell(cx, cz, kGridSearchRadius);
     if (!cell) return std::nullopt;
@@ -82,7 +82,7 @@ std::optional<Vector3> TacticalMap::snapToWalkable(const Vector3& point) const {
 
 std::optional<Vector3> TacticalMap::snapToWalkableElevated(const Vector3& point) const {
     if (!ready_ || !hasElevated_) return std::nullopt;
-    const int cx = static_cast<int>(std::floor((point.x + navHalfExtent_) / cellSize_));
+    const int cx = static_cast<int>(std::floor((point.x - navMinX_) / cellSize_));
     const int cz = static_cast<int>(std::floor((point.z - navMinZ_) / cellSize_));
     const auto cell = nearestDeckCell(cx, cz, kGridSearchRadius);
     if (!cell) return std::nullopt;
@@ -202,9 +202,9 @@ bool TacticalMap::findPath(const Vector3& from, const Vector3& to,
     pathOut.clear();
     if (!ready_) return false;
 
-    const int startCx = static_cast<int>(std::floor((from.x + navHalfExtent_) / cellSize_));
+    const int startCx = static_cast<int>(std::floor((from.x - navMinX_) / cellSize_));
     const int startCz = static_cast<int>(std::floor((from.z - navMinZ_) / cellSize_));
-    const int goalCx = static_cast<int>(std::floor((to.x + navHalfExtent_) / cellSize_));
+    const int goalCx = static_cast<int>(std::floor((to.x - navMinX_) / cellSize_));
     const int goalCz = static_cast<int>(std::floor((to.z - navMinZ_) / cellSize_));
 
     // Layer selection: a body on the highway (or already standing on a ramp
@@ -463,10 +463,10 @@ void TacticalMap::refreshIfNeeded(uint64_t navigationRevision,
             for (const DamageSystem::NavDirtyBox& box : dirtyBoxes) {
                 if (box.affectsElevated) anyElevated = true;
                 const int x0 = std::clamp(
-                    static_cast<int>(std::floor((box.min.x - pad + navHalfExtent_) / cellSize_)),
+                    static_cast<int>(std::floor((box.min.x - pad - navMinX_) / cellSize_)),
                     0, cellsX_ - 1);
                 const int x1 = std::clamp(
-                    static_cast<int>(std::floor((box.max.x + pad + navHalfExtent_) / cellSize_)),
+                    static_cast<int>(std::floor((box.max.x + pad - navMinX_) / cellSize_)),
                     0, cellsX_ - 1);
                 const int z0 = std::clamp(
                     static_cast<int>(std::floor((box.min.z - pad - navMinZ_) / cellSize_)),
@@ -544,7 +544,7 @@ void TacticalMap::stepRebuild(uint64_t navigationRevision) {
 }
 
 void TacticalMap::rebuildGrid() {
-    cellsX_ = std::max(1, static_cast<int>(std::ceil((navHalfExtent_ * 2.0f) / cellSize_)));
+    cellsX_ = std::max(1, static_cast<int>(std::ceil((navMaxX_ - navMinX_) / cellSize_)));
     cellsZ_ = std::max(1, static_cast<int>(std::ceil((navMaxZ_ - navMinZ_) / cellSize_)));
     walkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
     deckWalkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
@@ -552,15 +552,9 @@ void TacticalMap::rebuildGrid() {
     elevatedCells_.clear();
     hasElevated_ = false;
 
-    // --- Ground layer: walls + ground blockers via the arena's grid query ---
-    for (int cz = 0; cz < cellsZ_; ++cz) {
-        for (int cx = 0; cx < cellsX_; ++cx) {
-            const Vector3 center = cellCenter(cx, cz);
-            if (!arena_->isBlockedXZ(center, kAgentRadius)) {
-                walkable_[static_cast<size_t>(index(cx, cz))] = 1;
-            }
-        }
-    }
+    // --- Ground layer: fast direct box rasterization + parallel facility scan ---
+    arena_->fillGroundWalkableGrid(walkable_, cellsX_, cellsZ_,
+                                   navMinX_, navMinZ_, cellSize_, kAgentRadius);
 
     if (highway_ == nullptr) return;
     rebuildElevatedLayer();
@@ -583,7 +577,7 @@ void TacticalMap::rebuildElevatedLayer() {
     constexpr float kSurfaceMargin = 0.25f;
     constexpr float kMinElevatedSurface = 0.15f;
     const auto cellOfX = [&](float v) {
-        return static_cast<int>(std::floor((v + navHalfExtent_) / cellSize_));
+        return static_cast<int>(std::floor((v - navMinX_) / cellSize_));
     };
     const auto cellOfZ = [&](float v) {
         return static_cast<int>(std::floor((v - navMinZ_) / cellSize_));
@@ -699,42 +693,44 @@ void TacticalMap::rebuildCoverPoints() {
 }
 
 void TacticalMap::rebuildCoverIndex() {
-    coverGridDim_ = std::max(
-        1, static_cast<int>(std::ceil((navHalfExtent_ * 2.0f) / kCoverCellSize)));
-    coverGrid_.assign(static_cast<size_t>(coverGridDim_ * coverGridDim_), {});
+    coverGridCols_ = std::max(
+        1, static_cast<int>(std::ceil((navMaxX_ - navMinX_) / kCoverCellSize)));
+    coverGridRows_ = std::max(
+        1, static_cast<int>(std::ceil((navMaxZ_ - navMinZ_) / kCoverCellSize)));
+    coverGrid_.assign(static_cast<size_t>(coverGridCols_ * coverGridRows_), {});
     for (uint32_t i = 0; i < static_cast<uint32_t>(coverPoints_.size()); ++i) {
         const Vector3& p = coverPoints_[i].position;
         const int gx = std::clamp(
-            static_cast<int>(std::floor((p.x + navHalfExtent_) / kCoverCellSize)),
-            0, coverGridDim_ - 1);
+            static_cast<int>(std::floor((p.x - navMinX_) / kCoverCellSize)),
+            0, coverGridCols_ - 1);
         const int gz = std::clamp(
-            static_cast<int>(std::floor((p.z + navHalfExtent_) / kCoverCellSize)),
-            0, coverGridDim_ - 1);
-        coverGrid_[static_cast<size_t>(gz * coverGridDim_ + gx)].push_back(i);
+            static_cast<int>(std::floor((p.z - navMinZ_) / kCoverCellSize)),
+            0, coverGridRows_ - 1);
+        coverGrid_[static_cast<size_t>(gz * coverGridCols_ + gx)].push_back(i);
     }
 }
 
 void TacticalMap::queryCoverPoints(const Vector3& center, float radius,
                                    std::vector<CoverPoint>& out) const {
     out.clear();
-    if (coverGridDim_ <= 0 || coverPoints_.empty()) return;
+    if (coverGridCols_ <= 0 || coverGridRows_ <= 0 || coverPoints_.empty()) return;
     const int x0 = std::clamp(
-        static_cast<int>(std::floor((center.x - radius + navHalfExtent_) / kCoverCellSize)),
-        0, coverGridDim_ - 1);
+        static_cast<int>(std::floor((center.x - radius - navMinX_) / kCoverCellSize)),
+        0, coverGridCols_ - 1);
     const int x1 = std::clamp(
-        static_cast<int>(std::floor((center.x + radius + navHalfExtent_) / kCoverCellSize)),
-        0, coverGridDim_ - 1);
+        static_cast<int>(std::floor((center.x + radius - navMinX_) / kCoverCellSize)),
+        0, coverGridCols_ - 1);
     const int z0 = std::clamp(
-        static_cast<int>(std::floor((center.z - radius + navHalfExtent_) / kCoverCellSize)),
-        0, coverGridDim_ - 1);
+        static_cast<int>(std::floor((center.z - radius - navMinZ_) / kCoverCellSize)),
+        0, coverGridRows_ - 1);
     const int z1 = std::clamp(
-        static_cast<int>(std::floor((center.z + radius + navHalfExtent_) / kCoverCellSize)),
-        0, coverGridDim_ - 1);
+        static_cast<int>(std::floor((center.z + radius - navMinZ_) / kCoverCellSize)),
+        0, coverGridRows_ - 1);
     const float rSq = radius * radius;
     for (int gz = z0; gz <= z1; ++gz) {
         for (int gx = x0; gx <= x1; ++gx) {
             for (const uint32_t idx :
-                 coverGrid_[static_cast<size_t>(gz * coverGridDim_ + gx)]) {
+                 coverGrid_[static_cast<size_t>(gz * coverGridCols_ + gx)]) {
                 const CoverPoint& cp = coverPoints_[idx];
                 const float dx = cp.position.x - center.x;
                 const float dz = cp.position.z - center.z;

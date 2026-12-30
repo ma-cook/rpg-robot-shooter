@@ -200,6 +200,7 @@ private:
     bool poweredUp_ = false;
     AllyCommandMode mode_ = AllyCommandMode::Docked;
     bool sparePartsTaken_ = false;
+    std::vector<ItemId> sparePartsRemaining_;
 
     bool terminalOpen_ = false;
     bool warningOpen_ = false;

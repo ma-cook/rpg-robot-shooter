@@ -334,7 +334,7 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
             const SurfaceSubMeshes& sub = useMidLod ? chunk.midLodMeshes : chunk.nearMeshes;
             for (int si = 0; si < kSurfaceKindCount; ++si) {
                 for (const Mesh& m : sub.meshes[si]) {
-                    lighting.queueStaticCubeMesh(m, static_cast<SurfaceKind>(si));
+                    lighting.queueStaticCubeMesh(m, static_cast<SurfaceKind>(si), useMidLod);
                 }
             }
             ++lastDrawnChunks_;

@@ -209,8 +209,8 @@ void DebrisSystem::update(float dt, const std::vector<Vector3>& robotPositions) 
             chunk.position = Vector3Add(chunk.position, Vector3Scale(chunk.velocity, dt));
             chunk.rotation = Vector3Add(chunk.rotation, Vector3Scale(chunk.spin, dt));
 
-            // Ground bounce/settle (surface at y = 0, underground basement at y = -14.4).
-            const float floorY = (chunk.position.y < -0.5f) ? -14.4f : 0.0f;
+            // Ground bounce/settle (surface at y = 0, deep craters/basement down to -24.0).
+            const float floorY = (chunk.position.y < -0.5f) ? -24.0f : 0.0f;
             if (chunk.position.y < floorY + chunk.half) {
                 chunk.position.y = floorY + chunk.half;
                 if (chunk.velocity.y < -1.5f) {
@@ -228,7 +228,7 @@ void DebrisSystem::update(float dt, const std::vector<Vector3>& robotPositions) 
 
         // --- Lifetime: shrink out at the end, then despawn --------------------
         const float remaining = kChunkLifetime - chunk.age;
-        if (remaining <= 0.0f || chunk.position.y < -25.0f) {
+        if (remaining <= 0.0f || chunk.position.y < -48.0f) {
             removeChunkAt(i);
             continue;
         }

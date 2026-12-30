@@ -111,6 +111,7 @@ private:
     bool isOval_ = false;
     bool hasCrossBranch_ = false;
     float crossBranchHalfW_ = 9.0f;
+    std::vector<HighwaySpurSpec> spurs_;
     Vector3 ringCenter_{};
     float ringRadiusX_ = 0.0f;
     float ringRadiusZ_ = 0.0f;

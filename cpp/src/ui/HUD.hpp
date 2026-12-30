@@ -15,10 +15,19 @@ struct HudTarget {
     const char* classTag = nullptr;
 };
 
+/** Following allied companion robot sectional health & shield HUD widget (top-left). */
+struct HudFollowingAlly {
+    PartVitals parts[static_cast<int>(RobotPart::Count)]{};
+    float shield = 0.0f;
+    float maxShield = 0.0f;
+    bool visible = false;
+    const char* label = "ALLY SR2";
+};
+
 /** Screen-space missile weapons-lock tracking square + lock-on meter underneath. */
 struct HudMissileLock {
     bool active = false;        // true while acquiring lock or locked onto a target
-    bool locked = false;        // true when full 3.0s weapons lock achieved
+    bool locked = false;        // true when full 1.0s weapons lock achieved
     bool losingLock = false;    // true when off-target inside grace/re-acquire window
     bool onScreen = false;      // projected target is in front of the camera
     Vector2 screenCenter{};     // 2D screen position of the target
@@ -29,6 +38,19 @@ struct HudMissileLock {
     float distance = 0.0f;      // range to target (up to 500u)
     float cooldownReady = 1.0f; // 0..1 missile pod reload readiness
     bool equipped = false;      // player has a shoulder missile pod equipped
+};
+
+/** Bottom-of-HUD reactor crouch-charge loading bar & active 60s weapon buff pills. */
+struct HudPowerCharge {
+    bool charging = false;
+    ReactorChargeType chargingType = ReactorChargeType::None;
+    float chargeFrac = 0.0f;  // 0..1 over 3.0s
+    int laserTier = 0;
+    float laserRemaining = 0.0f;
+    int rocketTier = 0;
+    float rocketRemaining = 0.0f;
+    int missileTier = 0;
+    float missileRemaining = 0.0f;
 };
 
 /** World-space XZ rectangle shown on the minimap (building, deck strip...). */
@@ -70,6 +92,26 @@ public:
     void setMissileLock(const HudMissileLock& lockState) { missileLock_ = lockState; }
     [[nodiscard]] const HudMissileLock& missileLock() const { return missileLock_; }
 
+    /** Reactor power-charge crouch loading bar & active weapon overcharge buffs. */
+    void setPowerCharge(const HudPowerCharge& chargeState) { powerCharge_ = chargeState; }
+    [[nodiscard]] const HudPowerCharge& powerCharge() const { return powerCharge_; }
+
+    /** Screen-edge translucent hit glow (green = shield hit, red = body hit with shields down). */
+    void setHitEdgeGlow(float shieldIntensity, float bodyIntensity) {
+        hitEdgeGlowShield_ = std::clamp(shieldIntensity, 0.0f, 1.0f);
+        hitEdgeGlowBody_ = std::clamp(bodyIntensity, 0.0f, 1.0f);
+    }
+    [[nodiscard]] float hitEdgeGlowShield() const { return hitEdgeGlowShield_; }
+    [[nodiscard]] float hitEdgeGlowBody() const { return hitEdgeGlowBody_; }
+
+    /** Live mech ground speed converted from units/sec to km/h (bottom-left HUD). */
+    void setSpeedKmh(float kmh) { speedKmh_ = std::max(0.0f, kmh); }
+    [[nodiscard]] float speedKmh() const { return speedKmh_; }
+
+    /** Following allied robot sectional health icon shown in top-left HUD. */
+    void setFollowingAlly(const HudFollowingAlly& ally) { followingAlly_ = ally; }
+    [[nodiscard]] const HudFollowingAlly& followingAlly() const { return followingAlly_; }
+
     /** New-game RPG experience level and bar (hidden when `visible` is false). */
     void setExperience(bool visible, int level, int currentExp, int nextLevelExp,
                        bool maxLevel);
@@ -109,6 +151,9 @@ public:
         return action;
     }
 
+    /** World-unit detection radius shown on the 220px round minimap (75u + 150u = 225u). */
+    static constexpr float kMinimapRange = kSensorRange + 150.0f;
+
     // Test accessors.
     [[nodiscard]] const std::vector<MinimapBlip>& lastMinimapBlips() const {
         return minimapBlips_;
@@ -120,10 +165,13 @@ public:
 private:
     void drawRobotDiagram(float x, float y, const PartVitals* parts) const;
     void drawMinimap();
+    void drawHitEdgeGlow() const;
     void ensureMinimapResources() const;
+    void ensureHitGlowResources() const;
 
     PartVitals playerParts_[static_cast<int>(RobotPart::Count)]{};
     HudTarget target_{};
+    HudFollowingAlly followingAlly_{};
     float playerShield_ = 0.0f;
     float playerMaxShield_ = 0.0f;
     float jumpjetFuel_ = 0.0f;
@@ -136,6 +184,8 @@ private:
     float maxEnergy_ = 0.0f;
     float rocketReady_ = -1.0f;  // < 0 hides the rocket row
     HudMissileLock missileLock_{};
+    HudPowerCharge powerCharge_{};
+    float speedKmh_ = 0.0f;
     bool pointerLocked_ = false;
     bool gameOver_ = false;
     bool allowRespawn_ = false;
@@ -181,6 +231,15 @@ private:
     mutable Vector3 minimapLastFocus_{};
     mutable float minimapLastYaw_ = 0.0f;
     mutable size_t minimapLastBlipCount_ = 0;
+
+    // Translucent screen-edge weapon-hit glow (green = shields hit, red = body hit).
+    float hitEdgeGlowShield_ = 0.0f;
+    float hitEdgeGlowBody_ = 0.0f;
+    mutable Shader hitGlowShader_{};
+    mutable int hitGlowColorLoc_ = -1;
+    mutable int hitGlowInvSizeLoc_ = -1;
+    mutable int hitGlowTimeLoc_ = -1;
+    mutable bool hitGlowLoaded_ = false;
 
     void unloadMinimapResources();
 };

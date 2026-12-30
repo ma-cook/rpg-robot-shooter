@@ -82,7 +82,9 @@ void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& 
     arenaSize_ = std::max(100.0f, layout.arenaSize);
     northExtension_ = std::max(0.0f, layout.northExtension);
     southExtension_ = std::max(0.0f, layout.southExtension);
+    eastExtension_ = std::max(0.0f, layout.eastExtension);
     roads_ = layout.roads;
+    craters_ = layout.craters;
     circularRoad_ = layout.circularRoad;
     centralTower_ = layout.centralTower;
     highway_ = layout.highway;
@@ -119,16 +121,17 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
     if (exploredMask_.empty()) return;
 
     const float half = arenaSize_ * 0.5f;
+    const float totalX = arenaSize_ + eastExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float zMax = half + northExtension_;
-    const float invX = 1.0f / arenaSize_;
+    const float invX = 1.0f / totalX;
     const float invZ = 1.0f / totalZ;
-    const float cellWorld = std::max(arenaSize_, totalZ) / static_cast<float>(kFogGridSize);
+    const float cellWorld = std::max(totalX, totalZ) / static_cast<float>(kFogGridSize);
     // Feather 2 cells along the 200u circular rim for a clean antialiased border.
     const float feather = cellWorld * 1.8f;
     const float outerR = kRevealRadius + feather;
 
-    // Map coordinates: u = (half - worldX) / arenaSize (-X is East/Right),
+    // Map coordinates: u = (half - worldX) / totalX (-X is East/Right),
     //                  v = (zMax - worldZ) / totalZ (+Z is North/Up).
     const float centerU = (half - worldX) * invX;
     const float centerV = (zMax - worldZ) * invZ;
@@ -161,7 +164,7 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
             if (cell == 255) continue;
 
             const float u = (static_cast<float>(px) + 0.5f) / static_cast<float>(kFogGridSize);
-            const float wx = half - u * arenaSize_;
+            const float wx = half - u * totalX;
             const float dx = wx - worldX;
             const float distSq = dx * dx + dzSq;
             if (distSq >= outerRSq) continue;
@@ -245,9 +248,10 @@ void WorldMap::restoreRevealPoints(const std::vector<Vector2>& points) {
 bool WorldMap::isExplored(float worldX, float worldZ) const {
     if (exploredMask_.empty()) return false;
     const float half = arenaSize_ * 0.5f;
+    const float totalX = arenaSize_ + eastExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float zMax = half + northExtension_;
-    const float u = (half - worldX) / arenaSize_;
+    const float u = (half - worldX) / totalX;
     const float v = (zMax - worldZ) / totalZ;
     const int px = std::clamp(static_cast<int>(u * static_cast<float>(kFogGridSize)),
                               0, kFogGridSize - 1);
@@ -268,9 +272,10 @@ float WorldMap::exploredFraction() const {
 Vector2 WorldMap::worldToMapPixel(float worldX, float worldZ,
                                   const Rectangle& mapRect) const {
     const float half = arenaSize_ * 0.5f;
+    const float totalX = arenaSize_ + eastExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float zMax = half + northExtension_;
-    const float u = (half - worldX) / arenaSize_;
+    const float u = (half - worldX) / totalX;
     const float v = (zMax - worldZ) / totalZ;
     return Vector2{
         mapRect.x + u * mapRect.width,
@@ -355,12 +360,15 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     DrawText(closeHint, static_cast<int>(px + panelW - kPad - static_cast<float>(closeW)),
              static_cast<int>(py + 15.0f), 12, kTitleColor);
 
-    // Map canvas rectangle (preserves exact world aspect ratio with north & south extensions).
+    // Map canvas rectangle (preserves exact world aspect ratio with east, north & south extensions).
+    const float totalX = arenaSize_ + eastExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
-    const float mapH = mapSide;
-    const float mapW = mapH * (arenaSize_ / totalZ);
-    const Rectangle mapRect{px + (panelW - mapW) * 0.5f, py + kHeaderH + kPad, mapW, mapH};
-    const float scale = mapW / arenaSize_;
+    const float scale = std::min(mapSide / totalX, mapSide / totalZ);
+    const float mapW = totalX * scale;
+    const float mapH = totalZ * scale;
+    const Rectangle mapRect{px + (panelW - mapW) * 0.5f,
+                            py + kHeaderH + kPad + (mapSide - mapH) * 0.5f,
+                            mapW, mapH};
 
     BeginScissorMode(static_cast<int>(mapRect.x), static_cast<int>(mapRect.y),
                      static_cast<int>(mapRect.width), static_cast<int>(mapRect.height));
@@ -368,24 +376,41 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     // 1. Wasteland base ground + 100-unit coordinate grid.
     DrawRectangleRec(mapRect, kGroundSand);
     const float half = arenaSize_ * 0.5f;
+    const float xEastMin = -half - eastExtension_;
     const float zMin = -half - southExtension_;
     const float zMax = half + northExtension_;
+    if (eastExtension_ > 1.0f) {
+        const Vector2 wTL = worldToMapPixel(-half, half, mapRect);
+        const Vector2 wBR = worldToMapPixel(xEastMin, -half, mapRect);
+        DrawRectangleRec(Rectangle{wTL.x, wTL.y, wBR.x - wTL.x, wBR.y - wTL.y},
+                         Color{28, 25, 22, 255});
+    }
     for (float coord = std::ceil(zMin / 100.0f) * 100.0f; coord < zMax; coord += 100.0f) {
-        const Vector2 h0 = worldToMapPixel(-half, coord, mapRect);
+        const Vector2 h0 = worldToMapPixel(xEastMin, coord, mapRect);
         const Vector2 h1 = worldToMapPixel(half, coord, mapRect);
         DrawLineEx(h0, h1, 1.0f, kGridLine);
     }
-    for (float coord = -half + 100.0f; coord < half; coord += 100.0f) {
+    for (float coord = std::ceil(xEastMin / 100.0f) * 100.0f; coord < half; coord += 100.0f) {
         const Vector2 v0 = worldToMapPixel(coord, zMin, mapRect);
         const Vector2 v1 = worldToMapPixel(coord, zMax, mapRect);
         DrawLineEx(v0, v1, 1.0f, kGridLine);
+    }
+
+    // 1a. East Wasteland impact craters (dark blasted basins + scorched rims).
+    for (const CraterSpec& c : craters_) {
+        const Vector2 cp = worldToMapPixel(c.position.x, c.position.z, mapRect);
+        const float rPx = std::max(2.0f, c.radius * scale);
+        DrawCircleV(cp, rPx * 1.12f, Color{58, 48, 38, 175});
+        DrawCircleV(cp, rPx * 0.88f, Color{18, 16, 15, 225});
+        DrawCircleLines(static_cast<int>(cp.x), static_cast<int>(cp.y),
+                        rPx, Color{118, 96, 74, 170});
     }
 
     // 1b. Northern Frontier: Deep E-W Canyon chasm, Mountain Range, Bridge & Blocked Tunnel.
     if (northFrontier_.enabled) {
         // Deep canyon gorge band.
         const Vector2 cTL = worldToMapPixel(half, northFrontier_.northRimZ, mapRect);
-        const Vector2 cBR = worldToMapPixel(-half, northFrontier_.southRimZ, mapRect);
+        const Vector2 cBR = worldToMapPixel(xEastMin, northFrontier_.southRimZ, mapRect);
         DrawRectangleRec(Rectangle{cTL.x, cTL.y, cBR.x - cTL.x, cBR.y - cTL.y},
                          Color{16, 14, 14, 255});
         DrawLineEx(Vector2{cTL.x, cTL.y}, Vector2{cBR.x, cTL.y}, 1.5f, Color{148, 114, 78, 220});
@@ -393,7 +418,7 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
 
         // Northern mountain range massif band.
         const Vector2 mTL = worldToMapPixel(half, northFrontier_.northLimitZ, mapRect);
-        const Vector2 mBR = worldToMapPixel(-half, northFrontier_.mountainStartZ, mapRect);
+        const Vector2 mBR = worldToMapPixel(xEastMin, northFrontier_.mountainStartZ, mapRect);
         DrawRectangleRec(Rectangle{mTL.x, mTL.y, mBR.x - mTL.x, mBR.y - mTL.y},
                          Color{58, 62, 68, 255});
         DrawLineEx(Vector2{mTL.x, mBR.y}, Vector2{mBR.x, mBR.y}, 1.6f, Color{138, 148, 162, 220});
@@ -447,6 +472,42 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                        Color{88, 242, 162, 255});
             DrawCircleLines(static_cast<int>(afp.x), static_cast<int>(afp.y), 7.0f,
                             Color{210, 255, 232, 230});
+        }
+        if (basement_.hasStorageSideRoom) {
+            const Vector2 stTL = worldToMapPixel(basement_.storageRoomMaxX, basement_.storageRoomMaxZ, mapRect);
+            const Vector2 stBR = worldToMapPixel(basement_.storageRoomMinX, basement_.storageRoomMinZ, mapRect);
+            const Rectangle stRect{stTL.x, stTL.y, stBR.x - stTL.x, stBR.y - stTL.y};
+            DrawRectangleRec(stRect, kBasementFill);
+            DrawRectangleLinesEx(stRect, 1.2f, kBasementOutline);
+            const Vector2 stMid = worldToMapPixel(
+                (basement_.storageRoomMinX + basement_.storageRoomMaxX) * 0.5f,
+                basement_.storageDoorCenterZ, mapRect);
+            DrawRectangle(static_cast<int>(stMid.x - 4.0f), static_cast<int>(stMid.y - 4.0f),
+                          8, 8, Color{242, 178, 68, 245});
+        }
+        if (basement_.hasCommandSideRoom) {
+            const Vector2 cTL = worldToMapPixel(basement_.commandRoomMaxX, basement_.commandRoomMaxZ, mapRect);
+            const Vector2 cBR = worldToMapPixel(basement_.commandRoomMinX, basement_.commandRoomMinZ, mapRect);
+            const Rectangle cRect{cTL.x, cTL.y, cBR.x - cTL.x, cBR.y - cTL.y};
+            DrawRectangleRec(cRect, kBasementFill);
+            DrawRectangleLinesEx(cRect, 1.2f, kBasementOutline);
+            const Vector2 cMid = worldToMapPixel(basement_.commandConsolePos.x,
+                                                 basement_.commandConsolePos.z, mapRect);
+            DrawRectangle(static_cast<int>(cMid.x - 4.0f), static_cast<int>(cMid.y - 4.0f),
+                          8, 8, Color{64, 224, 255, 245});
+        }
+        if (basement_.hasMediumFactorySideRoom) {
+            const Vector2 mTL = worldToMapPixel(basement_.mediumRoomMaxX, basement_.mediumRoomMaxZ, mapRect);
+            const Vector2 mBR = worldToMapPixel(basement_.mediumRoomMinX, basement_.mediumRoomMinZ, mapRect);
+            const Rectangle mRect{mTL.x, mTL.y, mBR.x - mTL.x, mBR.y - mTL.y};
+            DrawRectangleRec(mRect, kBasementFill);
+            DrawRectangleLinesEx(mRect, 1.2f, kBasementOutline);
+            const Vector2 mfp = worldToMapPixel(basement_.mediumFactoryPos.x,
+                                                basement_.mediumFactoryPos.z, mapRect);
+            DrawCircle(static_cast<int>(mfp.x), static_cast<int>(mfp.y), 5.0f,
+                       Color{72, 232, 152, 240});
+            DrawCircleLines(static_cast<int>(mfp.x), static_cast<int>(mfp.y), 8.0f,
+                            Color{242, 186, 76, 230});
         }
     }
 
@@ -503,6 +564,27 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
             const float bPx = std::max(2.2f, highway_.crossBranchWidth * scale);
             DrawLineEx(hE, hW, bPx + 1.4f, kHighwayRail);
             DrawLineEx(hE, hW, bPx, kHighwayDeck);
+        }
+        // Outward diagonal corner highway extensions (NW, NE, SE, SW) + collapsed ends.
+        for (const HighwaySpurSpec& spur : highway_.spurs) {
+            const float dx = spur.end.x - spur.start.x;
+            const float dz = spur.end.z - spur.start.z;
+            const float len = std::hypot(dx, dz);
+            if (len < 10.0f) continue;
+            const float intactFrac = std::clamp(1.0f - spur.collapsedEndLength / len, 0.2f, 0.98f);
+            const float midX = spur.start.x + dx * intactFrac;
+            const float midZ = spur.start.z + dz * intactFrac;
+            const Vector2 pStart = worldToMapPixel(spur.start.x, spur.start.z, mapRect);
+            const Vector2 pBreak = worldToMapPixel(midX, midZ, mapRect);
+            const Vector2 pEnd = worldToMapPixel(spur.end.x, spur.end.z, mapRect);
+            const float sPx = std::max(2.2f, spur.width * scale);
+            DrawLineEx(pStart, pBreak, sPx + 1.4f, kHighwayRail);
+            DrawLineEx(pStart, pBreak, sPx, kHighwayDeck);
+            // Dashed / darkened collapsed highway section at the map edge.
+            const Vector2 pMidColl = Vector2Lerp(pBreak, pEnd, 0.45f);
+            DrawLineEx(pBreak, pMidColl, sPx * 0.85f, Color{112, 92, 78, 220});
+            DrawLineEx(Vector2Lerp(pBreak, pEnd, 0.62f), pEnd, sPx * 0.72f,
+                       Color{96, 78, 68, 195});
         }
         // Curved highway on/off ramps.
         for (const HighwayRampSpec& ramp : highway_.ramps) {

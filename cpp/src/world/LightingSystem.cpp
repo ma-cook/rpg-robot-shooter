@@ -16,6 +16,12 @@
 // resolve through wglGetProcAddress once the context is current.
 extern "C" __declspec(dllimport) void __stdcall glGetIntegerv(unsigned int pname,
                                                               int* params);
+extern "C" __declspec(dllimport) void __stdcall glColorMask(unsigned char r,
+                                                            unsigned char g,
+                                                            unsigned char b,
+                                                            unsigned char a);
+extern "C" __declspec(dllimport) void __stdcall glDepthFunc(unsigned int func);
+extern "C" __declspec(dllimport) void __stdcall glDepthMask(unsigned char flag);
 extern "C" __declspec(dllimport) void* __stdcall wglGetProcAddress(
     const char* name);
 
@@ -26,8 +32,27 @@ constexpr unsigned int kGlStreamDraw = 0x88E0u;
 constexpr unsigned int kGlMaxUniformBlockSize = 0x8A30u;
 constexpr unsigned int kGlUniformBlockDataSize = 0x8A40u;
 constexpr unsigned int kGlInvalidIndex = 0xFFFFFFFFu;
+constexpr unsigned int kGlLess = 0x0201u;
+constexpr unsigned int kGlLequal = 0x0203u;
 /** std140 record size: 4 parallel vec4 arrays, 16 floats = 64 bytes/light. */
 constexpr int kLightStrideFloats = 16;
+
+// Lightweight depth-only Z-prepass shader sharing exact `invariant gl_Position`
+// with lighting.vs so the hardware Early-Z pass produces bit-identical depth.
+const char* const kDepthOnlyVs = R"(#version 330
+invariant gl_Position;
+layout(location = 0) in vec3 vertexPosition;
+uniform mat4 matModel;
+uniform mat4 matView;
+uniform mat4 matProjection;
+void main() {
+    vec4 worldPos = matModel * vec4(vertexPosition, 1.0);
+    gl_Position = matProjection * matView * worldPos;
+}
+)";
+const char* const kDepthOnlyFs = R"(#version 330
+void main() {}
+)";
 
 // Function pointer types for the resolved core GL 3.3 entry points.
 using PFN_glGenBuffers = void (__stdcall*)(int n, unsigned int* buffers);
@@ -161,8 +186,41 @@ LightingSystem::~LightingSystem() {
         tileUbo_ = 0;
     }
     surfaceTextures_.shutdown();
-    if (instancedShader_.id != 0) UnloadShader(instancedShader_);
-    UnloadShader(shader_);
+    // Compiled shaders stay cached process-wide across matches (freed cleanly in
+    // LightingSystem::releaseProcessCache() before CloseWindow()).
+    depthOnlyShader_ = Shader{};
+    instancedShader_ = Shader{};
+    shader_ = Shader{};
+}
+
+namespace {
+struct CachedLightingShaders {
+    Shader mainShader{};
+    Shader depthOnlyShader{};
+    Shader instancedShader{};
+    int lightCapacity = 0;
+    int blockSize = 16384;
+    bool valid = false;
+};
+CachedLightingShaders gCachedLightingShaders{};
+}  // namespace
+
+void LightingSystem::releaseProcessCache() {
+    SurfaceTextures::releaseProcessCache();
+    if (gCachedLightingShaders.depthOnlyShader.id != 0) {
+        UnloadShader(gCachedLightingShaders.depthOnlyShader);
+        gCachedLightingShaders.depthOnlyShader = Shader{};
+    }
+    if (gCachedLightingShaders.instancedShader.id != 0) {
+        UnloadShader(gCachedLightingShaders.instancedShader);
+        gCachedLightingShaders.instancedShader = Shader{};
+    }
+    if (gCachedLightingShaders.mainShader.id != 0) {
+        UnloadShader(gCachedLightingShaders.mainShader);
+        gCachedLightingShaders.mainShader = Shader{};
+    }
+    gCachedLightingShaders.lightCapacity = 0;
+    gCachedLightingShaders.valid = false;
 }
 
 void LightingSystem::init() {
@@ -207,37 +265,43 @@ void LightingSystem::init() {
     // runs).
     constexpr int kLightBytes = kLightStrideFloats * static_cast<int>(sizeof(float));
     int blockSize = 16384;  // GL 3.3 spec minimum
-    glGetIntegerv(kGlMaxUniformBlockSize, &blockSize);
-    if (blockSize <= 0) blockSize = 16384;
+    if (gCachedLightingShaders.valid && gCachedLightingShaders.mainShader.id != 0) {
+        shader_ = gCachedLightingShaders.mainShader;
+        lightCapacity_ = gCachedLightingShaders.lightCapacity;
+        blockSize = gCachedLightingShaders.blockSize;
+    } else {
+        glGetIntegerv(kGlMaxUniformBlockSize, &blockSize);
+        if (blockSize <= 0) blockSize = 16384;
 
-    // Compile at the largest capacity the block allows, halving on failure.
-    // The probe is a hint only: some drivers (remote/software GL) report tiny
-    // budgets while happily linking much larger blocks, so the request never
-    // drops below the previously-proven 64-light baseline — a genuinely
-    // overloaded driver just fails the link and the ladder steps down. A
-    // failed build is never accepted: falling back to raylib's default
-    // shader is what rendered the whole map fullbright once before.
-    int capacity = std::clamp(std::max(blockSize / kLightBytes, 64), kMinPointLights,
-                              kMaxPointLightsHard);
-    Shader candidate{};
-    bool adopted = false;
-    while (capacity >= kMinPointLights) {
-        candidate = buildLightingShader(vsPath, fsPath, capacity);
-        if (candidate.id != 0) {
-            adopted = true;
-            break;
+        // Compile at the largest capacity the block allows, halving on failure.
+        int capacity = std::clamp(std::max(blockSize / kLightBytes, 64), kMinPointLights,
+                                  kMaxPointLightsHard);
+        Shader candidate{};
+        bool adopted = false;
+        while (capacity >= kMinPointLights) {
+            candidate = buildLightingShader(vsPath, fsPath, capacity);
+            if (candidate.id != 0) {
+                adopted = true;
+                break;
+            }
+            TraceLog(LOG_WARNING,
+                     "LIGHTING: shader failed at %d lights; retrying smaller", capacity);
+            capacity /= 2;
         }
-        TraceLog(LOG_WARNING,
-                 "LIGHTING: shader failed at %d lights; retrying smaller", capacity);
-        capacity /= 2;
+        if (!adopted) {
+            TraceLog(LOG_ERROR,
+                     "LIGHTING: no working light capacity (%d..%d) - keeping last attempt",
+                     kMinPointLights, capacity);
+        }
+        shader_ = candidate;
+        lightCapacity_ = std::max(kMinPointLights, capacity);
+        if (shader_.id != 0) {
+            gCachedLightingShaders.mainShader = shader_;
+            gCachedLightingShaders.lightCapacity = lightCapacity_;
+            gCachedLightingShaders.blockSize = blockSize;
+            gCachedLightingShaders.valid = true;
+        }
     }
-    if (!adopted) {
-        TraceLog(LOG_ERROR,
-                 "LIGHTING: no working light capacity (%d..%d) - keeping last attempt",
-                 kMinPointLights, capacity);
-    }
-    shader_ = candidate;
-    lightCapacity_ = std::max(kMinPointLights, capacity);
 
     surfaceTextures_.init();
     ready_ = shader_.id != 0;
@@ -296,6 +360,33 @@ void LightingSystem::init() {
     SetShaderValue(shader_, fogColorLoc_, fogColor, SHADER_UNIFORM_VEC3);
     SetShaderValue(shader_, fogStartLoc_, &kFogStart, SHADER_UNIFORM_FLOAT);
     SetShaderValue(shader_, fogEndLoc_, &kFogEnd, SHADER_UNIFORM_FLOAT);
+    // Static sampler texture-unit bindings (constant 0 and 1 across all frames).
+    if (diffuseMapLoc_ != -1) {
+        const int textureUnit = 0;
+        SetShaderValue(shader_, diffuseMapLoc_, &textureUnit, SHADER_UNIFORM_INT);
+    }
+    if (normalMapLoc_ != -1) {
+        const int normalUnit = 1;
+        SetShaderValue(shader_, normalMapLoc_, &normalUnit, SHADER_UNIFORM_INT);
+    }
+
+    // Hardware Depth-Only Z-Prepass shader (cached process-wide across matches).
+    if (gCachedLightingShaders.depthOnlyShader.id != 0) {
+        depthOnlyShader_ = gCachedLightingShaders.depthOnlyShader;
+    } else {
+        depthOnlyShader_ = LoadShaderFromMemory(kDepthOnlyVs, kDepthOnlyFs);
+        if (depthOnlyShader_.id != 0) {
+            gCachedLightingShaders.depthOnlyShader = depthOnlyShader_;
+        }
+    }
+    if (depthOnlyShader_.id != 0) {
+        depthMatModelLoc_ = GetShaderLocation(depthOnlyShader_, "matModel");
+        depthMatViewLoc_ = GetShaderLocation(depthOnlyShader_, "matView");
+        depthMatProjLoc_ = GetShaderLocation(depthOnlyShader_, "matProjection");
+        depthOnlyReady_ = (depthMatModelLoc_ != -1 && depthMatViewLoc_ != -1 &&
+                           depthMatProjLoc_ != -1 && matModelLoc_ != -1 &&
+                           matViewLoc_ != -1 && matProjLoc_ != -1);
+    }
 
     // Optional GPU-instanced variant sharing lighting.fs + LightBlock/TileBlock
     // for drawing hundreds of sculpted low-poly street props in <= 6 draw calls.
@@ -310,9 +401,16 @@ void LightingSystem::init() {
             break;
         }
     }
-    if (instVsPath != nullptr) {
+    if (gCachedLightingShaders.instancedShader.id != 0) {
+        instancedShader_ = gCachedLightingShaders.instancedShader;
+    } else if (instVsPath != nullptr) {
         instancedShader_ = buildLightingShader(instVsPath, fsPath, lightCapacity_);
         if (instancedShader_.id != 0) {
+            gCachedLightingShaders.instancedShader = instancedShader_;
+        }
+    }
+    if (instancedShader_.id != 0) {
+        {
             const int instTransformLoc =
                 GetShaderLocationAttrib(instancedShader_, "instanceTransform");
             if (instTransformLoc != -1) {
@@ -380,9 +478,9 @@ void LightingSystem::init() {
 
     TraceLog(LOG_INFO,
              "LIGHTING: PBR point-light system initialized, capacity %d lights "
-             "(uniform block %d bytes, tiled=%d, instanced=%d, dark ambient)",
+             "(uniform block %d bytes, tiled=%d, zprepass=%d, instanced=%d, dark ambient)",
              lightCapacity_, blockSize, tiledLightingReady_ ? 1 : 0,
-             instancedReady_ ? 1 : 0);
+             depthOnlyReady_ ? 1 : 0, instancedReady_ ? 1 : 0);
 }
 
 Shader LightingSystem::buildLightingShader(const char* vsPath, const char* fsPath,
@@ -455,6 +553,10 @@ void LightingSystem::cacheUniformLocations() {
     viewPosLoc_ = GetShaderLocation(shader_, "viewPos");
     numLightsLoc_ = GetShaderLocation(shader_, "numPointLights");
     useVertexColorLoc_ = GetShaderLocation(shader_, "useVertexColor");
+    matModelLoc_ = GetShaderLocation(shader_, "matModel");
+    matViewLoc_ = GetShaderLocation(shader_, "matView");
+    matProjLoc_ = GetShaderLocation(shader_, "matProjection");
+    colDiffuseLoc_ = GetShaderLocation(shader_, "colDiffuse");
     ambientLoc_ = GetShaderLocation(shader_, "ambientColor");
     ambientIntensityLoc_ = GetShaderLocation(shader_, "ambientIntensity");
     metallicLoc_ = GetShaderLocation(shader_, "metallic");
@@ -475,7 +577,8 @@ void LightingSystem::cacheUniformLocations() {
 void LightingSystem::beginLighting(const Camera3D& camera,
                                    const geom::Frustum* externalFrustum,
                                    int viewportWidth,
-                                   int viewportHeight) const {
+                                   int viewportHeight,
+                                   bool skipOutdoorLights) const {
     if (!ready_) return;
 
     lastCameraPos_ = camera.position;
@@ -484,19 +587,13 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     lastFlushedConcreteCubes_ = 0;
     lastFlushedMetalCubes_ = 0;
     for (auto& bucket : pendingBySurface_) bucket.clear();
+    for (auto& q : queuedStaticMeshesNear_) q.clear();
+    for (auto& q : queuedStaticMeshesFar_) q.clear();
     queuedLightOrbs_.clear();
     queuedVisorOrbs_.clear();
 
     rlEnableShader(shader_.id);
 
-    if (diffuseMapLoc_ != -1) {
-        const int textureUnit = 0;
-        SetShaderValue(shader_, diffuseMapLoc_, &textureUnit, SHADER_UNIFORM_INT);
-    }
-    if (normalMapLoc_ != -1) {
-        const int normalUnit = 1;
-        SetShaderValue(shader_, normalMapLoc_, &normalUnit, SHADER_UNIFORM_INT);
-    }
     if (useNormalMapLoc_ != -1) {
         const int off = 0;
         SetShaderValue(shader_, useNormalMapLoc_, &off, SHADER_UNIFORM_INT);
@@ -566,13 +663,13 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         const float rMax = camDist + sphereRadius;
         if (rMin >= kFogEnd) return;
         const int s0 = std::clamp(
-            static_cast<int>(std::floor(rMin * (16.0f / kFogEnd))), 0, 15);
+            static_cast<int>(std::floor(rMin * (20.0f / kFogEnd))), 0, 19);
         const int s1 = std::clamp(
-            static_cast<int>(std::floor(rMax * (16.0f / kFogEnd))), 0, 15);
+            static_cast<int>(std::floor(rMax * (20.0f / kFogEnd))), 0, 19);
         uint32_t depthMask = 0u;
         for (int s = s0; s <= s1; ++s) depthMask |= (1u << static_cast<unsigned>(s));
-        const int packedEntry =
-            (lightSlot & 0xFFFF) | static_cast<int>(depthMask << 16);
+        const int packedEntry = static_cast<int>(
+            (static_cast<uint32_t>(lightSlot) & 0xFFFu) | (depthMask << 12u));
 
         int tx0 = 0, tx1 = kTileCols - 1;
         int ty0 = 0, ty1 = kTileRows - 1;
@@ -648,13 +745,13 @@ void LightingSystem::beginLighting(const Camera3D& camera,
             if (d > rMax) rMax = d;
         }
         const int s0 = std::clamp(
-            static_cast<int>(std::floor(rMin * (16.0f / kFogEnd))), 0, 15);
+            static_cast<int>(std::floor(rMin * (20.0f / kFogEnd))), 0, 19);
         const int s1 = std::clamp(
-            static_cast<int>(std::floor(rMax * (16.0f / kFogEnd))), 0, 15);
+            static_cast<int>(std::floor(rMax * (20.0f / kFogEnd))), 0, 19);
         uint32_t depthMask = 0u;
         for (int s = s0; s <= s1; ++s) depthMask |= (1u << static_cast<unsigned>(s));
-        const int packedEntry =
-            (lightSlot & 0xFFFF) | static_cast<int>(depthMask << 16);
+        const int packedEntry = static_cast<int>(
+            (static_cast<uint32_t>(lightSlot) & 0xFFFu) | (depthMask << 12u));
 
         // Project all 8 edges of the 5-vertex pyramid clipped against z = -nearPlane.
         static constexpr int kEdges[8][2] = {
@@ -716,6 +813,9 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     rankedLightsScratch_.reserve(pointLights_.size());
     for (const auto& light : pointLights_) {
         if (!light.active) continue;
+        // When deep underground inside the sealed basement, skip surface lights
+        // above ground (y > 0.5f) so they don't fill screen tiles through concrete!
+        if (skipOutdoorLights && !light.reserved && light.position.y > 0.5f) continue;
         const bool isSpot = light.spotCosOuter > -1.5f;
         Vector3 cullCenter = light.position;
         float cullRadius = light.radius + 2.0f;
@@ -766,11 +866,11 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         rec[13] = light.spotCosOuter;
         rec[14] = light.radius > 1e-4f ? 1.0f / light.radius : 0.0f;
         rec[15] = light.radius * light.radius;
-        // Reserved & nearby lights get the full 20-slot tile budget; distant
-        // non-reserved lights cap at 10 per tile to keep GPU fragment loops fast.
-        const int tileLimit = (light.reserved || ref.sortKey < 110.0f)
+        // Reserved & nearby lights get the full 12-slot tile budget; distant
+        // non-reserved lights cap at 6 per tile to keep GPU fragment loops fast.
+        const int tileLimit = (light.reserved || ref.sortKey < 95.0f)
                                   ? kMaxLightsPerTile
-                                  : 10;
+                                  : 6;
         if (ref.isSpot) {
             binSpotToTiles(uniformIndex, light, tileLimit);
         } else {
@@ -782,11 +882,17 @@ void LightingSystem::beginLighting(const Camera3D& camera,
 
     SetShaderValue(shader_, numLightsLoc_, &uniformIndex, SHADER_UNIFORM_INT);
     if (uniformIndex > 0) {
+        const ptrdiff_t fullLightBytes =
+            static_cast<ptrdiff_t>(lightCapacity_) * kLightStrideFloats *
+            static_cast<ptrdiff_t>(sizeof(float));
+        const ptrdiff_t activeLightBytes =
+            static_cast<ptrdiff_t>(uniformIndex) * kLightStrideFloats *
+            static_cast<ptrdiff_t>(sizeof(float));
         pglBindBuffer(kGlUniformBuffer, lightUbo_);
-        pglBufferSubData(kGlUniformBuffer, 0,
-                         static_cast<ptrdiff_t>(uniformIndex) * kLightStrideFloats *
-                             static_cast<ptrdiff_t>(sizeof(float)),
-                         scratch);
+        // Buffer orphaning prevents implicit CPU-GPU sync stalls while the GPU
+        // is still reading the previous frame's LightBlock.
+        pglBufferData(kGlUniformBuffer, fullLightBytes, nullptr, kGlStreamDraw);
+        pglBufferSubData(kGlUniformBuffer, 0, activeLightBytes, scratch);
     }
     if (doTileCull) {
         const float invScreen[2] = {1.0f / screenW, 1.0f / screenH};
@@ -794,10 +900,11 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         SetShaderValue(shader_, invScreenSizeLoc_, invScreen, SHADER_UNIFORM_VEC2);
         SetShaderValue(shader_, useTiledLightsLoc_, &tiledFlag, SHADER_UNIFORM_INT);
         if (tiledFlag != 0) {
+            const ptrdiff_t tileBytes =
+                static_cast<ptrdiff_t>(tileUploadScratch_.size() * sizeof(int));
             pglBindBuffer(kGlUniformBuffer, tileUbo_);
-            pglBufferSubData(kGlUniformBuffer, 0,
-                             static_cast<ptrdiff_t>(tileUploadScratch_.size() * sizeof(int)),
-                             tileUploadScratch_.data());
+            pglBufferData(kGlUniformBuffer, tileBytes, nullptr, kGlStreamDraw);
+            pglBufferSubData(kGlUniformBuffer, 0, tileBytes, tileUploadScratch_.data());
         }
     } else if (useTiledLightsLoc_ != -1) {
         const int tiledFlag = 0;
@@ -829,6 +936,13 @@ void LightingSystem::beginLighting(const Camera3D& camera,
     // Route all following immediate-mode primitives through the batch using
     // this shader instead of issuing one draw call per cube.
     rlSetShader(shader_.id, shader_.locs);
+}
+
+void LightingSystem::flushOpaqueWorldPass() const {
+    if (!ready_) return;
+    flushStaticCubeMeshes();
+    flushWorldDraws();
+    rlDrawRenderBatchActive();
 }
 
 void LightingSystem::endWorldPass() const {
@@ -863,13 +977,13 @@ void LightingSystem::ensureSkyAssets() const {
     if (skyAssetsReady_) return;
     ensureOrbAssets();
 
-    // 1. Deep midnight sky dome hemisphere + faint Milky Way band (radius 220u,
-    //    drawn centered on camera with depth test/write disabled). Lower band
-    //    stays pitch black near y <= 0 so distant fogged buildings dissolve
-    //    cleanly into the dark horizon.
+    // 1. Deep midnight sky dome hemisphere + faint Milky Way band (radius 850u,
+    //    drawn AFTER opaque world geometry with depth test ON & depth mask OFF
+    //    so hardware Early-Z skips shading sky/star pixels behind buildings!).
     constexpr int kRings = 16;
     constexpr int kSegs = 32;
-    constexpr float kSkyRadius = 220.0f;
+    constexpr float kSkyRadius = 850.0f;
+    constexpr float kSkySizeScale = kSkyRadius / 220.0f;
     const Vector3 mwNormal = Vector3Normalize(Vector3{0.58f, 0.34f, -0.74f});
 
     std::vector<float> dPos;
@@ -1005,7 +1119,7 @@ void LightingSystem::ensureSkyAssets() const {
 
     StarBuf steadyStars;
     StarBuf twinkleStars;
-    constexpr float kStarRadius = 212.0f;
+    constexpr float kStarRadius = 825.0f;
     constexpr int kTotalStars = 1150;
     for (int i = 0; i < kTotalStars; ++i) {
         const uint32_t s0 = hash32(static_cast<uint32_t>(i) * 2654435761u + 0x91e10da5u);
@@ -1046,9 +1160,10 @@ void LightingSystem::ensureSkyAssets() const {
             (hero ? 1.0f : (medium ? (0.58f + 0.34f * hash01(s3))
                                    : (0.24f + 0.34f * hash01(s3)))) * horizFade;
         const float halfSize =
-            hero ? (1.05f + 0.50f * hash01(s3 ^ 0x1234u))
-                 : (medium ? (0.58f + 0.28f * hash01(s3 ^ 0x5678u))
-                           : (0.34f + 0.22f * hash01(s3 ^ 0x9abcu)));
+            (hero ? (1.05f + 0.50f * hash01(s3 ^ 0x1234u))
+                  : (medium ? (0.58f + 0.28f * hash01(s3 ^ 0x5678u))
+                            : (0.34f + 0.22f * hash01(s3 ^ 0x9abcu)))) *
+            kSkySizeScale;
 
         // Realistic stellar blackbody tints (blue-white, crisp white, pale gold, warm amber).
         const float tint = hash01(s3);
@@ -1078,9 +1193,9 @@ void LightingSystem::ensureSkyAssets() const {
     // 3. Pale luminous night moon + subtle atmospheric corona high in the NNW sky.
     StarBuf moonBuf;
     const Vector3 moonDir = Vector3Normalize(Vector3{-0.38f, 0.54f, 0.75f});
-    moonBuf.addQuad(moonDir, 206.0f, 24.0f, 28, 42, 72);    // wide night-sky moon halo
-    moonBuf.addQuad(moonDir, 205.5f, 11.5f, 95, 118, 158);  // inner atmospheric glow
-    moonBuf.addQuad(moonDir, 205.0f, 5.2f, 232, 240, 255);  // bright pale moon disc
+    moonBuf.addQuad(moonDir, 804.0f, 24.0f * kSkySizeScale, 28, 42, 72);    // wide night-sky moon halo
+    moonBuf.addQuad(moonDir, 802.0f, 11.5f * kSkySizeScale, 95, 118, 158);  // inner atmospheric glow
+    moonBuf.addQuad(moonDir, 800.0f, 5.2f * kSkySizeScale, 232, 240, 255);  // bright pale moon disc
     moonMesh_ = uploadColoredMesh(moonBuf.pos, moonBuf.nrm, moonBuf.uv,
                                   moonBuf.col, moonBuf.idx);
 
@@ -1103,7 +1218,10 @@ void LightingSystem::drawSky(const Camera3D& camera) const {
     if (!skyAssetsReady_) return;
 
     rlDrawRenderBatchActive();
-    rlDisableDepthTest();
+    // Depth test stays ENABLED with depth mask OFF: since the sky dome sits at
+    // radius 850u (well past kFogEnd 300u), hardware Early-Z automatically
+    // skips shading all sky/star/moon pixels occluded by buildings & terrain!
+    rlEnableDepthTest();
     rlDisableDepthMask();
     rlDisableBackfaceCulling();
 
@@ -1552,9 +1670,14 @@ void LightingSystem::drawStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) c
     DrawMesh(mesh, staticMaterials_[static_cast<int>(surface)], MatrixIdentity());
 }
 
-void LightingSystem::queueStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const {
+void LightingSystem::queueStaticCubeMesh(const Mesh& mesh, SurfaceKind surface,
+                                         bool farBand) const {
     if (!ready_ || mesh.vertexCount == 0) return;
-    queuedStaticMeshes_[static_cast<int>(surface)].push_back(&mesh);
+    if (farBand) {
+        queuedStaticMeshesFar_[static_cast<int>(surface)].push_back(&mesh);
+    } else {
+        queuedStaticMeshesNear_[static_cast<int>(surface)].push_back(&mesh);
+    }
 }
 
 void LightingSystem::ensureInstancedMaterials() const {
@@ -1639,17 +1762,129 @@ void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
 
 void LightingSystem::flushStaticCubeMeshes() const {
     if (!ready_) return;
-    ensureStaticMaterials();
-    const Matrix identity = MatrixIdentity();
+    bool anyQueued = false;
     for (int s = 0; s < kSurfaceKindCount; ++s) {
-        auto& list = queuedStaticMeshes_[s];
-        if (list.empty()) continue;
-        bindSurfacePbrAndNormal(static_cast<SurfaceKind>(s));
-        Material& mat = staticMaterials_[s];
-        for (const Mesh* mesh : list) {
-            DrawMesh(*mesh, mat, identity);
+        if (!queuedStaticMeshesNear_[s].empty() || !queuedStaticMeshesFar_[s].empty()) {
+            anyQueued = true;
+            break;
         }
-        list.clear();
+    }
+    if (!anyQueued) return;
+
+    ensureStaticMaterials();
+    rlDrawRenderBatchActive();
+
+    const Matrix identity = MatrixIdentity();
+    const Matrix matView = rlGetMatrixModelview();
+    const Matrix matProj = rlGetMatrixProjection();
+    const bool directPath =
+        (matModelLoc_ != -1 && matViewLoc_ != -1 && matProjLoc_ != -1);
+
+    const auto drawMeshRaw = [](const Mesh* mesh) {
+        if (mesh->vaoId == 0) return;
+        rlEnableVertexArray(mesh->vaoId);
+        if (mesh->indices != nullptr) {
+            rlDrawVertexArrayElements(0, mesh->triangleCount * 3, nullptr);
+        } else {
+            rlDrawVertexArray(0, mesh->vertexCount);
+        }
+    };
+
+    // PASS 1: Hardware Depth-Only Z-Prepass across all queued Near + Far static
+    // world VAOs (buildings, facilities, roads, basement, terrain). Zero color
+    // writes, zero texture fetches, zero light loops — populates the hardware
+    // Z-buffer at double/quadruple Z-only pixel rate so Pass 2 shades ONLY the
+    // visible front-most pixel at every screen coordinate (1.0x overdraw)!
+    const bool doZPrepass = depthOnlyReady_ && directPath;
+    if (doZPrepass) {
+        glColorMask(0, 0, 0, 0);
+        glDepthMask(1);
+        glDepthFunc(kGlLess);
+        rlEnableShader(depthOnlyShader_.id);
+        rlSetUniformMatrix(depthMatModelLoc_, identity);
+        rlSetUniformMatrix(depthMatViewLoc_, matView);
+        rlSetUniformMatrix(depthMatProjLoc_, matProj);
+        for (int s = 0; s < kSurfaceKindCount; ++s) {
+            for (const Mesh* mesh : queuedStaticMeshesNear_[s]) drawMeshRaw(mesh);
+        }
+        for (int s = 0; s < kSurfaceKindCount; ++s) {
+            for (const Mesh* mesh : queuedStaticMeshesFar_[s]) drawMeshRaw(mesh);
+        }
+        rlDisableVertexArray();
+        glColorMask(1, 1, 1, 1);
+        glDepthFunc(kGlLequal);
+        glDepthMask(0);
+    }
+
+    // PASS 2: Direct-VAO Zero-Overdraw PBR Shading Pass.
+    // Binds shader + matrices ONCE, and binds diffuse/normal textures & PBR
+    // uniforms ONCE per SurfaceKind (eliminating per-mesh DrawMesh state churn
+    // and merging Near + Far surface binds now that Z is already populated).
+    if (directPath) {
+        rlEnableShader(shader_.id);
+        rlSetUniformMatrix(matModelLoc_, identity);
+        rlSetUniformMatrix(matViewLoc_, matView);
+        rlSetUniformMatrix(matProjLoc_, matProj);
+        if (colDiffuseLoc_ != -1) {
+            const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            rlSetUniform(colDiffuseLoc_, white, SHADER_UNIFORM_VEC4, 1);
+        }
+        for (int s = 0; s < kSurfaceKindCount; ++s) {
+            auto& nearList = queuedStaticMeshesNear_[s];
+            auto& farList = queuedStaticMeshesFar_[s];
+            if (nearList.empty() && farList.empty()) continue;
+
+            bindSurfacePbrAndNormal(static_cast<SurfaceKind>(s));
+            const unsigned int texId =
+                staticMaterials_[s].maps[MATERIAL_MAP_DIFFUSE].texture.id;
+            rlActiveTextureSlot(0);
+            rlEnableTexture(texId != 0 ? texId : rlGetTextureIdDefault());
+
+            for (const Mesh* mesh : nearList) drawMeshRaw(mesh);
+            for (const Mesh* mesh : farList) drawMeshRaw(mesh);
+
+            ++lastFlushedSurfaceGroups_;
+            const int totalMeshes =
+                static_cast<int>(nearList.size() + farList.size());
+            if (s == static_cast<int>(SurfaceKind::Concrete)) {
+                lastFlushedConcreteCubes_ += totalMeshes;
+            } else if (s == static_cast<int>(SurfaceKind::Metal)) {
+                lastFlushedMetalCubes_ += totalMeshes;
+            }
+            nearList.clear();
+            farList.clear();
+        }
+        rlDisableVertexArray();
+        if (doZPrepass) {
+            glDepthMask(1);
+            glDepthFunc(kGlLess);
+        }
+        rlActiveTextureSlot(1);
+        rlDisableTexture();
+        rlActiveTextureSlot(0);
+        rlEnableTexture(rlGetTextureIdDefault());
+        rlSetShader(shader_.id, shader_.locs);
+    } else {
+        auto flushBand = [&](std::vector<const Mesh*> (&queues)[kSurfaceKindCount]) {
+            for (int s = 0; s < kSurfaceKindCount; ++s) {
+                auto& list = queues[s];
+                if (list.empty()) continue;
+                bindSurfacePbrAndNormal(static_cast<SurfaceKind>(s));
+                Material& mat = staticMaterials_[s];
+                for (const Mesh* mesh : list) {
+                    DrawMesh(*mesh, mat, identity);
+                }
+                ++lastFlushedSurfaceGroups_;
+                if (s == static_cast<int>(SurfaceKind::Concrete)) {
+                    lastFlushedConcreteCubes_ += static_cast<int>(list.size());
+                } else if (s == static_cast<int>(SurfaceKind::Metal)) {
+                    lastFlushedMetalCubes_ += static_cast<int>(list.size());
+                }
+                list.clear();
+            }
+        };
+        flushBand(queuedStaticMeshesNear_);
+        flushBand(queuedStaticMeshesFar_);
     }
 }
 
@@ -1931,6 +2166,7 @@ void LightingSystem::flushQueuedOrbs() const {
     const auto emitOrbQuad = [&](const Vector3& pos, const Vector3& t, const Vector3& b,
                                  const Vector3& n, float hx, float hy,
                                  unsigned char r, unsigned char g, unsigned char bl) {
+        rlCheckRenderBatchLimit(4);
         const Vector3 tx = Vector3Scale(t, hx);
         const Vector3 by = Vector3Scale(b, hy);
         const Vector3 p0 = Vector3Subtract(Vector3Subtract(pos, tx), by);
@@ -2031,9 +2267,9 @@ void LightingSystem::flushWorldDraws() const {
         bucket.clear();
     }
 
-    lastFlushedSurfaceGroups_ = surfaceGroups;
-    lastFlushedConcreteCubes_ = concreteCubes;
-    lastFlushedMetalCubes_ = metalCubes;
+    lastFlushedSurfaceGroups_ += surfaceGroups;
+    lastFlushedConcreteCubes_ += concreteCubes;
+    lastFlushedMetalCubes_ += metalCubes;
     if (useNormalMapLoc_ != -1) {
         const int off = 0;
         SetShaderValue(shader_, useNormalMapLoc_, &off, SHADER_UNIFORM_INT);

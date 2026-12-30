@@ -18,8 +18,9 @@ int main(int argc, char** argv) {
     bool survivalSmokeArg = false;
     bool captureIntroArg = false;
     bool profileArg = false;
-    float renderScaleSetting = 1.0f;
-    bool autoRenderScaleSetting = true;
+    bool profileLoadArg = false;
+    float renderScaleSetting = 0.85f;
+    bool autoRenderScaleSetting = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) {
             smokeConfig = MatchConfig::duel();
@@ -50,6 +51,8 @@ int main(int argc, char** argv) {
             aiDebugArg = true;
         } else if (std::strcmp(argv[i], "--profile") == 0) {
             profileArg = true;
+        } else if (std::strcmp(argv[i], "--profile-load") == 0) {
+            profileLoadArg = true;
         } else if (std::strcmp(argv[i], "--render-scale") == 0 && i + 1 < argc) {
             float parsed = std::strtof(argv[++i], nullptr);
             if (parsed > 1.0f) parsed *= 0.01f;  // allow e.g. 75 or 0.75
@@ -60,7 +63,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    SetConfigFlags(FLAG_FULLSCREEN_MODE | FLAG_MSAA_4X_HINT);
+    SetConfigFlags(FLAG_FULLSCREEN_MODE);
     InitWindow(kWindowWidth, kWindowHeight, "FPS Robot Duel");
     InitAudioDevice();
     // Disable raylib's default ESC-to-close so ESC opens our in-game Main Menu
@@ -72,11 +75,74 @@ int main(int argc, char** argv) {
     rlSetClipPlanes(0.15, 1400.0);
     SetTargetFPS(60);
 
+    // Immediately start pure-CPU background prewarm for procedural/CC0 surface
+    // textures and .ogg audio clips while the Main Menu / Mech Select renders!
+    if (!profileLoadArg) {
+        SurfaceTextures::startBackgroundPrewarm();
+        SoundSystem::startBackgroundPrewarm();
+    }
+
     if (combatSmokeArg) {
         const bool passed = runCombatSmokeTests();
+        SoundSystem::releaseProcessCache();
+        LightingSystem::releaseProcessCache();
         CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
+    }
+
+    if (profileLoadArg) {
+        const auto runOneProfile = [](const char* label) {
+            const MatchConfig cfg = MatchConfig::survival();
+            const double tTotal0 = GetTime();
+            const double tLayout0 = GetTime();
+            CityLayout layout = Game::makeLayoutForConfig(cfg);
+            const double msLayout = (GetTime() - tLayout0) * 1000.0;
+
+            double stageMs[Game::kLoadStageDone]{};
+            Game g(cfg, std::move(layout), /*deferredLoad=*/true);
+            g.smokeMode = true;
+            while (!g.isLoadComplete()) {
+                const int st = g.loadStage_;
+                const double ts0 = GetTime();
+                while (g.loadStage_ == st && !g.isLoadComplete()) {
+                    (void)g.stepDeferredLoad(0.0);
+                }
+                stageMs[st] += (GetTime() - ts0) * 1000.0;
+            }
+            const double msPreDraw = (GetTime() - tTotal0) * 1000.0;
+            const double tDraw0 = GetTime();
+            g.draw();
+            const double msFirstDraw = (GetTime() - tDraw0) * 1000.0;
+            const double tDraw1 = GetTime();
+            g.draw();
+            const double msSecondDraw = (GetTime() - tDraw1) * 1000.0;
+            const double msTotal = (GetTime() - tTotal0) * 1000.0;
+            TraceLog(LOG_INFO,
+                     "LOAD_PROFILE[%s] total=%.1fms preDraw=%.1fms layout=%.1fms draw1=%.1fms draw2=%.1fms",
+                     label, msTotal, msPreDraw, msLayout, msFirstDraw, msSecondDraw);
+            TraceLog(LOG_INFO,
+                     "LOAD_STAGES[%s] st0=%.1f st1=%.1f st2=%.1f st3=%.1f st4=%.1f st5=%.1f st6=%.1f st7=%.1f st8=%.1f st9=%.1f",
+                     label, stageMs[0], stageMs[1], stageMs[2], stageMs[3], stageMs[4],
+                     stageMs[5], stageMs[6], stageMs[7], stageMs[8], stageMs[9]);
+        };
+        runOneProfile("cold");
+        runOneProfile("warm");
+        {
+            const double t0 = GetTime();
+            Game syncG(MatchConfig::survival());
+            syncG.smokeMode = true;
+            const double msPre = (GetTime() - t0) * 1000.0;
+            syncG.draw();
+            const double msTotal = (GetTime() - t0) * 1000.0;
+            TraceLog(LOG_INFO, "LOAD_PROFILE[sync-warm] total=%.1fms preDraw=%.1fms draw1=%.1fms",
+                     msTotal, msPre, msTotal - msPre);
+        }
+        SoundSystem::releaseProcessCache();
+        LightingSystem::releaseProcessCache();
+        CloseAudioDevice();
+        CloseWindow();
+        return 0;
     }
 
     if (captureIntroArg) {
@@ -235,7 +301,8 @@ int main(int argc, char** argv) {
                 rig.setShoulderRockets(true, false);  // Player SR2 right-shoulder rocket pod
             }
             rig.setShader(ls.getShader());
-            rig.setMetalTexture(ls.robotMetalTexture());
+            rig.setMetalTexture(ls.robotMetalTexture(), &ls.robotMetalNormalTexture());
+            rig.setWeaponTexture(ls.weaponMetalTexture(), &ls.weaponMetalNormalTexture());
             rig.setVisorColor(kAllyVisorColor);
             rig.position = robotPos;
             rig.yaw = PI;
@@ -313,7 +380,8 @@ int main(int argc, char** argv) {
                     if (withRifle) rig.setEquippedHandWeapons(false, false, true);
                 }
                 rig.setShader(pLs.getShader());
-                rig.setMetalTexture(pLs.robotMetalTexture());
+                rig.setMetalTexture(pLs.robotMetalTexture(), &pLs.robotMetalNormalTexture());
+                rig.setWeaponTexture(pLs.weaponMetalTexture(), &pLs.weaponMetalNormalTexture());
                 rig.setVisorColor(kAllyVisorColor);
                 rig.position = stagePos;
                 // Slight heroic 18-degree turn so weapons, shoulder rocket, wings & depth read clearly.
@@ -372,6 +440,8 @@ int main(int argc, char** argv) {
             UnloadRenderTexture(rt);
         }
 
+        SoundSystem::releaseProcessCache();
+        LightingSystem::releaseProcessCache();
         CloseAudioDevice();
         CloseWindow();
         return 0;
@@ -667,8 +737,17 @@ int main(int argc, char** argv) {
                 game->draw(&pauseMenu);
                 continue;
             }
-            if (InputManager::uiMenuPressed() && !game->repairBays.isModalOpen()) {
-                if (game->mechLoadout.isOpen()) {
+            if (InputManager::uiMenuPressed() && !game->repairBays.isModalOpen() &&
+                !game->allyFactory.isAnyModalOpen() && !game->isSkirmishAllyMenuOpen() &&
+                !game->basementJournal.isModalOpen() &&
+                !game->basementStorage.isModalOpen()) {
+                if (game->mechLoadout.isFactoryTerminalOpen()) {
+                    if (game->mechLoadout.isFactoryWarningOpen()) {
+                        game->mechLoadout.cancelFactoryWarning();
+                    } else if (game->mechLoadout.requestCloseFactoryTerminal()) {
+                        game->inventory.setOpen(false);
+                    }
+                } else if (game->mechLoadout.isOpen()) {
                     game->mechLoadout.setOpen(false);
                     game->inventory.setOpen(false);
                 } else if (game->worldMap.isOpen()) {
@@ -1046,8 +1125,14 @@ int main(int argc, char** argv) {
             const bool classMixOk = titanCount == 1 && largeCount == 2 &&
                                     sr1Count == 5 && heavyCount > 0 && sr2Count > 0;
             const bool propsPlaced =
-                game->propsBuildings.size() == 4 && propPieces > 400 &&
+                game->propsBuildings.size() >= 4 && propPieces > 400 &&
                 game->aiRobots.front()->rig.build().colors.accent != 0x4da3ff;
+            TraceLog(LOG_INFO,
+                     "survival-smoke-detail: validSpawns=%d rampClimb=%d anyMoved=%d "
+                     "lodEngaged=%d propsPlaced=%d (propsBlds=%zu pieces=%zu) classMixOk=%d",
+                     validSpawns ? 1 : 0, rampClimb ? 1 : 0, anyMoved ? 1 : 0,
+                     lodEngaged ? 1 : 0, propsPlaced ? 1 : 0,
+                     game->propsBuildings.size(), propPieces, classMixOk ? 1 : 0);
             passed = validSpawns && rampClimb && anyMoved && lodEngaged &&
                      propsPlaced && classMixOk;
         } else {
@@ -1069,10 +1154,10 @@ int main(int argc, char** argv) {
         if (survivalSmokeArg) {
             TraceLog(LOG_INFO,
                      "survival-smoke: arena=%.0f buildings=%zu ai=%zu spawns=%d "
-                     "rigBoxes=%d dormant=%d",
+                     "rigBoxes=%d dormant=%d passed=%d",
                      game->arena.size(), game->buildings.size(), game->aiRobots.size(),
                      game->aiSpawns.size(), survivalRigBoxesEarly,
-                     survivalDormantEarly);
+                     survivalDormantEarly, passed ? 1 : 0);
         }
         if (primary != nullptr) {
             TraceLog(LOG_INFO, "smoke: primaryAiState=%s",
@@ -1100,6 +1185,8 @@ int main(int argc, char** argv) {
                      aimCrouchMaxAbduct, aimIdleMaxSway);
         }
         game.reset();  // release GPU & audio resources while contexts are still live
+        SoundSystem::releaseProcessCache();
+        LightingSystem::releaseProcessCache();
         CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
@@ -1109,6 +1196,8 @@ int main(int argc, char** argv) {
         pendingLayoutFuture.wait();
     }
     game.reset();
+    SoundSystem::releaseProcessCache();
+    LightingSystem::releaseProcessCache();
     CloseAudioDevice();
     CloseWindow();
     return 0;

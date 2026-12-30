@@ -46,13 +46,13 @@
  *
  * Dashing: pressing Ctrl while a movement key is held ignites a dash —
  * grounded or airborne — that carries the robot along the locked movement
- * direction at 2.5x its base speed (still scaled by leg damage) for one
- * second. A dash spends the single dash charge, which refills over three
- * seconds once the dash ends (shown as the HUD DASH bar). While dashing the
- * crouch/aim walk modifiers are bypassed, Space jumps are suppressed, and the
- * rig holds a static lunge stance (front leg forward with a bent knee, back
- * leg trailing toe-down); dashing into building pieces obliterates them on
- * the first contact frame.
+ * direction at 2.5x its base speed (scaled to half speed when one or both
+ * legs are destroyed) for the dash duration. A dash spends 30% of the dash
+ * charge bar, which refills once the dash ends (shown as the HUD DASH bar).
+ * While dashing the crouch/aim walk modifiers are bypassed, Space jumps are
+ * suppressed, and the rig holds a static lunge stance (front leg forward with
+ * a bent knee, back leg trailing toe-down); dashing into building pieces
+ * obliterates them on the first contact frame.
  *
  * Elevation: with a Highway attached, the ground under the robot is the
  * highway's walkable surface (deck, ramps, rails) instead of the flat arena
@@ -64,6 +64,8 @@
  */
 
 #pragma once
+
+#include <functional>
 
 #include "common.hpp"
 #include "core/DamageSystem.hpp"
@@ -172,11 +174,38 @@ public:
     [[nodiscard]] bool grounded() const { return grounded_; }
     [[nodiscard]] bool crouched() const { return crouched_; }
     [[nodiscard]] float walkPhase() const { return walkPhase_; }
+    /** Register a callback fired on every grounded foot strike during walking. */
+    void onFootstep(std::function<void(const Vector3& footPos)> callback) {
+        footstepCallback_ = std::move(callback);
+    }
+    /** Actual horizontal travel speed computed from units moved this frame. */
+    [[nodiscard]] float currentSpeedUnitsPerSec() const { return actualSpeedUnitsPerSec_; }
+    [[nodiscard]] float currentSpeedKmh() const {
+        return actualSpeedUnitsPerSec_ * kUnitsPerSecToKmh;
+    }
+    /** Lightly smoothed speed in km/h for jitter-free HUD speedometer display. */
+    [[nodiscard]] float displaySpeedKmh() const {
+        return displaySpeedUnitsPerSec_ * kUnitsPerSecToKmh;
+    }
+    [[nodiscard]] bool jumpJetsInstalled() const { return jumpJetsInstalled_; }
+    void setJumpJetsInstalled(bool installed) {
+        jumpJetsInstalled_ = installed;
+        if (!jumpJetsInstalled_) {
+            jumpjetActive_ = false;
+            jumpjetFuel_ = 0.0f;
+            maxJumpjetFuel_ = 0.0f;
+        }
+    }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
     [[nodiscard]] float maxJumpjetFuel() const { return maxJumpjetFuel_; }
-    [[nodiscard]] float moveSpeedMultiplier() const { return speedBonusScale_; }
+    [[nodiscard]] float moveSpeedMultiplier() const {
+        return speedBonusScale_ * legTierSpeedScale_;
+    }
     [[nodiscard]] float dashRegenSpeedMultiplier() const { return dashRegenSpeedScale_; }
+    /** Apply installed Tier 1 / Tier 2 (+20% all stats) chassis & internal part bonuses. */
+    void setPartTierBonuses(const RobotPartTiers& tiers, bool preserveCurrentHp = true);
+    [[nodiscard]] const RobotPartTiers& partTiers() const { return partTiers_; }
     /** Apply RPG skill multipliers (Leg/Arm/Fuel/Dash/Energy/Brace). */
     void applySkills(const SkillSystem& skills, bool preserveCurrentHp = false);
     /** Revive the player at a fresh factory chassis spawn with full HP/parts/shield/fuel. */
@@ -191,18 +220,50 @@ public:
                jumpjetRegenTimer_ > 0.0f;
     }
     [[nodiscard]] bool dashing() const { return dashing_; }
+    /** True when an operational Dash Drive part is installed in the Dash Unit slot. */
+    [[nodiscard]] bool canDash() const {
+        return dashPart_.enabled && dashPart_.speedUnitsPerSec > 0.0f &&
+               dashPart_.maxDistanceUnits > 0.0f;
+    }
+    /** Screen-edge translucent hit glow intensities (0..1): green when shields absorb
+     *  weapons fire, red when shields are down and the robot body itself is hit. */
+    [[nodiscard]] float shieldEdgeGlow() const { return shieldEdgeGlow_; }
+    [[nodiscard]] float bodyEdgeGlow() const { return bodyEdgeGlow_; }
+
+    /** Active Dash Drive part specification (sets dash speed, max distance, & energy cost). */
+    [[nodiscard]] const DashPartSpec& dashPart() const { return dashPart_; }
+    void setDashPart(const DashPartSpec& spec) {
+        dashPart_ = spec;
+        if (!canDash()) {
+            dashing_ = false;
+            dashDistTraveled_ = 0.0f;
+            dashEnergySpent_ = 0.0f;
+        }
+    }
+    [[nodiscard]] float dashSpeed() const {
+        return canDash() ? (dashPart_.speedUnitsPerSec * speedBonusScale_ * dashSpeedScale()) : 0.0f;
+    }
+    [[nodiscard]] float dashMaxDistance() const {
+        return canDash() ? (dashPart_.maxDistanceUnits * speedBonusScale_ * dashSpeedScale()) : 0.0f;
+    }
+    [[nodiscard]] float dashEnergyCost() const {
+        return canDash() ? dashPart_.energyCost : 0.0f;
+    }
+    /** Dash speed multiplier from leg status: 1.0 healthy, 0.5 with one or both legs destroyed. */
+    [[nodiscard]] float dashSpeedScale() const;
     /** Ignition direction while dashing, zero otherwise (effects/nav hooks). */
     [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
     [[nodiscard]] float dashFuel() const { return dashFuel_; }
     [[nodiscard]] float maxDashFuel() const { return maxDashFuel_; }
     [[nodiscard]] bool dashRegenerating() const {
-        return !dashing_ && dashFuel_ < kDashFuelCost;
+        return canDash() && !dashing_ && dashFuel_ < dashPart_.energyCost;
     }
 
     RobotRig rig;
     Vector3 position{0.0f, 0.0f, -40.0f};  // south spawn
     float yaw = 0.0f;                      // facing +Z (toward the arena center)
     PartVitals parts[static_cast<int>(RobotPart::Count)]{};  // sectional health
+    PowerChargeState powerCharge{};        // reactor crouch-charge damage buffs
 
 private:
     bool tryJump();
@@ -221,10 +282,16 @@ private:
     // Animation / damage state.
     float walkPhase_ = 0.0f;
     float raiseBlend_ = 0.0f;
+    std::function<void(const Vector3&)> footstepCallback_;
+    float actualSpeedUnitsPerSec_ = 0.0f;
+    float displaySpeedUnitsPerSec_ = 0.0f;
+    float shieldEdgeGlow_ = 0.0f;
+    float bodyEdgeGlow_ = 0.0f;
 
     // Vertical jump/jet state.
     bool grounded_ = true;
     bool crouched_ = false;
+    bool jumpJetsInstalled_ = true;
     bool jumpjetActive_ = false;
     float verticalVelocity_ = 0.0f;
     float jumpjetFuel_ = kJumpjetFuelMax;
@@ -235,12 +302,22 @@ private:
     float swayScale_ = 1.0f;
     float maxJumpjetFuel_ = kJumpjetFuelMax;
     float dashRegenSpeedScale_ = 1.0f;
+    float skillHpMult_ = 1.0f;
+    float skillJumpFuelMult_ = 1.0f;
+    float skillEnergyRegenMult_ = 1.0f;
 
-    // Dash state: direction locks at ignition. dashFuel_ is a 0..1 readiness
-    // gauge drained at ignition; dashRegenTimer_ holds the cooldown remaining
-    // after the dash ends (kDashCooldown), during which the gauge refills.
+    // Tiered chassis/internal part bonuses (Tier 2 = +20% better in all stats).
+    RobotPartTiers partTiers_{};
+    float legTierSpeedScale_ = 1.0f;
+    float jumpjetThrustScale_ = 1.0f;
+
+    // Dash state: direction locks at ignition and stays active while the dash
+    // button is held until reaching the equipped Dash Part's max distance
+    // (draining dash energy proportionally to distance traveled).
+    DashPartSpec dashPart_ = dashPartSpecSR2();
     bool dashing_ = false;
-    float dashTimer_ = 0.0f;
+    float dashDistTraveled_ = 0.0f;
+    float dashEnergySpent_ = 0.0f;
     Vector3 dashDir_{};
     float dashFuel_ = kDashFuelMax;
     float maxDashFuel_ = kDashFuelMax;

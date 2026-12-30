@@ -35,14 +35,14 @@ class SoundSystem;
  * (used identically by both the player and AI robots).
  *
  * Rules:
- *   - Maintain reticle on target for `lockDuration` (default 3.0s) to achieve lock.
+ *   - Maintain reticle on target for `lockDuration` (default 1.0s) to achieve lock.
  *   - If the reticle leaves the target, a grace window (`kGraceWindow = 3.0s`)
  *     opens; weapons lock is lost when the grace window expires UNLESS the
  *     shooter keeps the reticle back on the target for at least
  *     `kReacquireRequired` (1.0s) within that window.
  */
 struct MissileLockTracker {
-    static constexpr float kDefaultLockDuration = 3.0f;
+    static constexpr float kDefaultLockDuration = 1.0f;
     static constexpr float kGraceWindow = 3.0f;
     static constexpr float kReacquireRequired = 1.0f;
     static constexpr float kMaxLockRange = 500.0f;
@@ -158,6 +158,11 @@ public:
     static constexpr float kRocketBuildingDamageMult = 1.5f;
     /** Seconds between launches. */
     static constexpr float kCooldown = 3.0f;
+    /** Tier 2 Rocket Pod (+20% direct, +20% splash, +20% cruise range, -20% reload). */
+    static constexpr float kT2DirectDamage = 36.0f;
+    static constexpr float kT2SplashDamage = 12.0f;
+    static constexpr float kT2CruiseDistance = 90.0f;
+    static constexpr float kT2Cooldown = 2.4f;
     /** Mk-II Siege Rocket Pod upgraded stats (+33% direct, +40% splash/cruise, faster reload). */
     static constexpr float kMk2DirectDamage = 40.0f;
     static constexpr float kMk2SplashDamage = 14.0f;
@@ -185,6 +190,11 @@ public:
     static constexpr float kMissileSplashDamage = 8.0f;
     static constexpr float kMissileSplashRadius = 6.0f;
     static constexpr float kMissileCooldown = 6.0f;
+    /** Tier 2 Missile Pod (+20% damage, +20% splash, +20% range = 600u, -20% reload = 4.8s). */
+    static constexpr float kMissileT2MaxRange = 600.0f;
+    static constexpr float kMissileT2DirectDamage = 21.6f;
+    static constexpr float kMissileT2SplashDamage = 9.6f;
+    static constexpr float kMissileT2Cooldown = 4.8f;
     static constexpr int kMissileSalvoCount = 3;
     static constexpr float kMissileSalvoStagger = 0.09f;
     static constexpr float kMissileTurnRate = 3.9f;  // rad/s agile homing turn rate
@@ -198,6 +208,8 @@ public:
     RocketSystem& operator=(const RocketSystem&) = delete;
 
     void setSoundSystem(SoundSystem* sound) { sound_ = sound; }
+    /** Bind the shared weapon alloy texture to the rocket/missile/shell mesh. */
+    void setWeaponTexture(const Texture2D& texture);
 
     /**
      * Launch a rocket from `origin` along `direction` (normalized internally;
@@ -206,13 +218,16 @@ public:
      * @returns false while the pod is cooling down (no rocket spawned)
      */
     bool fire(const Vector3& origin, const Vector3& direction, Damageable* source,
-              bool upgradedMk2 = false);
+              bool upgradedMk2 = false, float extraDamageMult = 1.0f,
+              int powerChargeTier = 0, bool tier2 = false);
 
     /**
      * Launch an AI-owned rocket (e.g. from a Large robot's shoulder pod)
      * without consuming or gating on the player's HUD rocket cooldown.
      */
-    bool fireIndependent(const Vector3& origin, const Vector3& direction, Damageable* source);
+    bool fireIndependent(const Vector3& origin, const Vector3& direction, Damageable* source,
+                         float damageMult = 1.0f, int powerChargeTier = 0,
+                         bool tier2 = false);
 
     /**
      * Solve the ballistic launch velocity for an arcing artillery cannon shell
@@ -229,7 +244,8 @@ public:
      * and detonates with a large 12u explosive shockwave.
      */
     bool fireArtilleryShell(const Vector3& origin, const Vector3& launchVelocity,
-                            Damageable* source);
+                            Damageable* source, float damageMult = 1.0f,
+                            int powerChargeTier = 0);
 
     /**
      * Launch a 3-missile homing salvo from the 3 forward tubes of a shoulder
@@ -241,7 +257,8 @@ public:
     bool fireMissileSalvo(const Vector3 origins[3], const Vector3& launchDirection,
                           Damageable* source, const Damageable* homingTarget,
                           const Vector3& initialTargetPos, float targetAimHeight,
-                          bool isPlayer);
+                          bool isPlayer, float extraDamageMult = 1.0f,
+                          int powerChargeTier = 0, bool tier2 = false);
 
     /** Integrate flight, resolve impacts, decay bursts. Call once per frame. */
     void update(float dt);
@@ -253,10 +270,16 @@ public:
     }
 
     void setRocketPodUpgraded(bool mk2) { rocketPodMk2_ = mk2; }
+    void setRocketPodTier2(bool tier2) { rocketPodTier2_ = tier2; }
+    void setMissilePodTier2(bool tier2) { missilePodTier2_ = tier2; }
     [[nodiscard]] float activeCooldown() const {
-        return (rocketPodMk2_ ? kMk2Cooldown : kCooldown) * cooldownScale_;
+        const float base = rocketPodMk2_ ? kMk2Cooldown
+                                         : (rocketPodTier2_ ? kT2Cooldown : kCooldown);
+        return base * cooldownScale_;
     }
-    [[nodiscard]] float activeMissileCooldown() const { return kMissileCooldown * cooldownScale_; }
+    [[nodiscard]] float activeMissileCooldown() const {
+        return (missilePodTier2_ ? kMissileT2Cooldown : kMissileCooldown) * cooldownScale_;
+    }
 
     /** 1 = ready to fire, 0 = just fired (HUD RKT bar). */
     [[nodiscard]] float cooldownReady() const {
@@ -284,6 +307,7 @@ public:
         Vector3 velocity{};
         float traveled = 0.0f;
         bool isHomingMissile = false;
+        int powerChargeTier = 0;
     };
     [[nodiscard]] RocketState rocketState(int index) const;
 
@@ -312,6 +336,7 @@ private:
         float maxRange = kMissileMaxRange;
         float speed = kMissileSpeed;
         bool launchedSound = true;
+        int powerChargeTier = 0;        // 0 = normal, 1 = Orange glow, 2 = Purple glow
     };
 
     /** Expanding blast sphere at an impact point. */
@@ -319,6 +344,7 @@ private:
         Vector3 position{};
         float age = 0.0f;
         float maxRadius = kSplashRadius;
+        int powerChargeTier = 0;
     };
 
     /** Resolve the first impact along this frame's flight segment. */
@@ -333,7 +359,7 @@ private:
                  Damageable* source, float directDamage = kDirectDamage,
                  float splashDamage = kSplashDamage,
                  float splashRadius = kSplashRadius,
-                 bool isArtillery = false);
+                 bool isArtillery = false, int powerChargeTier = 0);
 
     void drawRocketBody(const Rocket& rocket) const;
     void drawSphereBurst(const Vector3& position, float radius, const Color& color) const;
@@ -347,6 +373,8 @@ private:
     float missileCooldownTimer_ = 0.0f;
     float cooldownScale_ = 1.0f;
     bool rocketPodMk2_ = false;
+    bool rocketPodTier2_ = false;
+    bool missilePodTier2_ = false;
     float playerDamageMult_ = 1.0f;
     std::vector<Rocket> rockets_;
     std::vector<Explosion> explosions_;

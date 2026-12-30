@@ -422,14 +422,14 @@ void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
     drawStatBar(statX, sy, statW, "TORSO ARMOR",
                 isSr1 ? TextFormat("%.0f HP (-30%%)", b.torsoHealth)
                       : TextFormat("%.0f HP", b.torsoHealth),
-                b.torsoHealth / 125.0f, isSr1 ? kTradeoff : accent,
+                b.torsoHealth / kRobotTorsoHealth, isSr1 ? kTradeoff : accent,
                 isSr1 ? kTradeoff : kTextMain);
     sy += rowStep;
 
     drawStatBar(statX, sy, statW, "ENERGY SHIELD",
                 isSr1 ? TextFormat("%.0f (-30%%)", b.shield)
                       : TextFormat("%.0f", b.shield),
-                b.shield / 100.0f, isSr1 ? kTradeoff : accent,
+                b.shield / kRobotShield, isSr1 ? kTradeoff : accent,
                 isSr1 ? kTradeoff : kTextMain);
     sy += rowStep;
 

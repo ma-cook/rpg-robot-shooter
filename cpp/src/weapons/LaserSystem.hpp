@@ -151,6 +151,10 @@ public:
 
     /** Live bolt count (diagnostics/tests). */
     [[nodiscard]] int boltCount() const { return static_cast<int>(bolts_.size()); }
+    /** Power charge glow tier (0/1/2) of the most recently spawned bolt (diagnostics/tests). */
+    [[nodiscard]] int lastBoltPowerTier() const {
+        return bolts_.empty() ? lastSpawnedPowerTier_ : bolts_.back().powerChargeTier;
+    }
 
     /** Draw live bolts and flashes (call inside BeginMode3D, after lighting.endLighting()). */
     void draw(const Vector3& cameraPos = Vector3{0.0f, 5.0f, -10.0f}) const;
@@ -168,6 +172,7 @@ private:
         float damage = kBeamDamage;
         const Damageable* source = nullptr;
         LaserWeaponKind weaponKind = LaserWeaponKind::Handgun;
+        int powerChargeTier = 0;  // 0 = team color, 1 = Orange, 2 = Purple
     };
 
     /** Expanding radial bloom burst; `muzzle` variants are the crisp barrel pop. */
@@ -177,6 +182,7 @@ private:
         bool muzzle = false;
         float age = 0.0f;
         LaserWeaponKind weaponKind = LaserWeaponKind::Handgun;
+        int powerChargeTier = 0;
     };
 
     /**
@@ -187,11 +193,13 @@ private:
     float fireBolt(const Vector3& muzzle, const Vector3& aimPoint,
                    const Damageable* source, float range = kBeamRange,
                    float damage = kBeamDamage,
-                   LaserWeaponKind weaponKind = LaserWeaponKind::Handgun);
+                   LaserWeaponKind weaponKind = LaserWeaponKind::Handgun,
+                   int powerChargeTier = 0);
     void spawnProjectileBolt(const Vector3& muzzle, const Vector3& aimPoint,
                              const Damageable* source, float range = kBeamRange,
                              float damage = kBeamDamage,
-                             LaserWeaponKind weaponKind = LaserWeaponKind::Handgun);
+                             LaserWeaponKind weaponKind = LaserWeaponKind::Handgun,
+                             int powerChargeTier = 0);
     void playImpactSound(const Damageable& target, RobotPart part, bool hadShield,
                          LaserWeaponKind weaponKind, const Vector3& impactPoint) const;
 
@@ -214,6 +222,7 @@ private:
     float beamRange_ = kBeamRange;
     float muzzleFlashLightCooldown_ = 0.0f;
     float impactFlashLightCooldown_ = 0.0f;
+    int lastSpawnedPowerTier_ = 0;
     std::vector<Bolt> bolts_;
     std::vector<Flash> flashes_;
 

@@ -63,7 +63,7 @@ constexpr float kLodNearDistance = 60.0f;
 constexpr float kLodMidDistance = 120.0f;
 constexpr float kLodFarDistance = 200.0f;
 /** Two-tier textured static-mesh LOD switch distance (Near -> Mid-LOD shell). */
-constexpr float kBuildingMidLodDistance = 155.0f;
+constexpr float kBuildingMidLodDistance = 125.0f;
 
 /** Per-surface vertex/attribute accumulator shared by Building caches & CityChunkRenderer. */
 struct BakedSurfaceBuffers {
@@ -72,6 +72,10 @@ struct BakedSurfaceBuffers {
     std::vector<float> uv[kSurfaceKindCount];
     std::vector<unsigned char> col[kSurfaceKindCount];
     int faces[kSurfaceKindCount]{};
+
+    void appendBox(SurfaceKind surface, const Vector3& center, const Vector3& size,
+                   float yaw, float pitch, float roll, Color color,
+                   uint8_t faceMask = LightingSystem::kFaceAll, float taper = 1.0f);
 };
 
 /**
@@ -290,6 +294,11 @@ struct BuildingSpec {
     float floorHeight = kFloorHeight;
     /** True for the colossal central 10-story landmark tower. */
     bool isLandmark = false;
+    /** Disable all wall/roof LightFixtures, neon strips, and emissive beacons (dark ruins). */
+    bool noLights = false;
+    /** Optional large banked pile of collapsed debris piled up against one side of
+     *  the building up to this height in storeys (0 = none; 1.0..3.0 = 1st..3rd floor). */
+    float wallDebrisHeightFloors = 0.0f;
 };
 
 /** One destructible building: origin + its pieces. */
@@ -305,6 +314,7 @@ struct Building {
     float floorHeight = kFloorHeight;
     BuildingDecay decay = BuildingDecay::None;
     BuildingStyle style = BuildingStyle::Classic;
+    bool noLights = false;
     /** World-space footprint polygon (x/z), CCW, including rotation. */
     std::vector<Vector2> footprint;
     /** World-space AABB of the whole building (padded slightly). */
@@ -440,6 +450,16 @@ void uploadBakedSurfaceBuffers(const BakedSurfaceBuffers& buf, StaticCubeMeshCac
 
 /** Create a building from a full layout spec (shape, yaw, low-rise override). */
 Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem);
+
+/**
+ * Create a slice of buildings [startIdx, endIdx) in parallel across worker
+ * threads, then register every generated piece with `damageSystem` on the
+ * calling thread and append the finished buildings to `out`.
+ */
+void createBuildingsRangeParallel(const std::vector<BuildingSpec>& specs,
+                                  size_t startIdx, size_t endIdx,
+                                  DamageSystem& damageSystem,
+                                  std::vector<Building>& out);
 
 /**
  * Build one district's street props (footpaths, road markings, craters, rocks,

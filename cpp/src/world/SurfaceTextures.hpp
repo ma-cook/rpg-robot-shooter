@@ -29,6 +29,17 @@ public:
     void init();
     void shutdown();
 
+    /**
+     * Begin generating procedural textures and decoding/resizing bundled CC0
+     * JPGs across worker threads (pure CPU, no OpenGL calls). Safe to call
+     * right after InitWindow() so textures are ready before a match starts.
+     */
+    static void startBackgroundPrewarm();
+    /**
+     * Release the process-wide cached GPU textures once before CloseWindow().
+     */
+    static void releaseProcessCache();
+
     [[nodiscard]] bool isReady() const { return ready_; }
 
     [[nodiscard]] const Texture2D& textureFor(SurfaceKind kind) const;
@@ -56,11 +67,19 @@ public:
     [[nodiscard]] const Texture2D& facadeTrimTexture() const {
         return diffuse_[static_cast<int>(SurfaceKind::FacadeTrim)];
     }
+    /** Dual-region 1024x512 robot chassis atlas (left 512x512 = main brushed titanium armor,
+     *  right 512x512 = decorative carbon-weave & ribbed anodized mech trim) + matching normal. */
     [[nodiscard]] const Texture2D& robotMetalTexture() const { return robotMetal_; }
     [[nodiscard]] const Texture2D& robotMetalNormalTexture() const {
         return robotMetalNormal_.id != 0 ? robotMetalNormal_ : flatNormal_;
     }
     [[nodiscard]] bool hasRobotMetalNormal() const { return robotMetalNormal_.id != 0; }
+    /** Dedicated 512x512 milled gunmetal / diamond-knurled / fluted rail weapon texture + normal. */
+    [[nodiscard]] const Texture2D& weaponMetalTexture() const { return weaponMetal_; }
+    [[nodiscard]] const Texture2D& weaponMetalNormalTexture() const {
+        return weaponMetalNormal_.id != 0 ? weaponMetalNormal_ : flatNormal_;
+    }
+    [[nodiscard]] bool hasWeaponMetalNormal() const { return weaponMetalNormal_.id != 0; }
     [[nodiscard]] const Texture2D& whiteTexture() const {
         return diffuse_[static_cast<int>(SurfaceKind::Default)];
     }
@@ -70,6 +89,8 @@ private:
     Texture2D normal_[kSurfaceKindCount]{};
     Texture2D robotMetal_{};
     Texture2D robotMetalNormal_{};
+    Texture2D weaponMetal_{};
+    Texture2D weaponMetalNormal_{};
     Texture2D flatNormal_{};
     bool ready_ = false;
 };

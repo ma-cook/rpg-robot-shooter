@@ -158,6 +158,16 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
         << static_cast<int>(data.playerLeftShoulder) << ' '
         << static_cast<int>(data.playerRightShoulder) << '\n';
 
+    out << "DASH_UNIT " << static_cast<int>(data.playerDashUnit) << '\n';
+
+    if (data.hasPlayerChassisParts) {
+        out << "PLAYER_PARTS";
+        for (ItemId id : data.playerChassisParts) {
+            out << ' ' << static_cast<int>(id);
+        }
+        out << '\n';
+    }
+
     out << "MILITARY_BASE " << data.baseTurretDestroyed.size() << ' '
         << data.factoryOrders.size() << '\n';
     for (bool dead : data.baseTurretDestroyed) {
@@ -196,6 +206,39 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
             out << ' ' << static_cast<int>(id);
         }
         out << '\n';
+    }
+
+    out << "WRECK_REACTORS " << data.wrecks.size() << '\n';
+    for (const SavedWreck& w : data.wrecks) {
+        out << static_cast<int>(w.reactorType) << ' ' << (w.reactorConsumed ? 1 : 0) << '\n';
+    }
+
+    if (data.hasPowerChargeState) {
+        out << "POWER_CHARGE "
+            << data.playerPowerTier[0] << ' ' << data.playerPowerTimer[0] << ' '
+            << data.playerPowerTier[1] << ' ' << data.playerPowerTimer[1] << ' '
+            << data.playerPowerTier[2] << ' ' << data.playerPowerTimer[2] << '\n';
+    }
+
+    out << "INVENTORY_LINKS " << Inventory::kSlotCount;
+    for (const InventorySlot& slot : data.inventorySlots) {
+        out << ' ' << slot.headSlot;
+    }
+    out << '\n';
+
+    out << "WRECK_PARTS " << data.wrecks.size() << '\n';
+    for (const SavedWreck& w : data.wrecks) {
+        out << static_cast<int>(w.lootPartId) << ' ' << (w.lootPartCollected ? 1 : 0) << '\n';
+    }
+
+    if (!data.basementStorageContainers.empty()) {
+        out << "BASEMENT_STORAGE " << data.basementStorageContainers.size() << '\n';
+        for (const SavedStorageContainer& c : data.basementStorageContainers) {
+            for (const InventorySlot& s : c.slots) {
+                out << static_cast<int>(s.id) << ' ' << s.weightTons << ' ' << s.headSlot << ' ';
+            }
+            out << '\n';
+        }
     }
 
     out.flush();
@@ -395,6 +438,20 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
             loaded.playerRightHand = static_cast<ItemId>(rh);
             loaded.playerLeftShoulder = static_cast<ItemId>(ls);
             loaded.playerRightShoulder = static_cast<ItemId>(rs);
+        } else if (optTag == "DASH_UNIT") {
+            int du = 0;
+            if (!(in >> du)) break;
+            loaded.hasDashUnit = true;
+            loaded.playerDashUnit = static_cast<ItemId>(du);
+        } else if (optTag == "PLAYER_PARTS") {
+            bool ok = true;
+            for (size_t i = 0; i < loaded.playerChassisParts.size(); ++i) {
+                int pid = 0;
+                if (!(in >> pid)) { ok = false; break; }
+                loaded.playerChassisParts[i] = static_cast<ItemId>(pid);
+            }
+            if (!ok) break;
+            loaded.hasPlayerChassisParts = true;
         } else if (optTag == "MILITARY_BASE") {
             size_t tCount = 0, oCount = 0;
             if (!(in >> tCount >> oCount)) break;
@@ -468,6 +525,65 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
             if (!ok) break;
             loaded.hasAllyFactoryState = true;
             loaded.allyFactoryState = af;
+        } else if (optTag == "WRECK_REACTORS") {
+            size_t rCount = 0;
+            if (!(in >> rCount)) break;
+            for (size_t i = 0; i < rCount; ++i) {
+                int rType = 0, rCons = 0;
+                if (!(in >> rType >> rCons)) break;
+                if (i < loaded.wrecks.size()) {
+                    loaded.wrecks[i].reactorType = static_cast<ReactorChargeType>(rType);
+                    loaded.wrecks[i].reactorConsumed = (rCons != 0);
+                }
+            }
+        } else if (optTag == "POWER_CHARGE") {
+            if (!(in >> loaded.playerPowerTier[0] >> loaded.playerPowerTimer[0] >>
+                  loaded.playerPowerTier[1] >> loaded.playerPowerTimer[1] >>
+                  loaded.playerPowerTier[2] >> loaded.playerPowerTimer[2])) {
+                break;
+            }
+            loaded.hasPowerChargeState = true;
+        } else if (optTag == "INVENTORY_LINKS") {
+            int linkCount = 0;
+            if (!(in >> linkCount)) break;
+            for (int i = 0; i < linkCount; ++i) {
+                int head = -1;
+                if (!(in >> head)) break;
+                if (i < Inventory::kSlotCount) {
+                    loaded.inventorySlots[static_cast<size_t>(i)].headSlot = head;
+                }
+            }
+        } else if (optTag == "WRECK_PARTS") {
+            size_t pCount = 0;
+            if (!(in >> pCount)) break;
+            for (size_t i = 0; i < pCount; ++i) {
+                int pid = 0, pCol = 0;
+                if (!(in >> pid >> pCol)) break;
+                if (i < loaded.wrecks.size()) {
+                    loaded.wrecks[i].lootPartId = static_cast<ItemId>(pid);
+                    loaded.wrecks[i].lootPartCollected = (pCol != 0);
+                }
+            }
+        } else if (optTag == "BASEMENT_STORAGE") {
+            size_t stCount = 0;
+            if (!(in >> stCount)) break;
+            loaded.basementStorageContainers.reserve(stCount);
+            bool ok = true;
+            for (size_t i = 0; i < stCount; ++i) {
+                SavedStorageContainer c{};
+                for (int s = 0; s < Inventory::kSlotCount; ++s) {
+                    int sid = 0, head = -1;
+                    float wt = 0.0f;
+                    if (!(in >> sid >> wt >> head)) {
+                        ok = false;
+                        break;
+                    }
+                    c.slots[static_cast<size_t>(s)] =
+                        InventorySlot{static_cast<ItemId>(sid), wt, head};
+                }
+                if (!ok) break;
+                loaded.basementStorageContainers.push_back(c);
+            }
         } else {
             break;
         }

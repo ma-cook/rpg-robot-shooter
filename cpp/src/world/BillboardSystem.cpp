@@ -354,6 +354,7 @@ void BillboardSystem::configure(const CityLayout& layout, const Arena& arena,
     // --- 1. Building-Mounted Facade & Rooftop Billboards ---------------------
     for (size_t i = 0; i < buildings.size(); ++i) {
         const Building& b = buildings[i];
+        if (b.noLights) continue;
         if (b.floors < 3 || b.decay == BuildingDecay::TotalRuin) continue;
         if (b.localHalfX > 14.0f || b.localHalfZ > 14.0f) continue;  // skip central landmark
 
@@ -628,6 +629,7 @@ void BillboardSystem::drawFaces(const LightingSystem& lighting,
         const Vector3 uy = Vector3Scale(b.up, b.halfH);
 
         const auto emitSide = [&](const Vector3& c, const Vector3& n, const Vector3& rVec) {
+            rlCheckRenderBatchLimit(4);
             rlColor4ub(r, g, bl, 0);
             rlNormal3f(n.x, n.y, n.z);
 

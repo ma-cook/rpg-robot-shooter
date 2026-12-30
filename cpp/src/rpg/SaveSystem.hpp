@@ -17,6 +17,7 @@
 #include "common.hpp"
 #include "core/MatchConfig.hpp"
 #include "rpg/AllyFactorySystem.hpp"
+#include "rpg/BasementStorageSystem.hpp"
 #include "rpg/Inventory.hpp"
 #include "rpg/SalvageSystem.hpp"
 #include "rpg/SkillSystem.hpp"
@@ -43,6 +44,10 @@ struct SavedWreck {
     RobotDeathCause deathCause = RobotDeathCause::TorsoExploded;
     float scrapRemaining = 0.0f;
     bool collected = false;
+    ReactorChargeType reactorType = ReactorChargeType::None;
+    bool reactorConsumed = false;
+    ItemId lootPartId = ItemId::None;
+    bool lootPartCollected = false;
 };
 
 struct SavedPiece {
@@ -110,6 +115,12 @@ struct GameSaveData {
     ItemId playerRightHand = ItemId::LaserPistol;
     ItemId playerLeftShoulder = ItemId::None;
     ItemId playerRightShoulder = ItemId::ShoulderRocketPod;
+    /** Player equipped Dash Unit module ([U] Mech Loadout -> DASH UNIT slot). */
+    bool hasDashUnit = false;
+    ItemId playerDashUnit = ItemId::PartDashSR2;
+    /** Player installed chassis & internal parts (Head, Torso, ArmL, ArmR, LegL, LegR, Reactor, JumpJets, Dash). */
+    bool hasPlayerChassisParts = false;
+    std::array<ItemId, 9> playerChassisParts{};
     /** North AI Military Base turret destroyed flags & 3-min factory orders. */
     std::vector<bool> baseTurretDestroyed;
     std::vector<SavedFactoryOrder> factoryOrders;
@@ -121,6 +132,12 @@ struct GameSaveData {
     /** Basement Ally Factory (half-finished SR2 + powered-up ally companion state). */
     bool hasAllyFactoryState = false;
     SavedAllyFactoryState allyFactoryState{};
+    /** Player active reactor Power Charge buffs (tier & remaining seconds per weapon type). */
+    bool hasPowerChargeState = false;
+    int playerPowerTier[3] = {0, 0, 0};
+    float playerPowerTimer[3] = {0.0f, 0.0f, 0.0f};
+    /** West Basement Storage Vault containers (8 x 10-slot / 10-ton storage units). */
+    std::vector<SavedStorageContainer> basementStorageContainers;
 };
 
 struct SaveSlotSummary {

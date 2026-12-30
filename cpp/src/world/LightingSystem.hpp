@@ -75,6 +75,10 @@ public:
      * Must be called after OpenGL context is available.
      */
     void init();
+    /**
+     * Release process-wide cached shaders and surface textures once before CloseWindow().
+     */
+    static void releaseProcessCache();
 
     /**
      * Begin lighting frame: bind PBR shader and set global uniforms. Lit world
@@ -86,11 +90,18 @@ public:
     void beginLighting(const Camera3D& camera,
                        const geom::Frustum* frustum = nullptr,
                        int viewportWidth = 0,
-                       int viewportHeight = 0) const;
+                       int viewportHeight = 0,
+                       bool skipOutdoorLights = false) const;
 
     /**
-     * Flush the batched world pass and switch the shader to material-color
-     * mode for robots, debris and beams.
+     * Flush opaque static and dynamic world geometry while deferring additive
+     * light orbs so the depth-tested sky dome can render in between (Early-Z).
+     */
+    void flushOpaqueWorldPass() const;
+
+    /**
+     * Flush any remaining world pass + additive orbs and switch the shader to
+     * material-color mode for robots, debris and beams.
      */
     void endWorldPass() const;
 
@@ -231,7 +242,9 @@ public:
      * in flushStaticCubeMeshes() (cutting redundant PBR/normal-map uniform and
      * texture rebinds from ~100+/frame down to <= 7/frame).
      */
-    void queueStaticCubeMesh(const Mesh& mesh, SurfaceKind surface) const;
+    /** Queue a static baked mesh into near (foreground Early-Z) or far band. */
+    void queueStaticCubeMesh(const Mesh& mesh, SurfaceKind surface,
+                             bool farBand = false) const;
 
     /** Flush all queued static meshes grouped by SurfaceKind (in queue order per surface). */
     void flushStaticCubeMeshes() const;
@@ -339,6 +352,15 @@ public:
     [[nodiscard]] const Texture2D& robotMetalTexture() const {
         return surfaceTextures_.robotMetalTexture();
     }
+    [[nodiscard]] const Texture2D& robotMetalNormalTexture() const {
+        return surfaceTextures_.robotMetalNormalTexture();
+    }
+    [[nodiscard]] const Texture2D& weaponMetalTexture() const {
+        return surfaceTextures_.weaponMetalTexture();
+    }
+    [[nodiscard]] const Texture2D& weaponMetalNormalTexture() const {
+        return surfaceTextures_.weaponMetalNormalTexture();
+    }
     [[nodiscard]] const Texture2D& pillarMetalTexture() const {
         return surfaceTextures_.pillarMetalTexture();
     }
@@ -422,6 +444,11 @@ private:
                                int capacity) const;
 
     Shader shader_;
+    Shader depthOnlyShader_{};
+    bool depthOnlyReady_ = false;
+    int depthMatModelLoc_ = -1;
+    int depthMatViewLoc_ = -1;
+    int depthMatProjLoc_ = -1;
     Shader instancedShader_{};
     bool instancedReady_ = false;
     int instViewPosLoc_ = -1;
@@ -461,6 +488,10 @@ private:
     int viewPosLoc_ = -1;
     int numLightsLoc_ = -1;
     int useVertexColorLoc_ = -1;
+    int matModelLoc_ = -1;
+    int matViewLoc_ = -1;
+    int matProjLoc_ = -1;
+    int colDiffuseLoc_ = -1;
     int ambientLoc_ = -1;
     int ambientIntensityLoc_ = -1;
     int metallicLoc_ = -1;
@@ -486,7 +517,7 @@ private:
     static constexpr int kTileCols = 16;
     static constexpr int kTileRows = 12;
     static constexpr int kTileCount = kTileCols * kTileRows;
-    static constexpr int kMaxLightsPerTile = 20;
+    static constexpr int kMaxLightsPerTile = 12;
     /** Per-frame scratch buffer for the packed light-block upload. */
     mutable std::vector<float> uploadScratch_;
     /** Per-frame scratch buffer for LightTileBlock (192 counts + 192*20 indices). */
@@ -508,7 +539,8 @@ private:
     /** Pre-bucketed immediate cubes by SurfaceKind (avoids multi-pass scan). */
     mutable std::vector<PendingCube> pendingBySurface_[kSurfaceKindCount];
     /** Pre-bucketed static baked meshes by SurfaceKind (drawn with 1 state bind/surface). */
-    mutable std::vector<const Mesh*> queuedStaticMeshes_[kSurfaceKindCount];
+    mutable std::vector<const Mesh*> queuedStaticMeshesNear_[kSurfaceKindCount];
+    mutable std::vector<const Mesh*> queuedStaticMeshesFar_[kSurfaceKindCount];
     struct QueuedLightOrb {
         Vector3 position{};
         float radius = 0.0f;

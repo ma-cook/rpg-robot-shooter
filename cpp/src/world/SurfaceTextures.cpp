@@ -1,53 +1,107 @@
 #include "world/SurfaceTextures.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <future>
+#include <mutex>
+#include <vector>
 
 namespace {
 constexpr int kTextureSize = 256;
 
-uint32_t hash32(uint32_t x) {
+struct CpuRgbaImage {
+    int width = 0;
+    int height = 0;
+    std::vector<Color> pixels;
+    [[nodiscard]] bool valid() const {
+        return width > 0 && height > 0 &&
+               pixels.size() == static_cast<size_t>(width) * static_cast<size_t>(height);
+    }
+};
+
+struct CpuTexturePair {
+    CpuRgbaImage diff;
+    CpuRgbaImage nor;
+};
+
+struct PreparedTextures {
+    CpuTexturePair robotMetal;
+    CpuTexturePair weaponMetal;
+    CpuTexturePair facadeTrim;
+    CpuTexturePair industrialFloor;
+    CpuTexturePair industrialWall;
+    std::array<Image, kSurfaceKindCount> bundledDiff{};
+    std::array<Image, kSurfaceKindCount> bundledNor{};
+    std::array<CpuRgbaImage, kSurfaceKindCount> fallbackDiff{};
+};
+
+struct SharedGpuTextureCache {
+    Texture2D diffuse[kSurfaceKindCount]{};
+    Texture2D normal[kSurfaceKindCount]{};
+    Texture2D robotMetal{};
+    Texture2D robotMetalNormal{};
+    Texture2D weaponMetal{};
+    Texture2D weaponMetalNormal{};
+    Texture2D flatNormal{};
+    int cc0Loaded = 0;
+    bool uploaded = false;
+};
+
+std::mutex gPrewarmMutex;
+std::future<PreparedTextures> gPrewarmFuture;
+bool gPrewarmStarted = false;
+SharedGpuTextureCache gSharedGpu{};
+
+inline uint32_t hash32(uint32_t x) {
     x ^= x >> 16;
-    x *= 0x7feb352d;
+    x *= 0x7feb352du;
     x ^= x >> 15;
-    x *= 0x846ca68b;
+    x *= 0x846ca68bu;
     x ^= x >> 16;
     return x;
 }
 
-float hash01(uint32_t value) {
-    return static_cast<float>(hash32(value) & 0xFFFFFFu) / static_cast<float>(0xFFFFFFu);
+inline float hash01(uint32_t value) {
+    return static_cast<float>(hash32(value) & 0xFFFFFFu) * (1.0f / static_cast<float>(0xFFFFFFu));
 }
 
-float smoothStep(float edge0, float edge1, float value) {
+inline float smoothStep(float edge0, float edge1, float value) {
     const float t = std::clamp((value - edge0) / (edge1 - edge0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
 
-float lerp(float a, float b, float t) { return a + (b - a) * t; }
+inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
-float periodicNoise(float x, float y, int repeatX, int repeatY, uint32_t seed) {
+inline int fastWrap(int i, int repeat) {
+    if ((repeat & (repeat - 1)) == 0) return i & (repeat - 1);
+    const int m = i % repeat;
+    return m < 0 ? (m + repeat) : m;
+}
+
+inline float periodicNoise(float x, float y, int repeatX, int repeatY, uint32_t seed) {
     const float cellX = x * static_cast<float>(repeatX);
     const float cellY = y * static_cast<float>(repeatY);
-    const int ix = static_cast<int>(std::floor(cellX));
-    const int iy = static_cast<int>(std::floor(cellY));
+    const int ix = (cellX >= 0.0f) ? static_cast<int>(cellX) : static_cast<int>(std::floor(cellX));
+    const int iy = (cellY >= 0.0f) ? static_cast<int>(cellY) : static_cast<int>(std::floor(cellY));
     const float tx = cellX - static_cast<float>(ix);
     const float ty = cellY - static_cast<float>(iy);
-    const int x0 = ((ix % repeatX) + repeatX) % repeatX;
-    const int y0 = ((iy % repeatY) + repeatY) % repeatY;
-    const int x1 = (x0 + 1) % repeatX;
-    const int y1 = (y0 + 1) % repeatY;
+    const int x0 = fastWrap(ix, repeatX);
+    const int y0 = fastWrap(iy, repeatY);
+    const int x1 = (x0 + 1 == repeatX) ? 0 : (x0 + 1);
+    const int y1 = (y0 + 1 == repeatY) ? 0 : (y0 + 1);
 
-    const auto corner = [&](int cx, int cy) {
-        return hash01(seed ^ (static_cast<uint32_t>(cx) * 0x9e3779b1u) ^
-                      (static_cast<uint32_t>(cy) * 0x85ebca77u));
-    };
+    const uint32_t sx0 = seed ^ (static_cast<uint32_t>(x0) * 0x9e3779b1u);
+    const uint32_t sx1 = seed ^ (static_cast<uint32_t>(x1) * 0x9e3779b1u);
+    const uint32_t sy0 = static_cast<uint32_t>(y0) * 0x85ebca77u;
+    const uint32_t sy1 = static_cast<uint32_t>(y1) * 0x85ebca77u;
 
     const float u = tx * tx * tx * (tx * (tx * 6.0f - 15.0f) + 10.0f);
     const float v = ty * ty * ty * (ty * (ty * 6.0f - 15.0f) + 10.0f);
-    const float a = lerp(corner(x0, y0), corner(x1, y0), u);
-    const float b = lerp(corner(x0, y1), corner(x1, y1), u);
+    const float a = lerp(hash01(sx0 ^ sy0), hash01(sx1 ^ sy0), u);
+    const float b = lerp(hash01(sx0 ^ sy1), hash01(sx1 ^ sy1), u);
     return lerp(a, b, v);
 }
 
@@ -66,31 +120,42 @@ float fbm(float x, float y, int baseRepeat, int octaves, uint32_t seed) {
     return total / norm;
 }
 
-Texture2D makeDetailTexture(const std::vector<float>& raw, float targetMean) {
+Texture2D uploadCpuRgba(const CpuRgbaImage& src) {
+    if (!src.valid()) return Texture2D{};
+    Image img{};
+    img.data = const_cast<Color*>(src.pixels.data());
+    img.width = src.width;
+    img.height = src.height;
+    img.mipmaps = 1;
+    img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    Texture2D tex = LoadTextureFromImage(img);
+    if (tex.id != 0) {
+        GenTextureMipmaps(&tex);
+        SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_4X);
+        SetTextureWrap(tex, TEXTURE_WRAP_REPEAT);
+    }
+    return tex;
+}
+
+CpuRgbaImage buildDetailCpu(const std::vector<float>& raw, float targetMean) {
     float sum = 0.0f;
     for (const float value : raw) sum += value;
     const float mean = raw.empty() ? 1.0f : sum / static_cast<float>(raw.size());
     const float scale = mean > 1e-5f ? targetMean / mean : 1.0f;
 
-    Image image = GenImageColor(kTextureSize, kTextureSize, BLANK);
-    auto* pixels = static_cast<Color*>(image.data);
+    CpuRgbaImage out;
+    out.width = kTextureSize;
+    out.height = kTextureSize;
+    out.pixels.resize(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
         const float value = std::clamp(raw[i] * scale, 0.0f, 1.0f);
         const auto channel = static_cast<unsigned char>(value * 255.0f + 0.5f);
-        pixels[i] = Color{channel, channel, channel, 255};
+        out.pixels[i] = Color{channel, channel, channel, 255};
     }
-
-    Texture2D texture = LoadTextureFromImage(image);
-    UnloadImage(image);
-    if (texture.id != 0) {
-        GenTextureMipmaps(&texture);
-        SetTextureFilter(texture, TEXTURE_FILTER_ANISOTROPIC_4X);
-        SetTextureWrap(texture, TEXTURE_WRAP_REPEAT);
-    }
-    return texture;
+    return out;
 }
 
-Texture2D makeConcreteTexture() {
+CpuRgbaImage makeConcreteCpu() {
     std::vector<float> values(static_cast<size_t>(kTextureSize) * kTextureSize);
     for (int y = 0; y < kTextureSize; ++y) {
         for (int x = 0; x < kTextureSize; ++x) {
@@ -114,11 +179,11 @@ Texture2D makeConcreteTexture() {
             values[static_cast<size_t>(y) * kTextureSize + x] = std::clamp(value, 0.0f, 1.0f);
         }
     }
-    return makeDetailTexture(values, 0.93f);
+    return buildDetailCpu(values, 0.93f);
 }
 
-Texture2D makeMetalTexture(uint32_t seed, float brushStrength, float oxideAmount,
-                           float pitAmount, float targetMean) {
+CpuRgbaImage makeMetalCpu(uint32_t seed, float brushStrength, float oxideAmount,
+                          float pitAmount, float targetMean) {
     std::vector<float> values(static_cast<size_t>(kTextureSize) * kTextureSize);
     for (int y = 0; y < kTextureSize; ++y) {
         for (int x = 0; x < kTextureSize; ++x) {
@@ -141,133 +206,267 @@ Texture2D makeMetalTexture(uint32_t seed, float brushStrength, float oxideAmount
             values[static_cast<size_t>(y) * kTextureSize + x] = std::clamp(value, 0.0f, 1.0f);
         }
     }
-    return makeDetailTexture(values, targetMean);
+    return buildDetailCpu(values, targetMean);
 }
 
 /**
- * Procedural 512x512 sleek machined brushed-alloy skin (diffuse + matching
- * Sobel normal map) for all articulated robots and weapons: ultra-fine
- * horizontal satin metal brushing, subtle diagonal specular polish sweep,
- * clean precision armor-plate chamfer bevels around [0,1] panel borders with
- * bright machined edge highlights, and zero chalky oxide or wood-like grain.
+ * Pure-CPU helper: build a W x H grayscale diffuse + matching Sobel normal map
+ * pair (clamped or wrap-around sampling) without touching OpenGL.
  */
-void makeRobotMetalPair(Texture2D& diffOut, Texture2D& norOut) {
-    constexpr int N = 512;
-    constexpr uint32_t seed = 0x7a1c9e37u;
-    std::vector<float> diff(static_cast<size_t>(N) * N, 0.92f);
-    std::vector<float> height(static_cast<size_t>(N) * N, 0.55f);
+CpuTexturePair buildCpuPair(int W, int H, const std::vector<float>& diff,
+                            const std::vector<float>& height, float targetMean,
+                            float bumpScale, bool wrapSampling) {
+    CpuTexturePair out;
+    out.diff.width = W;
+    out.diff.height = H;
+    out.diff.pixels.resize(static_cast<size_t>(W) * static_cast<size_t>(H));
+    out.nor.width = W;
+    out.nor.height = H;
+    out.nor.pixels.resize(static_cast<size_t>(W) * static_cast<size_t>(H));
 
-    for (int y = 0; y < N; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(N);
-        for (int x = 0; x < N; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(N);
+    float sum = 0.0f;
+    for (const float value : diff) sum += value;
+    const float mean = diff.empty() ? 1.0f : (sum / static_cast<float>(diff.size()));
+    const float scale = mean > 1e-5f ? (targetMean / mean) : 1.0f;
 
-            // Fine horizontal satin-brushed CNC alloy grain (high V freq, low U freq).
-            const float brushFine = periodicNoise(u, v, 3, 180, seed);
-            const float brushMid = periodicNoise(u, v, 6, 72, seed ^ 0x9e3779b9u);
-            const float microSheen = periodicNoise(u, v, 24, 24, seed ^ 0x85ebca6bu);
-            // Smooth diagonal metallic sheen gradient across each armor plate.
-            const float diagSweep =
-                std::sin((u * 0.90f + v * 0.65f) * 3.14159265f) * 0.055f;
-            // Very faint machined hairline scratch accents.
-            const float scratchNoise = periodicNoise(u, v, 8, 220, seed ^ 0x165667b1u);
-            const float scratch = smoothStep(0.955f, 1.0f, scratchNoise);
-
-            // Machined perimeter chamfer bevel around every [0,1] armor facet:
-            // catches bright chrome-like specular streaks along sharp panel edges.
-            const float edgeU = std::min(u, 1.0f - u);
-            const float edgeV = std::min(v, 1.0f - v);
-            const float edgeDist = std::min(edgeU, edgeV);
-
-            // Height ramps smoothly down from inner chamfer shoulder (0.044) to
-            // outer micro-seam (0.009) so the Sobel normal tilts outward at edges.
-            const float bevelRamp = smoothStep(0.008f, 0.044f, edgeDist);
-            const float seamGroove = 1.0f - smoothStep(0.004f, 0.014f, edgeDist);
-            // Subtle polished chrome glint right along the chamfer ridge.
-            const float ridgeGlint =
-                smoothStep(0.010f, 0.024f, edgeDist) *
-                (1.0f - smoothStep(0.024f, 0.052f, edgeDist));
-
-            // Optional subtle machined center panel hairline groove (clean sci-fi detail).
-            const float innerGrooveDist = std::fabs(v - 0.5f);
-            const float innerGroove =
-                (edgeU > 0.08f) ? (1.0f - smoothStep(0.003f, 0.009f, innerGrooveDist)) : 0.0f;
-
-            float d = 0.90f + diagSweep +
-                      (brushFine - 0.5f) * 0.065f +
-                      (brushMid - 0.5f) * 0.045f +
-                      (microSheen - 0.5f) * 0.025f +
-                      ridgeGlint * 0.095f +
-                      scratch * 0.045f -
-                      seamGroove * 0.14f -
-                      innerGroove * 0.065f;
-
-            float h = 0.52f + bevelRamp * 0.24f +
-                      (brushFine - 0.5f) * 0.045f +
-                      (brushMid - 0.5f) * 0.025f -
-                      seamGroove * 0.16f -
-                      innerGroove * 0.08f +
-                      scratch * 0.025f;
-
-            const size_t idx = static_cast<size_t>(y) * N + x;
-            diff[idx] = std::clamp(d, 0.72f, 1.0f);
-            height[idx] = std::clamp(h, 0.0f, 1.0f);
-        }
+    for (size_t i = 0; i < diff.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(
+            std::clamp(diff[i] * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
+        out.diff.pixels[i] = Color{ch, ch, ch, 255};
     }
 
-    // Upload 512x512 diffuse with high bright mean (0.97) so metallic F0 reflects vividly.
-    {
-        float sum = 0.0f;
-        for (const float value : diff) sum += value;
-        const float mean = sum / static_cast<float>(diff.size());
-        const float scale = mean > 1e-5f ? 0.97f / mean : 1.0f;
-        Image img = GenImageColor(N, N, BLANK);
-        auto* pxDiff = static_cast<Color*>(img.data);
-        for (size_t i = 0; i < diff.size(); ++i) {
-            const auto ch = static_cast<unsigned char>(
-                std::clamp(diff[i] * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
-            pxDiff[i] = Color{ch, ch, ch, 255};
-        }
-        diffOut = LoadTextureFromImage(img);
-        UnloadImage(img);
-        if (diffOut.id != 0) {
-            GenTextureMipmaps(&diffOut);
-            SetTextureFilter(diffOut, TEXTURE_FILTER_ANISOTROPIC_4X);
-            SetTextureWrap(diffOut, TEXTURE_WRAP_REPEAT);
-        }
-    }
-
-    // Matching 512x512 Sobel normal map for crisp chamfer-edge glints & satin grain.
-    Image norImg = GenImageColor(N, N, Color{128, 128, 255, 255});
-    auto* px = static_cast<Color*>(norImg.data);
     const auto hAt = [&](int x, int y) {
-        const int cx = std::clamp(x, 0, N - 1);
-        const int cy = std::clamp(y, 0, N - 1);
-        return height[static_cast<size_t>(cy) * N + cx];
+        const int cx = wrapSampling ? fastWrap(x, W) : std::clamp(x, 0, W - 1);
+        const int cy = wrapSampling ? fastWrap(y, H) : std::clamp(y, 0, H - 1);
+        return height[static_cast<size_t>(cy) * static_cast<size_t>(W) + static_cast<size_t>(cx)];
     };
-    constexpr float kBumpScale = 3.6f;
-    for (int y = 0; y < N; ++y) {
-        for (int x = 0; x < N; ++x) {
-            const float gx = (hAt(x + 1, y) - hAt(x - 1, y)) * kBumpScale;
-            const float gy = (hAt(x, y + 1) - hAt(x, y - 1)) * kBumpScale;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const float gx = (hAt(x + 1, y) - hAt(x - 1, y)) * bumpScale;
+            const float gy = (hAt(x, y + 1) - hAt(x, y - 1)) * bumpScale;
             const float inv = 1.0f / std::sqrt(gx * gx + gy * gy + 1.0f);
             const float nx = -gx * inv;
             const float ny = -gy * inv;
             const float nz = inv;
-            px[static_cast<size_t>(y) * N + x] = Color{
+            out.nor.pixels[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = Color{
                 static_cast<unsigned char>(std::clamp((nx * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
                 static_cast<unsigned char>(std::clamp((ny * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
                 static_cast<unsigned char>(std::clamp((nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
                 255};
         }
     }
-    norOut = LoadTextureFromImage(norImg);
-    UnloadImage(norImg);
-    if (norOut.id != 0) {
-        GenTextureMipmaps(&norOut);
-        SetTextureFilter(norOut, TEXTURE_FILTER_ANISOTROPIC_4X);
-        SetTextureWrap(norOut, TEXTURE_WRAP_REPEAT);
+    return out;
+}
+
+/**
+ * Procedural 1024x512 dual-region robot chassis PBR skin (diffuse + Sobel normal):
+ *   - Left half  (x in [0..511],   u in [0.0..0.5]): Main Armor Metal — sleek
+ *     satin-brushed CNC titanium armor plate with precision chamfered borders,
+ *     recessed corner hex armor bolts, and subtle mid-plate panel seams.
+ *   - Right half (x in [512..1023], u in [0.5..1.0]): Decorative & Accent Trim —
+ *     high-contrast diagonal carbon-hex tech weave, ribbed radiator/vent louvers,
+ *     machined decorative channels, and crisp beveled trim edges.
+ */
+CpuTexturePair buildRobotMetalCpu() {
+    constexpr int W = 1024;
+    constexpr int H = 512;
+    constexpr int Half = 512;
+    constexpr uint32_t seedMain = 0x7a1c9e37u;
+    constexpr uint32_t seedTrim = 0x4b2f8d19u;
+    std::vector<float> diff(static_cast<size_t>(W) * H, 0.92f);
+    std::vector<float> height(static_cast<size_t>(W) * H, 0.55f);
+
+    for (int y = 0; y < H; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(H);
+        for (int x = 0; x < Half; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(Half);
+
+            // --- LEFT HALF: Main Robot Armor Metal (Brushed Titanium Plate + Corner Bolts) ---
+            const float brushFine = periodicNoise(u, v, 3, 180, seedMain);
+            const float brushMid = periodicNoise(u, v, 6, 72, seedMain ^ 0x9e3779b9u);
+            const float microSheen = periodicNoise(u, v, 24, 24, seedMain ^ 0x85ebca6bu);
+            const float diagSweep =
+                std::sin((u * 0.90f + v * 0.65f) * 3.14159265f) * 0.055f;
+            const float scratch = smoothStep(0.955f, 1.0f,
+                periodicNoise(u, v, 8, 220, seedMain ^ 0x165667b1u));
+
+            const float edgeU = std::min(u, 1.0f - u);
+            const float edgeV = std::min(v, 1.0f - v);
+            const float edgeDist = std::min(edgeU, edgeV);
+
+            const float bevelRamp = smoothStep(0.008f, 0.044f, edgeDist);
+            const float seamGroove = 1.0f - smoothStep(0.004f, 0.014f, edgeDist);
+            const float ridgeGlint =
+                smoothStep(0.010f, 0.024f, edgeDist) *
+                (1.0f - smoothStep(0.024f, 0.052f, edgeDist));
+
+            // Subtle mid-plate armor seam + 4 recessed corner armor bolts/rivets.
+            const float innerGroove =
+                (edgeU > 0.08f) ? (1.0f - smoothStep(0.003f, 0.009f, std::fabs(v - 0.5f))) : 0.0f;
+            float boltRing = 0.0f;
+            float boltHead = 0.0f;
+            for (const float bu : {0.095f, 0.905f}) {
+                for (const float bv : {0.095f, 0.905f}) {
+                    const float bd = std::hypot(u - bu, v - bv);
+                    boltRing = std::max(boltRing,
+                        smoothStep(0.016f, 0.024f, bd) * (1.0f - smoothStep(0.024f, 0.032f, bd)));
+                    boltHead = std::max(boltHead, 1.0f - smoothStep(0.010f, 0.018f, bd));
+                }
+            }
+
+            const float dMain = 0.91f + diagSweep +
+                                (brushFine - 0.5f) * 0.065f +
+                                (brushMid - 0.5f) * 0.045f +
+                                (microSheen - 0.5f) * 0.025f +
+                                ridgeGlint * 0.10f +
+                                scratch * 0.045f +
+                                boltHead * 0.075f -
+                                boltRing * 0.14f -
+                                seamGroove * 0.15f -
+                                innerGroove * 0.065f;
+            const float hMain = 0.52f + bevelRamp * 0.24f +
+                                (brushFine - 0.5f) * 0.042f +
+                                (brushMid - 0.5f) * 0.025f +
+                                boltHead * 0.14f -
+                                boltRing * 0.18f -
+                                seamGroove * 0.16f -
+                                innerGroove * 0.08f +
+                                scratch * 0.022f;
+
+            const size_t idxMain = static_cast<size_t>(y) * W + static_cast<size_t>(x);
+            diff[idxMain] = std::clamp(dMain, 0.68f, 1.0f);
+            height[idxMain] = std::clamp(hMain, 0.0f, 1.0f);
+
+            // --- RIGHT HALF: Decorative & Accent Trim (Carbon-Weave + Ribbed Louvers) ---
+            // Distinct interlocking 2x2 diagonal twill carbon-weave pattern +
+            // ribbed horizontal technical louver bands along top/bottom trim edges.
+            const float weaveU = u * 26.0f;
+            const float weaveV = v * 26.0f;
+            const int cellI = static_cast<int>(std::floor(weaveU));
+            const int cellJ = static_cast<int>(std::floor(weaveV));
+            const float fu = weaveU - std::floor(weaveU);
+            const float fv = weaveV - std::floor(weaveV);
+            const bool warpOver = (((cellI + cellJ) & 1) == 0);
+            const float fiber = warpOver
+                                    ? std::sin(fu * 3.14159265f) * (0.72f + 0.28f * std::sin(fv * 3.14159265f))
+                                    : std::sin(fv * 3.14159265f) * (0.72f + 0.28f * std::sin(fu * 3.14159265f));
+            const float weaveContrast = warpOver ? (0.80f + 0.24f * fiber) : (0.64f + 0.22f * fiber);
+
+            // Ribbed technical vent/louver trim channels near upper & lower edges (v in [0.10..0.24] & [0.76..0.90]).
+            const bool inRibBand = (edgeU > 0.07f) &&
+                                   ((v > 0.10f && v < 0.24f) || (v > 0.76f && v < 0.90f));
+            const float ribWave = std::sin(u * 48.0f * 3.14159265f);
+            const float ribStep = smoothStep(-0.25f, 0.35f, ribWave);
+
+            // Crisp twin decorative chevron inlay grooves framing the carbon panel.
+            const float trimBorder =
+                smoothStep(0.042f, 0.052f, edgeDist) * (1.0f - smoothStep(0.052f, 0.068f, edgeDist));
+            const float grainTrim = periodicNoise(u, v, 96, 96, seedTrim);
+
+            float dTrim = 0.86f * weaveContrast +
+                          (grainTrim - 0.5f) * 0.045f +
+                          ridgeGlint * 0.12f -
+                          trimBorder * 0.18f -
+                          seamGroove * 0.18f;
+            float hTrim = 0.44f + bevelRamp * 0.22f +
+                          (warpOver ? 0.14f : -0.06f) * fiber -
+                          trimBorder * 0.20f -
+                          seamGroove * 0.18f;
+
+            if (inRibBand) {
+                dTrim = 0.68f + 0.28f * ribStep + (grainTrim - 0.5f) * 0.03f;
+                hTrim = 0.36f + 0.38f * ribStep;
+            }
+
+            const size_t idxTrim = static_cast<size_t>(y) * W + static_cast<size_t>(Half + x);
+            diff[idxTrim] = std::clamp(dTrim, 0.56f, 1.0f);
+            height[idxTrim] = std::clamp(hTrim, 0.0f, 1.0f);
+        }
     }
+
+    return buildCpuPair(W, H, diff, height, 0.94f, 4.2f, /*wrapSampling=*/false);
+}
+
+/**
+ * Procedural 512x512 dedicated Tactical Weapon Alloy PBR skin (diffuse + Sobel
+ * normal): completely distinct from robot armor & trim — combines crisp
+ * 45-degree diamond cross-hatched grip knurling, machined fluted picatinny/
+ * cooling rail serrations, precision milled steel receiver grain, recessed
+ * cooling vents, and bright machined chamfers.
+ */
+CpuTexturePair buildWeaponMetalCpu() {
+    constexpr int N = 512;
+    constexpr uint32_t seed = 0x5c3a71e9u;
+    std::vector<float> diff(static_cast<size_t>(N) * N, 0.90f);
+    std::vector<float> height(static_cast<size_t>(N) * N, 0.52f);
+
+    for (int y = 0; y < N; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(N);
+        for (int x = 0; x < N; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(N);
+
+            // Fine vertical CNC-milled blued-titanium gunmetal grain (perpendicular to robot armor!).
+            const float millFine = periodicNoise(u, v, 190, 4, seed);
+            const float millMid = periodicNoise(u, v, 64, 8, seed ^ 0x9e3779b9u);
+            const float microPit = periodicNoise(u, v, 96, 96, seed ^ 0x85ebca6bu);
+
+            const float edgeU = std::min(u, 1.0f - u);
+            const float edgeV = std::min(v, 1.0f - v);
+            const float edgeDist = std::min(edgeU, edgeV);
+            const float bevelRamp = smoothStep(0.008f, 0.038f, edgeDist);
+            const float seamGroove = 1.0f - smoothStep(0.004f, 0.012f, edgeDist);
+            const float edgeGlint =
+                smoothStep(0.010f, 0.022f, edgeDist) *
+                (1.0f - smoothStep(0.022f, 0.044f, edgeDist));
+
+            // 1. Tactical diamond cross-hatch grip knurling band (central grip zone v in [0.30..0.70]).
+            const bool inKnurlBand = (v > 0.30f && v < 0.70f && edgeU > 0.06f);
+            const float diagA = std::fabs(std::fmod((u + v) * 28.0f + 100.0f, 1.0f) - 0.5f) * 2.0f;
+            const float diagB = std::fabs(std::fmod((u - v) * 28.0f + 100.0f, 1.0f) - 0.5f) * 2.0f;
+            const float diamondPeak = std::min(diagA, diagB);  // sharp pyramid diamond studs
+            const float knurlRidge = smoothStep(0.14f, 0.72f, diamondPeak);
+
+            // 2. Machined fluted Picatinny / cooling-rail serration bands along upper & lower edges
+            //    (v in [0.08..0.21] and [0.79..0.92]).
+            const bool inRailBand = ((v > 0.08f && v < 0.21f) || (v > 0.79f && v < 0.92f)) &&
+                                    edgeU > 0.05f;
+            const float railTooth = smoothStep(0.32f, 0.58f,
+                std::fmod(u * 18.0f, 1.0f)) *
+                (1.0f - smoothStep(0.76f, 0.96f, std::fmod(u * 18.0f, 1.0f)));
+
+            // 3. Recessed horizontal heat-vent channel separating rail from receiver body.
+            const float channelDist = std::min(std::fabs(v - 0.255f), std::fabs(v - 0.745f));
+            const float railChannel = (edgeU > 0.05f)
+                                          ? (1.0f - smoothStep(0.008f, 0.018f, channelDist))
+                                          : 0.0f;
+
+            float d = 0.90f +
+                      (millFine - 0.5f) * 0.08f +
+                      (millMid - 0.5f) * 0.05f +
+                      (microPit - 0.5f) * 0.03f +
+                      edgeGlint * 0.12f -
+                      seamGroove * 0.16f -
+                      railChannel * 0.22f;
+            float h = 0.52f + bevelRamp * 0.22f +
+                      (millFine - 0.5f) * 0.04f -
+                      seamGroove * 0.16f -
+                      railChannel * 0.26f;
+
+            if (inKnurlBand) {
+                d = 0.72f + 0.26f * knurlRidge + (millFine - 0.5f) * 0.03f;
+                h = 0.34f + 0.42f * knurlRidge;
+            } else if (inRailBand) {
+                d = 0.70f + 0.28f * railTooth + (millFine - 0.5f) * 0.04f;
+                h = 0.32f + 0.46f * railTooth;
+            }
+
+            const size_t idx = static_cast<size_t>(y) * N + static_cast<size_t>(x);
+            diff[idx] = std::clamp(d, 0.58f, 1.0f);
+            height[idx] = std::clamp(h, 0.0f, 1.0f);
+        }
+    }
+
+    return buildCpuPair(N, N, diff, height, 0.95f, 4.6f, /*wrapSampling=*/false);
 }
 
 Texture2D makeWhiteTexture() {
@@ -299,7 +498,7 @@ Texture2D makeFlatNormalTexture() {
  * insets, bolted inspection hatch details, corner rivets, louvered air-intake
  * vents, and rain-drip weathering streaks.
  */
-void makeFacadeTrimPair(Texture2D& diffOut, Texture2D& norOut) {
+CpuTexturePair buildFacadeTrimCpu() {
     constexpr int N = 512;
     std::vector<float> height(static_cast<size_t>(N) * N, 0.5f);
     std::vector<float> diff(static_cast<size_t>(N) * N, 0.85f);
@@ -406,117 +605,7 @@ void makeFacadeTrimPair(Texture2D& diffOut, Texture2D& norOut) {
         }
     }
 
-    // Build 512x512 diffuse texture with normalized mean brightness.
-    {
-        float sum = 0.0f;
-        for (const float value : diff) sum += value;
-        const float mean = sum / static_cast<float>(diff.size());
-        const float scale = mean > 1e-5f ? 0.89f / mean : 1.0f;
-        Image img = GenImageColor(N, N, BLANK);
-        auto* pxDiff = static_cast<Color*>(img.data);
-        for (size_t i = 0; i < diff.size(); ++i) {
-            const auto ch = static_cast<unsigned char>(
-                std::clamp(diff[i] * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
-            pxDiff[i] = Color{ch, ch, ch, 255};
-        }
-        diffOut = LoadTextureFromImage(img);
-        UnloadImage(img);
-        if (diffOut.id != 0) {
-            GenTextureMipmaps(&diffOut);
-            SetTextureFilter(diffOut, TEXTURE_FILTER_ANISOTROPIC_4X);
-            SetTextureWrap(diffOut, TEXTURE_WRAP_REPEAT);
-        }
-    }
-
-    Image norImg = GenImageColor(N, N, Color{128, 128, 255, 255});
-    auto* px = static_cast<Color*>(norImg.data);
-    const auto hAt = [&](int x, int y) {
-        const int wx = ((x % N) + N) % N;
-        const int wy = ((y % N) + N) % N;
-        return height[static_cast<size_t>(wy) * N + wx];
-    };
-    constexpr float kBumpScale = 4.4f;
-    for (int y = 0; y < N; ++y) {
-        for (int x = 0; x < N; ++x) {
-            const float gx = (hAt(x + 1, y) - hAt(x - 1, y)) * kBumpScale;
-            const float gy = (hAt(x, y + 1) - hAt(x, y - 1)) * kBumpScale;
-            const float inv = 1.0f / std::sqrt(gx * gx + gy * gy + 1.0f);
-            const float nx = -gx * inv;
-            const float ny = -gy * inv;
-            const float nz = inv;
-            px[static_cast<size_t>(y) * N + x] = Color{
-                static_cast<unsigned char>(std::clamp((nx * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
-                static_cast<unsigned char>(std::clamp((ny * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
-                static_cast<unsigned char>(std::clamp((nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
-                255};
-        }
-    }
-    norOut = LoadTextureFromImage(norImg);
-    UnloadImage(norImg);
-    if (norOut.id != 0) {
-        GenTextureMipmaps(&norOut);
-        SetTextureFilter(norOut, TEXTURE_FILTER_ANISOTROPIC_4X);
-        SetTextureWrap(norOut, TEXTURE_WRAP_REPEAT);
-    }
-}
-
-/**
- * Upload a grayscale diffuse (normalized to `targetMean`) + Sobel normal map
- * pair from tileable N x N diffuse/height fields (wrap-around sampling so the
- * normal map tiles seamlessly).
- */
-void uploadGrayPair(const std::vector<float>& diff, const std::vector<float>& height,
-                    int N, float targetMean, float bumpScale,
-                    Texture2D& diffOut, Texture2D& norOut) {
-    {
-        float sum = 0.0f;
-        for (const float value : diff) sum += value;
-        const float mean = diff.empty() ? 1.0f : sum / static_cast<float>(diff.size());
-        const float scale = mean > 1e-5f ? targetMean / mean : 1.0f;
-        Image img = GenImageColor(N, N, BLANK);
-        auto* pxDiff = static_cast<Color*>(img.data);
-        for (size_t i = 0; i < diff.size(); ++i) {
-            const auto ch = static_cast<unsigned char>(
-                std::clamp(diff[i] * scale, 0.0f, 1.0f) * 255.0f + 0.5f);
-            pxDiff[i] = Color{ch, ch, ch, 255};
-        }
-        diffOut = LoadTextureFromImage(img);
-        UnloadImage(img);
-        if (diffOut.id != 0) {
-            GenTextureMipmaps(&diffOut);
-            SetTextureFilter(diffOut, TEXTURE_FILTER_ANISOTROPIC_4X);
-            SetTextureWrap(diffOut, TEXTURE_WRAP_REPEAT);
-        }
-    }
-    Image norImg = GenImageColor(N, N, Color{128, 128, 255, 255});
-    auto* px = static_cast<Color*>(norImg.data);
-    const auto hAt = [&](int x, int y) {
-        const int wx = ((x % N) + N) % N;
-        const int wy = ((y % N) + N) % N;
-        return height[static_cast<size_t>(wy) * N + wx];
-    };
-    for (int y = 0; y < N; ++y) {
-        for (int x = 0; x < N; ++x) {
-            const float gx = (hAt(x + 1, y) - hAt(x - 1, y)) * bumpScale;
-            const float gy = (hAt(x, y + 1) - hAt(x, y - 1)) * bumpScale;
-            const float inv = 1.0f / std::sqrt(gx * gx + gy * gy + 1.0f);
-            const float nx = -gx * inv;
-            const float ny = -gy * inv;
-            const float nz = inv;
-            px[static_cast<size_t>(y) * N + x] = Color{
-                static_cast<unsigned char>(std::clamp((nx * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
-                static_cast<unsigned char>(std::clamp((ny * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
-                static_cast<unsigned char>(std::clamp((nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f)),
-                255};
-        }
-    }
-    norOut = LoadTextureFromImage(norImg);
-    UnloadImage(norImg);
-    if (norOut.id != 0) {
-        GenTextureMipmaps(&norOut);
-        SetTextureFilter(norOut, TEXTURE_FILTER_ANISOTROPIC_4X);
-        SetTextureWrap(norOut, TEXTURE_WRAP_REPEAT);
-    }
+    return buildCpuPair(N, N, diff, height, 0.89f, 4.4f, /*wrapSampling=*/true);
 }
 
 /**
@@ -526,7 +615,7 @@ void uploadGrayPair(const std::vector<float>& diff, const std::vector<float>& he
  * grate, embedded aggregate speckle, trowel swirls, oil/coolant stains and
  * long tyre/foot scuff streaks so factory floors never read as flat slabs.
  */
-void makeIndustrialFloorPair(Texture2D& diffOut, Texture2D& norOut) {
+CpuTexturePair buildIndustrialFloorCpu() {
     constexpr int N = 512;
     constexpr uint32_t seed = 0x5a17c0d3u;
     std::vector<float> diff(static_cast<size_t>(N) * N, 0.8f);
@@ -635,7 +724,7 @@ void makeIndustrialFloorPair(Texture2D& diffOut, Texture2D& norOut) {
             height[idx] = std::clamp(h, 0.0f, 1.0f);
         }
     }
-    uploadGrayPair(diff, height, N, 0.86f, 4.0f, diffOut, norOut);
+    return buildCpuPair(N, N, diff, height, 0.86f, 4.0f, /*wrapSampling=*/true);
 }
 
 /**
@@ -645,7 +734,7 @@ void makeIndustrialFloorPair(Texture2D& diffOut, Texture2D& norOut) {
  * per-sheet tonal variation (replacement panels) and rust/grime streaks
  * weeping down below every seam.
  */
-void makeIndustrialWallPair(Texture2D& diffOut, Texture2D& norOut) {
+CpuTexturePair buildIndustrialWallCpu() {
     constexpr int N = 512;
     constexpr uint32_t seed = 0x3c6ef372u;
     std::vector<float> diff(static_cast<size_t>(N) * N, 0.8f);
@@ -726,147 +815,288 @@ void makeIndustrialWallPair(Texture2D& diffOut, Texture2D& norOut) {
             height[idx] = std::clamp(h, 0.0f, 1.0f);
         }
     }
-    uploadGrayPair(diff, height, N, 0.84f, 4.6f, diffOut, norOut);
+    return buildCpuPair(N, N, diff, height, 0.84f, 4.6f, /*wrapSampling=*/true);
 }
 
 /**
- * Load a bundled CC0 seamless texture from disk (probing multiple launch
- * directories so running from cpp/, cpp/build/, or repo root all work).
- * Returns id 0 if unavailable so the caller can fall back to procedural art.
+ * Pure-CPU loader for a bundled CC0 seamless texture (resizing 1K sources to
+ * 512x512 on worker threads so GPU upload on the main thread is instant).
  */
-Texture2D loadBundledTexture(const char* filename) {
-    const char* prefixes[] = {
+Image loadBundledImageCpu(const char* filename) {
+    static constexpr const char* kPrefixes[] = {
         "assets/textures/",
         "../assets/textures/",
         "cpp/assets/textures/",
     };
     char path[256];
-    for (const char* prefix : prefixes) {
+    for (const char* prefix : kPrefixes) {
         std::snprintf(path, sizeof(path), "%s%s", prefix, filename);
-        if (!FileExists(path)) continue;
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) continue;
         Image img = LoadImage(path);
         if (img.data == nullptr) continue;
-        // Resize 1K sources to 512x512 for fast load & crisp mipmaps on older GPUs.
         if (img.width > 512 || img.height > 512) {
             ImageResize(&img, 512, 512);
         }
-        Texture2D tex = LoadTextureFromImage(img);
-        UnloadImage(img);
-        if (tex.id != 0) {
-            GenTextureMipmaps(&tex);
-            SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_4X);
-            SetTextureWrap(tex, TEXTURE_WRAP_REPEAT);
-            return tex;
-        }
+        return img;
     }
-    return Texture2D{};
+    return Image{};
 }
-}  // namespace
 
-SurfaceTextures::~SurfaceTextures() { shutdown(); }
+Texture2D uploadRaylibImage(Image& img) {
+    if (img.data == nullptr) return Texture2D{};
+    Texture2D tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    img = Image{};
+    if (tex.id != 0) {
+        GenTextureMipmaps(&tex);
+        SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_4X);
+        SetTextureWrap(tex, TEXTURE_WRAP_REPEAT);
+    }
+    return tex;
+}
 
-void SurfaceTextures::init() {
-    if (ready_) return;
-    shutdown();
+void unloadPreparedImages(PreparedTextures& prep) {
+    for (Image& img : prep.bundledDiff) {
+        if (img.data != nullptr) UnloadImage(img);
+        img = Image{};
+    }
+    for (Image& img : prep.bundledNor) {
+        if (img.data != nullptr) UnloadImage(img);
+        img = Image{};
+    }
+}
 
-    diffuse_[static_cast<int>(SurfaceKind::Default)] = makeWhiteTexture();
-    flatNormal_ = makeFlatNormalTexture();
-    makeRobotMetalPair(robotMetal_, robotMetalNormal_);
-
+PreparedTextures prepareAllTexturesParallel() {
     struct AssetSlot {
         SurfaceKind kind;
         const char* diffFile;
         const char* norFile;
     };
-    const AssetSlot slots[] = {
-        {SurfaceKind::Concrete, "concrete_diff.jpg", "concrete_nor.jpg"},
-        {SurfaceKind::Metal, "metal_diff.jpg", "metal_nor.jpg"},
-        {SurfaceKind::Brick, "brick_diff.jpg", "brick_nor.jpg"},
-        {SurfaceKind::Asphalt, "asphalt_diff.jpg", "asphalt_nor.jpg"},
-        {SurfaceKind::Sidewalk, "sidewalk_diff.jpg", "sidewalk_nor.jpg"},
-        {SurfaceKind::Sand, "sand_diff.jpg", "sand_nor.jpg"},
+    static constexpr AssetSlot kSlots[9] = {
+        {SurfaceKind::Concrete,        "concrete_diff.jpg",         "concrete_nor.jpg"},
+        {SurfaceKind::Metal,           "metal_diff.jpg",            "metal_nor.jpg"},
+        {SurfaceKind::Brick,           "brick_diff.jpg",            "brick_nor.jpg"},
+        {SurfaceKind::Asphalt,         "asphalt_diff.jpg",          "asphalt_nor.jpg"},
+        {SurfaceKind::Sidewalk,        "sidewalk_diff.jpg",         "sidewalk_nor.jpg"},
+        {SurfaceKind::Sand,            "sand_diff.jpg",             "sand_nor.jpg"},
+        {SurfaceKind::FacadeTrim,      "facade_trim_diff.jpg",      "facade_trim_nor.jpg"},
+        {SurfaceKind::IndustrialFloor, "industrial_floor_diff.jpg", "industrial_floor_nor.jpg"},
+        {SurfaceKind::IndustrialWall,  "industrial_wall_diff.jpg",  "industrial_wall_nor.jpg"},
     };
 
-    int cc0Loaded = 0;
-    for (const AssetSlot& slot : slots) {
-        const int idx = static_cast<int>(slot.kind);
-        diffuse_[idx] = loadBundledTexture(slot.diffFile);
-        if (diffuse_[idx].id != 0) {
-            ++cc0Loaded;
+    // Fan out heavy procedural generators and JPEG decodes/resizes across 4
+    // parallel tasks to saturate all CPU cores cleanly.
+    auto fRobot = std::async(std::launch::async, []() {
+        return buildRobotMetalCpu();
+    });
+    auto fWeaponAndTrim = std::async(std::launch::async, []() {
+        std::pair<CpuTexturePair, CpuTexturePair> res;
+        res.first = buildWeaponMetalCpu();
+        Image td = loadBundledImageCpu("facade_trim_diff.jpg");
+        Image tn = loadBundledImageCpu("facade_trim_nor.jpg");
+        if (td.data == nullptr || tn.data == nullptr) {
+            if (td.data != nullptr) UnloadImage(td);
+            if (tn.data != nullptr) UnloadImage(tn);
+            res.second = buildFacadeTrimCpu();
         } else {
-            // Procedural fallback if bundled CC0 assets are missing.
-            if (slot.kind == SurfaceKind::Metal) {
-                diffuse_[idx] = makeMetalTexture(0x3f84d5b5u, 0.22f, 0.18f, 0.12f, 0.91f);
-            } else {
-                diffuse_[idx] = makeConcreteTexture();
-            }
+            UnloadImage(td);
+            UnloadImage(tn);
         }
-        normal_[idx] = loadBundledTexture(slot.norFile);
+        return res;
+    });
+    auto fIndustrial = std::async(std::launch::async, []() {
+        std::pair<CpuTexturePair, CpuTexturePair> res;
+        res.first = buildIndustrialFloorCpu();
+        res.second = buildIndustrialWallCpu();
+        return res;
+    });
+    auto fJpgBatchA = std::async(std::launch::async, []() {
+        std::array<std::pair<Image, Image>, 3> imgs{};
+        for (int i = 0; i < 3; ++i) {
+            imgs[i].first = loadBundledImageCpu(kSlots[i].diffFile);
+            imgs[i].second = loadBundledImageCpu(kSlots[i].norFile);
+        }
+        return imgs;
+    });
+
+    // Current thread handles JPG batch B (Asphalt, Sidewalk, Sand + optional overrides).
+    PreparedTextures out;
+    for (int i = 3; i < 9; ++i) {
+        const int idx = static_cast<int>(kSlots[i].kind);
+        out.bundledDiff[idx] = loadBundledImageCpu(kSlots[i].diffFile);
+        out.bundledNor[idx] = loadBundledImageCpu(kSlots[i].norFile);
     }
 
-    // Architectural trim-sheet PBR pair (optional CC0 override or procedural).
-    {
-        const int idx = static_cast<int>(SurfaceKind::FacadeTrim);
-        diffuse_[idx] = loadBundledTexture("facade_trim_diff.jpg");
-        normal_[idx] = loadBundledTexture("facade_trim_nor.jpg");
-        if (diffuse_[idx].id == 0 || normal_[idx].id == 0) {
-            if (diffuse_[idx].id != 0) UnloadTexture(diffuse_[idx]);
-            if (normal_[idx].id != 0) UnloadTexture(normal_[idx]);
-            makeFacadeTrimPair(diffuse_[idx], normal_[idx]);
+    auto batchA = fJpgBatchA.get();
+    for (int i = 0; i < 3; ++i) {
+        const int idx = static_cast<int>(kSlots[i].kind);
+        out.bundledDiff[idx] = batchA[i].first;
+        out.bundledNor[idx] = batchA[i].second;
+    }
+
+    // Procedural fallback only if a bundled CC0 texture was missing on disk.
+    for (int i = 0; i < 6; ++i) {
+        const int idx = static_cast<int>(kSlots[i].kind);
+        if (out.bundledDiff[idx].data == nullptr) {
+            out.fallbackDiff[idx] = (kSlots[i].kind == SurfaceKind::Metal)
+                ? makeMetalCpu(0x3f84d5b5u, 0.22f, 0.18f, 0.12f, 0.91f)
+                : makeConcreteCpu();
         }
     }
 
-    // Industrial factory floor / wall PBR pairs (optional CC0 override or procedural).
-    const auto loadOrMake = [&](SurfaceKind kind, const char* diffFile, const char* norFile,
-                                void (*maker)(Texture2D&, Texture2D&)) {
-        const int idx = static_cast<int>(kind);
-        diffuse_[idx] = loadBundledTexture(diffFile);
-        normal_[idx] = loadBundledTexture(norFile);
-        if (diffuse_[idx].id == 0 || normal_[idx].id == 0) {
-            if (diffuse_[idx].id != 0) UnloadTexture(diffuse_[idx]);
-            if (normal_[idx].id != 0) UnloadTexture(normal_[idx]);
-            diffuse_[idx] = Texture2D{};
-            normal_[idx] = Texture2D{};
-            maker(diffuse_[idx], normal_[idx]);
-        }
-    };
-    loadOrMake(SurfaceKind::IndustrialFloor, "industrial_floor_diff.jpg",
-               "industrial_floor_nor.jpg", &makeIndustrialFloorPair);
-    loadOrMake(SurfaceKind::IndustrialWall, "industrial_wall_diff.jpg",
-               "industrial_wall_nor.jpg", &makeIndustrialWallPair);
+    out.robotMetal = fRobot.get();
+    auto wt = fWeaponAndTrim.get();
+    out.weaponMetal = std::move(wt.first);
+    out.facadeTrim = std::move(wt.second);
+    auto ind = fIndustrial.get();
+    out.industrialFloor = std::move(ind.first);
+    out.industrialWall = std::move(ind.second);
+    return out;
+}
+}  // namespace
 
-    ready_ = diffuse_[static_cast<int>(SurfaceKind::Default)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::Concrete)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::Metal)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::Brick)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::Asphalt)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::Sidewalk)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::Sand)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::FacadeTrim)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::IndustrialFloor)].id != 0 &&
-             diffuse_[static_cast<int>(SurfaceKind::IndustrialWall)].id != 0 &&
-             robotMetal_.id != 0;
-    if (ready_) {
-        TraceLog(LOG_INFO,
-                 "LIGHTING: surface textures ready (%d/6 CC0 PBR diffuse+normal pairs, robot shiny metal %dx%d + normal)",
-                 cc0Loaded, robotMetal_.width, robotMetal_.height);
-    } else {
-        TraceLog(LOG_WARNING, "LIGHTING: failed to initialize one or more surface textures");
-    }
+SurfaceTextures::~SurfaceTextures() { shutdown(); }
+
+void SurfaceTextures::startBackgroundPrewarm() {
+    std::lock_guard<std::mutex> lock(gPrewarmMutex);
+    if (gSharedGpu.uploaded || gPrewarmStarted) return;
+    gPrewarmStarted = true;
+    gPrewarmFuture = std::async(std::launch::async, prepareAllTexturesParallel);
 }
 
-void SurfaceTextures::shutdown() {
+void SurfaceTextures::releaseProcessCache() {
+    {
+        std::lock_guard<std::mutex> lock(gPrewarmMutex);
+        if (gPrewarmStarted && gPrewarmFuture.valid()) {
+            PreparedTextures unused = gPrewarmFuture.get();
+            unloadPreparedImages(unused);
+        }
+        gPrewarmStarted = false;
+    }
     const auto release = [](Texture2D& texture) {
         if (texture.id != 0) UnloadTexture(texture);
         texture = Texture2D{};
     };
     for (int i = 0; i < kSurfaceKindCount; ++i) {
-        release(diffuse_[i]);
-        release(normal_[i]);
+        release(gSharedGpu.diffuse[i]);
+        release(gSharedGpu.normal[i]);
     }
-    release(robotMetal_);
-    release(robotMetalNormal_);
-    release(flatNormal_);
+    release(gSharedGpu.robotMetal);
+    release(gSharedGpu.robotMetalNormal);
+    release(gSharedGpu.weaponMetal);
+    release(gSharedGpu.weaponMetalNormal);
+    release(gSharedGpu.flatNormal);
+    gSharedGpu.cc0Loaded = 0;
+    gSharedGpu.uploaded = false;
+}
+
+void SurfaceTextures::init() {
+    if (ready_) return;
+
+    if (!gSharedGpu.uploaded) {
+        startBackgroundPrewarm();
+        PreparedTextures prep;
+        {
+            std::lock_guard<std::mutex> lock(gPrewarmMutex);
+            if (gPrewarmFuture.valid()) {
+                prep = gPrewarmFuture.get();
+            } else {
+                prep = prepareAllTexturesParallel();
+            }
+            gPrewarmStarted = false;
+        }
+
+        gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Default)] = makeWhiteTexture();
+        gSharedGpu.flatNormal = makeFlatNormalTexture();
+        gSharedGpu.robotMetal = uploadCpuRgba(prep.robotMetal.diff);
+        gSharedGpu.robotMetalNormal = uploadCpuRgba(prep.robotMetal.nor);
+        gSharedGpu.weaponMetal = uploadCpuRgba(prep.weaponMetal.diff);
+        gSharedGpu.weaponMetalNormal = uploadCpuRgba(prep.weaponMetal.nor);
+
+        int cc0Loaded = 0;
+        static constexpr SurfaceKind kCc0Kinds[6] = {
+            SurfaceKind::Concrete, SurfaceKind::Metal, SurfaceKind::Brick,
+            SurfaceKind::Asphalt,  SurfaceKind::Sidewalk, SurfaceKind::Sand,
+        };
+        for (SurfaceKind kind : kCc0Kinds) {
+            const int idx = static_cast<int>(kind);
+            gSharedGpu.diffuse[idx] = uploadRaylibImage(prep.bundledDiff[idx]);
+            if (gSharedGpu.diffuse[idx].id != 0) {
+                ++cc0Loaded;
+            } else if (prep.fallbackDiff[idx].valid()) {
+                gSharedGpu.diffuse[idx] = uploadCpuRgba(prep.fallbackDiff[idx]);
+            }
+            gSharedGpu.normal[idx] = uploadRaylibImage(prep.bundledNor[idx]);
+        }
+
+        const auto uploadOverrideOrProc = [&](SurfaceKind kind, const CpuTexturePair& procPair) {
+            const int idx = static_cast<int>(kind);
+            if (prep.bundledDiff[idx].data != nullptr && prep.bundledNor[idx].data != nullptr) {
+                gSharedGpu.diffuse[idx] = uploadRaylibImage(prep.bundledDiff[idx]);
+                gSharedGpu.normal[idx] = uploadRaylibImage(prep.bundledNor[idx]);
+            } else {
+                if (prep.bundledDiff[idx].data != nullptr) UnloadImage(prep.bundledDiff[idx]);
+                if (prep.bundledNor[idx].data != nullptr) UnloadImage(prep.bundledNor[idx]);
+                prep.bundledDiff[idx] = Image{};
+                prep.bundledNor[idx] = Image{};
+                gSharedGpu.diffuse[idx] = uploadCpuRgba(procPair.diff);
+                gSharedGpu.normal[idx] = uploadCpuRgba(procPair.nor);
+            }
+        };
+        uploadOverrideOrProc(SurfaceKind::FacadeTrim, prep.facadeTrim);
+        uploadOverrideOrProc(SurfaceKind::IndustrialFloor, prep.industrialFloor);
+        uploadOverrideOrProc(SurfaceKind::IndustrialWall, prep.industrialWall);
+        unloadPreparedImages(prep);
+
+        gSharedGpu.cc0Loaded = cc0Loaded;
+        gSharedGpu.uploaded =
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Default)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Concrete)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Metal)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Brick)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Asphalt)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Sidewalk)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::Sand)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::FacadeTrim)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::IndustrialFloor)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::IndustrialWall)].id != 0 &&
+            gSharedGpu.robotMetal.id != 0 && gSharedGpu.weaponMetal.id != 0;
+        if (gSharedGpu.uploaded) {
+            TraceLog(LOG_INFO,
+                     "LIGHTING: surface textures ready (%d/6 CC0 PBR diffuse+normal pairs, robot dual-atlas %dx%d + weapon alloy %dx%d)",
+                     gSharedGpu.cc0Loaded, gSharedGpu.robotMetal.width, gSharedGpu.robotMetal.height,
+                     gSharedGpu.weaponMetal.width, gSharedGpu.weaponMetal.height);
+        } else {
+            TraceLog(LOG_WARNING, "LIGHTING: failed to initialize one or more surface textures");
+        }
+    }
+
+    for (int i = 0; i < kSurfaceKindCount; ++i) {
+        diffuse_[i] = gSharedGpu.diffuse[i];
+        normal_[i] = gSharedGpu.normal[i];
+    }
+    robotMetal_ = gSharedGpu.robotMetal;
+    robotMetalNormal_ = gSharedGpu.robotMetalNormal;
+    weaponMetal_ = gSharedGpu.weaponMetal;
+    weaponMetalNormal_ = gSharedGpu.weaponMetalNormal;
+    flatNormal_ = gSharedGpu.flatNormal;
+    ready_ = gSharedGpu.uploaded;
+}
+
+void SurfaceTextures::shutdown() {
+    // Textures live in the process-wide shared GPU cache (freed via
+    // releaseProcessCache() before CloseWindow) so restarts, save/load, and
+    // skirmish matches skip redundant regeneration & JPEG decode.
+    for (int i = 0; i < kSurfaceKindCount; ++i) {
+        diffuse_[i] = Texture2D{};
+        normal_[i] = Texture2D{};
+    }
+    robotMetal_ = Texture2D{};
+    robotMetalNormal_ = Texture2D{};
+    weaponMetal_ = Texture2D{};
+    weaponMetalNormal_ = Texture2D{};
+    flatNormal_ = Texture2D{};
     ready_ = false;
 }
 

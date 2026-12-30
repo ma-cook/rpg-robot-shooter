@@ -7,6 +7,7 @@
 
 #include "audio/SoundSystem.hpp"
 #include "math/Geom.hpp"
+#include "rlgl.h"
 #include "world/Arena.hpp"
 #include "world/BuildingFactory.hpp"
 #include "world/DebrisSystem.hpp"
@@ -41,8 +42,10 @@ Mesh makeSharpRocketMesh() {
             nrm.push_back(n.x);
             nrm.push_back(n.y);
             nrm.push_back(n.z);
-            uv.push_back(0.5f);
-            uv.push_back(0.5f);
+            const float uCoord = (std::atan2(v.z, v.x) / (2.0f * PI)) + 0.5f;
+            const float vCoord = std::clamp((v.y + 0.55f) / 1.15f, 0.0f, 1.0f);
+            uv.push_back(uCoord);
+            uv.push_back(vCoord);
         }
     };
     const auto addQuad = [&](const Vector3& a, const Vector3& b,
@@ -147,14 +150,23 @@ RocketSystem::RocketSystem(DamageSystem& damageSystem, const Arena* arena,
 RocketSystem::~RocketSystem() {
     UnloadMesh(bodyMesh_);
     UnloadMesh(sphereMesh_);
+    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture.id = rlGetTextureIdDefault();
     UnloadMaterial(bodyMaterial_);
     UnloadMaterial(burstMaterial_);
 }
 
+void RocketSystem::setWeaponTexture(const Texture2D& texture) {
+    if (texture.id == 0) return;
+    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = texture;
+    bodyMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x8fa2b8);
+}
+
 bool RocketSystem::fire(const Vector3& origin, const Vector3& direction,
-                        Damageable* source, bool upgradedMk2) {
+                        Damageable* source, bool upgradedMk2,
+                        float extraDamageMult, int powerChargeTier, bool tier2) {
     if (cooldownTimer_ > 0.0f) return false;
     rocketPodMk2_ = upgradedMk2;
+    rocketPodTier2_ = (!upgradedMk2 && tier2);
     cooldownTimer_ = activeCooldown();
     Rocket rocket;
     rocket.position = origin;
@@ -164,17 +176,23 @@ bool RocketSystem::fire(const Vector3& origin, const Vector3& direction,
     } else {
         dir = Vector3Normalize(dir);
     }
+    const float mult = playerDamageMult_ * std::max(0.1f, extraDamageMult);
     rocket.velocity = Vector3Scale(dir, kCruiseSpeed);
     rocket.source = source;
-    rocket.directDamage = (upgradedMk2 ? kMk2DirectDamage : kDirectDamage) * playerDamageMult_;
-    rocket.splashDamage = (upgradedMk2 ? kMk2SplashDamage : kSplashDamage) * playerDamageMult_;
-    rocket.cruiseDistance = upgradedMk2 ? kMk2CruiseDistance : kCruiseDistance;
+    rocket.directDamage =
+        (upgradedMk2 ? kMk2DirectDamage : (tier2 ? kT2DirectDamage : kDirectDamage)) * mult;
+    rocket.splashDamage =
+        (upgradedMk2 ? kMk2SplashDamage : (tier2 ? kT2SplashDamage : kSplashDamage)) * mult;
+    rocket.cruiseDistance =
+        upgradedMk2 ? kMk2CruiseDistance : (tier2 ? kT2CruiseDistance : kCruiseDistance);
+    rocket.powerChargeTier = powerChargeTier;
     rockets_.push_back(rocket);
     return true;
 }
 
 bool RocketSystem::fireIndependent(const Vector3& origin, const Vector3& direction,
-                                   Damageable* source) {
+                                   Damageable* source, float damageMult,
+                                   int powerChargeTier, bool tier2) {
     Rocket rocket;
     rocket.position = origin;
     Vector3 dir = direction;
@@ -183,8 +201,13 @@ bool RocketSystem::fireIndependent(const Vector3& origin, const Vector3& directi
     } else {
         dir = Vector3Normalize(dir);
     }
+    const float mult = std::max(0.1f, damageMult);
     rocket.velocity = Vector3Scale(dir, kCruiseSpeed);
     rocket.source = source;
+    rocket.directDamage = (tier2 ? kT2DirectDamage : kDirectDamage) * mult;
+    rocket.splashDamage = (tier2 ? kT2SplashDamage : kSplashDamage) * mult;
+    rocket.cruiseDistance = tier2 ? kT2CruiseDistance : kCruiseDistance;
+    rocket.powerChargeTier = powerChargeTier;
     rockets_.push_back(rocket);
     return true;
 }
@@ -217,17 +240,20 @@ Vector3 RocketSystem::computeArtilleryVelocity(const Vector3& origin,
 
 bool RocketSystem::fireArtilleryShell(const Vector3& origin,
                                       const Vector3& launchVelocity,
-                                      Damageable* source) {
+                                      Damageable* source, float damageMult,
+                                      int powerChargeTier) {
     if (Vector3LengthSqr(launchVelocity) < 1.0f) return false;
+    const float mult = std::max(0.1f, damageMult);
     Rocket shell;
     shell.position = origin;
     shell.velocity = launchVelocity;
     shell.source = source;
-    shell.directDamage = kArtilleryDirectDamage;
-    shell.splashDamage = kArtillerySplashDamage;
+    shell.directDamage = kArtilleryDirectDamage * mult;
+    shell.splashDamage = kArtillerySplashDamage * mult;
     shell.splashRadius = kArtillerySplashRadius;
     shell.gravity = kArtilleryGravity;
     shell.isArtillery = true;
+    shell.powerChargeTier = powerChargeTier;
     rockets_.push_back(shell);
     return true;
 }
@@ -238,9 +264,13 @@ bool RocketSystem::fireMissileSalvo(const Vector3 origins[3],
                                     const Damageable* homingTarget,
                                     const Vector3& initialTargetPos,
                                     float targetAimHeight,
-                                    bool isPlayer) {
+                                    bool isPlayer,
+                                    float extraDamageMult,
+                                    int powerChargeTier,
+                                    bool tier2) {
     if (isPlayer) {
         if (missileCooldownTimer_ > 0.0f) return false;
+        missilePodTier2_ = tier2;
         missileCooldownTimer_ = activeMissileCooldown();
     }
 
@@ -268,7 +298,7 @@ bool RocketSystem::fireMissileSalvo(const Vector3 origins[3],
         { 0.0f,    0.042f},  // tube 1: slight upper fan
         { 0.048f, -0.022f},  // tube 2: slight right-lower fan
     };
-    const float dmgMult = isPlayer ? playerDamageMult_ : 1.0f;
+    const float dmgMult = (isPlayer ? playerDamageMult_ : 1.0f) * std::max(0.1f, extraDamageMult);
 
     for (int t = 0; t < kMissileSalvoCount; ++t) {
         Vector3 tubeDir = Vector3Add(
@@ -280,8 +310,8 @@ bool RocketSystem::fireMissileSalvo(const Vector3 origins[3],
         m.velocity = Vector3Scale(tubeDir, kMissileSpeed);
         m.launchDelay = static_cast<float>(t) * kMissileSalvoStagger;
         m.source = source;
-        m.directDamage = kMissileDirectDamage * dmgMult;
-        m.splashDamage = kMissileSplashDamage * dmgMult;
+        m.directDamage = (tier2 ? kMissileT2DirectDamage : kMissileDirectDamage) * dmgMult;
+        m.splashDamage = (tier2 ? kMissileT2SplashDamage : kMissileSplashDamage) * dmgMult;
         m.splashRadius = kMissileSplashRadius;
         m.gravity = 0.0f;
         m.isHomingMissile = true;
@@ -289,9 +319,10 @@ bool RocketSystem::fireMissileSalvo(const Vector3 origins[3],
         m.lastTargetPos = initialTargetPos;
         m.targetAimHeight = targetAimHeight;
         m.climbDuration = climbSec;
-        m.maxRange = kMissileMaxRange;
+        m.maxRange = tier2 ? kMissileT2MaxRange : kMissileMaxRange;
         m.speed = kMissileSpeed;
         m.launchedSound = (t == 0);  // tube 0 sound played by caller; tubes 1 & 2 on release
+        m.powerChargeTier = powerChargeTier;
         rockets_.push_back(m);
     }
     return true;
@@ -313,6 +344,7 @@ RocketSystem::RocketState RocketSystem::rocketState(int index) const {
     state.velocity = rocket.velocity;
     state.traveled = rocket.traveled;
     state.isHomingMissile = rocket.isHomingMissile;
+    state.powerChargeTier = rocket.powerChargeTier;
     return state;
 }
 
@@ -334,14 +366,18 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
         hitDirection = dir;
 
         // Ground plane: a descending segment crossing y = 0 (outside the
-        // open basement ramp cutout). Basement floor/walls/pillars/ramp are
-        // tested accurately via arena_->rayHitBasement below.
+        // open basement ramp cutout and East cratered terrain, which is tested
+        // accurately via arena_->rayHitBasement -> rayHitTerrain below).
         if (dir.y < -1e-6f && prev.y > 0.0f) {
             const float tGround = -prev.y / dir.y;
             if (tGround <= segLen) {
                 const float gx = prev.x + dir.x * tGround;
                 const float gz = prev.z + dir.z * tGround;
-                if (arena_ == nullptr || !arena_->inBasementRampOpening(gx, gz)) {
+                const bool inCraterZone =
+                    arena_ != nullptr && !arena_->craters().empty() &&
+                    gx < -arena_->size() * 0.5f + 4.0f;
+                if (arena_ == nullptr ||
+                    (!arena_->inBasementRampOpening(gx, gz) && !inCraterZone)) {
                     bestT = tGround;
                     hit = true;
                 }
@@ -408,7 +444,7 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
         const Vector3 point = Vector3Add(prev, Vector3Scale(hitDirection, bestT));
         explode(point, hitEntity, hitPart, rocket.source,
                 rocket.directDamage, rocket.splashDamage,
-                rocket.splashRadius, rocket.isArtillery);
+                rocket.splashRadius, rocket.isArtillery, rocket.powerChargeTier);
         rocket.age = kMaxAge;  // flagged for removal by update()
         return;
     }
@@ -420,7 +456,8 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
 void RocketSystem::explode(const Vector3& point, Damageable* direct,
                            RobotPart directPart, Damageable* source,
                            float directDamage, float splashDamage,
-                           float splashRadius, bool isArtillery) {
+                           float splashRadius, bool isArtillery,
+                           int powerChargeTier) {
     const float buildingMult =
         isArtillery ? kArtilleryBuildingDamageMult : kRocketBuildingDamageMult;
     const auto scaledDamageFor = [&](const Damageable* target, float baseDmg) -> float {
@@ -479,10 +516,13 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
         }
     }
 
-    // Explosion flash light: a split-second orange glow over the blast.
+    // Explosion flash light: orange for normal/Lv1, electric purple for Lv2.
     if (lighting_ != nullptr) {
+        const Vector3 lightCol =
+            (powerChargeTier >= 2) ? Vector3{0.72f, 0.24f, 1.0f}
+                                   : Vector3{1.0f, 0.48f, 0.12f};
         lighting_->registerPointLight(
-            point, Vector3{1.0f, 0.45f, 0.15f},
+            point, lightCol,
             isArtillery ? 22.0f : 14.0f,
             isArtillery ? 26.0f : 15.0f,
             false, 0, false, kExplosionDuration * 0.9f);
@@ -492,7 +532,7 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
                                        : WeaponSound::RocketExplosion,
                            point, false);
     }
-    explosions_.push_back(Explosion{point, 0.0f, splashRadius});
+    explosions_.push_back(Explosion{point, 0.0f, splashRadius, powerChargeTier});
     if (debris_ != nullptr) {
         debris_->spawnBurst(point, isArtillery ? 1.55f : 1.0f,
                             isArtillery ? 8 : 4, PieceType::Rubble);
@@ -576,7 +616,7 @@ void RocketSystem::update(float dt) {
 
         integrate(rocket, dt);
 
-        if (rocket.age >= kMaxAge || rocket.position.y < -25.0f ||
+        if (rocket.age >= kMaxAge || rocket.position.y < -48.0f ||
             (rocket.isHomingMissile && rocket.traveled >= rocket.maxRange)) {
             rockets_.erase(rockets_.begin() + static_cast<long>(i));
             continue;
@@ -612,12 +652,23 @@ void RocketSystem::drawRocketBody(const Rocket& rocket) const {
 
     // Exhaust glow / incandescent artillery shell tracer at the tail.
     const Vector3 tail = Vector3Add(rocket.position, Vector3Scale(axis, -lScale * 0.5f));
-    const Color exhaustCol = rocket.isHomingMissile ? ColorHex(0xff4238) : kExhaustColor;
-    drawSphereBurst(tail, rocket.isArtillery ? 0.52f : (rocket.isHomingMissile ? 0.26f : 0.22f),
+    const Color exhaustCol =
+        (rocket.powerChargeTier >= 2)
+            ? ColorHex(0xb838ff)
+            : ((rocket.powerChargeTier == 1)
+                   ? ColorHex(0xff8418)
+                   : (rocket.isHomingMissile ? ColorHex(0xff4238) : kExhaustColor));
+    const float glowBoost = rocket.powerChargeTier >= 2 ? 1.10f
+                            : (rocket.powerChargeTier == 1 ? 1.05f : 1.0f);
+    drawSphereBurst(tail, (rocket.isArtillery ? 0.46f : (rocket.isHomingMissile ? 0.22f : 0.20f)) * glowBoost,
                     exhaustCol);
-    if (rocket.isHomingMissile) {
+    if (rocket.isHomingMissile || rocket.powerChargeTier > 0) {
         const Vector3 nose = Vector3Add(rocket.position, Vector3Scale(axis, lScale * 0.48f));
-        drawSphereBurst(nose, 0.14f, ColorHex(0xff2a3c));
+        const Color noseCol =
+            (rocket.powerChargeTier >= 2)
+                ? ColorHex(0xd67aff)
+                : ((rocket.powerChargeTier == 1) ? ColorHex(0xffa638) : ColorHex(0xff2a3c));
+        drawSphereBurst(nose, (rocket.powerChargeTier > 0 ? 0.11f : 0.12f) * glowBoost, noseCol);
     }
 }
 
@@ -631,21 +682,44 @@ void RocketSystem::drawSphereBurst(const Vector3& position, float radius,
 }
 
 void RocketSystem::draw() const {
+    bool anyCharged = false;
     for (const Rocket& rocket : rockets_) {
         drawRocketBody(rocket);
+        if (rocket.launchDelay <= 0.0f && rocket.powerChargeTier > 0) {
+            anyCharged = true;
+        }
     }
 
-    if (!explosions_.empty()) {
+    if (anyCharged || !explosions_.empty()) {
         BeginBlendMode(BLEND_ADDITIVE);
+        rlDisableDepthMask();
+        // Compact Level 1 Orange / Level 2 Purple additive energy glow hugging charged projectiles.
+        if (anyCharged) {
+            for (const Rocket& rocket : rockets_) {
+                if (rocket.launchDelay > 0.0f || rocket.powerChargeTier <= 0) continue;
+                const Color auraCol = (rocket.powerChargeTier >= 2)
+                                          ? Color{186, 62, 255, 96}
+                                          : Color{255, 132, 24, 96};
+                const Color outerCol = (rocket.powerChargeTier >= 2)
+                                           ? Color{144, 34, 245, 44}
+                                           : Color{255, 96, 16, 44};
+                const float baseR = rocket.isArtillery ? 0.44f : 0.21f;
+                drawSphereBurst(rocket.position, baseR, auraCol);
+                drawSphereBurst(rocket.position, baseR * 1.32f, outerCol);
+            }
+        }
         for (const Explosion& explosion : explosions_) {
             const float t = std::min(explosion.age / kExplosionDuration, 1.0f);
             // The burst grows to the blast radius while fading out.
             const float radius = 1.0f + (explosion.maxRadius - 1.0f) * t;
-            Color color = kBurstColor;
+            Color color = (explosion.powerChargeTier >= 2)
+                              ? ColorHex(0xb438ff)
+                              : ((explosion.powerChargeTier == 1) ? ColorHex(0xff8418) : kBurstColor);
             color.a = static_cast<unsigned char>(static_cast<float>(kBurstAlpha) *
                                                  (1.0f - t));
             drawSphereBurst(explosion.position, radius, color);
         }
+        rlEnableDepthMask();
         EndBlendMode();
     }
 }

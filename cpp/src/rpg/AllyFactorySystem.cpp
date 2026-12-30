@@ -28,18 +28,32 @@ void drawItemIconSimple(ItemId item, Rectangle r) {
     const Color acc = Inventory::itemDef(item).accent;
     switch (item) {
         case ItemId::LaserPistol:
-        case ItemId::LaserPistolMk2:       ui::drawPistolIcon(ix, iy, sz, acc); break;
+        case ItemId::LaserPistolMk2:
+        case ItemId::LaserPistolT2:        ui::drawPistolIcon(ix, iy, sz, acc); break;
         case ItemId::LaserRifle:
-        case ItemId::LaserRifleMk2:        ui::drawRifleIcon(ix, iy, sz, acc); break;
+        case ItemId::LaserRifleMk2:
+        case ItemId::LaserRifleT2:         ui::drawRifleIcon(ix, iy, sz, acc); break;
         case ItemId::ShoulderRocketPod:
-        case ItemId::ShoulderRocketPodMk2: ui::drawRocketPodIcon(ix, iy, sz, acc); break;
-        case ItemId::ShoulderMissilePod:   ui::drawMissilePodIcon(ix, iy, sz, acc); break;
-        case ItemId::PartHead:             ui::drawMechPartIcon(0, ix, iy, sz, acc); break;
-        case ItemId::PartTorso:            ui::drawMechPartIcon(1, ix, iy, sz, acc); break;
-        case ItemId::PartArm:              ui::drawMechPartIcon(2, ix, iy, sz, acc); break;
-        case ItemId::PartLeg:              ui::drawMechPartIcon(3, ix, iy, sz, acc); break;
-        case ItemId::PartReactor:          ui::drawMechPartIcon(4, ix, iy, sz, acc); break;
-        case ItemId::PartJumpJets:         ui::drawMechPartIcon(5, ix, iy, sz, acc); break;
+        case ItemId::ShoulderRocketPodMk2:
+        case ItemId::ShoulderRocketPodT2:  ui::drawRocketPodIcon(ix, iy, sz, acc); break;
+        case ItemId::ShoulderMissilePod:
+        case ItemId::ShoulderMissilePodT2: ui::drawMissilePodIcon(ix, iy, sz, acc); break;
+        case ItemId::PartHead:
+        case ItemId::PartHeadT2:           ui::drawMechPartIcon(0, ix, iy, sz, acc); break;
+        case ItemId::PartTorso:
+        case ItemId::PartTorsoT2:          ui::drawMechPartIcon(1, ix, iy, sz, acc); break;
+        case ItemId::PartArm:
+        case ItemId::PartArmT2:            ui::drawMechPartIcon(2, ix, iy, sz, acc); break;
+        case ItemId::PartLeg:
+        case ItemId::PartLegT2:            ui::drawMechPartIcon(3, ix, iy, sz, acc); break;
+        case ItemId::PartReactor:
+        case ItemId::PartReactorT2:        ui::drawMechPartIcon(4, ix, iy, sz, acc); break;
+        case ItemId::PartJumpJets:
+        case ItemId::PartJumpJetsT2:       ui::drawMechPartIcon(5, ix, iy, sz, acc); break;
+        case ItemId::PartDashSR2:
+        case ItemId::PartDashSR1:
+        case ItemId::PartDashSR2T2:
+        case ItemId::PartDashSR1T2:        ui::drawMechPartIcon(6, ix, iy, sz, acc); break;
         default: break;
     }
 }
@@ -59,6 +73,13 @@ void AllyFactorySystem::resetToInitial() {
     poweredUp_ = false;
     mode_ = AllyCommandMode::Docked;
     sparePartsTaken_ = false;
+    sparePartsRemaining_ = {
+        ItemId::PartLeg,
+        ItemId::PartArm,
+        ItemId::PartJumpJets,
+        ItemId::PartArm,
+        ItemId::PartReactor,
+    };
     terminalOpen_ = false;
     warningOpen_ = false;
     allyMenuOpen_ = false;
@@ -78,10 +99,13 @@ void AllyFactorySystem::configure(const BasementSpec& basement, LightingSystem* 
     displayRig_.yaw = factoryYaw_;
     displayRig_.pelvisYaw = factoryYaw_;
     displayRig_.setColors(0x223244u, 0x46e896u);
-    displayRig_.setVisorColor(0x52c8ffu);
+    displayRig_.setVisorColor(ColorHex(0x52c8ffu));
     if (lighting != nullptr) {
         displayRig_.setShader(lighting->getShader());
-        displayRig_.setMetalTexture(lighting->robotMetalTexture());
+        displayRig_.setMetalTexture(lighting->robotMetalTexture(),
+                                    &lighting->robotMetalNormalTexture());
+        displayRig_.setWeaponTexture(lighting->weaponMetalTexture(),
+                                     &lighting->weaponMetalNormalTexture());
     }
     syncDisplayRig();
 }
@@ -109,14 +133,14 @@ bool AllyFactorySystem::itemFitsSlot(ItemId item, Slot slot) {
     if (item == ItemId::None) return false;
     const ItemDef& def = Inventory::itemDef(item);
     switch (slot) {
-        case Slot::Head:     return item == ItemId::PartHead;
-        case Slot::Torso:    return item == ItemId::PartTorso;
+        case Slot::Head:     return MechLoadout::isHeadPartItem(item);
+        case Slot::Torso:    return MechLoadout::isTorsoPartItem(item);
         case Slot::LeftArm:
-        case Slot::RightArm: return item == ItemId::PartArm;
+        case Slot::RightArm: return MechLoadout::isArmPartItem(item);
         case Slot::LeftLeg:
-        case Slot::RightLeg: return item == ItemId::PartLeg;
-        case Slot::Reactor:  return item == ItemId::PartReactor;
-        case Slot::JumpJets: return item == ItemId::PartJumpJets;
+        case Slot::RightLeg: return MechLoadout::isLegPartItem(item);
+        case Slot::Reactor:  return MechLoadout::isReactorPartItem(item);
+        case Slot::JumpJets: return MechLoadout::isJumpJetsPartItem(item);
         case Slot::LeftShoulder:
         case Slot::RightShoulder:
             return def.isWeapon && def.shoulderWeapon;
@@ -130,13 +154,13 @@ bool AllyFactorySystem::itemFitsSlot(ItemId item, Slot slot) {
 }
 
 bool AllyFactorySystem::canPowerUp() const {
-    return slots_[static_cast<size_t>(Slot::Head)] == ItemId::PartHead &&
-           slots_[static_cast<size_t>(Slot::Torso)] == ItemId::PartTorso &&
-           slots_[static_cast<size_t>(Slot::LeftLeg)] == ItemId::PartLeg &&
-           slots_[static_cast<size_t>(Slot::RightLeg)] == ItemId::PartLeg &&
-           slots_[static_cast<size_t>(Slot::LeftArm)] == ItemId::PartArm &&
-           slots_[static_cast<size_t>(Slot::RightArm)] == ItemId::PartArm &&
-           slots_[static_cast<size_t>(Slot::Reactor)] == ItemId::PartReactor;
+    return MechLoadout::isHeadPartItem(slots_[static_cast<size_t>(Slot::Head)]) &&
+           MechLoadout::isTorsoPartItem(slots_[static_cast<size_t>(Slot::Torso)]) &&
+           MechLoadout::isLegPartItem(slots_[static_cast<size_t>(Slot::LeftLeg)]) &&
+           MechLoadout::isLegPartItem(slots_[static_cast<size_t>(Slot::RightLeg)]) &&
+           MechLoadout::isArmPartItem(slots_[static_cast<size_t>(Slot::LeftArm)]) &&
+           MechLoadout::isArmPartItem(slots_[static_cast<size_t>(Slot::RightArm)]) &&
+           MechLoadout::isReactorPartItem(slots_[static_cast<size_t>(Slot::Reactor)]);
 }
 
 std::string AllyFactorySystem::missingCorePartsSummary() const {
@@ -209,8 +233,8 @@ void AllyFactorySystem::syncDisplayRig() {
     displayRig_.setEquippedHandWeapons(rightPistol, leftPistol, rifle);
     displayRig_.setShoulderRockets(MechLoadout::isRocketPodItem(rs),
                                    MechLoadout::isRocketPodItem(ls));
-    displayRig_.setShoulderMissiles(rs == ItemId::ShoulderMissilePod,
-                                    ls == ItemId::ShoulderMissilePod);
+    displayRig_.setShoulderMissiles(MechLoadout::isMissilePodItem(rs),
+                                    MechLoadout::isMissilePodItem(ls));
     displayRig_.aimArms(0.0f, 0.0f);
     displayRig_.settleWalk(1.0f);
 }
@@ -249,41 +273,74 @@ void AllyFactorySystem::applyLoadoutToAlly(AIRobot& ally) const {
         range = bestR;
         damage = n > 0 ? (dmgSum / static_cast<float>(n)) : 5.0f;
     }
+    RobotPartTiers allyTiers{};
+    allyTiers.head = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::Head)]) ? 2 : 1;
+    allyTiers.torso = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::Torso)]) ? 2 : 1;
+    allyTiers.armL = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::LeftArm)]) ? 2 : 1;
+    allyTiers.armR = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::RightArm)]) ? 2 : 1;
+    allyTiers.legL = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::LeftLeg)]) ? 2 : 1;
+    allyTiers.legR = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::RightLeg)]) ? 2 : 1;
+    allyTiers.reactor = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::Reactor)]) ? 2 : 1;
+    allyTiers.jumpJets = Inventory::isTier2Item(slots_[static_cast<size_t>(Slot::JumpJets)]) ? 2 : 1;
+    allyTiers.handWeapon = (Inventory::isTier2Item(lh) || Inventory::isTier2Item(rh)) ? 2 : 1;
+    allyTiers.shoulderRocket =
+        (Inventory::isTier2Item(ls) && MechLoadout::isRocketPodItem(ls)) ||
+        (Inventory::isTier2Item(rs) && MechLoadout::isRocketPodItem(rs))
+            ? 2
+            : 1;
+    allyTiers.shoulderMissile =
+        (Inventory::isTier2Item(ls) && MechLoadout::isMissilePodItem(ls)) ||
+        (Inventory::isTier2Item(rs) && MechLoadout::isMissilePodItem(rs))
+            ? 2
+            : 1;
+    ally.applyTieredLoadout(allyTiers);
     ally.rig.setEquippedHandWeapons(rightPistol, leftPistol, rifle, range, damage);
     ally.rig.setShoulderRockets(MechLoadout::isRocketPodItem(rs),
                                 MechLoadout::isRocketPodItem(ls));
-    ally.rig.setShoulderMissiles(rs == ItemId::ShoulderMissilePod,
-                                 ls == ItemId::ShoulderMissilePod);
-    ally.setJumpJetsInstalled(slots_[static_cast<size_t>(Slot::JumpJets)] == ItemId::PartJumpJets);
+    ally.rig.setShoulderMissiles(MechLoadout::isMissilePodItem(rs),
+                                 MechLoadout::isMissilePodItem(ls));
+    ally.setJumpJetsInstalled(
+        MechLoadout::isJumpJetsPartItem(slots_[static_cast<size_t>(Slot::JumpJets)]));
     for (int p = 0; p < kRobotPartCount; ++p) {
         ally.rig.partHidden[p] = false;
     }
 }
 
 bool AllyFactorySystem::collectSparePartsCache(Inventory& inventory, std::string* messageOut) {
-    if (!enabled_ || sparePartsTaken_) return false;
-    static constexpr ItemId kParts[5] = {
-        ItemId::PartLeg,
-        ItemId::PartArm,
-        ItemId::PartArm,
-        ItemId::PartReactor,
-        ItemId::PartJumpJets,
-    };
-    float totalWt = 0.0f;
-    for (ItemId id : kParts) totalWt += Inventory::itemDef(id).unitWeightTons;
-    const int freeSlots = Inventory::kSlotCount - inventory.usedSlotCount();
-    if (freeSlots < 5 || inventory.remainingCapacityTons() + 1e-4f < totalWt) {
+    if (!enabled_ || sparePartsTaken_ || sparePartsRemaining_.empty()) return false;
+    // Heavy mech parts occupy 4-5 slots (4-5t) each, so dispense every remaining
+    // part that currently fits in the 10-slot / 10-ton cargo bay!
+    std::vector<ItemId> leftover;
+    std::string collectedNames;
+    int takenCount = 0;
+    for (ItemId id : sparePartsRemaining_) {
+        const ItemDef& def = Inventory::itemDef(id);
+        if (inventory.canFitItem(id) && inventory.addItem(id, def.unitWeightTons) > 1e-4f) {
+            if (!collectedNames.empty()) collectedNames += ", ";
+            collectedNames += def.shortLabel;
+            ++takenCount;
+        } else {
+            leftover.push_back(id);
+        }
+    }
+    if (takenCount == 0) {
+        const ItemDef& nextDef = Inventory::itemDef(sparePartsRemaining_.front());
         if (messageOut) {
-            *messageOut = TextFormat("NEED 5 CARGO SLOTS & %.1ft FOR SPARE PARTS", totalWt);
+            *messageOut = TextFormat("NEED %d SLOTS & %.1ft FOR %s",
+                                     nextDef.slotCost, nextDef.unitWeightTons, nextDef.name);
         }
         return false;
     }
-    for (ItemId id : kParts) {
-        inventory.addItem(id, Inventory::itemDef(id).unitWeightTons);
-    }
-    sparePartsTaken_ = true;
+    sparePartsRemaining_ = std::move(leftover);
+    sparePartsTaken_ = sparePartsRemaining_.empty();
     if (messageOut) {
-        *messageOut = "COLLECTED SPARE SR2 PARTS: 1 LEG, 2 ARMS, REACTOR, JUMP JETS";
+        if (sparePartsTaken_) {
+            *messageOut = TextFormat("COLLECTED: %s (CRATE EMPTY)", collectedNames.c_str());
+        } else {
+            *messageOut = TextFormat("COLLECTED: %s (%d LEFT IN CRATE)",
+                                     collectedNames.c_str(),
+                                     static_cast<int>(sparePartsRemaining_.size()));
+        }
     }
     return true;
 }
@@ -295,8 +352,9 @@ bool AllyFactorySystem::installFromInventorySlot(int invSlotIdx, Slot targetSlot
         if (messageOut) *messageOut = "RETURN ALLY TO FACTORY FIRST TO CHANGE PARTS";
         return false;
     }
-    if (invSlotIdx < 0 || invSlotIdx >= Inventory::kSlotCount) return false;
-    const InventorySlot src = inventory.slots()[static_cast<size_t>(invSlotIdx)];
+    const int headIdx = inventory.resolveHeadSlot(invSlotIdx);
+    if (headIdx < 0) return false;
+    const InventorySlot src = inventory.slots()[static_cast<size_t>(headIdx)];
     if (src.empty()) return false;
     if (!itemFitsSlot(src.id, targetSlot)) {
         if (messageOut) *messageOut = "PART DOES NOT FIT THIS SLOT";
@@ -334,14 +392,16 @@ bool AllyFactorySystem::installFromInventorySlot(int invSlotIdx, Slot targetSlot
     }
 
     const float srcWt = src.weightTons;
-    inventory.clearSlot(invSlotIdx);
+    inventory.clearSlot(headIdx);
+    int dispSlots = 0;
     float dispWt = 0.0f;
     for (int i = 0; i < displacedCount; ++i) {
-        dispWt += Inventory::itemDef(displaced[i]).unitWeightTons;
+        const ItemDef& d = Inventory::itemDef(displaced[i]);
+        dispSlots += std::max(1, d.slotCost);
+        dispWt += d.unitWeightTons;
     }
-    const int freeSlots = Inventory::kSlotCount - inventory.usedSlotCount();
-    if (displacedCount > freeSlots || dispWt > inventory.remainingCapacityTons() + 1e-4f) {
-        inventory.setSlot(invSlotIdx, src.id, srcWt);
+    if (dispSlots > inventory.freeSlotCount() || dispWt > inventory.remainingCapacityTons() + 1e-4f) {
+        inventory.addItem(src.id, srcWt);
         if (messageOut) *messageOut = "NEED FREE INVENTORY SPACE TO SWAP PART";
         return false;
     }
@@ -379,10 +439,10 @@ bool AllyFactorySystem::removeSlotToInventory(Slot sourceSlot, Inventory& invent
     const ItemId item = slots_[static_cast<size_t>(sourceSlot)];
     if (item == ItemId::None) return false;
     const ItemDef& def = Inventory::itemDef(item);
-    if (inventory.usedSlotCount() >= Inventory::kSlotCount ||
-        inventory.remainingCapacityTons() + 1e-4f < def.unitWeightTons) {
+    if (!inventory.canFitItem(item)) {
         terminalStatusError_ = true;
-        terminalStatus_ = "CARGO FULL - CANNOT REMOVE PART";
+        terminalStatus_ = TextFormat("NEED %d SLOTS & %.1ft TO REMOVE %s",
+                                     def.slotCost, def.unitWeightTons, def.shortLabel);
         if (messageOut) *messageOut = terminalStatus_;
         return false;
     }
@@ -490,12 +550,14 @@ AllyFactorySystem::PromptInfo AllyFactorySystem::queryPrompt(
     }
 
     // 2. Spare SR2 Parts Supply Crate in the South-East workshop corner.
-    if (!sparePartsTaken_ && std::fabs(playerPos.y - factoryPos_.y) < 5.0f) {
+    if (!sparePartsTaken_ && !sparePartsRemaining_.empty() &&
+        std::fabs(playerPos.y - factoryPos_.y) < 5.0f) {
         const float dCrate = Vector3Distance(playerPos, sparePartsCratePos());
         if (dCrate <= 11.5f) {
             info.visible = true;
             info.isSpareCache = true;
-            info.text = "[E] COLLECT SPARE SR2 ASSEMBLY PARTS (LEG, 2 ARMS, REACTOR, JETS)";
+            info.text = TextFormat("[E] COLLECT SPARE SR2 PARTS (%d LEFT IN CRATE)",
+                                   static_cast<int>(sparePartsRemaining_.size()));
             return info;
         }
     }
@@ -797,7 +859,7 @@ void AllyFactorySystem::drawTerminalSchematic(const Rectangle& area) const {
     const float s = std::min(area.width / 230.0f, area.height / 370.0f);
     const float top = area.y + (area.height - 340.0f * s) * 0.5f;
 
-    auto drawPartBox = [&](Rectangle r, Slot slot, const char* tag) {
+    auto drawPartBox = [&](Rectangle r, Slot slot, const char* tag, bool labelTop = false) {
         const bool present = slots_[static_cast<size_t>(slot)] != ItemId::None;
         if (present) {
             DrawRectangleRounded(r, 0.16f, 4, Color{24, 92, 72, 220});
@@ -807,8 +869,9 @@ void AllyFactorySystem::drawTerminalSchematic(const Rectangle& area) const {
             DrawRectangleRoundedLinesEx(r, 0.16f, 4, 1.5f, kTermMissingBorder);
         }
         const int tw = MeasureText(tag, 9);
+        const float ty = labelTop ? (r.y + 7.0f) : (r.y + (r.height - 9.0f) * 0.5f);
         DrawText(tag, static_cast<int>(r.x + (r.width - tw) * 0.5f),
-                 static_cast<int>(r.y + (r.height - 9.0f) * 0.5f), 9,
+                 static_cast<int>(ty), 9,
                  present ? kTermText : kTermMissingBorder);
     };
 
@@ -820,8 +883,8 @@ void AllyFactorySystem::drawTerminalSchematic(const Rectangle& area) const {
 
     // Head, Torso, Reactor, JumpJets, Arms, Legs, Shoulders
     drawPartBox(Rectangle{cx - 22.0f * s, top + 12.0f * s, 44.0f * s, 38.0f * s}, Slot::Head, "HEAD");
-    drawPartBox(Rectangle{cx - 42.0f * s, top + 58.0f * s, 84.0f * s, 96.0f * s}, Slot::Torso, "TORSO");
-    drawPartBox(Rectangle{cx - 18.0f * s, top + 86.0f * s, 36.0f * s, 36.0f * s}, Slot::Reactor, "CORE");
+    drawPartBox(Rectangle{cx - 42.0f * s, top + 58.0f * s, 84.0f * s, 96.0f * s}, Slot::Torso, "TORSO", true);
+    drawPartBox(Rectangle{cx - 18.0f * s, top + 90.0f * s, 36.0f * s, 36.0f * s}, Slot::Reactor, "CORE");
     drawPartBox(Rectangle{cx - 82.0f * s, top + 64.0f * s, 32.0f * s, 98.0f * s}, Slot::LeftArm, "L.ARM");
     drawPartBox(Rectangle{cx + 50.0f * s, top + 64.0f * s, 32.0f * s, 98.0f * s}, Slot::RightArm, "R.ARM");
     drawPartBox(Rectangle{cx - 38.0f * s, top + 162.0f * s, 32.0f * s, 128.0f * s}, Slot::LeftLeg, "L.LEG");
@@ -1060,6 +1123,14 @@ void AllyFactorySystem::applyState(const SavedAllyFactoryState& state) {
     poweredUp_ = state.poweredUp;
     mode_ = state.mode;
     sparePartsTaken_ = state.sparePartsTaken;
+    if (sparePartsTaken_) {
+        sparePartsRemaining_.clear();
+    } else if (sparePartsRemaining_.empty()) {
+        sparePartsRemaining_ = {
+            ItemId::PartLeg, ItemId::PartArm, ItemId::PartJumpJets,
+            ItemId::PartArm, ItemId::PartReactor,
+        };
+    }
     terminalOpen_ = false;
     warningOpen_ = false;
     allyMenuOpen_ = false;

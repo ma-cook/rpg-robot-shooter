@@ -59,6 +59,13 @@ public:
     /** Active build profile (stats + skeleton) carried by the rig. */
     [[nodiscard]] const RobotBuild& build() const { return rig.build(); }
 
+    /** Apply Tier 1 (Basic) / Tier 2 (+20% across all stats) part & weapon tiers. */
+    void applyTieredLoadout(const RobotPartTiers& tiers);
+    [[nodiscard]] const RobotPartTiers& partTiers() const { return partTiers_; }
+    [[nodiscard]] bool hasAnyTier2Part() const { return partTiers_.hasAnyTier2(); }
+    [[nodiscard]] float legTierSpeedScale() const { return legTierSpeedScale_; }
+    [[nodiscard]] float maxJumpjetFuel() const { return maxJumpjetFuel_; }
+
     /** Supply the static world and shared tactical map. */
     void setWorld(const Arena* arena, TacticalMap* map);
 
@@ -90,15 +97,19 @@ public:
     void setPatrolWaypoints(std::vector<Vector3> waypoints);
     [[nodiscard]] bool hasPatrolRoute() const { return !patrolWaypoints_.empty(); }
 
-    /** Configure player-assembled companion AI behavior (Follow / Sentry / ReturningToFactory). */
+    /** Configure player-assembled companion or Skirmish allied AI behavior (Follow / Sentry / ReturningToFactory). */
     void setCompanionMode(bool isCompanion, AllyCommandMode mode,
                           const Vector3& followPos,
                           const Damageable* priorityTarget,
-                          const Vector3& factoryHome);
+                          const Vector3& factoryHome,
+                          float arrivalRadius = 11.5f);
     [[nodiscard]] bool isPlayerCompanion() const { return isCompanion_; }
     [[nodiscard]] AllyCommandMode companionMode() const { return companionMode_; }
     [[nodiscard]] bool hasReachedFactoryHome() const;
     void setJumpJetsInstalled(bool installed);
+    /** Steer this AI robot to walk over and crouch above a nearby fallen glowing reactor. */
+    void setReactorSeekTarget(std::optional<Vector3> target);
+    [[nodiscard]] bool isSeekingReactor() const { return reactorSeekActive_; }
 
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
@@ -135,6 +146,9 @@ public:
 
     /** Register a callback invoked whenever an AI fires its shoulder-mounted missile pod. */
     void onFireMissile(std::function<void(const MissileLaunchEvent&)> callback);
+
+    /** Register a callback fired on every grounded foot strike while walking. */
+    void onFootstep(std::function<void(const Vector3& footPos)> callback);
 
     /** Current weapons-lock state for this AI robot's shoulder missile pod. */
     [[nodiscard]] const MissileLockTracker& missileLock() const { return missileLock_; }
@@ -193,14 +207,22 @@ public:
      * destroyed leg, 0.0 when both are destroyed (immobilized).
      */
     [[nodiscard]] float speedScale() const;
+    /** Dash speed multiplier from leg status: 1.0 healthy, 0.5 with one or both legs destroyed. */
+    [[nodiscard]] float dashSpeedScale() const;
 
     // Mobility state (player parity; used by the tactics triggers and tests).
     [[nodiscard]] bool grounded() const { return grounded_; }
     [[nodiscard]] bool dashing() const { return dashing_; }
+    /** True when this robot class has an operational Dash Drive installed (Titan = false). */
+    [[nodiscard]] bool canDash() const {
+        return dashPart_.enabled && dashPart_.speedUnitsPerSec > 0.0f &&
+               dashPart_.maxDistanceUnits > 0.0f;
+    }
+    [[nodiscard]] const DashPartSpec& dashPart() const { return dashPart_; }
     /** Ignition direction while dashing, zero otherwise (effects hooks). */
     [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
-    [[nodiscard]] float dashFuel() const { return dashFuel_; }
+    [[nodiscard]] float dashFuel() const { return canDash() ? dashFuel_ : 0.0f; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
     [[nodiscard]] bool crouching() const { return crouching_; }
     [[nodiscard]] float walkPhase() const { return walkPhase_; }
@@ -233,6 +255,7 @@ public:
     Vector3 position{60.0f, 0.0f, 80.0f};  // northeast spawn (main.cpp overrides)
     float yaw = -2.498f;                    // facing the southwest player spawn
     PartVitals parts[static_cast<int>(RobotPart::Count)]{};  // sectional health
+    PowerChargeState powerCharge{};         // reactor crouch-charge damage buffs
 
 private:
     /** Apply a movement/aim/fire intent produced by AiTactics. */
@@ -298,6 +321,7 @@ private:
     std::vector<std::function<void(const Vector3&, const Vector3&)>> artilleryCallbacks_;
     std::vector<std::function<void(const LaserShot&)>> shoulderTurretCallbacks_;
     std::vector<std::function<void(const MissileLaunchEvent&)>> missileCallbacks_;
+    std::vector<std::function<void(const Vector3&)>> footstepCallbacks_;
     MissileLockTracker missileLock_{};
     float missileCooldownTimer_ = 0.0f;
     float rocketCooldownTimer_ = 0.0f;
@@ -318,11 +342,20 @@ private:
     bool jumpjetActive_ = false;
     float verticalVelocity_ = 0.0f;
     float jumpjetFuel_ = robotMove::kJumpjetFuelMax;
+    float maxJumpjetFuel_ = robotMove::kJumpjetFuelMax;
+    float jumpjetThrustScale_ = 1.0f;
     float jumpjetRegenTimer_ = 0.0f;
 
-    // Dash state (direction locks at ignition, like the player).
+    // Tiered equipment profile (1 = Basic, 2 = Tier 2: +20% better in all stats).
+    RobotPartTiers partTiers_{};
+    float legTierSpeedScale_ = 1.0f;
+    float handWeaponEnergyCost_ = -1.0f;  // <0 uses default LaserSystem cost; >0 overrides for T2 (-20% cost)
+
+    // Dash state governed by the class's Dash Part (SR1 = Vector Dash, SR2/Medium/Large =
+    // SR2 Dash Drive, Titan = none / cannot dash).
+    DashPartSpec dashPart_ = dashPartSpecSR2();
     bool dashing_ = false;
-    float dashTimer_ = 0.0f;
+    float dashDistTraveled_ = 0.0f;
     Vector3 dashDir_{};
     float dashFuel_ = robotMove::kDashFuelMax;
     float dashRegenTimer_ = 0.0f;
@@ -335,6 +368,7 @@ private:
     bool isCompanion_ = false;
     AllyCommandMode companionMode_ = AllyCommandMode::Docked;
     Vector3 companionFollowPos_{};
+    float companionArrivalRadius_ = 11.5f;
     const Damageable* companionPriorityTarget_ = nullptr;
     Vector3 companionFactoryHome_{136.0f, -24.0f, 128.0f};
     std::vector<Vector3> companionNavPath_;
@@ -342,4 +376,8 @@ private:
     float companionRepathTimer_ = 0.0f;
     float companionFireCooldown_ = 0.0f;
     bool jumpJetsInstalled_ = true;
+
+    // Nearby glowing head-kill reactor target for AI crouch-charging.
+    bool reactorSeekActive_ = false;
+    Vector3 reactorSeekPos_{};
 };

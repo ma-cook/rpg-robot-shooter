@@ -33,4 +33,5 @@ struct LaserShot {
     float damage = 5.0f;            // 5 for pistols, 8 (+3) for rifles
     float energyCost = -1.0f;       // < 0 uses default kLaserCostPerBolt
     LaserWeaponKind weaponKind = LaserWeaponKind::Handgun;
+    int powerChargeTier = 0;        // 0 = normal, 1 = Orange glow (+30%), 2 = Purple glow (+60%)
 };

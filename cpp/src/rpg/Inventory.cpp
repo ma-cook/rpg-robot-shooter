@@ -28,22 +28,41 @@ constexpr float kEpsilon = 1e-4f;
 }  // namespace
 
 const ItemDef& Inventory::itemDef(ItemId id) {
-    static const ItemDef kEmptyDef{"Empty", "", 1.0f, 0.0f, false, false, false, false, 0.0f, 0.0f, 0.0f, kMutedText};
-    static const ItemDef kScrapDef{"Scrap Metal", "SCRAP", kScrapMaxStackTons, 1.0f, false, false, false, false, 0.0f, 0.0f, 0.0f, kScrapColor};
-    static const ItemDef kPistolDef{"Laser Pistol", "PISTOL", 0.4f, 0.4f, true, false, false, false, 2.0f, 5.0f, 200.0f, Color{102, 218, 255, 255}};
-    static const ItemDef kRifleDef{"Laser Rifle", "RIFLE", 0.8f, 0.8f, true, false, true, false, 2.0f, 8.0f, 350.0f, Color{255, 162, 68, 255}};
-    static const ItemDef kRocketDef{"Rocket Pod", "ROCKET", 1.0f, 1.0f, true, false, false, true, 0.0f, 30.0f, 75.0f, Color{248, 112, 64, 255}};
-    static const ItemDef kMissileDef{"Missile Pod", "MISSILE", 1.0f, 1.0f, true, false, false, true, 0.0f, 18.0f, 500.0f, Color{255, 74, 92, 255}};
-    static const ItemDef kSteelDef{"Steel", "STEEL (2X)", 1.0f, 1.0f, false, false, false, false, 0.0f, 0.0f, 0.0f, Color{176, 212, 242, 255}};
-    static const ItemDef kPistolMk2Def{"Mk-II Pulse Pistol", "PISTOL II", 0.4f, 0.4f, true, false, false, false, 1.8f, 6.5f, 240.0f, Color{84, 245, 224, 255}};
-    static const ItemDef kRifleMk2Def{"Mk-II Rail Rifle", "RIFLE II", 0.8f, 0.8f, true, false, true, false, 1.8f, 10.5f, 420.0f, Color{255, 214, 86, 255}};
-    static const ItemDef kRocketMk2Def{"Mk-II Siege Rocket", "ROCKET II", 1.0f, 1.0f, true, false, false, true, 0.0f, 40.0f, 105.0f, Color{255, 168, 54, 255}};
-    static const ItemDef kPartHeadDef{"SR2 Head Unit", "HEAD", 0.4f, 0.4f, false, true, false, false, 0.0f, 38.0f, 0.0f, Color{110, 232, 185, 255}};
-    static const ItemDef kPartTorsoDef{"SR2 Torso Core", "TORSO", 0.8f, 0.8f, false, true, false, false, 0.0f, 125.0f, 0.0f, Color{110, 232, 185, 255}};
-    static const ItemDef kPartArmDef{"SR2 Servo Arm", "ARM", 0.5f, 0.5f, false, true, false, false, 0.0f, 50.0f, 0.0f, Color{110, 232, 185, 255}};
-    static const ItemDef kPartLegDef{"SR2 Stride Leg", "LEG", 0.6f, 0.6f, false, true, false, false, 0.0f, 63.0f, 0.0f, Color{110, 232, 185, 255}};
-    static const ItemDef kPartReactorDef{"Mk-I Fusion Reactor", "REACTOR", 0.8f, 0.8f, false, true, false, false, 50.0f, 7.0f, 0.0f, Color{116, 218, 255, 255}};
-    static const ItemDef kPartJumpJetsDef{"SR2 Jump Jets", "JUMP JETS", 0.5f, 0.5f, false, true, false, false, 5.0f, 34.0f, 0.0f, Color{255, 188, 76, 255}};
+    static const ItemDef kEmptyDef{"Empty", "", 1.0f, 0.0f, 1, false, false, false, false, 0.0f, 0.0f, 0.0f, kMutedText, 0};
+    static const ItemDef kScrapDef{"Scrap Metal", "SCRAP", kScrapMaxStackTons, 1.0f, 1, false, false, false, false, 0.0f, 0.0f, 0.0f, kScrapColor, 0};
+    static const ItemDef kPistolDef{"Laser Pistol", "PISTOL", 0.4f, 0.4f, 1, true, false, false, false, 2.0f, 5.0f, 200.0f, Color{102, 218, 255, 255}, 1};
+    static const ItemDef kRifleDef{"Laser Rifle", "RIFLE", 0.8f, 0.8f, 1, true, false, true, false, 2.0f, 8.0f, 350.0f, Color{255, 162, 68, 255}, 1};
+    static const ItemDef kRocketDef{"Rocket Pod", "ROCKET", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 30.0f, 75.0f, Color{248, 112, 64, 255}, 1};
+    static const ItemDef kMissileDef{"Missile Pod", "MISSILE", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 18.0f, 500.0f, Color{255, 74, 92, 255}, 1};
+    static const ItemDef kSteelDef{"Steel", "STEEL (2X)", 1.0f, 1.0f, 1, false, false, false, false, 0.0f, 0.0f, 0.0f, Color{176, 212, 242, 255}, 0};
+    static const ItemDef kPistolMk2Def{"Mk-II Pulse Pistol", "PISTOL II", 0.4f, 0.4f, 1, true, false, false, false, 1.8f, 6.5f, 240.0f, Color{84, 245, 224, 255}, 2};
+    static const ItemDef kRifleMk2Def{"Mk-II Rail Rifle", "RIFLE II", 0.8f, 0.8f, 1, true, false, true, false, 1.8f, 10.5f, 420.0f, Color{255, 214, 86, 255}, 2};
+    static const ItemDef kRocketMk2Def{"Mk-II Siege Rocket", "ROCKET II", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 40.0f, 105.0f, Color{255, 168, 54, 255}, 2};
+    // Tier 1 Basic Mech Parts: Arm = 4t (4 slots), Leg = 5t (5 slots), Reactor = 4t (4 slots),
+    // Torso = 5t (5 slots), Small internal parts (Head / Jump Jets / Dash) = 1t each (1 slot).
+    static const ItemDef kPartHeadDef{"SR2 Head Unit", "HEAD", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 97.5f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartTorsoDef{"SR2 Torso Core", "TORSO", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 250.0f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartArmDef{"SR2 Servo Arm", "ARM", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 100.0f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartLegDef{"SR2 Stride Leg", "LEG", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 125.0f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartReactorDef{"Mk-I Fusion Reactor", "REACTOR", 4.0f, 4.0f, 4, false, true, false, false, 50.0f, 7.0f, 0.0f, Color{116, 218, 255, 255}, 1};
+    static const ItemDef kPartJumpJetsDef{"SR2 Jump Jets", "JUMP JETS", 1.0f, 1.0f, 1, false, true, false, false, 5.0f, 34.0f, 0.0f, Color{255, 188, 76, 255}, 1};
+    // Dash thruster modules (small internal parts: 1.0t / 1 slot; weaponEnergyUse=cost, weaponDamage=speed, weaponRange=maxDist).
+    static const ItemDef kPartDashSR2Def{"SR2-D2 Dash Drive", "SR2 DASH", 1.0f, 1.0f, 1, false, true, false, false, 0.30f, 30.0f, 21.0f, Color{88, 224, 255, 255}, 1};
+    static const ItemDef kPartDashSR1Def{"SR1-D1 Vector Dash", "SR1 DASH", 1.0f, 1.0f, 1, false, true, false, false, 0.30f, 39.0f, 27.3f, Color{255, 198, 74, 255}, 1};
+
+    // Tier 2 Weapons & Mech Parts (+20% better in ALL stats than Tier 1 Basic).
+    static const ItemDef kPistolT2Def{"Laser Pistol T2", "PISTOL T2", 0.4f, 0.4f, 1, true, false, false, false, 1.6f, 6.0f, 240.0f, Color{92, 248, 228, 255}, 2};
+    static const ItemDef kRifleT2Def{"Laser Rifle T2", "RIFLE T2", 0.8f, 0.8f, 1, true, false, true, false, 1.6f, 9.6f, 420.0f, Color{255, 212, 82, 255}, 2};
+    static const ItemDef kRocketT2Def{"Rocket Pod T2", "ROCKET T2", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 36.0f, 90.0f, Color{255, 174, 62, 255}, 2};
+    static const ItemDef kMissileT2Def{"Missile Pod T2", "MISSILE T2", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 21.6f, 600.0f, Color{255, 128, 168, 255}, 2};
+    static const ItemDef kPartHeadT2Def{"SR2 Head Unit T2", "HEAD T2", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 117.0f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartTorsoT2Def{"SR2 Torso Core T2", "TORSO T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 300.0f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartArmT2Def{"SR2 Servo Arm T2", "ARM T2", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 120.0f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartLegT2Def{"SR2 Stride Leg T2", "LEG T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 150.0f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartReactorT2Def{"Mk-II Fusion Reactor", "REACTOR T2", 4.0f, 4.0f, 4, false, true, false, false, 60.0f, 8.4f, 0.0f, Color{132, 245, 255, 255}, 2};
+    static const ItemDef kPartJumpJetsT2Def{"SR2 Jump Jets T2", "JETS T2", 1.0f, 1.0f, 1, false, true, false, false, 6.0f, 40.8f, 0.0f, Color{255, 218, 92, 255}, 2};
+    static const ItemDef kPartDashSR2T2Def{"SR2-D2 Dash Drive T2", "SR2 DASH T2", 1.0f, 1.0f, 1, false, true, false, false, 0.24f, 36.0f, 25.2f, Color{124, 244, 255, 255}, 2};
+    static const ItemDef kPartDashSR1T2Def{"SR1-D1 Vector Dash T2", "SR1 DASH T2", 1.0f, 1.0f, 1, false, true, false, false, 0.24f, 46.8f, 32.76f, Color{255, 224, 96, 255}, 2};
     switch (id) {
         case ItemId::ScrapMetal:           return kScrapDef;
         case ItemId::LaserPistol:          return kPistolDef;
@@ -60,9 +79,41 @@ const ItemDef& Inventory::itemDef(ItemId id) {
         case ItemId::PartLeg:              return kPartLegDef;
         case ItemId::PartReactor:          return kPartReactorDef;
         case ItemId::PartJumpJets:         return kPartJumpJetsDef;
+        case ItemId::PartDashSR2:          return kPartDashSR2Def;
+        case ItemId::PartDashSR1:          return kPartDashSR1Def;
+        case ItemId::LaserPistolT2:        return kPistolT2Def;
+        case ItemId::LaserRifleT2:         return kRifleT2Def;
+        case ItemId::ShoulderRocketPodT2:  return kRocketT2Def;
+        case ItemId::ShoulderMissilePodT2: return kMissileT2Def;
+        case ItemId::PartHeadT2:           return kPartHeadT2Def;
+        case ItemId::PartTorsoT2:          return kPartTorsoT2Def;
+        case ItemId::PartArmT2:            return kPartArmT2Def;
+        case ItemId::PartLegT2:            return kPartLegT2Def;
+        case ItemId::PartReactorT2:        return kPartReactorT2Def;
+        case ItemId::PartJumpJetsT2:       return kPartJumpJetsT2Def;
+        case ItemId::PartDashSR2T2:        return kPartDashSR2T2Def;
+        case ItemId::PartDashSR1T2:        return kPartDashSR1T2Def;
         case ItemId::None: break;
     }
     return kEmptyDef;
+}
+
+ItemId Inventory::tier2Counterpart(ItemId id) {
+    switch (id) {
+        case ItemId::LaserPistol:        return ItemId::LaserPistolT2;
+        case ItemId::LaserRifle:         return ItemId::LaserRifleT2;
+        case ItemId::ShoulderRocketPod:  return ItemId::ShoulderRocketPodT2;
+        case ItemId::ShoulderMissilePod: return ItemId::ShoulderMissilePodT2;
+        case ItemId::PartHead:           return ItemId::PartHeadT2;
+        case ItemId::PartTorso:          return ItemId::PartTorsoT2;
+        case ItemId::PartArm:            return ItemId::PartArmT2;
+        case ItemId::PartLeg:            return ItemId::PartLegT2;
+        case ItemId::PartReactor:        return ItemId::PartReactorT2;
+        case ItemId::PartJumpJets:       return ItemId::PartJumpJetsT2;
+        case ItemId::PartDashSR2:        return ItemId::PartDashSR2T2;
+        case ItemId::PartDashSR1:        return ItemId::PartDashSR1T2;
+        default:                         return id;
+    }
 }
 
 float Inventory::totalWeightTons() const {
@@ -108,8 +159,12 @@ int Inventory::usedSlotCount() const {
 
 bool Inventory::isFullFor(ItemId id) const {
     if (id == ItemId::None) return true;
+    const ItemDef& def = itemDef(id);
+    if (def.slotCost > 1 || def.isWeapon || def.isMechPart) {
+        return !canFitItem(id);
+    }
     if (remainingCapacityTons() <= kEpsilon) return true;
-    const float maxStack = itemDef(id).maxStackTons;
+    const float maxStack = def.maxStackTons;
     for (const InventorySlot& slot : slots_) {
         if (slot.empty()) return false;
         if (slot.id == id && slot.weightTons < maxStack - kEpsilon) return false;
@@ -117,13 +172,109 @@ bool Inventory::isFullFor(ItemId id) const {
     return true;
 }
 
+bool Inventory::canFitItem(ItemId id) const {
+    if (id == ItemId::None) return false;
+    const ItemDef& def = itemDef(id);
+    if (id == ItemId::ScrapMetal || id == ItemId::Steel) {
+        return !isFullFor(id);
+    }
+    return freeSlotCount() >= std::max(1, def.slotCost) &&
+           remainingCapacityTons() + kEpsilon >= def.unitWeightTons;
+}
+
+int Inventory::resolveHeadSlot(int index) const {
+    if (index < 0 || index >= kSlotCount) return -1;
+    const InventorySlot& s = slots_[static_cast<size_t>(index)];
+    if (s.empty()) return -1;
+    if (s.headSlot >= 0 && s.headSlot < kSlotCount &&
+        !slots_[static_cast<size_t>(s.headSlot)].empty()) {
+        return s.headSlot;
+    }
+    return index;
+}
+
+void Inventory::clearSlot(int index) {
+    if (index < 0 || index >= kSlotCount) return;
+    const int head = resolveHeadSlot(index);
+    if (head < 0) {
+        slots_[static_cast<size_t>(index)] = InventorySlot{};
+        if (contextOpen_ && contextSlot_ == index) closeContextMenu();
+        return;
+    }
+    for (int i = 0; i < kSlotCount; ++i) {
+        InventorySlot& s = slots_[static_cast<size_t>(i)];
+        if (i == head || s.headSlot == head) {
+            s = InventorySlot{};
+        }
+    }
+    if (contextOpen_ && (contextSlot_ == index || contextSlot_ == head)) {
+        closeContextMenu();
+    }
+}
+
 float Inventory::addItem(ItemId id, float weightTons) {
     if (id == ItemId::None || weightTons <= kEpsilon) return 0.0f;
+    const ItemDef& def = itemDef(id);
+
+    // Multi-slot heavy mech parts (e.g. Arm = 4t / 4 slots, Leg = 5t / 5 slots,
+    // Reactor = 4t / 4 slots): atomic all-or-nothing allocation across `slotCost` slots!
+    if (def.slotCost > 1) {
+        const int neededSlots = def.slotCost;
+        const float itemWeight = def.unitWeightTons;
+        if (freeSlotCount() < neededSlots || remainingCapacityTons() + kEpsilon < itemWeight) {
+            return 0.0f;
+        }
+        // Prefer a contiguous block of `neededSlots` empty slots; fall back to any free slots.
+        int claimed[kSlotCount]{};
+        int claimedCount = 0;
+        for (int start = 0; start <= kSlotCount - neededSlots; ++start) {
+            bool runOk = true;
+            for (int k = 0; k < neededSlots; ++k) {
+                if (!slots_[static_cast<size_t>(start + k)].empty()) {
+                    runOk = false;
+                    break;
+                }
+            }
+            if (runOk) {
+                for (int k = 0; k < neededSlots; ++k) claimed[claimedCount++] = start + k;
+                break;
+            }
+        }
+        if (claimedCount < neededSlots) {
+            claimedCount = 0;
+            for (int i = 0; i < kSlotCount && claimedCount < neededSlots; ++i) {
+                if (slots_[static_cast<size_t>(i)].empty()) claimed[claimedCount++] = i;
+            }
+        }
+        if (claimedCount < neededSlots) return 0.0f;
+        const int headIdx = claimed[0];
+        slots_[static_cast<size_t>(headIdx)] = InventorySlot{id, itemWeight, headIdx};
+        for (int k = 1; k < neededSlots; ++k) {
+            slots_[static_cast<size_t>(claimed[k])] = InventorySlot{id, 0.0f, headIdx};
+        }
+        return itemWeight;
+    }
+
+    // Single-slot discrete weapons & small internal mech parts (atomic, non-stacking).
+    if (def.isWeapon || def.isMechPart) {
+        const float itemWeight = def.unitWeightTons;
+        if (freeSlotCount() < 1 || remainingCapacityTons() + kEpsilon < itemWeight) {
+            return 0.0f;
+        }
+        for (int i = 0; i < kSlotCount; ++i) {
+            if (slots_[static_cast<size_t>(i)].empty()) {
+                slots_[static_cast<size_t>(i)] = InventorySlot{id, itemWeight, i};
+                return itemWeight;
+            }
+        }
+        return 0.0f;
+    }
+
     const float freeWeight = remainingCapacityTons();
     float toAdd = std::min(weightTons, freeWeight);
     if (toAdd <= kEpsilon) return 0.0f;
 
-    const float maxStack = std::max(0.05f, itemDef(id).maxStackTons);
+    const float maxStack = std::max(0.05f, def.maxStackTons);
     float added = 0.0f;
 
     // Pass 1: top up existing partial stacks of the same item up to maxStackTons.
@@ -146,6 +297,7 @@ float Inventory::addItem(ItemId id, float weightTons) {
         const float take = std::min(toAdd, maxStack);
         slot.id = id;
         slot.weightTons = take;
+        slot.headSlot = -1;
         if (std::fabs(slot.weightTons - maxStack) < 1e-3f) slot.weightTons = maxStack;
         toAdd -= take;
         added += take;
@@ -199,15 +351,15 @@ void Inventory::clear() {
 }
 
 bool Inventory::scrapSlot(int index, std::string* messageOut) {
-    if (index < 0 || index >= kSlotCount) return false;
-    const InventorySlot src = slots_[static_cast<size_t>(index)];
+    const int head = resolveHeadSlot(index);
+    if (head < 0) return false;
+    const InventorySlot src = slots_[static_cast<size_t>(head)];
     if (src.empty() || !isActionableItem(src.id)) return false;
 
     const char* itemName = itemDef(src.id).name;
-    // Destroy the item first so its freed slot & weight guarantee space for the
-    // +0.2t of Scrap Metal even if the cargo bay was completely full.
-    slots_[static_cast<size_t>(index)] = InventorySlot{};
-    if (contextOpen_ && contextSlot_ == index) closeContextMenu();
+    // Destroy the item (and every linked continuation slot) first so its freed
+    // slots & weight guarantee space for the +0.2t of Scrap Metal even when full.
+    clearSlot(head);
 
     const float added = addItem(ItemId::ScrapMetal, kScrapItemYieldTons);
     if (messageOut != nullptr) {
@@ -217,14 +369,19 @@ bool Inventory::scrapSlot(int index, std::string* messageOut) {
 }
 
 bool Inventory::openContextMenu(int slotIndex, Vector2 anchor) {
-    if (!open_ || slotIndex < 0 || slotIndex >= kSlotCount) return false;
-    const InventorySlot& slot = slots_[static_cast<size_t>(slotIndex)];
+    if (!open_) return false;
+    const int head = resolveHeadSlot(slotIndex);
+    if (head < 0) {
+        closeContextMenu();
+        return false;
+    }
+    const InventorySlot& slot = slots_[static_cast<size_t>(head)];
     if (slot.empty() || !isActionableItem(slot.id)) {
         closeContextMenu();
         return false;
     }
     contextOpen_ = true;
-    contextSlot_ = slotIndex;
+    contextSlot_ = head;
     contextAnchor_ = anchor;
     return true;
 }
@@ -406,7 +563,10 @@ Rectangle Inventory::overlaySlotRect(int index) const {
 int Inventory::hitTestSlot(Vector2 mousePos) const {
     if (!open_) return -1;
     for (int i = 0; i < kSlotCount; ++i) {
-        if (CheckCollisionPointRec(mousePos, overlaySlotRect(i))) return i;
+        if (CheckCollisionPointRec(mousePos, overlaySlotRect(i))) {
+            const int head = resolveHeadSlot(i);
+            return head >= 0 ? head : i;
+        }
     }
     return -1;
 }
@@ -471,22 +631,34 @@ void Inventory::drawOverlay() const {
         const float slotW = rect.width;
         const InventorySlot& slot = slots_[static_cast<size_t>(i)];
         const bool filled = !slot.empty();
-        const bool selected = contextOpen_ && contextSlot_ == i;
+        const bool cont = slot.isContinuation();
+        const int headIdx = filled ? resolveHeadSlot(i) : -1;
+        const bool selected = contextOpen_ && (contextSlot_ == i || (headIdx >= 0 && contextSlot_ == headIdx));
 
         DrawRectangleRec(rect, selected ? Color{38, 52, 72, 245}
-                                        : (filled ? kSlotFilledBg : kSlotBg));
+                                        : (cont ? Color{20, 29, 38, 224}
+                                                : (filled ? kSlotFilledBg : kSlotBg)));
         DrawRectangleLinesEx(
             rect, selected ? 2.0f : 1.0f,
             selected ? Color{110, 235, 255, 255}
-                     : (filled ? (itemDef(slot.id).isWeapon ? Fade(itemDef(slot.id).accent, 0.85f)
-                                                            : kSlotFilledBorder)
+                     : (filled ? (cont ? Fade(itemDef(slot.id).accent, 0.45f)
+                                       : (itemDef(slot.id).isWeapon || itemDef(slot.id).isMechPart
+                                              ? Fade(itemDef(slot.id).accent, 0.85f)
+                                              : kSlotFilledBorder))
                                : kSlotBorder));
 
         // Slot number badge.
         DrawText(TextFormat("%02d", i + 1), static_cast<int>(sx + 6.0f),
                  static_cast<int>(sy + 5.0f), 10, kMutedText);
 
-        if (filled) {
+        if (cont) {
+            const ItemDef& def = itemDef(slot.id);
+            DrawText(def.shortLabel, static_cast<int>(sx + 26.0f),
+                     static_cast<int>(sy + 14.0f), 11, Fade(def.accent, 0.72f));
+            DrawText(TextFormat("OCCUPIED (SLOT %02d)", headIdx + 1),
+                     static_cast<int>(sx + 8.0f), static_cast<int>(sy + kSlotH - 15.0f),
+                     9, Fade(kMutedText, 0.85f));
+        } else if (filled) {
             const ItemDef& def = itemDef(slot.id);
             if (slot.id == ItemId::ScrapMetal || slot.id == ItemId::Steel) {
                 if (slot.id == ItemId::Steel) {
@@ -511,30 +683,45 @@ void Inventory::drawOverlay() const {
                 DrawRectangleRec(Rectangle{bar.x, bar.y, bar.width * stackFrac, bar.height},
                                  def.accent);
             } else {
-                if (slot.id == ItemId::LaserPistol || slot.id == ItemId::LaserPistolMk2) {
+                if (slot.id == ItemId::LaserPistol || slot.id == ItemId::LaserPistolMk2 ||
+                    slot.id == ItemId::LaserPistolT2) {
                     ui::drawPistolIcon(sx + 22.0f, sy + 8.0f, 28.0f,
-                                       slot.id == ItemId::LaserPistolMk2 ? def.accent : WHITE);
-                } else if (slot.id == ItemId::LaserRifle || slot.id == ItemId::LaserRifleMk2) {
+                                       def.tier >= 2 ? def.accent : WHITE);
+                } else if (slot.id == ItemId::LaserRifle || slot.id == ItemId::LaserRifleMk2 ||
+                           slot.id == ItemId::LaserRifleT2) {
                     ui::drawRifleIcon(sx + 20.0f, sy + 8.0f, 32.0f,
-                                      slot.id == ItemId::LaserRifleMk2 ? def.accent : WHITE);
+                                      def.tier >= 2 ? def.accent : WHITE);
                 } else if (slot.id == ItemId::ShoulderRocketPod ||
-                           slot.id == ItemId::ShoulderRocketPodMk2) {
+                           slot.id == ItemId::ShoulderRocketPodMk2 ||
+                           slot.id == ItemId::ShoulderRocketPodT2) {
                     ui::drawRocketPodIcon(sx + 22.0f, sy + 8.0f, 28.0f,
-                                          slot.id == ItemId::ShoulderRocketPodMk2 ? def.accent : WHITE);
-                } else if (slot.id == ItemId::ShoulderMissilePod) {
-                    ui::drawMissilePodIcon(sx + 22.0f, sy + 8.0f, 28.0f);
-                } else if (slot.id == ItemId::PartHead) {
+                                          def.tier >= 2 ? def.accent : WHITE);
+                } else if (slot.id == ItemId::ShoulderMissilePod ||
+                           slot.id == ItemId::ShoulderMissilePodT2) {
+                    ui::drawMissilePodIcon(sx + 22.0f, sy + 8.0f, 28.0f,
+                                           def.tier >= 2 ? def.accent : Color{255, 88, 96, 255});
+                } else if (slot.id == ItemId::PartHead || slot.id == ItemId::PartHeadT2) {
                     ui::drawMechPartIcon(0, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartTorso) {
+                } else if (slot.id == ItemId::PartTorso || slot.id == ItemId::PartTorsoT2) {
                     ui::drawMechPartIcon(1, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartArm) {
+                } else if (slot.id == ItemId::PartArm || slot.id == ItemId::PartArmT2) {
                     ui::drawMechPartIcon(2, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartLeg) {
+                } else if (slot.id == ItemId::PartLeg || slot.id == ItemId::PartLegT2) {
                     ui::drawMechPartIcon(3, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartReactor) {
+                } else if (slot.id == ItemId::PartReactor || slot.id == ItemId::PartReactorT2) {
                     ui::drawMechPartIcon(4, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartJumpJets) {
+                } else if (slot.id == ItemId::PartJumpJets || slot.id == ItemId::PartJumpJetsT2) {
                     ui::drawMechPartIcon(5, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                } else if (slot.id == ItemId::PartDashSR2 || slot.id == ItemId::PartDashSR1 ||
+                           slot.id == ItemId::PartDashSR2T2 || slot.id == ItemId::PartDashSR1T2) {
+                    ui::drawMechPartIcon(6, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
+                }
+                if (def.tier >= 2) {
+                    const Rectangle badge{sx + 4.0f, sy + 4.0f, 18.0f, 12.0f};
+                    DrawRectangleRec(badge, Color{62, 46, 12, 235});
+                    DrawRectangleLinesEx(badge, 1.0f, Color{255, 214, 84, 240});
+                    DrawText("T2", static_cast<int>(badge.x + 3.0f),
+                             static_cast<int>(badge.y + 2.0f), 9, Color{255, 224, 112, 255});
                 }
                 const int lblW = MeasureText(def.shortLabel, 11);
                 DrawText(def.shortLabel, static_cast<int>(sx + slotW - 8.0f - lblW),
@@ -543,9 +730,10 @@ void Inventory::drawOverlay() const {
                 const int wtW = MeasureText(wt, 10);
                 DrawText(wt, static_cast<int>(sx + slotW - 8.0f - wtW),
                          static_cast<int>(sy + 27.0f), 10, kMutedText);
-                const char* tag = def.isMechPart
-                                      ? "MECH PART"
-                                      : (def.twoHanded ? "2-HAND" : (def.shoulderWeapon ? "SHOULDER" : "1-HAND"));
+                const char* tag =
+                    def.isMechPart
+                        ? (def.slotCost > 1 ? TextFormat("%d SLOTS", def.slotCost) : "1 SLOT PART")
+                        : (def.twoHanded ? "2-HAND" : (def.shoulderWeapon ? "SHOULDER" : "1-HAND"));
                 DrawText(tag, static_cast<int>(sx + 8.0f),
                          static_cast<int>(sy + kSlotH - 13.0f), 9, Fade(kBodyText, 0.72f));
             }

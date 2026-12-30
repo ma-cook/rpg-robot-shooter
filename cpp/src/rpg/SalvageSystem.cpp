@@ -69,11 +69,26 @@ void appendScrapBox(std::vector<float>& pos, std::vector<float>& nrm,
 float surfaceFloorAt(const Vector3& pos, const Arena* arena) {
     if (arena == nullptr) return pos.y < -0.5f ? -14.4f : 0.0f;
     float y = arena->basementGroundHeight(pos, pos.y, 1.5f, nullptr);
-    if (pos.y >= -0.45f && !arena->inBasementRampOpening(pos.x, pos.z, 0.35f)) {
-        const float hill = arena->hillGroundHeight(pos);
-        if (hill > 1e-4f) y = std::max(y, hill);
+    const bool undergroundBasement =
+        arena->inBasementHorizontalBounds(pos.x, pos.z, 6.0f) && pos.y < -0.45f;
+    if (!undergroundBasement && !arena->inBasementRampOpening(pos.x, pos.z, 0.35f)) {
+        const float terrain = arena->terrainGroundHeight(pos);
+        if (std::fabs(terrain) > 1e-4f) {
+            y = (y < -0.01f) ? std::max(y, terrain) : terrain;
+        }
     }
     return y;
+}
+
+Color reactorCoreColor(ReactorChargeType type, bool consumed) {
+    if (consumed) return ColorHex(0x283036);
+    switch (type) {
+        case ReactorChargeType::Laser:   return ColorHex(0x2aff74);  // vivid glowing green
+        case ReactorChargeType::Rocket:  return ColorHex(0xff8c1a);  // vivid glowing orange
+        case ReactorChargeType::Missile: return ColorHex(0xff2c30);  // vivid glowing red
+        case ReactorChargeType::None:    break;
+    }
+    return ColorHex(0x283036);
 }
 }  // namespace
 
@@ -92,6 +107,18 @@ SalvageSystem::~SalvageSystem() {
         UnloadMesh(rifleMesh_);
         rifleMeshReady_ = false;
     }
+    if (reactorMeshesReady_) {
+        reactorCavityMat_.shader.id = rlGetShaderIdDefault();
+        reactorShardMat_.shader.id = rlGetShaderIdDefault();
+        reactorCoreMat_.shader.id = rlGetShaderIdDefault();
+        reactorShardMat_.maps[MATERIAL_MAP_DIFFUSE].texture.id = 0;
+        UnloadMaterial(reactorCavityMat_);
+        UnloadMaterial(reactorShardMat_);
+        UnloadMaterial(reactorCoreMat_);
+        UnloadMesh(reactorCavityMesh_);
+        UnloadMesh(reactorCoreMesh_);
+        reactorMeshesReady_ = false;
+    }
 }
 
 void SalvageSystem::setShader(const Shader& shader) {
@@ -102,6 +129,10 @@ void SalvageSystem::setShader(const Shader& shader) {
     if (rifleMeshReady_ && shader_.id != 0) {
         rifleMaterial_.shader = shader_;
     }
+    if (reactorMeshesReady_ && shader_.id != 0) {
+        reactorCavityMat_.shader = shader_;
+        reactorShardMat_.shader = shader_;
+    }
 }
 
 void SalvageSystem::setMetalTexture(const Texture2D& texture) {
@@ -109,9 +140,52 @@ void SalvageSystem::setMetalTexture(const Texture2D& texture) {
     if (scrapMeshReady_ && metalTexture_.id != 0) {
         scrapMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
     }
-    if (rifleMeshReady_ && metalTexture_.id != 0) {
+    if (rifleMeshReady_ && weaponTexture_.id == 0 && metalTexture_.id != 0) {
         rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
     }
+    if (reactorMeshesReady_ && metalTexture_.id != 0) {
+        reactorShardMat_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
+    }
+}
+
+void SalvageSystem::setWeaponTexture(const Texture2D& texture) {
+    weaponTexture_ = texture;
+    if (rifleMeshReady_ && weaponTexture_.id != 0) {
+        rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = weaponTexture_;
+    }
+}
+
+void SalvageSystem::ensureReactorMeshes() const {
+    if (reactorMeshesReady_) return;
+    reactorCavityMesh_ = GenMeshCube(1.0f, 1.0f, 1.0f);
+    reactorCoreMesh_ = GenMeshSphere(1.0f, 10, 8);
+    reactorCavityMat_ = LoadMaterialDefault();
+    if (shader_.id != 0) reactorCavityMat_.shader = shader_;
+    reactorCavityMat_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x0b0e13);
+
+    reactorShardMat_ = LoadMaterialDefault();
+    if (shader_.id != 0) reactorShardMat_.shader = shader_;
+    if (metalTexture_.id != 0) {
+        reactorShardMat_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
+    }
+    reactorShardMat_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x2c343e);
+
+    // Unlit emissive-look core material so the exposed reactor glows vividly
+    // right out of the cracked armor hole even in deep night shadows.
+    reactorCoreMat_ = LoadMaterialDefault();
+    reactorCoreMat_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0x2aff74);
+    reactorMeshesReady_ = true;
+}
+
+void SalvageSystem::recountActiveReactors() {
+    int n = 0;
+    for (const SalvageWreck& w : wrecks_) {
+        if (w.deathCause == RobotDeathCause::HeadDestroyed &&
+            w.reactorType != ReactorChargeType::None && !w.reactorConsumed) {
+            ++n;
+        }
+    }
+    activeReactorCount_ = n;
 }
 
 void SalvageSystem::ensureScrapMesh() const {
@@ -219,7 +293,9 @@ void SalvageSystem::ensureRifleMesh() const {
 
     rifleMaterial_ = LoadMaterialDefault();
     if (shader_.id != 0) rifleMaterial_.shader = shader_;
-    if (metalTexture_.id != 0) {
+    if (weaponTexture_.id != 0) {
+        rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = weaponTexture_;
+    } else if (metalTexture_.id != 0) {
         rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].texture = metalTexture_;
     }
     rifleMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = ColorHex(0xa8bdd4);
@@ -260,6 +336,62 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
                                ? Inventory::kHeadKillScrapTons
                                : Inventory::kTorsoExplosionScrapTons;
     wreck.collected = false;
+    if (cause == RobotDeathCause::HeadDestroyed) {
+        static constexpr ReactorChargeType kChoices[3] = {
+            ReactorChargeType::Laser,    // Green
+            ReactorChargeType::Rocket,   // Orange
+            ReactorChargeType::Missile,  // Red
+        };
+        wreck.reactorType = kChoices[GetRandomValue(0, 2)];
+        wreck.reactorConsumed = false;
+        ++activeReactorCount_;
+    }
+    // 10% chance a destroyed robot yields an intact lootable mech part from its body/limbs
+    // (Arm = 4t/4 slots, Leg = 5t/5 slots, Reactor = 4t/4 slots, small internals = 1t/1 slot).
+    // If the destroyed robot carried a Tier 2 part/weapon, drop its Tier 2 equivalent!
+    const int dropRoll = GetRandomValue(0, 999);
+    const int dropThreshold = static_cast<int>(std::lround(partDropChance_ * 1000.0f));
+    if (dropThreshold > 0 && dropRoll < dropThreshold) {
+        const RobotPartTiers& pt = robot.partTiers();
+        ItemId pool[8]{};
+        int poolCount = 0;
+        const bool anyArmIntact = !robot.rig.armDestroyed[0] || !robot.rig.armDestroyed[1];
+        const bool anyLegIntact = !robot.rig.legDestroyed[0] || !robot.rig.legDestroyed[1];
+        if (anyArmIntact) {
+            const bool armT2 = (!robot.rig.armDestroyed[0] && pt.armL >= 2) ||
+                               (!robot.rig.armDestroyed[1] && pt.armR >= 2);
+            pool[poolCount++] = armT2 ? ItemId::PartArmT2 : ItemId::PartArm;
+        }
+        if (anyLegIntact) {
+            const bool legT2 = (!robot.rig.legDestroyed[0] && pt.legL >= 2) ||
+                               (!robot.rig.legDestroyed[1] && pt.legR >= 2);
+            pool[poolCount++] = legT2 ? ItemId::PartLegT2 : ItemId::PartLeg;
+        }
+        pool[poolCount++] = (pt.reactor >= 2) ? ItemId::PartReactorT2 : ItemId::PartReactor;
+        pool[poolCount++] = (pt.jumpJets >= 2) ? ItemId::PartJumpJetsT2 : ItemId::PartJumpJets;
+        const RobotClass cls = robot.build().robotClass;
+        if (cls == RobotClass::ScoutSR1) {
+            pool[poolCount++] = (pt.dash >= 2) ? ItemId::PartDashSR1T2 : ItemId::PartDashSR1;
+        } else if (cls != RobotClass::Titan) {
+            pool[poolCount++] = (pt.dash >= 2) ? ItemId::PartDashSR2T2 : ItemId::PartDashSR2;
+        }
+        if (cause != RobotDeathCause::HeadDestroyed) {
+            pool[poolCount++] = (pt.head >= 2) ? ItemId::PartHeadT2 : ItemId::PartHead;
+        }
+        if (pt.handWeapon >= 2 && (cls == RobotClass::Standard || cls == RobotClass::ScoutSR1)) {
+            pool[poolCount++] = ItemId::LaserPistolT2;
+        }
+        if (pt.shoulderRocket >= 2 && (robot.build().shoulderRocketRight || robot.build().shoulderRocketLeft)) {
+            pool[poolCount++] = ItemId::ShoulderRocketPodT2;
+        }
+        if (pt.shoulderMissile >= 2 && robot.hasShoulderMissile()) {
+            pool[poolCount++] = ItemId::ShoulderMissilePodT2;
+        }
+        if (poolCount > 0) {
+            wreck.lootPartId = pool[GetRandomValue(0, poolCount - 1)];
+            wreck.lootPartCollected = false;
+        }
+    }
     wrecks_.push_back(wreck);
 
     const RobotBuild& b = robot.build();
@@ -358,12 +490,14 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
     //    when their torso explodes so the player can pick it up with [E].
     if (b.robotClass == RobotClass::Heavy || b.robotClass == RobotClass::Large ||
         b.robotClass == RobotClass::Titan) {
+        const ItemId droppedRifleId =
+            (robot.partTiers().handWeapon >= 2) ? ItemId::LaserRifleT2 : ItemId::LaserRifle;
         const size_t rifleWreckIdx = wrecks_.size();
         SalvageWreck rifleWreck;
         rifleWreck.owner = nullptr;
         rifleWreck.deathCause = cause;
-        rifleWreck.itemId = ItemId::LaserRifle;
-        rifleWreck.scrapRemaining = Inventory::itemDef(ItemId::LaserRifle).unitWeightTons;
+        rifleWreck.itemId = droppedRifleId;
+        rifleWreck.scrapRemaining = Inventory::itemDef(droppedRifleId).unitWeightTons;
         rifleWreck.collected = false;
         wrecks_.push_back(rifleWreck);
 
@@ -600,6 +734,103 @@ Vector3 SalvageSystem::pieceInteractPos(const SalvagePiece& piece) const {
     return piece.position;
 }
 
+Vector3 SalvageSystem::reactorWorldPos(const SalvagePiece& piece) const {
+    if (piece.kind != PieceKind::FallenBody || piece.wreckIndex >= wrecks_.size() ||
+        wrecks_[piece.wreckIndex].owner == nullptr) {
+        return piece.position;
+    }
+    const RobotBuild& b = wrecks_[piece.wreckIndex].owner->build();
+    // Exact transform matching RobotRig::drawFallenBody:
+    // torso center sits at local (0, torsoTopY, skySide * torsoTopDepth * 0.48),
+    // where skySide = -1 when toppled forward (fallPitch >= 0) so the breach opens skyward.
+    const float lift = b.torsoTopDepth * 0.56f * std::fabs(std::sin(piece.fallPitch));
+    const float skyLocalZ = (piece.fallPitch >= 0.0f ? -1.0f : 1.0f) * (b.torsoTopDepth * 0.48f);
+    const Vector3 localPt{0.0f, b.torsoTopY * 0.94f, skyLocalZ};
+    Matrix xf = MatrixRotateX(piece.fallPitch);
+    xf = MatrixMultiply(xf, MatrixRotateY(piece.yaw));
+    xf = MatrixMultiply(xf, MatrixTranslate(piece.position.x, piece.position.y + lift,
+                                            piece.position.z));
+    return Vector3Transform(localPt, xf);
+}
+
+std::optional<SalvageSystem::ReactorSpot> SalvageSystem::findReactorUnderRobot(
+    const Vector3& robotPos, float robotRadius) const {
+    if (activeReactorCount_ <= 0) return std::nullopt;
+    std::optional<ReactorSpot> best;
+    float bestDistSq = 1e30f;
+    for (size_t i = 0; i < pieces_.size(); ++i) {
+        const SalvagePiece& p = pieces_[i];
+        if (p.kind != PieceKind::FallenBody || p.wreckIndex >= wrecks_.size()) continue;
+        const SalvageWreck& w = wrecks_[p.wreckIndex];
+        if (w.reactorType == ReactorChargeType::None || w.reactorConsumed) continue;
+        if (std::fabs(p.fallPitch) < 0.75f) continue;  // wait until fallen torso cracks open
+        const float torsoW = (w.owner != nullptr) ? w.owner->build().torsoTopWidth : 1.2f;
+        const float chargeR = std::max(4.4f, torsoW * 1.45f + robotRadius);
+        const Vector3 rPos = reactorWorldPos(p);
+        if (std::fabs(robotPos.y - p.position.y) > 3.2f) continue;
+        const float dx = robotPos.x - rPos.x;
+        const float dz = robotPos.z - rPos.z;
+        const float dSq = dx * dx + dz * dz;
+        if (dSq <= chargeR * chargeR && dSq < bestDistSq) {
+            bestDistSq = dSq;
+            best = ReactorSpot{p.wreckIndex, i, rPos, w.reactorType, chargeR};
+        }
+    }
+    return best;
+}
+
+std::optional<SalvageSystem::ReactorSpot> SalvageSystem::findNearestActiveReactor(
+    const Vector3& robotPos, float maxDist,
+    bool wantLaser, bool wantRocket, bool wantMissile) const {
+    if (activeReactorCount_ <= 0) return std::nullopt;
+    std::optional<ReactorSpot> best;
+    float bestDistSq = maxDist * maxDist;
+    for (size_t i = 0; i < pieces_.size(); ++i) {
+        const SalvagePiece& p = pieces_[i];
+        if (p.kind != PieceKind::FallenBody || p.wreckIndex >= wrecks_.size()) continue;
+        const SalvageWreck& w = wrecks_[p.wreckIndex];
+        if (w.reactorType == ReactorChargeType::None || w.reactorConsumed) continue;
+        if (std::fabs(p.fallPitch) < 0.75f) continue;
+        if (w.reactorType == ReactorChargeType::Laser && !wantLaser) continue;
+        if (w.reactorType == ReactorChargeType::Rocket && !wantRocket) continue;
+        if (w.reactorType == ReactorChargeType::Missile && !wantMissile) continue;
+        const Vector3 rPos = reactorWorldPos(p);
+        if (std::fabs(robotPos.y - p.position.y) > 5.0f) continue;
+        const float dx = robotPos.x - rPos.x;
+        const float dz = robotPos.z - rPos.z;
+        const float dSq = dx * dx + dz * dz;
+        if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            const float torsoW = (w.owner != nullptr) ? w.owner->build().torsoTopWidth : 1.2f;
+            best = ReactorSpot{p.wreckIndex, i, rPos, w.reactorType, std::max(4.4f, torsoW * 1.45f)};
+        }
+    }
+    return best;
+}
+
+bool SalvageSystem::consumeReactor(size_t wreckIndex) {
+    if (wreckIndex >= wrecks_.size()) return false;
+    SalvageWreck& w = wrecks_[wreckIndex];
+    if (w.reactorType == ReactorChargeType::None || w.reactorConsumed) return false;
+    w.reactorConsumed = true;
+    recountActiveReactors();
+    return true;
+}
+
+void SalvageSystem::setWreckReactorType(size_t wreckIndex, ReactorChargeType type,
+                                        bool consumed) {
+    if (wreckIndex >= wrecks_.size()) return;
+    wrecks_[wreckIndex].reactorType = type;
+    wrecks_[wreckIndex].reactorConsumed = consumed;
+    recountActiveReactors();
+}
+
+void SalvageSystem::setWreckLootPart(size_t wreckIndex, ItemId partId, bool collected) {
+    if (wreckIndex >= wrecks_.size()) return;
+    wrecks_[wreckIndex].lootPartId = partId;
+    wrecks_[wreckIndex].lootPartCollected = collected;
+}
+
 std::optional<SalvageSystem::ExamineTarget> SalvageSystem::findExamineTarget(
     const Vector3& playerPos, const Vector3& cameraPos,
     const Vector3& cameraDir) const {
@@ -613,7 +844,9 @@ std::optional<SalvageSystem::ExamineTarget> SalvageSystem::findExamineTarget(
         const SalvagePiece& piece = pieces_[i];
         if (piece.wreckIndex >= wrecks_.size()) continue;
         const SalvageWreck& wreck = wrecks_[piece.wreckIndex];
-        if (wreck.collected || wreck.scrapRemaining <= 1e-4f) continue;
+        const bool hasScrap = !wreck.collected && wreck.scrapRemaining > 1e-4f;
+        const bool hasPart = wreck.lootPartId != ItemId::None && !wreck.lootPartCollected;
+        if (!hasScrap && !hasPart) continue;
 
         const Vector3 worldPos = pieceInteractPos(piece);
         // Horizontal + modest vertical distance check so towering mechs can
@@ -633,11 +866,23 @@ std::optional<SalvageSystem::ExamineTarget> SalvageSystem::findExamineTarget(
             const float dot = Vector3DotProduct(Vector3Scale(toPiece, 1.0f / camDist), lookDir);
             alignPenalty = (1.0f - std::clamp(dot, -1.0f, 1.0f)) * 4.0f;
         }
-        const float score = dist + alignPenalty;
+        // Subtle priority bonus when pointing at the matching limb (arm/leg) for a part drop.
+        float partBonus = 0.0f;
+        if (hasPart) {
+            if (wreck.lootPartId == ItemId::PartArm &&
+                (piece.kind == PieceKind::ArmLeft || piece.kind == PieceKind::ArmRight)) {
+                partBonus = -1.2f;
+            } else if (wreck.lootPartId == ItemId::PartLeg && piece.kind == PieceKind::Legs) {
+                partBonus = -1.2f;
+            }
+        }
+        const float score = dist + alignPenalty + partBonus;
         if (score < bestScore) {
             bestScore = score;
             best = ExamineTarget{piece.wreckIndex, i, worldPos, piece.kind,
-                                 wreck.itemId, wreck.scrapRemaining, dist};
+                                 wreck.itemId,
+                                 hasPart ? wreck.lootPartId : ItemId::None,
+                                 hasScrap ? wreck.scrapRemaining : 0.0f, dist};
         }
     }
     return best;
@@ -647,6 +892,29 @@ float SalvageSystem::examine(const ExamineTarget& target, Inventory& inventory,
                              std::string* messageOut) {
     if (target.wreckIndex >= wrecks_.size()) return 0.0f;
     SalvageWreck& wreck = wrecks_[target.wreckIndex];
+
+    // 1. If this destroyed robot rolled an intact 10% lootable mech part, loot it first!
+    if (wreck.lootPartId != ItemId::None && !wreck.lootPartCollected) {
+        const ItemDef& partDef = Inventory::itemDef(wreck.lootPartId);
+        if (!inventory.canFitItem(wreck.lootPartId)) {
+            if (messageOut != nullptr) {
+                *messageOut = TextFormat("NEED %d SLOTS & %.1ft FOR %s",
+                                         partDef.slotCost, partDef.unitWeightTons,
+                                         partDef.name);
+            }
+            return 0.0f;
+        }
+        const float addedPart = inventory.addItem(wreck.lootPartId, partDef.unitWeightTons);
+        if (addedPart <= 1e-4f) return 0.0f;
+        wreck.lootPartCollected = true;
+        if (messageOut != nullptr) {
+            *messageOut = TextFormat("LOOTED %s (%.1ft | %d SLOT%s)",
+                                     partDef.name, addedPart, partDef.slotCost,
+                                     partDef.slotCost == 1 ? "" : "S");
+        }
+        return addedPart;
+    }
+
     if (wreck.collected || wreck.scrapRemaining <= 1e-4f) return 0.0f;
 
     const ItemDef& def = Inventory::itemDef(wreck.itemId);
@@ -752,6 +1020,59 @@ void SalvageSystem::draw(const geom::Frustum* frustum,
             case PieceKind::FallenBody:
                 owner->rig.drawFallenBody(piece.position, piece.yaw, piece.fallPitch,
                                           /*omitHead=*/true);
+                // Cracked-open torso hole revealing the glowing green/orange/red reactor!
+                if (wreck.reactorType != ReactorChargeType::None &&
+                    std::fabs(piece.fallPitch) >= 0.45f) {
+                    ensureReactorMeshes();
+                    const RobotBuild& b = owner->build();
+                    const float lift =
+                        b.torsoTopDepth * 0.56f * std::fabs(std::sin(piece.fallPitch));
+                    const float skySign = (piece.fallPitch >= 0.0f) ? -1.0f : 1.0f;
+                    Matrix bodyXf = MatrixRotateX(piece.fallPitch);
+                    bodyXf = MatrixMultiply(bodyXf, MatrixRotateY(piece.yaw));
+                    bodyXf = MatrixMultiply(
+                        bodyXf, MatrixTranslate(piece.position.x, piece.position.y + lift,
+                                                piece.position.z));
+
+                    const float holeW = b.torsoTopWidth * 0.58f;
+                    const float holeH = b.torsoTopHeight * 0.68f;
+                    const float surfZ = skySign * (b.torsoTopDepth * 0.49f);
+                    // 1. Dark recessed armor hole cracked into the torso casing.
+                    Matrix cavXf = MatrixMultiply(
+                        MatrixScale(holeW, holeH, b.torsoTopDepth * 0.16f),
+                        MatrixTranslate(0.0f, b.torsoTopY * 0.94f, surfZ));
+                    DrawMesh(reactorCavityMesh_, reactorCavityMat_,
+                             MatrixMultiply(cavXf, bodyXf));
+
+                    // 2. 4 jagged sheared steel armor plates peeled outward around the hole.
+                    const float petalZ = surfZ + skySign * (b.torsoTopDepth * 0.11f);
+                    struct Petal { float ox; float oy; float sx; float sy; float rx; float ry; };
+                    const Petal petals[4] = {
+                        {-holeW * 0.54f, 0.0f, holeW * 0.24f, holeH * 0.85f, 0.0f,  skySign * 0.52f},
+                        { holeW * 0.54f, 0.0f, holeW * 0.24f, holeH * 0.85f, 0.0f, -skySign * 0.52f},
+                        {0.0f,  holeH * 0.52f, holeW * 0.88f, holeH * 0.24f, -skySign * 0.48f, 0.0f},
+                        {0.0f, -holeH * 0.52f, holeW * 0.88f, holeH * 0.24f,  skySign * 0.48f, 0.0f},
+                    };
+                    for (const Petal& pt : petals) {
+                        Matrix pXf = MatrixScale(pt.sx, pt.sy, b.torsoTopDepth * 0.08f);
+                        pXf = MatrixMultiply(pXf, MatrixRotateXYZ(Vector3{pt.rx, pt.ry, 0.0f}));
+                        pXf = MatrixMultiply(
+                            pXf, MatrixTranslate(pt.ox, b.torsoTopY * 0.94f + pt.oy, petalZ));
+                        DrawMesh(reactorCavityMesh_, reactorShardMat_,
+                                 MatrixMultiply(pXf, bodyXf));
+                    }
+
+                    // 3. Exposed glowing reactor core seated inside the cracked cavity.
+                    const float coreR = std::min(holeW, holeH) * 0.36f;
+                    reactorCoreMat_.maps[MATERIAL_MAP_DIFFUSE].color =
+                        reactorCoreColor(wreck.reactorType, wreck.reactorConsumed);
+                    Matrix coreXf = MatrixMultiply(
+                        MatrixScale(coreR, coreR, coreR * 0.85f),
+                        MatrixTranslate(0.0f, b.torsoTopY * 0.94f,
+                                        surfZ + skySign * (coreR * 0.28f)));
+                    DrawMesh(reactorCoreMesh_, reactorCoreMat_,
+                             MatrixMultiply(coreXf, bodyXf));
+                }
                 break;
             case PieceKind::Legs:
                 owner->rig.drawDetachedLegs(piece.position, piece.yaw, piece.fallPitch);
@@ -774,6 +1095,7 @@ void SalvageSystem::clear() {
     pieces_.clear();
     flashes_.clear();
     hasUnsettledPieces_ = false;
+    activeReactorCount_ = 0;
 }
 
 void SalvageSystem::restoreState(std::vector<SalvageWreck> wrecks,
@@ -790,6 +1112,7 @@ void SalvageSystem::restoreState(std::vector<SalvageWreck> wrecks,
             hasUnsettledPieces_ = true;
         }
     }
+    recountActiveReactors();
 }
 
 void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
@@ -808,13 +1131,44 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
         DrawSphere(flash.position, r * 0.55f, Color{255, 235, 160, alpha});
     }
 
-    // 2. Subtle pulsing salvage beacon above uncollected wreckage pieces nearby
-    //    so flung arms and fallen bodies stay readable in the dark city.
+    // 2. Glowing exposed reactors cracked open inside head-killed fallen torsos
+    //    (green = lasers, orange = rockets, red = missiles), visible across ~90u!
     const float pulse = 0.65f + 0.35f * std::sin(timeSec * 4.5f);
+    const float fastPulse = 0.72f + 0.28f * std::sin(timeSec * 8.2f);
+    for (const SalvagePiece& piece : pieces_) {
+        if (piece.kind != PieceKind::FallenBody || piece.wreckIndex >= wrecks_.size()) continue;
+        const SalvageWreck& wreck = wrecks_[piece.wreckIndex];
+        if (wreck.reactorType == ReactorChargeType::None || wreck.reactorConsumed) continue;
+        if (std::fabs(piece.fallPitch) < 0.45f) continue;
+
+        const Vector3 rPos = reactorWorldPos(piece);
+        if (Vector3DistanceSqr(playerPos, rPos) > 110.0f * 110.0f) continue;
+
+        const float scale = (wreck.owner != nullptr)
+                                ? std::clamp(wreck.owner->build().torsoTopWidth / 1.0f, 0.85f, 1.65f)
+                                : 1.0f;
+        const Color c = reactorCoreColor(wreck.reactorType, false);
+        const Vector3 glowCenter{rPos.x, rPos.y + 0.06f * scale, rPos.z};
+        // Compact tight inner core + subtle close-fitting plasma halo & low rising ring
+        // seated cleanly inside the cracked torso cavity without ballooning outward.
+        DrawSphere(glowCenter, 0.09f * scale * fastPulse, Color{255, 255, 255, 175});
+        DrawSphere(glowCenter, 0.19f * scale * pulse, Fade(c, 0.50f));
+        DrawSphere(glowCenter, 0.30f * scale * (0.88f + 0.12f * pulse), Fade(c, 0.18f));
+        const float ringPhase = std::fmod(timeSec * 0.85f, 1.0f);
+        const float ringY = rPos.y + 0.10f + ringPhase * 0.36f * scale;
+        const float ringAlpha = (1.0f - ringPhase) * 0.45f;
+        DrawCylinderWires(Vector3{rPos.x, ringY, rPos.z}, 0.21f * scale, 0.21f * scale,
+                          0.03f, 10, Fade(c, ringAlpha));
+    }
+
+    // 3. Subtle pulsing salvage beacon above uncollected wreckage pieces nearby
+    //    so flung arms, fallen bodies, and 10% intact mech parts stay readable.
     for (const SalvagePiece& piece : pieces_) {
         if (piece.wreckIndex >= wrecks_.size()) continue;
         const SalvageWreck& wreck = wrecks_[piece.wreckIndex];
-        if (wreck.collected || wreck.scrapRemaining <= 1e-4f) continue;
+        const bool hasPart = wreck.lootPartId != ItemId::None && !wreck.lootPartCollected;
+        const bool hasScrap = !wreck.collected && wreck.scrapRemaining > 1e-4f;
+        if (!hasPart && !hasScrap) continue;
 
         const Vector3 pos = pieceInteractPos(piece);
         if (Vector3DistanceSqr(playerPos, pos) > 36.0f * 36.0f) continue;
@@ -824,7 +1178,9 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
         Color col = wreck.deathCause == RobotDeathCause::HeadDestroyed
                         ? Color{120, 235, 255, a}
                         : Color{245, 178, 76, a};
-        if (piece.kind == PieceKind::DroppedRifle) {
+        if (hasPart) {
+            col = Color{84, 255, 188, static_cast<unsigned char>(220.0f * pulse)};
+        } else if (piece.kind == PieceKind::DroppedRifle) {
             col = Color{90, 245, 255, static_cast<unsigned char>(215.0f * pulse)};
         }
         DrawCube(beaconPos, 0.26f, 0.26f, 0.26f, col);

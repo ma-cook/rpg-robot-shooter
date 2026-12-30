@@ -30,7 +30,7 @@ constexpr Color kStatusBorder{140, 235, 255, 76};
 // Round rotating minimap (top-left).
 constexpr float kMinimapSize = 220.0f;   // texture + on-screen diameter (px)
 constexpr float kMinimapMargin = 20.0f;  // screen inset
-constexpr float kMinimapScale = (kMinimapSize * 0.5f - 4.0f) / kSensorRange;
+constexpr float kMinimapScale = (kMinimapSize * 0.5f - 4.0f) / HUD::kMinimapRange;
 constexpr Color kMinimapBg{8, 10, 14, 205};
 constexpr Color kMinimapBuilding{52, 58, 70, 235};
 constexpr Color kMinimapBorder{140, 235, 255, 190};
@@ -47,6 +47,27 @@ uniform float uRadius;
 void main() {
     if (distance(fragTexCoord, uCenter) > uRadius) discard;
     finalColor = texture(texture0, fragTexCoord);
+}
+)";
+
+const char* const kHitEdgeGlowFs = R"(#version 330
+out vec4 finalColor;
+uniform vec4 uGlowColor;
+uniform vec2 uInvScreenSize;
+uniform float uTime;
+void main() {
+    vec2 uv = gl_FragCoord.xy * uInvScreenSize;
+    vec2 p = uv * 2.0 - 1.0;
+    vec2 a = abs(p);
+    float edgeRect = max(a.x, a.y);
+    float radial = length(p * vec2(0.86, 1.0));
+    float border = mix(edgeRect, radial, 0.42);
+    float innerMask = smoothstep(0.56, 1.02, border);
+    float rimBoost = smoothstep(0.82, 1.05, border);
+    float shimmer = 0.92 + 0.08 * sin(uTime * 16.0 + (p.x - p.y) * 3.5);
+    float alpha = (innerMask * 0.46 + rimBoost * 0.36) * uGlowColor.a * shimmer;
+    vec3 col = mix(uGlowColor.rgb, min(uGlowColor.rgb * 1.30 + vec3(0.14), vec3(1.0)), rimBoost * 0.48);
+    finalColor = vec4(col, clamp(alpha, 0.0, 0.72));
 }
 )";
 
@@ -231,18 +252,81 @@ void HUD::ensureMinimapResources() const {
 }
 
 void HUD::unloadMinimapResources() {
-    if (!minimapResourcesLoaded_) return;
-    UnloadRenderTexture(minimapTarget_);
-    if (minimapMask_.id != 0) UnloadShader(minimapMask_);
-    minimapResourcesLoaded_ = false;
+    if (minimapResourcesLoaded_) {
+        UnloadRenderTexture(minimapTarget_);
+        if (minimapMask_.id != 0) UnloadShader(minimapMask_);
+        minimapResourcesLoaded_ = false;
+    }
+    if (hitGlowLoaded_) {
+        if (hitGlowShader_.id != 0) UnloadShader(hitGlowShader_);
+        hitGlowShader_ = Shader{};
+        hitGlowLoaded_ = false;
+    }
+}
+
+void HUD::ensureHitGlowResources() const {
+    if (hitGlowLoaded_) return;
+    hitGlowShader_ = LoadShaderFromMemory(nullptr, kHitEdgeGlowFs);
+    if (hitGlowShader_.id != 0) {
+        hitGlowColorLoc_ = GetShaderLocation(hitGlowShader_, "uGlowColor");
+        hitGlowInvSizeLoc_ = GetShaderLocation(hitGlowShader_, "uInvScreenSize");
+        hitGlowTimeLoc_ = GetShaderLocation(hitGlowShader_, "uTime");
+    }
+    hitGlowLoaded_ = true;
+}
+
+void HUD::drawHitEdgeGlow() const {
+    const bool isBodyHit = hitEdgeGlowBody_ > 0.001f;
+    const float intensity = isBodyHit ? hitEdgeGlowBody_ : hitEdgeGlowShield_;
+    if (intensity <= 0.001f) return;
+
+    const int sw = GetScreenWidth();
+    const int sh = GetScreenHeight();
+    if (sw <= 0 || sh <= 0) return;
+
+    ensureHitGlowResources();
+    // Smooth ease-out curve so the initial impact bloom feels snappy and fades cleanly.
+    const float eased = intensity * (0.35f + 0.65f * intensity);
+    if (hitGlowShader_.id != 0 && hitGlowColorLoc_ != -1 && hitGlowInvSizeLoc_ != -1) {
+        // Shield hit: luminous emerald-green translucent aura; Body hit (shields down): vivid red.
+        const float glowCol[4] = {
+            isBodyHit ? 0.96f : 0.16f,
+            isBodyHit ? 0.14f : 0.96f,
+            isBodyHit ? 0.16f : 0.52f,
+            eased,
+        };
+        const float invSize[2] = {1.0f / static_cast<float>(sw), 1.0f / static_cast<float>(sh)};
+        const float now = static_cast<float>(GetTime());
+        SetShaderValue(hitGlowShader_, hitGlowColorLoc_, glowCol, SHADER_UNIFORM_VEC4);
+        SetShaderValue(hitGlowShader_, hitGlowInvSizeLoc_, invSize, SHADER_UNIFORM_VEC2);
+        if (hitGlowTimeLoc_ != -1) {
+            SetShaderValue(hitGlowShader_, hitGlowTimeLoc_, &now, SHADER_UNIFORM_FLOAT);
+        }
+        BeginBlendMode(BLEND_ALPHA);
+        BeginShaderMode(hitGlowShader_);
+        DrawRectangle(0, 0, sw, sh, WHITE);
+        EndShaderMode();
+        EndBlendMode();
+    } else {
+        // Fallback 4-edge gradient vignette when shader compilation is unavailable.
+        const unsigned char a = static_cast<unsigned char>(std::clamp(eased * 155.0f, 0.0f, 185.0f));
+        const Color edgeCol = isBodyHit ? Color{245, 36, 42, a} : Color{42, 245, 132, a};
+        const Color clearCol = Color{edgeCol.r, edgeCol.g, edgeCol.b, 0};
+        const int bandH = std::max(40, sh / 6);
+        const int bandW = std::max(48, sw / 7);
+        DrawRectangleGradientV(0, 0, sw, bandH, edgeCol, clearCol);
+        DrawRectangleGradientV(0, sh - bandH, sw, bandH, clearCol, edgeCol);
+        DrawRectangleGradientH(0, 0, bandW, sh, edgeCol, clearCol);
+        DrawRectangleGradientH(sw - bandW, 0, bandW, sh, clearCol, edgeCol);
+    }
 }
 
 void HUD::drawMinimap() {
     ensureMinimapResources();
     const Vector2 disc{kMinimapSize * 0.5f, kMinimapSize * 0.5f};
 
-    // Throttle offscreen minimap FBO re-renders to <= 20 Hz (or immediate on
-    // first draw / layout change) to eliminate 60 Hz mid-HUD FBO pipeline stalls.
+    // Throttle offscreen minimap FBO re-renders to <= 14 Hz (or immediate on
+    // first draw / layout change) to eliminate mid-HUD FBO pipeline stalls.
     const double now = GetTime();
     const double elapsed = now - minimapLastRenderTime_;
     const float movedSq =
@@ -252,8 +336,8 @@ void HUD::drawMinimap() {
     const bool blipDelta = minimapBlips_.size() != minimapLastBlipCount_;
     const bool needsRedraw =
         minimapDirty_ ||
-        (elapsed >= 0.05 && (movedSq > 0.0625f || turned > 0.015f || blipDelta)) ||
-        (!minimapBlips_.empty() && elapsed >= 0.10);
+        (elapsed >= 0.072 && (movedSq > 0.12f || turned > 0.025f || blipDelta)) ||
+        (!minimapBlips_.empty() && elapsed >= 0.12);
 
     if (needsRedraw) {
         minimapDirty_ = false;
@@ -273,12 +357,12 @@ void HUD::drawMinimap() {
         ClearBackground(BLANK);
         DrawCircleV(disc, halfDisc - 1.0f, kMinimapBg);
 
-        // World features: squared-distance pre-cull in world space skips ~90%
-        // of city buildings before sin/cos rotation and DrawRectanglePro.
+        // World features: squared-distance pre-cull in world space skips
+        // distant city buildings before sin/cos rotation and DrawRectanglePro.
         for (const MinimapRect& rect : minimapWorld_) {
             const float relX = rect.center.x - focusX;
             const float relZ = rect.center.y - focusZ;
-            const float worldPad = kSensorRange + std::max(rect.half.x, rect.half.y) * 1.45f;
+            const float worldPad = HUD::kMinimapRange + std::max(rect.half.x, rect.half.y) * 1.45f;
             if (relX * relX + relZ * relZ > worldPad * worldPad) continue;
 
             const float mapX = -relX * c + relZ * s;
@@ -381,7 +465,38 @@ void HUD::drawRobotDiagram(float x, float y, const PartVitals* parts) const {
 }
 
 void HUD::draw() {
+    // Draw translucent weapon-hit screen-edge glow first so it frames the 3D
+    // viewport naturally without obscuring HUD text, minimap, or status panels.
+    drawHitEdgeGlow();
+
     if (!minimapWorld_.empty()) drawMinimap();
+
+    // --- Top-left Following Ally sectional health icon (beside radar) --------
+    if (!gameOver_ && followingAlly_.visible) {
+        const float x = !minimapWorld_.empty()
+                            ? (kMinimapMargin + kMinimapSize + 16.0f)
+                            : static_cast<float>(kBarMargin);
+        const float y = static_cast<float>(kBarMargin);
+        const char* title =
+            (followingAlly_.label != nullptr && followingAlly_.label[0] != '\0')
+                ? followingAlly_.label
+                : "ALLY";
+        DrawText(title, static_cast<int>(x), static_cast<int>(y),
+                 kLabelFontSize, Color{98, 242, 174, 255});
+        drawShieldReadout(x, y, followingAlly_.shield, followingAlly_.maxShield, kAllyShield);
+        drawRobotDiagram(x, y + kPanelHeaderHeight, followingAlly_.parts);
+
+        // Compact "FOLLOWING" status badge directly underneath the ally diagram.
+        const Rectangle badge{x, y + kPanelHeaderHeight + kDiagramHeight + 4.0f,
+                              kDiagramWidth, 16.0f};
+        DrawRectangleRec(badge, Color{10, 26, 20, 195});
+        DrawRectangleLinesEx(badge, 1.0f, Color{72, 224, 152, 210});
+        const char* modeTxt = "FOLLOWING";
+        const int mw = MeasureText(modeTxt, 10);
+        DrawText(modeTxt,
+                 static_cast<int>(badge.x + (badge.width - static_cast<float>(mw)) * 0.5f),
+                 static_cast<int>(badge.y + 3.0f), 10, Color{118, 250, 186, 245});
+    }
 
     {
         const float panelWidth = kDiagramWidth + 24.0f;
@@ -684,6 +799,133 @@ void HUD::draw() {
         DrawText(salvageToast_.c_str(), static_cast<int>(box.x + 14.0f),
                  static_cast<int>(box.y + (boxH - fontSize) * 0.5f), fontSize,
                  Fade(Color{255, 226, 150, 255}, salvageToastAlpha_));
+    }
+
+    // --- Bottom-left digital ground speedometer (units/s -> KM/H) -----------
+    if (!gameOver_) {
+        const float sh = static_cast<float>(GetScreenHeight());
+        const float boxW = 136.0f;
+        const float boxH = 54.0f;
+        const float bx = static_cast<float>(kBarMargin);
+        const float by = sh - boxH - static_cast<float>(kBarMargin);
+        const Rectangle box{bx, by, boxW, boxH};
+        DrawRectangleRec(box, kStatusBg);
+        DrawRectangleLinesEx(box, 1.0f, kTrackBorder);
+
+        DrawText("SPEED", static_cast<int>(bx + 10.0f), static_cast<int>(by + 6.0f),
+                 10, Color{140, 178, 212, 225});
+
+        const char* valTxt = TextFormat("%.1f", speedKmh_);
+        const int valFont = 22;
+        const int valW = MeasureText(valTxt, valFont);
+        const Color valCol =
+            (speedKmh_ >= 70.0f)
+                ? Color{255, 184, 72, 255}
+                : ((speedKmh_ >= 1.0f) ? Color{122, 232, 255, 255}
+                                       : Color{168, 184, 200, 220});
+        DrawText(valTxt, static_cast<int>(bx + 10.0f), static_cast<int>(by + 18.0f),
+                 valFont, valCol);
+        DrawText("KM/H", static_cast<int>(bx + 14.0f + static_cast<float>(valW)),
+                 static_cast<int>(by + 27.0f), 11, Color{150, 188, 218, 235});
+
+        // Subtle bottom velocity gauge bar (0 .. 120 km/h full scale).
+        const float barX = bx + 10.0f;
+        const float barY = by + boxH - 8.0f;
+        const float barW = boxW - 20.0f;
+        DrawRectangleRec(Rectangle{barX, barY, barW, 4.0f}, kShieldTrackBg);
+        const float fill = barW * std::clamp(speedKmh_ / 120.0f, 0.0f, 1.0f);
+        if (fill > 0.5f) {
+            DrawRectangleRec(Rectangle{barX, barY, fill, 4.0f}, valCol);
+        }
+    }
+
+    // --- Bottom-of-HUD Reactor Power Charge loading bar & active buff pills --
+    if (!gameOver_) {
+        const float sw = static_cast<float>(GetScreenWidth());
+        const float sh = static_cast<float>(GetScreenHeight());
+
+        if (powerCharge_.charging) {
+            Color barCol = Color{52, 245, 120, 255};
+            const char* kindTag = "LASERS";
+            if (powerCharge_.chargingType == ReactorChargeType::Rocket) {
+                barCol = Color{255, 146, 36, 255};
+                kindTag = "ROCKETS";
+            } else if (powerCharge_.chargingType == ReactorChargeType::Missile) {
+                barCol = Color{255, 58, 62, 255};
+                kindTag = "MISSILES";
+            }
+            const float boxW = 304.0f;
+            const float boxH = 46.0f;
+            const float bx = sw * 0.5f - boxW * 0.5f;
+            const float by = sh - 88.0f;
+            DrawRectangleRec(Rectangle{bx, by, boxW, boxH}, Color{10, 14, 20, 224});
+            DrawRectangleLinesEx(Rectangle{bx, by, boxW, boxH}, 1.5f, Fade(barCol, 0.90f));
+
+            const char* title = "POWER CHARGE ACTIVE";
+            const int tw = MeasureText(title, 13);
+            DrawText(title, static_cast<int>(sw * 0.5f - static_cast<float>(tw) * 0.5f),
+                     static_cast<int>(by + 6.0f), 13, barCol);
+
+            const float trackX = bx + 14.0f;
+            const float trackY = by + 24.0f;
+            const float trackW = boxW - 28.0f;
+            const float trackH = 12.0f;
+            DrawRectangleRec(Rectangle{trackX, trackY, trackW, trackH}, Color{16, 22, 30, 235});
+            DrawRectangleLinesEx(Rectangle{trackX, trackY, trackW, trackH}, 1.0f,
+                                 Fade(barCol, 0.65f));
+            const float frac = std::clamp(powerCharge_.chargeFrac, 0.0f, 1.0f);
+            const float fillW = (trackW - 2.0f) * frac;
+            if (fillW > 0.5f) {
+                DrawRectangleRec(Rectangle{trackX + 1.0f, trackY + 1.0f, fillW, trackH - 2.0f},
+                                 barCol);
+            }
+            const int pct = static_cast<int>(frac * 100.0f + 0.5f);
+            const char* sub = TextFormat("%s  %d%%", kindTag, pct);
+            const int subW = MeasureText(sub, 10);
+            DrawText(sub, static_cast<int>(sw * 0.5f - static_cast<float>(subW) * 0.5f),
+                     static_cast<int>(trackY + 1.0f), 10, Color{245, 250, 255, 245});
+        }
+
+        // Active 60s Power Charge badges pinned neatly along the bottom center.
+        struct BuffChip {
+            const char* name;
+            int tier;
+            float rem;
+            Color reactorCol;
+        };
+        const BuffChip chips[3] = {
+            {"LASERS",   powerCharge_.laserTier,   powerCharge_.laserRemaining,   Color{52, 245, 120, 255}},
+            {"ROCKETS",  powerCharge_.rocketTier,  powerCharge_.rocketRemaining,  Color{255, 146, 36, 255}},
+            {"MISSILES", powerCharge_.missileTier, powerCharge_.missileRemaining, Color{255, 58, 62, 255}},
+        };
+        int activeCount = 0;
+        for (const BuffChip& ch : chips) {
+            if (ch.tier > 0 && ch.rem > 0.0f) ++activeCount;
+        }
+        if (activeCount > 0) {
+            const float chipW = 166.0f;
+            const float chipH = 24.0f;
+            const float gap = 10.0f;
+            const float totalW =
+                static_cast<float>(activeCount) * chipW + static_cast<float>(activeCount - 1) * gap;
+            float cx = sw * 0.5f - totalW * 0.5f;
+            const float cy = sh - 34.0f;
+            for (const BuffChip& ch : chips) {
+                if (ch.tier <= 0 || ch.rem <= 0.0f) continue;
+                const Color glowCol = (ch.tier >= 2) ? Color{196, 86, 255, 255}
+                                                     : Color{255, 148, 40, 255};
+                const Rectangle r{cx, cy, chipW, chipH};
+                DrawRectangleRec(r, Color{12, 14, 22, 220});
+                DrawRectangleLinesEx(r, 1.5f, glowCol);
+                DrawRectangleRec(Rectangle{cx + 3.0f, cy + 4.0f, 4.0f, chipH - 8.0f}, ch.reactorCol);
+                const int pctBonus = ch.tier * 30;
+                const char* txt = TextFormat("%s +%d%%  %ds", ch.name, pctBonus,
+                                             static_cast<int>(std::ceil(ch.rem)));
+                DrawText(txt, static_cast<int>(cx + 12.0f), static_cast<int>(cy + 6.0f),
+                         11, glowCol);
+                cx += chipW + gap;
+            }
+        }
     }
 
     if (!pointerLocked_ && !gameOver_) {

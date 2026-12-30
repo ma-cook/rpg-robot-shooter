@@ -4,7 +4,7 @@
  * Keyboard + Mouse:
  *  - WASD movement, Shift shoulder aim, Space jump + jumpjet, C crouch, Ctrl dash
  *  - LMB shoot lasers (while pointer-locked), RMB shoulder rocket
- *  - E interact, I inventory, M world map, U loadout/skills, V change view, ESC menu
+ *  - E interact, I inventory, M world map, U loadout/skills, V change view, F1 lights, ESC menu
  *
  * Xbox Controller (auto-detected via raylib / XInput):
  *  - Left Stick: move                 | Right Stick: look / aim
@@ -36,6 +36,7 @@ public:
         bool rightTriggerButton = false;
         bool leftBumper = false;
         bool rightBumperPressed = false;
+        bool rightBumperDown = false;
         bool aPressed = false;
         bool yPressed = false;
         bool xPressed = false;
@@ -109,6 +110,8 @@ public:
     [[nodiscard]] bool crouchHeld() const { return crouchHeld_; }
     /** One-frame edge: Ctrl or Xbox RB was pressed this frame (dash trigger). */
     [[nodiscard]] bool dashPressed() const { return dashPressed_; }
+    /** Held state: Ctrl or Xbox RB is currently held down (sustains hold-to-dash). */
+    [[nodiscard]] bool dashHeld() const { return dashHeld_; }
     /** One-frame edge: right-click or Xbox LT pulled (rocket trigger). */
     [[nodiscard]] bool rocketPressed() const { return rocketPressed_; }
     /** One-frame edge: middle-mouse click or Xbox D-Pad Right (homing missile trigger). */
@@ -123,6 +126,8 @@ public:
     [[nodiscard]] bool loadoutToggled() const { return loadoutToggled_; }
     /** One-frame edge: V or Xbox Y was pressed this frame (change 1st/3rd view). */
     [[nodiscard]] bool viewToggled() const { return viewToggled_; }
+    /** One-frame edge: F1 was pressed this frame (toggle player robot lights on/off). */
+    [[nodiscard]] bool lightsToggled() const { return lightsToggled_; }
     /** One-frame edge: ESC or Xbox Start was pressed this frame (menu). */
     [[nodiscard]] bool menuPressed() const { return menuPressed_; }
 
@@ -140,8 +145,15 @@ public:
         crouchHeld_ = held;
     }
 
-    /** Smoke-test hook for scripted dash (Ctrl / RB) input. */
-    void setDashState(bool pressed) { dashPressed_ = pressed; }
+    /** Smoke-test hook for scripted dash (Ctrl / RB) input (edge + hold). */
+    void setDashState(bool pressed, bool held) {
+        dashPressed_ = pressed;
+        dashHeld_ = held;
+    }
+    void setDashState(bool pressed) {
+        dashPressed_ = pressed;
+        dashHeld_ = pressed;
+    }
 
     /** Smoke-test hook for scripted rocket (RMB / LT) input. */
     void setRocketState(bool pressed) { rocketPressed_ = pressed; }
@@ -177,6 +189,9 @@ public:
     /** Smoke-test hook for scripted V / Y (view toggle) press. */
     void setViewToggleState(bool pressed) { viewToggled_ = pressed; }
 
+    /** Smoke-test hook for scripted F1 (player robot lights toggle) press. */
+    void setLightsToggleState(bool pressed) { lightsToggled_ = pressed; }
+
 private:
     void reset();
 
@@ -194,6 +209,7 @@ private:
     bool crouchHeld_ = false;
     bool crouchToggled_ = false;
     bool dashPressed_ = false;
+    bool dashHeld_ = false;
     bool mouseFire_ = false;
     bool fire_ = false;
     bool firePressed_ = false;
@@ -204,6 +220,7 @@ private:
     bool worldMapToggled_ = false;
     bool loadoutToggled_ = false;
     bool viewToggled_ = false;
+    bool lightsToggled_ = false;
     bool menuPressed_ = false;
     bool pointerLocked_ = false;
     bool gamepadConnected_ = false;

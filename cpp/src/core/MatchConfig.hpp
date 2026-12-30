@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 
 enum class MatchMode {
     Duel,
@@ -15,11 +16,35 @@ enum class StarterMech {
     SR1 = 1,  // Thinner agile recon scout (-30% HP/shield, +30% speed/dash/jumpjet, 2H pistol)
 };
 
+/** Selectable AI robot classes in Skirmish (Team & FFA) slots. */
+enum class SkirmishRobotClass : int {
+    SR1 = 0,
+    SR2 = 1,
+    Medium = 2,
+    Large = 3,
+    Titan = 4,
+};
+
+inline constexpr int kSkirmishRobotClassCount = 5;
+
+[[nodiscard]] inline const char* skirmishRobotClassLabel(SkirmishRobotClass cls) {
+    switch (cls) {
+        case SkirmishRobotClass::SR1:    return "SR1";
+        case SkirmishRobotClass::SR2:    return "SR2";
+        case SkirmishRobotClass::Medium: return "MED";
+        case SkirmishRobotClass::Large:  return "LARGE";
+        case SkirmishRobotClass::Titan:  return "TITAN";
+    }
+    return "SR2";
+}
+
 inline constexpr int kPlayerTeam = 0;
 inline constexpr int kEnemyTeam = 1;
 inline constexpr int kNeutralTeam = -1;
-/** Skirmish configuration cap. The dedicated New Game mode has its own cap. */
+/** Skirmish configuration caps (7 FFA opponents; up to 6 Allied AI + 7 Enemy AI in Teams). */
 inline constexpr int kMaxAiRobots = 7;
+inline constexpr int kMaxTeamAlliedAi = 6;
+inline constexpr int kMaxTeamEnemyAi = 7;
 inline constexpr int kMaxSurvivalAiRobots = 45;  // 40 baseline + 5 extra SR1 recon scouts
 
 struct MatchConfig {
@@ -29,6 +54,21 @@ struct MatchConfig {
     int enemyAiCount = 2;
     int survivalAiCount = kMaxSurvivalAiRobots;
     StarterMech starterMech = StarterMech::SR2;
+
+    std::array<SkirmishRobotClass, kMaxTeamAlliedAi> alliedClasses = {
+        SkirmishRobotClass::SR2, SkirmishRobotClass::SR2, SkirmishRobotClass::SR2,
+        SkirmishRobotClass::SR2, SkirmishRobotClass::SR2, SkirmishRobotClass::SR2,
+    };
+    std::array<SkirmishRobotClass, kMaxTeamEnemyAi> enemyClasses = {
+        SkirmishRobotClass::SR2, SkirmishRobotClass::SR2, SkirmishRobotClass::SR2,
+        SkirmishRobotClass::SR2, SkirmishRobotClass::SR2, SkirmishRobotClass::SR2,
+        SkirmishRobotClass::SR2,
+    };
+    std::array<SkirmishRobotClass, kMaxAiRobots> ffaClasses = {
+        SkirmishRobotClass::SR2, SkirmishRobotClass::SR2, SkirmishRobotClass::SR2,
+        SkirmishRobotClass::SR2, SkirmishRobotClass::SR2, SkirmishRobotClass::SR2,
+        SkirmishRobotClass::SR2,
+    };
 
     [[nodiscard]] static MatchConfig duel() {
         MatchConfig config;
@@ -65,13 +105,8 @@ struct MatchConfig {
         result.ffaAiCount = std::clamp(result.ffaAiCount, 1, kMaxAiRobots);
         result.survivalAiCount =
             std::clamp(result.survivalAiCount, 1, kMaxSurvivalAiRobots);
-        result.enemyAiCount = std::clamp(result.enemyAiCount, 1, kMaxAiRobots);
-        if (result.mode == MatchMode::Team) {
-            result.alliedAiCount =
-                std::clamp(result.alliedAiCount, 0, kMaxAiRobots - result.enemyAiCount);
-        } else {
-            result.alliedAiCount = std::clamp(result.alliedAiCount, 0, kMaxAiRobots);
-        }
+        result.enemyAiCount = std::clamp(result.enemyAiCount, 1, kMaxTeamEnemyAi);
+        result.alliedAiCount = std::clamp(result.alliedAiCount, 0, kMaxTeamAlliedAi);
         return result;
     }
 
@@ -93,6 +128,25 @@ struct MatchConfig {
             case MatchMode::Survival: return kEnemyTeam;
         }
         return kEnemyTeam;
+    }
+
+    [[nodiscard]] SkirmishRobotClass aiRobotType(int index) const {
+        if (mode == MatchMode::Team) {
+            if (index >= 0 && index < alliedAiCount && index < kMaxTeamAlliedAi) {
+                return alliedClasses[static_cast<size_t>(index)];
+            }
+            const int enemyIdx = index - alliedAiCount;
+            if (enemyIdx >= 0 && enemyIdx < enemyAiCount && enemyIdx < kMaxTeamEnemyAi) {
+                return enemyClasses[static_cast<size_t>(enemyIdx)];
+            }
+            return SkirmishRobotClass::SR2;
+        }
+        if (mode == MatchMode::FFA) {
+            if (index >= 0 && index < ffaAiCount && index < kMaxAiRobots) {
+                return ffaClasses[static_cast<size_t>(index)];
+            }
+        }
+        return SkirmishRobotClass::SR2;
     }
 
     [[nodiscard]] bool isTeamMode() const { return mode == MatchMode::Team; }

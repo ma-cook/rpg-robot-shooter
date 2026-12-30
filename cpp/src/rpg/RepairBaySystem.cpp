@@ -10,6 +10,7 @@
 #include "player/PlayerRobot.hpp"
 #include "ui/ScrapIcon.hpp"
 #include "world/Arena.hpp"
+#include "world/BuildingFactory.hpp"
 #include "world/LightingSystem.hpp"
 
 namespace {
@@ -131,9 +132,9 @@ void RepairBaySystem::syncBayLights(Bay& bay, LightingSystem* lighting) {
         }
     }
 
-    const Vector3 overheadPos{bay.position.x, bay.position.y + kPortalClearH - 0.35f,
+    const Vector3 overheadPos{bay.position.x, bay.position.y + kPortalClearH - 0.55f,
                               bay.position.z};
-    const Vector3 beaconPos{bay.position.x, bay.position.y + kOuterHeight + 0.55f,
+    const Vector3 beaconPos{bay.position.x, bay.position.y + kOuterHeight + 0.95f,
                             bay.position.z};
     const uint32_t seed = static_cast<uint32_t>(
         std::fabs(bay.position.x * 31.0f + bay.position.z * 17.0f));
@@ -141,18 +142,18 @@ void RepairBaySystem::syncBayLights(Bay& bay, LightingSystem* lighting) {
     if (bay.damaged) {
         // Damaged bay: dim sputtering amber-red hazard illumination.
         bay.lightIds[0] = lighting->registerPointLight(
-            overheadPos, Vector3{1.0f, 0.34f, 0.16f}, 1.35f, 16.0f,
+            overheadPos, Vector3{1.0f, 0.34f, 0.16f}, 1.55f, 22.0f,
             true, seed + 7u, true);
         bay.lightIds[1] = lighting->registerPointLight(
-            beaconPos, Vector3{1.0f, 0.52f, 0.14f}, 1.05f, 18.0f,
+            beaconPos, Vector3{1.0f, 0.52f, 0.14f}, 1.25f, 24.0f,
             true, seed + 29u, true);
     } else {
         // Operational bay: crisp steady emerald-cyan diagnostic glow.
         bay.lightIds[0] = lighting->registerPointLight(
-            overheadPos, Vector3{0.34f, 0.96f, 0.86f}, 2.4f, 22.0f,
+            overheadPos, Vector3{0.34f, 0.96f, 0.86f}, 2.85f, 30.0f,
             false, 0u, true);
         bay.lightIds[1] = lighting->registerPointLight(
-            beaconPos, Vector3{0.28f, 0.92f, 0.62f}, 1.35f, 24.0f,
+            beaconPos, Vector3{0.28f, 0.92f, 0.62f}, 1.65f, 32.0f,
             false, 0u, true);
     }
 }
@@ -961,8 +962,36 @@ void RepairBaySystem::drawUi(const PlayerRobot& player, const Inventory& invento
     }
 }
 
-void RepairBaySystem::drawOperationalBay3D(const Bay& bay, const LightingSystem& lighting,
-                                           float timeSec, bool activeRepair) const {
+Vector3 RepairBaySystem::sideArmTipLocal(int side, float railZ, float mountY,
+                                         float timeSec, bool activeRepair,
+                                         float phaseOff) const {
+    const float fSide = static_cast<float>(side);
+    const float zSweep = activeRepair
+                             ? std::sin(timeSec * 3.4f + phaseOff) * 1.15f
+                             : std::sin(timeSec * 0.75f + phaseOff) * 0.22f;
+    const float curZ = railZ + zSweep;
+    // Idle: neatly folded clear of the central walkway (~1.95u from centerline).
+    // Active repair: reaches smoothly inward around the player mech (~0.95u).
+    const float tipX =
+        fSide * (activeRepair
+                     ? (0.98f + 0.24f * std::sin(timeSec * 5.2f + phaseOff * 1.3f))
+                     : (kInteriorHalfW - 1.12f));
+    const float tipY =
+        activeRepair
+            ? (2.15f + 0.95f * std::sin(timeSec * 4.1f + phaseOff * 1.7f))
+            : (mountY - 0.65f + 0.12f * std::cos(timeSec * 1.1f + phaseOff));
+    const float tipZ =
+        curZ + (activeRepair ? (0.45f * std::cos(timeSec * 3.9f + phaseOff) -
+                                (railZ > 0.0f ? 0.55f : -0.55f))
+                             : (railZ > 0.0f ? -0.35f : 0.35f));
+    return Vector3{tipX, tipY, tipZ};
+}
+
+void RepairBaySystem::drawSideRepairArm(const Bay& bay, const LightingSystem& lighting,
+                                        int side, float railZ, float mountY, float timeSec,
+                                        bool activeRepair, bool welderTool,
+                                        float phaseOff) const {
+    const float fSide = static_cast<float>(side);
     auto emit = [&](Vector3 localCenter, Vector3 size, Color color,
                     SurfaceKind surface = SurfaceKind::Metal,
                     bool emissive = false, float emissiveIntensity = 1.0f,
@@ -971,168 +1000,910 @@ void RepairBaySystem::drawOperationalBay3D(const Bay& bay, const LightingSystem&
                           bay.yaw, emissive, emissiveIntensity, pitch, roll,
                           surface, taper);
     };
+    auto emitSegment = [&](Vector3 localA, Vector3 localB, float width, float height,
+                           Color color, SurfaceKind surface = SurfaceKind::Metal,
+                           bool emissive = false, float emissiveIntensity = 1.0f,
+                           float taper = 1.0f) {
+        const Vector3 wA = bayLocalToWorld(bay, localA);
+        const Vector3 wB = bayLocalToWorld(bay, localB);
+        const Vector3 d = Vector3Subtract(wB, wA);
+        const float len = Vector3Length(d);
+        if (len < 1e-4f) return;
+        const Vector3 mid = Vector3Scale(Vector3Add(wA, wB), 0.5f);
+        const float segYaw = std::atan2(d.x, d.z);
+        const float horiz = std::hypot(d.x, d.z);
+        const float segPitch = std::atan2(-d.y, horiz);
+        lighting.drawCube(mid, Vector3{width, height, len}, color,
+                          segYaw, emissive, emissiveIntensity, segPitch, 0.0f,
+                          surface, taper);
+    };
 
-    // 1. Heavy concrete & steel floor platform with low drive-through aprons at +/-Z.
-    emit(Vector3{0.0f, 0.06f, 0.0f}, Vector3{kOuterHalfW * 2.0f + 0.4f, 0.12f, kHalfLength * 2.0f + 0.6f},
-         kDeckConcrete, SurfaceKind::Concrete);
-    emit(Vector3{0.0f, 0.13f, 0.0f}, Vector3{kInteriorHalfW * 1.72f, 0.03f, kHalfLength * 1.88f},
-         kDeckTrim, SurfaceKind::Metal);
+    const float zSweep = activeRepair
+                             ? std::sin(timeSec * 3.4f + phaseOff) * 1.15f
+                             : std::sin(timeSec * 0.75f + phaseOff) * 0.22f;
+    const float curZ = railZ + zSweep;
+    const float wallX = fSide * kInteriorHalfW;
 
-    // Illuminated emerald-cyan floor guide rails running through both open portals.
-    for (int side = -1; side <= 1; side += 2) {
-        emit(Vector3{static_cast<float>(side) * (kInteriorHalfW - 0.18f), 0.16f, 0.0f},
-             Vector3{0.12f, 0.05f, kHalfLength * 1.82f},
-             activeRepair ? kEmeraldGlow : kCyanGlow, SurfaceKind::Default, true,
-             activeRepair ? 1.5f : 0.9f);
-    }
+    // 1. Sliding rail carriage & heavy turret base bolted onto the interior wall track.
+    emit(Vector3{wallX - fSide * 0.14f, mountY, curZ},
+         Vector3{0.34f, 0.92f, 1.05f}, kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{wallX - fSide * 0.30f, mountY, curZ},
+         Vector3{0.26f, 0.62f, 0.72f}, kFrameSteel, SurfaceKind::Metal);
+    emit(Vector3{wallX - fSide * 0.16f, mountY + 0.50f, curZ},
+         Vector3{0.20f, 0.10f, 0.65f}, activeRepair ? kEmeraldGlow : kHazardYellow,
+         SurfaceKind::Default, activeRepair, activeRepair ? 1.35f : 1.0f);
 
-    // Center alignment pad.
-    emit(Vector3{0.0f, 0.15f, 0.0f}, Vector3{1.6f, 0.03f, 1.6f}, kHazardYellow, SurfaceKind::Metal);
-    emit(Vector3{0.0f, 0.16f, 0.0f}, Vector3{1.25f, 0.03f, 1.25f}, kPanelDark, SurfaceKind::Metal);
+    // 2. Articulated shoulder -> elbow -> wrist -> tool tip kinematics.
+    const Vector3 pShoulder{wallX - fSide * 0.44f, mountY, curZ};
+    const Vector3 pTip = sideArmTipLocal(side, railZ, mountY, timeSec, activeRepair, phaseOff);
+    const Vector3 pWrist{
+        pTip.x + fSide * 0.36f,
+        pTip.y + (activeRepair ? 0.18f : 0.24f),
+        pTip.z + (curZ - pTip.z) * 0.28f,
+    };
+    // High-arching articulated industrial elbow between shoulder and wrist.
+    const Vector3 pElbow{
+        (pShoulder.x + pWrist.x) * 0.5f + fSide * 0.28f,
+        std::max(pShoulder.y, pWrist.y) + (activeRepair ? 0.78f : 0.96f),
+        (pShoulder.z + pWrist.z) * 0.5f,
+    };
 
-    // 2. Solid industrial side walls (left & right), leaving front & back portals open.
-    for (int side = -1; side <= 1; side += 2) {
-        const float sx = static_cast<float>(side) * (kInteriorHalfW + kWallThickness * 0.5f);
-        // Lower armored skirt.
-        emit(Vector3{sx, 1.05f, 0.0f}, Vector3{kWallThickness, 2.0f, kHalfLength * 1.92f},
-             kFrameSteel, SurfaceKind::Metal);
-        // Upper recessed instrumentation wall.
-        emit(Vector3{sx, 3.05f, 0.0f}, Vector3{kWallThickness * 0.84f, 2.1f, kHalfLength * 1.74f},
-             kArmorSteel, SurfaceKind::Metal);
-        // Hazard yellow bumper stripe along inner base.
-        emit(Vector3{static_cast<float>(side) * (kInteriorHalfW + 0.03f), 0.42f, 0.0f},
-             Vector3{0.08f, 0.24f, kHalfLength * 1.84f}, kHazardYellow, SurfaceKind::Metal);
-        // Glowing diagnostic console screen inside each wall.
-        emit(Vector3{static_cast<float>(side) * (kInteriorHalfW + 0.02f), 2.35f, 0.0f},
-             Vector3{0.08f, 0.85f, 1.65f}, kPanelDark, SurfaceKind::Metal);
-        emit(Vector3{static_cast<float>(side) * (kInteriorHalfW - 0.01f), 2.38f, 0.0f},
-             Vector3{0.04f, 0.58f, 1.38f}, kCyanGlow, SurfaceKind::Default, true, 0.85f);
-    }
+    // Shoulder actuator drum.
+    emit(pShoulder, Vector3{0.44f, 0.48f, 0.48f}, kWeldArmYellow, SurfaceKind::Metal);
+    emit(Vector3{pShoulder.x, pShoulder.y, pShoulder.z},
+         Vector3{0.52f, 0.26f, 0.26f}, kPanelDark, SurfaceKind::Metal);
 
-    // 3. Three vaulted gantry arches framing the walk-through bay (front, mid, rear).
-    const float archZs[3] = {-kHalfLength + 0.55f, 0.0f, kHalfLength - 0.55f};
-    for (float az : archZs) {
-        for (int side = -1; side <= 1; side += 2) {
-            const float px = static_cast<float>(side) * (kInteriorHalfW + kWallThickness * 0.5f);
-            emit(Vector3{px, kOuterHeight * 0.5f, az},
-                 Vector3{kWallThickness + 0.14f, kOuterHeight, 0.68f},
-                 kFrameSteel, SurfaceKind::Metal);
-            // Diagonal upper knee brace.
-            emit(Vector3{static_cast<float>(side) * (kInteriorHalfW - 0.15f), kPortalClearH - 0.2f, az},
-                 Vector3{0.58f, 0.42f, 0.52f}, kHazardYellow, SurfaceKind::Metal,
-                 false, 1.0f, 0.0f, static_cast<float>(side) * 0.65f);
+    // Upper heavy boom + parallel hydraulic piston cylinder.
+    emitSegment(pShoulder, pElbow, 0.28f, 0.32f, kWeldArmYellow, SurfaceKind::Metal);
+    const Vector3 pPistonBase{pShoulder.x + fSide * 0.14f, pShoulder.y + 0.36f, pShoulder.z};
+    const Vector3 pPistonMid{
+        pShoulder.x + (pElbow.x - pShoulder.x) * 0.62f,
+        pShoulder.y + (pElbow.y - pShoulder.y) * 0.62f + 0.22f,
+        pShoulder.z + (pElbow.z - pShoulder.z) * 0.62f,
+    };
+    emitSegment(pPistonBase, pPistonMid, 0.12f, 0.12f, kArmorSteel, SurfaceKind::Metal);
+
+    // Armored elbow servo housing + status indicator ring.
+    emit(pElbow, Vector3{0.46f, 0.46f, 0.46f}, kFrameSteel, SurfaceKind::Metal);
+    emit(Vector3{pElbow.x, pElbow.y + 0.25f, pElbow.z},
+         Vector3{0.24f, 0.08f, 0.24f}, activeRepair ? kCyanGlow : kHazardYellow,
+         SurfaceKind::Default, activeRepair, activeRepair ? 1.4f : 1.0f);
+
+    // Articulated tapered forearm + side hydraulic rod.
+    emitSegment(pElbow, pWrist, 0.22f, 0.24f, kArmorSteel, SurfaceKind::Metal,
+                false, 1.0f, 0.86f);
+    const Vector3 pForeRodA{pElbow.x, pElbow.y + 0.22f, pElbow.z};
+    const Vector3 pForeRodB{
+        pElbow.x + (pWrist.x - pElbow.x) * 0.72f,
+        pElbow.y + (pWrist.y - pElbow.y) * 0.72f + 0.16f,
+        pElbow.z + (pWrist.z - pElbow.z) * 0.72f,
+    };
+    emitSegment(pForeRodA, pForeRodB, 0.09f, 0.09f, kWeldArmYellow, SurfaceKind::Metal);
+
+    // Wrist gimbal collar.
+    emit(pWrist, Vector3{0.30f, 0.30f, 0.30f}, kPanelDark, SurfaceKind::Metal);
+
+    // 3. Specialized end-effector tool head (Plasma Welder vs Hydraulic Manipulator Claw).
+    if (welderTool) {
+        // Plasma welder shroud + twin focusing prongs + glowing plasma emitter tip.
+        emitSegment(pWrist, pTip, 0.20f, 0.20f, kFrameSteel, SurfaceKind::Metal,
+                    false, 1.0f, 0.72f);
+        emit(pTip, Vector3{0.15f, 0.15f, 0.15f},
+             activeRepair ? kCyanGlow : kEmeraldGlow, SurfaceKind::Default, true,
+             activeRepair ? 1.9f : 0.95f);
+        // Twin focusing electrode prongs flanking the tip.
+        for (const float oy : {-0.12f, 0.12f}) {
+            const Vector3 prongA{pWrist.x, pWrist.y + oy, pWrist.z};
+            const Vector3 prongB{pTip.x - fSide * 0.12f, pTip.y + oy * 0.6f, pTip.z};
+            emitSegment(prongA, prongB, 0.06f, 0.06f, kHazardYellow, SurfaceKind::Metal);
         }
-        // Overhead crossbeam.
-        emit(Vector3{0.0f, kPortalClearH + 0.52f, az},
-             Vector3{kOuterHalfW * 2.0f + 0.25f, 0.78f, 0.74f},
-             kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.92f);
-    }
-
-    // 4. Longitudinal roof spine, overhead light strip, and status beacon.
-    emit(Vector3{0.0f, kPortalClearH + 0.88f, 0.0f},
-         Vector3{2.1f, 0.36f, kHalfLength * 1.92f}, kFrameSteel, SurfaceKind::Metal);
-    emit(Vector3{0.0f, kPortalClearH + 0.16f, 0.0f},
-         Vector3{0.46f, 0.10f, kHalfLength * 1.55f},
-         activeRepair ? kEmeraldGlow : kCyanGlow, SurfaceKind::Default, true, 1.25f);
-
-    // Overhead status beacons above both entry portals.
-    for (int end = -1; end <= 1; end += 2) {
-        const float ez = static_cast<float>(end) * (kHalfLength - 0.2f);
-        emit(Vector3{0.0f, kOuterHeight + 0.16f, ez}, Vector3{1.15f, 0.26f, 0.22f},
-             kEmeraldGlow, SurfaceKind::Default, true, 1.15f);
-    }
-
-    // 5. Twin articulated overhead robotic welder arms (animate during active repair!).
-    const float weldSweep = activeRepair ? std::sin(timeSec * 5.2f) * 0.45f : 0.0f;
-    const float weldPitch = activeRepair ? 0.35f + std::sin(timeSec * 7.8f) * 0.18f : 0.12f;
-    for (int side = -1; side <= 1; side += 2) {
-        const float ax = static_cast<float>(side) * 1.15f;
-        const float az = static_cast<float>(side) * 0.65f + weldSweep * static_cast<float>(side);
-        emit(Vector3{ax, kPortalClearH - 0.35f, az}, Vector3{0.24f, 0.90f, 0.24f},
-             kWeldArmYellow, SurfaceKind::Metal, false, 1.0f, weldPitch,
-             static_cast<float>(side) * 0.22f);
-        emit(Vector3{ax - static_cast<float>(side) * 0.18f, kPortalClearH - 0.92f, az},
-             Vector3{0.16f, 0.56f, 0.16f}, kFrameSteel, SurfaceKind::Metal, false, 1.0f,
-             -weldPitch * 0.8f, static_cast<float>(side) * -0.35f);
+    } else {
+        // Heavy hydraulic limb-assembly manipulator claw (twin angled pincer jaws).
+        const Vector3 pPalm{
+            (pWrist.x + pTip.x) * 0.5f,
+            (pWrist.y + pTip.y) * 0.5f,
+            (pWrist.z + pTip.z) * 0.5f,
+        };
+        emitSegment(pWrist, pPalm, 0.24f, 0.26f, kWeldArmYellow, SurfaceKind::Metal);
+        const float jawOpen = activeRepair
+                                  ? (0.14f + 0.08f * std::sin(timeSec * 6.5f + phaseOff))
+                                  : 0.20f;
+        for (const float jSign : {-1.0f, 1.0f}) {
+            const Vector3 jawMid{pPalm.x - fSide * 0.18f, pPalm.y + jSign * jawOpen, pPalm.z};
+            const Vector3 jawEnd{pTip.x - fSide * 0.14f, pTip.y + jSign * (jawOpen * 0.45f), pTip.z};
+            emitSegment(pPalm, jawMid, 0.09f, 0.11f, kArmorSteel, SurfaceKind::Metal);
+            emitSegment(jawMid, jawEnd, 0.08f, 0.09f, kPanelDark, SurfaceKind::Metal);
+        }
+        emit(pPalm, Vector3{0.12f, 0.12f, 0.18f}, kCyanGlow, SurfaceKind::Default,
+             true, activeRepair ? 1.5f : 0.7f);
     }
 }
 
-void RepairBaySystem::drawDamagedBay3D(const Bay& bay, const LightingSystem& lighting,
-                                       float timeSec) const {
+void RepairBaySystem::drawOverheadScannerArm(const Bay& bay, const LightingSystem& lighting,
+                                             int side, float railZ, float timeSec,
+                                             bool activeRepair, float phaseOff) const {
+    const float fSide = static_cast<float>(side);
+    auto emit = [&](Vector3 localCenter, Vector3 size, Color color,
+                    SurfaceKind surface = SurfaceKind::Metal,
+                    bool emissive = false, float emissiveIntensity = 1.0f) {
+        lighting.drawCube(bayLocalToWorld(bay, localCenter), size, color,
+                          bay.yaw, emissive, emissiveIntensity, 0.0f, 0.0f,
+                          surface, 1.0f);
+    };
+    auto emitSegment = [&](Vector3 localA, Vector3 localB, float width, float height,
+                           Color color, SurfaceKind surface = SurfaceKind::Metal) {
+        const Vector3 wA = bayLocalToWorld(bay, localA);
+        const Vector3 wB = bayLocalToWorld(bay, localB);
+        const Vector3 d = Vector3Subtract(wB, wA);
+        const float len = Vector3Length(d);
+        if (len < 1e-4f) return;
+        const Vector3 mid = Vector3Scale(Vector3Add(wA, wB), 0.5f);
+        const float segYaw = std::atan2(d.x, d.z);
+        const float horiz = std::hypot(d.x, d.z);
+        const float segPitch = std::atan2(-d.y, horiz);
+        lighting.drawCube(mid, Vector3{width, height, len}, color,
+                          segYaw, false, 1.0f, segPitch, 0.0f, surface, 1.0f);
+    };
+
+    const float sweepZ = activeRepair
+                             ? std::sin(timeSec * 2.8f + phaseOff) * 2.15f
+                             : std::sin(timeSec * 0.55f + phaseOff) * 0.45f;
+    const float curZ = railZ + sweepZ;
+    const float trackX = fSide * 1.45f;
+    const float railY = kPortalClearH - 0.20f;
+
+    // Overhead crane trolley rolling on the longitudinal ceiling girder.
+    emit(Vector3{trackX, railY, curZ}, Vector3{0.58f, 0.34f, 1.10f},
+         kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{trackX, railY - 0.24f, curZ}, Vector3{0.44f, 0.24f, 0.54f},
+         kWeldArmYellow, SurfaceKind::Metal);
+
+    const Vector3 pTop{trackX, railY - 0.34f, curZ};
+    const Vector3 pMid{
+        trackX - fSide * (activeRepair ? 0.32f : 0.12f),
+        railY - (activeRepair ? 1.38f : 1.05f),
+        curZ + (activeRepair ? std::cos(timeSec * 3.1f + phaseOff) * 0.28f : 0.0f),
+    };
+    const Vector3 pHead{
+        trackX - fSide * (activeRepair ? 0.65f : 0.24f),
+        railY - (activeRepair ? 2.25f : 1.55f),
+        curZ,
+    };
+
+    emitSegment(pTop, pMid, 0.22f, 0.22f, kWeldArmYellow, SurfaceKind::Metal);
+    emit(pMid, Vector3{0.34f, 0.34f, 0.34f}, kFrameSteel, SurfaceKind::Metal);
+    emitSegment(pMid, pHead, 0.18f, 0.18f, kArmorSteel, SurfaceKind::Metal);
+
+    // Wide dual-optic laser diagnostic & calibration scanner head.
+    emit(pHead, Vector3{0.58f, 0.26f, 0.72f}, kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{pHead.x, pHead.y - 0.15f, pHead.z},
+         Vector3{0.42f, 0.08f, 0.54f}, activeRepair ? kCyanGlow : kEmeraldGlow,
+         SurfaceKind::Default, true, activeRepair ? 1.75f : 0.85f);
+}
+
+void RepairBaySystem::drawOperationalBay3D(const Bay& bay, const LightingSystem& lighting,
+                                           float timeSec, bool activeRepair,
+                                           BakedSurfaceBuffers* bakeOut) const {
     auto emit = [&](Vector3 localCenter, Vector3 size, Color color,
                     SurfaceKind surface = SurfaceKind::Metal,
                     bool emissive = false, float emissiveIntensity = 1.0f,
                     float pitch = 0.0f, float roll = 0.0f, float taper = 1.0f) {
+        if (bakeOut != nullptr) {
+            if (emissive || surface == SurfaceKind::Default) return;
+            bakeOut->appendBox(surface, bayLocalToWorld(bay, localCenter), size,
+                               bay.yaw, pitch, roll, color,
+                               LightingSystem::kFaceAll, taper);
+            return;
+        }
+        // Static architectural geometry already rendered via bay.staticCache!
+        if (!emissive && surface != SurfaceKind::Default) return;
         lighting.drawCube(bayLocalToWorld(bay, localCenter), size, color,
                           bay.yaw, emissive, emissiveIntensity, pitch, roll,
                           surface, taper);
     };
 
-    // 1. Cracked scorched concrete pad with blackened blast mark in the center.
-    emit(Vector3{0.0f, 0.06f, 0.0f},
-         Vector3{kOuterHalfW * 2.0f + 0.4f, 0.12f, kHalfLength * 2.0f + 0.6f},
-         kRubbleGrey, SurfaceKind::Concrete);
-    emit(Vector3{0.25f, 0.13f, -0.3f}, Vector3{2.4f, 0.04f, 3.1f},
+    // 1. Heavy concrete & industrial steel floor platform with beveled drive-through aprons.
+    emit(Vector3{0.0f, 0.09f, 0.0f},
+         Vector3{kOuterHalfW * 2.0f + 1.2f, 0.18f, kHalfLength * 2.0f + 1.6f},
+         kDeckConcrete, SurfaceKind::Concrete, false, 1.0f, 0.0f, 0.0f, 0.96f);
+    emit(Vector3{0.0f, 0.20f, 0.0f},
+         Vector3{kInteriorHalfW * 1.88f, 0.05f, kHalfLength * 1.94f},
+         kDeckTrim, SurfaceKind::IndustrialFloor);
+
+    // Beveled concrete entrance threshold slabs + portal safety bollards at +/-Z.
+    for (int end = -1; end <= 1; end += 2) {
+        const float fEnd = static_cast<float>(end);
+        emit(Vector3{0.0f, 0.08f, fEnd * (kHalfLength + 0.95f)},
+             Vector3{kInteriorHalfW * 1.92f, 0.14f, 1.35f},
+             kDeckConcrete, SurfaceKind::Concrete, false, 1.0f,
+             fEnd * 0.09f, 0.0f, 0.94f);
+        emit(Vector3{0.0f, 0.22f, fEnd * (kHalfLength - 0.22f)},
+             Vector3{kInteriorHalfW * 1.72f, 0.04f, 0.48f},
+             kHazardYellow, SurfaceKind::Metal);
+        for (int side = -1; side <= 1; side += 2) {
+            const float bx = static_cast<float>(side) * (kInteriorHalfW + 0.55f);
+            const float bz = fEnd * (kHalfLength + 0.85f);
+            emit(Vector3{bx, 0.65f, bz}, Vector3{0.58f, 1.30f, 0.58f},
+                 kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.86f);
+            emit(Vector3{bx, 1.05f, bz}, Vector3{0.62f, 0.22f, 0.62f},
+                 kHazardYellow, SurfaceKind::Metal);
+            emit(Vector3{bx, 1.34f, bz}, Vector3{0.34f, 0.14f, 0.34f},
+                 activeRepair ? kEmeraldGlow : kCyanGlow, SurfaceKind::Default, true, 1.15f);
+        }
+    }
+
+    // Illuminated emerald-cyan floor guide rails running through both open portals.
+    for (int side = -1; side <= 1; side += 2) {
+        emit(Vector3{static_cast<float>(side) * (kInteriorHalfW - 0.28f), 0.24f, 0.0f},
+             Vector3{0.18f, 0.06f, kHalfLength * 1.88f},
+             activeRepair ? kEmeraldGlow : kCyanGlow, SurfaceKind::Default, true,
+             activeRepair ? 1.65f : 0.95f);
+    }
+
+    // Heavy central mech service turntable pad with 4 hydraulic foot-lock clamps.
+    emit(Vector3{0.0f, 0.23f, 0.0f}, Vector3{3.6f, 0.06f, 3.6f},
+         kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.94f);
+    emit(Vector3{0.0f, 0.26f, 0.0f}, Vector3{3.0f, 0.05f, 3.0f},
+         kPanelDark, SurfaceKind::IndustrialFloor);
+    // Diagnostic glow ring framing the turntable.
+    for (int side = -1; side <= 1; side += 2) {
+        emit(Vector3{static_cast<float>(side) * 1.42f, 0.29f, 0.0f},
+             Vector3{0.10f, 0.04f, 2.75f}, activeRepair ? kEmeraldGlow : kCyanGlow,
+             SurfaceKind::Default, true, activeRepair ? 1.6f : 0.85f);
+        emit(Vector3{0.0f, 0.29f, static_cast<float>(side) * 1.42f},
+             Vector3{2.75f, 0.04f, 0.10f}, activeRepair ? kEmeraldGlow : kCyanGlow,
+             SurfaceKind::Default, true, activeRepair ? 1.6f : 0.85f);
+        for (int end = -1; end <= 1; end += 2) {
+            emit(Vector3{static_cast<float>(side) * 1.68f, 0.34f, static_cast<float>(end) * 1.68f},
+                 Vector3{0.52f, 0.26f, 0.52f}, kFrameSteel, SurfaceKind::Metal);
+        }
+    }
+
+    // 2. Heavy armored side service walls (left & right), interior machinery & exterior tanks.
+    for (int side = -1; side <= 1; side += 2) {
+        const float fSide = static_cast<float>(side);
+        const float sx = fSide * (kInteriorHalfW + kWallThickness * 0.5f);
+        // Thick armored lower skirt + industrial recessed upper wall panels.
+        emit(Vector3{sx, 1.55f, 0.0f},
+             Vector3{kWallThickness, 2.95f, kHalfLength * 1.94f},
+             kFrameSteel, SurfaceKind::IndustrialWall);
+        emit(Vector3{sx, 5.05f, 0.0f},
+             Vector3{kWallThickness * 0.86f, 4.15f, kHalfLength * 1.82f},
+             kArmorSteel, SurfaceKind::IndustrialWall);
+        // Hazard bumper rail & inner armored curb along floor edge.
+        emit(Vector3{fSide * (kInteriorHalfW + 0.04f), 0.56f, 0.0f},
+             Vector3{0.14f, 0.36f, kHalfLength * 1.88f}, kHazardYellow, SurfaceKind::Metal);
+        // Longitudinal steel slide track for the wall-mounted robotic repair arms!
+        emit(Vector3{fSide * (kInteriorHalfW - 0.04f), 3.60f, 0.0f},
+             Vector3{0.20f, 0.38f, kHalfLength * 1.62f}, kPanelDark, SurfaceKind::Metal);
+        emit(Vector3{fSide * (kInteriorHalfW - 0.08f), 3.60f, 0.0f},
+             Vector3{0.10f, 0.14f, kHalfLength * 1.58f}, kArmorSteel, SurfaceKind::Metal);
+        // Upper cable conduit & hydraulic supply bus line.
+        emit(Vector3{fSide * (kInteriorHalfW - 0.04f), 5.65f, 0.0f},
+             Vector3{0.22f, 0.28f, kHalfLength * 1.68f}, kWeldArmYellow, SurfaceKind::Metal);
+
+        // Dual interior glowing diagnostic telemetry consoles per wall (front & rear alcoves).
+        for (const float cz : {-3.6f, 3.6f}) {
+            emit(Vector3{fSide * (kInteriorHalfW + 0.02f), 2.15f, cz},
+                 Vector3{0.18f, 1.35f, 2.25f}, kPanelDark, SurfaceKind::Metal);
+            emit(Vector3{fSide * (kInteriorHalfW - 0.06f), 2.20f, cz},
+                 Vector3{0.06f, 0.92f, 1.85f}, kCyanGlow, SurfaceKind::Default, true, 0.95f);
+        }
+        // Central wall vertical power core conduit bay.
+        emit(Vector3{fSide * (kInteriorHalfW + 0.02f), 2.05f, 0.0f},
+             Vector3{0.24f, 2.60f, 1.65f}, kPanelDark, SurfaceKind::Metal);
+        for (const float pz : {-0.48f, 0.0f, 0.48f}) {
+            emit(Vector3{fSide * (kInteriorHalfW - 0.09f), 2.05f, pz},
+                 Vector3{0.12f, 2.10f, 0.22f},
+                 activeRepair ? kEmeraldGlow : kCyanGlow, SurfaceKind::Default, true,
+                 activeRepair ? 1.45f : 0.85f);
+        }
+
+        // Exterior mechanical detail: twin pressurized coolant tanks + armored power cabinet.
+        const float extX = fSide * (kOuterHalfW + 0.48f);
+        for (const float tz : {-3.55f, 3.55f}) {
+            emit(Vector3{extX, 2.65f, tz}, Vector3{0.92f, 4.45f, 0.92f},
+                 kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.92f);
+            emit(Vector3{extX, 1.55f, tz}, Vector3{0.98f, 0.24f, 0.98f},
+                 kHazardYellow, SurfaceKind::Metal);
+            emit(Vector3{extX, 3.75f, tz}, Vector3{0.98f, 0.24f, 0.98f},
+                 kHazardYellow, SurfaceKind::Metal);
+            emit(Vector3{extX, 5.05f, tz}, Vector3{0.68f, 0.42f, 0.68f},
+                 kPanelDark, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.72f);
+        }
+        emit(Vector3{extX, 2.15f, 0.0f}, Vector3{0.82f, 3.65f, 2.55f},
+             kFrameSteel, SurfaceKind::IndustrialWall);
+        emit(Vector3{extX + fSide * 0.42f, 2.65f, 0.0f}, Vector3{0.08f, 1.85f, 1.95f},
+             kPanelDark, SurfaceKind::Metal);
+    }
+
+    // 3. Four heavy vaulted gantry arches framing the 12.8u walk-through bay.
+    const float archZs[4] = {-kHalfLength + 0.85f, -2.05f, 2.05f, kHalfLength - 0.85f};
+    for (float az : archZs) {
+        for (int side = -1; side <= 1; side += 2) {
+            const float fSide = static_cast<float>(side);
+            const float px = fSide * (kInteriorHalfW + kWallThickness * 0.5f);
+            // Main ribbed gantry column + flared base plinth.
+            emit(Vector3{px, kOuterHeight * 0.5f, az},
+                 Vector3{kWallThickness + 0.28f, kOuterHeight, 0.98f},
+                 kFrameSteel, SurfaceKind::Metal);
+            emit(Vector3{px, 0.55f, az},
+                 Vector3{kWallThickness + 0.62f, 1.10f, 1.28f},
+                 kPanelDark, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.85f);
+            // Heavy diagonal inner upper knee brace with hazard yellow stripe.
+            emit(Vector3{fSide * (kInteriorHalfW - 0.28f), kPortalClearH - 0.35f, az},
+                 Vector3{1.05f, 0.62f, 0.72f}, kHazardYellow, SurfaceKind::Metal,
+                 false, 1.0f, 0.0f, fSide * 0.68f);
+            // Exterior structural buttress fin.
+            emit(Vector3{fSide * (kOuterHalfW + 0.52f), 2.45f, az},
+                 Vector3{1.10f, 4.70f, 0.56f}, kFrameSteel, SurfaceKind::Metal,
+                 false, 1.0f, 0.0f, fSide * -0.18f, 0.65f);
+        }
+        // Massive tapered overhead box-girder crossbeam.
+        emit(Vector3{0.0f, kPortalClearH + 0.90f, az},
+             Vector3{kOuterHalfW * 2.0f + 0.75f, 1.35f, 1.05f},
+             kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.90f);
+        emit(Vector3{0.0f, kPortalClearH + 0.22f, az},
+             Vector3{kInteriorHalfW * 1.85f, 0.22f, 0.88f},
+             kHazardYellow, SurfaceKind::Metal);
+    }
+
+    // 4. Longitudinal roof spine, twin overhead crane rails, HVAC rooftop units & portal signboards.
+    emit(Vector3{0.0f, kPortalClearH + 1.52f, 0.0f},
+         Vector3{3.8f, 0.62f, kHalfLength * 1.94f}, kFrameSteel, SurfaceKind::Metal);
+    for (int side = -1; side <= 1; side += 2) {
+        const float fSide = static_cast<float>(side);
+        // Twin longitudinal ceiling crane rails for the overhead scanner arms.
+        emit(Vector3{fSide * 1.45f, kPortalClearH - 0.05f, 0.0f},
+             Vector3{0.34f, 0.36f, kHalfLength * 1.78f}, kPanelDark, SurfaceKind::Metal);
+        // Side roof cowling plates.
+        emit(Vector3{fSide * 2.75f, kPortalClearH + 1.28f, 0.0f},
+             Vector3{1.85f, 0.36f, kHalfLength * 1.72f}, kArmorSteel, SurfaceKind::Metal,
+             false, 1.0f, 0.0f, fSide * -0.14f);
+    }
+    // Full-length recessed overhead diagnostic bay floodlight strip.
+    emit(Vector3{0.0f, kPortalClearH + 0.16f, 0.0f},
+         Vector3{0.82f, 0.14f, kHalfLength * 1.66f},
+         activeRepair ? kEmeraldGlow : kCyanGlow, SurfaceKind::Default, true, 1.35f);
+
+    // Rooftop heavy HVAC / coolant condenser housings & central comms beacon mast.
+    for (const float uz : {-3.4f, 3.4f}) {
+        emit(Vector3{0.0f, kOuterHeight + 0.42f, uz},
+             Vector3{2.45f, 0.92f, 2.25f}, kPanelDark, SurfaceKind::Metal,
+             false, 1.0f, 0.0f, 0.0f, 0.92f);
+        emit(Vector3{0.0f, kOuterHeight + 0.92f, uz},
+             Vector3{1.85f, 0.16f, 1.65f}, kArmorSteel, SurfaceKind::Metal);
+    }
+    emit(Vector3{0.0f, kOuterHeight + 1.35f, 0.0f},
+         Vector3{0.34f, 2.45f, 0.34f}, kFrameSteel, SurfaceKind::Metal,
+         false, 1.0f, 0.0f, 0.0f, 0.65f);
+    emit(Vector3{0.0f, kOuterHeight + 2.68f, 0.0f},
+         Vector3{0.48f, 0.36f, 0.48f}, activeRepair ? kCyanGlow : kEmeraldGlow,
+         SurfaceKind::Default, true, 1.55f);
+
+    // Glowing overhead portal header signboards above both +/-Z entrances.
+    for (int end = -1; end <= 1; end += 2) {
+        const float fEnd = static_cast<float>(end);
+        const float ez = fEnd * (kHalfLength - 0.12f);
+        emit(Vector3{0.0f, kPortalClearH + 0.95f, ez + fEnd * 0.45f},
+             Vector3{4.4f, 0.72f, 0.24f}, kPanelDark, SurfaceKind::Metal);
+        emit(Vector3{0.0f, kPortalClearH + 0.95f, ez + fEnd * 0.58f},
+             Vector3{3.85f, 0.38f, 0.10f}, activeRepair ? kCyanGlow : kEmeraldGlow,
+             SurfaceKind::Default, true, 1.25f);
+    }
+
+    if (bakeOut != nullptr) return;
+
+    // 5. Six articulated multi-jointed robotic repair arms:
+    //    - 4 side wall rail arms (2 plasma welders + 2 hydraulic limb manipulator claws)
+    //    - 2 overhead gantry crane laser diagnostic scanner arms
+    drawSideRepairArm(bay, lighting, -1,  2.15f, 3.60f, timeSec, activeRepair, true,  0.0f);
+    drawSideRepairArm(bay, lighting,  1,  2.15f, 3.60f, timeSec, activeRepair, true,  1.8f);
+    drawSideRepairArm(bay, lighting, -1, -2.15f, 4.15f, timeSec, activeRepair, false, 3.1f);
+    drawSideRepairArm(bay, lighting,  1, -2.15f, 4.15f, timeSec, activeRepair, false, 4.7f);
+    drawOverheadScannerArm(bay, lighting, -1,  0.85f, timeSec, activeRepair, 0.4f);
+    drawOverheadScannerArm(bay, lighting,  1, -0.85f, timeSec, activeRepair, 2.9f);
+}
+
+void RepairBaySystem::drawDamagedBay3D(const Bay& bay, const LightingSystem& lighting,
+                                       float timeSec,
+                                       BakedSurfaceBuffers* bakeOut) const {
+    auto emit = [&](Vector3 localCenter, Vector3 size, Color color,
+                    SurfaceKind surface = SurfaceKind::Metal,
+                    bool emissive = false, float emissiveIntensity = 1.0f,
+                    float pitch = 0.0f, float roll = 0.0f, float taper = 1.0f) {
+        if (bakeOut != nullptr) {
+            if (emissive || surface == SurfaceKind::Default) return;
+            bakeOut->appendBox(surface, bayLocalToWorld(bay, localCenter), size,
+                               bay.yaw, pitch, roll, color,
+                               LightingSystem::kFaceAll, taper);
+            return;
+        }
+        // Static damaged bay structure & slumped arms rendered via bay.staticCache!
+        if (!emissive && surface != SurfaceKind::Default) return;
+        lighting.drawCube(bayLocalToWorld(bay, localCenter), size, color,
+                          bay.yaw, emissive, emissiveIntensity, pitch, roll,
+                          surface, taper);
+    };
+    auto emitSegment = [&](Vector3 localA, Vector3 localB, float width, float height,
+                           Color color, SurfaceKind surface = SurfaceKind::Metal,
+                           float taper = 1.0f) {
+        if (bakeOut == nullptr) return;  // baked into bay.staticCache
+        const Vector3 wA = bayLocalToWorld(bay, localA);
+        const Vector3 wB = bayLocalToWorld(bay, localB);
+        const Vector3 d = Vector3Subtract(wB, wA);
+        const float len = Vector3Length(d);
+        if (len < 1e-4f) return;
+        const Vector3 mid = Vector3Scale(Vector3Add(wA, wB), 0.5f);
+        const float segYaw = std::atan2(d.x, d.z);
+        const float horiz = std::hypot(d.x, d.z);
+        const float segPitch = std::atan2(-d.y, horiz);
+        bakeOut->appendBox(surface, mid, Vector3{width, height, len},
+                           segYaw, segPitch, 0.0f, color,
+                           LightingSystem::kFaceAll, taper);
+    };
+
+    const float blink = std::sin(timeSec * 4.5f + bay.position.x * 0.1f);
+    const bool pulseOn = blink > -0.15f;
+    const bool flickerOn = std::sin(timeSec * 13.7f + bay.position.z * 0.3f) > -0.2f;
+
+    // Helper: draw a detailed articulated industrial repair arm (same multi-jointed
+    // carriage, shoulder drum, hydraulic pistons, elbow servo, forearm & welder/claw
+    // head as the operational bay, posed slumped, crooked, or collapsed!).
+    auto emitDamagedSideArm = [&](int side, Vector3 pMount, Vector3 pShoulder,
+                                  Vector3 pElbow, Vector3 pWrist, Vector3 pTip,
+                                  bool welderTool, bool tornOff, bool dimAmberLight) {
+        const float fSide = static_cast<float>(side);
+        if (!tornOff) {
+            emit(pMount, Vector3{0.34f, 0.92f, 1.05f}, kPanelDark, SurfaceKind::Metal,
+                 false, 1.0f, 0.06f, fSide * 0.08f);
+            emit(Vector3{pMount.x - fSide * 0.16f, pMount.y, pMount.z},
+                 Vector3{0.26f, 0.62f, 0.72f}, kFrameSteel, SurfaceKind::Metal);
+            emit(Vector3{pMount.x - fSide * 0.02f, pMount.y + 0.50f, pMount.z},
+                 Vector3{0.20f, 0.10f, 0.65f},
+                 dimAmberLight ? kDamageAmberGlow : kRustMetal,
+                 SurfaceKind::Default, dimAmberLight, dimAmberLight ? 1.15f : 1.0f);
+        }
+        // Shoulder actuator drum + axle collar.
+        emit(pShoulder, Vector3{0.44f, 0.48f, 0.48f}, kWeldArmYellow, SurfaceKind::Metal);
+        emit(pShoulder, Vector3{0.52f, 0.26f, 0.26f}, kPanelDark, SurfaceKind::Metal);
+        // Heavy upper boom + parallel hydraulic piston cylinder.
+        emitSegment(pShoulder, pElbow, 0.28f, 0.32f,
+                    tornOff ? kRustMetal : kWeldArmYellow, SurfaceKind::Metal);
+        const Vector3 pPistA{pShoulder.x + fSide * 0.12f, pShoulder.y + 0.32f, pShoulder.z};
+        const Vector3 pPistB{
+            pShoulder.x + (pElbow.x - pShoulder.x) * 0.62f,
+            pShoulder.y + (pElbow.y - pShoulder.y) * 0.62f + 0.20f,
+            pShoulder.z + (pElbow.z - pShoulder.z) * 0.62f,
+        };
+        emitSegment(pPistA, pPistB, 0.12f, 0.12f, kArmorSteel, SurfaceKind::Metal);
+        // Armored elbow servo housing.
+        emit(pElbow, Vector3{0.46f, 0.46f, 0.46f}, kFrameSteel, SurfaceKind::Metal);
+        emit(Vector3{pElbow.x, pElbow.y + 0.24f, pElbow.z},
+             Vector3{0.22f, 0.08f, 0.22f},
+             dimAmberLight ? kDamageRedGlow : kScorchChar,
+             SurfaceKind::Default, dimAmberLight, dimAmberLight ? 1.1f : 1.0f);
+        // Tapered forearm + hydraulic rod + wrist gimbal collar.
+        emitSegment(pElbow, pWrist, 0.22f, 0.24f,
+                    tornOff ? kScorchChar : kArmorSteel, SurfaceKind::Metal, 0.86f);
+        const Vector3 pRodA{pElbow.x, pElbow.y + 0.20f, pElbow.z};
+        const Vector3 pRodB{
+            pElbow.x + (pWrist.x - pElbow.x) * 0.70f,
+            pElbow.y + (pWrist.y - pElbow.y) * 0.70f + 0.14f,
+            pElbow.z + (pWrist.z - pElbow.z) * 0.70f,
+        };
+        emitSegment(pRodA, pRodB, 0.09f, 0.09f, kWeldArmYellow, SurfaceKind::Metal);
+        emit(pWrist, Vector3{0.30f, 0.30f, 0.30f}, kPanelDark, SurfaceKind::Metal);
+        if (welderTool) {
+            emitSegment(pWrist, pTip, 0.20f, 0.20f, kFrameSteel, SurfaceKind::Metal, 0.72f);
+            for (const float oy : {-0.11f, 0.11f}) {
+                emitSegment(Vector3{pWrist.x, pWrist.y + oy, pWrist.z},
+                            Vector3{pTip.x - fSide * 0.10f, pTip.y + oy * 0.6f, pTip.z},
+                            0.06f, 0.06f, kHazardYellow, SurfaceKind::Metal);
+            }
+        } else {
+            const Vector3 pPalm = Vector3Scale(Vector3Add(pWrist, pTip), 0.5f);
+            emitSegment(pWrist, pPalm, 0.24f, 0.26f, kWeldArmYellow, SurfaceKind::Metal);
+            for (const float jSign : {-1.0f, 1.0f}) {
+                const Vector3 jawMid{pPalm.x - fSide * 0.16f, pPalm.y + jSign * 0.22f, pPalm.z};
+                const Vector3 jawEnd{pTip.x - fSide * 0.12f, pTip.y + jSign * 0.12f, pTip.z};
+                emitSegment(pPalm, jawMid, 0.09f, 0.11f, kArmorSteel, SurfaceKind::Metal);
+                emitSegment(jawMid, jawEnd, 0.08f, 0.09f, kPanelDark, SurfaceKind::Metal);
+            }
+        }
+    };
+
+    // 1. Full-size concrete & industrial steel floor platform (matching operational bay
+    //    footprint 12.8u x 8.9u), beveled entrance ramps, portal bollards & turntable pad.
+    emit(Vector3{0.0f, 0.09f, 0.0f},
+         Vector3{kOuterHalfW * 2.0f + 1.2f, 0.18f, kHalfLength * 2.0f + 1.6f},
+         kDeckConcrete, SurfaceKind::Concrete, false, 1.0f, 0.0f, 0.0f, 0.96f);
+    emit(Vector3{0.0f, 0.20f, 0.0f},
+         Vector3{kInteriorHalfW * 1.88f, 0.05f, kHalfLength * 1.94f},
+         kDeckTrim, SurfaceKind::IndustrialFloor);
+    // Blast scorch patches across the right-center walkway.
+    emit(Vector3{0.85f, 0.23f, 0.95f}, Vector3{3.6f, 0.04f, 4.4f},
+         kScorchChar, SurfaceKind::Concrete);
+    emit(Vector3{-0.75f, 0.23f, -2.65f}, Vector3{2.4f, 0.03f, 2.2f},
          kScorchChar, SurfaceKind::Concrete);
 
-    // 2. Half-destroyed side walls: left wall partially intact & scorched,
-    //    right wall blown down to jagged waist-high stubs!
+    // Beveled entrance threshold ramps + hazard strips + 4 portal bollards (3 standing, 1 knocked down).
+    for (int end = -1; end <= 1; end += 2) {
+        const float fEnd = static_cast<float>(end);
+        emit(Vector3{0.0f, 0.08f, fEnd * (kHalfLength + 0.95f)},
+             Vector3{kInteriorHalfW * 1.92f, 0.14f, 1.35f},
+             kDeckConcrete, SurfaceKind::Concrete, false, 1.0f,
+             fEnd * 0.09f, 0.0f, 0.94f);
+        emit(Vector3{end > 0 ? -0.45f : 0.0f, 0.22f, fEnd * (kHalfLength - 0.22f)},
+             Vector3{end > 0 ? kInteriorHalfW * 1.25f : kInteriorHalfW * 1.72f, 0.04f, 0.48f},
+             kHazardYellow, SurfaceKind::Metal);
+        for (int side = -1; side <= 1; side += 2) {
+            const float bx = static_cast<float>(side) * (kInteriorHalfW + 0.55f);
+            const float bz = fEnd * (kHalfLength + 0.85f);
+            if (end > 0 && side > 0) {
+                // Front-right bollard sheared off and toppled sideways!
+                emit(Vector3{bx + 0.35f, 0.30f, bz + 0.25f}, Vector3{0.56f, 1.15f, 0.56f},
+                     kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.42f, 1.18f, 0.86f);
+            } else {
+                const bool litBollard = (side < 0) && pulseOn;
+                const float tilt = (end > 0) ? -0.10f : 0.04f;
+                emit(Vector3{bx, 0.65f, bz}, Vector3{0.58f, 1.30f, 0.58f},
+                     kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, tilt, 0.86f);
+                emit(Vector3{bx, 1.05f, bz}, Vector3{0.62f, 0.22f, 0.62f},
+                     kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.0f, tilt);
+                emit(Vector3{bx, 1.34f, bz}, Vector3{0.34f, 0.14f, 0.34f},
+                     litBollard ? kDamageAmberGlow : kScorchChar, SurfaceKind::Default,
+                     litBollard, litBollard ? 1.15f : 0.2f);
+            }
+        }
+    }
+
+    // Damaged floor guide rails (left flickering dim amber segments, right broken).
+    emit(Vector3{-(kInteriorHalfW - 0.28f), 0.24f, -1.35f},
+         Vector3{0.18f, 0.06f, kHalfLength * 1.25f},
+         flickerOn ? kDamageAmberGlow : kScorchChar, SurfaceKind::Default,
+         flickerOn, flickerOn ? 0.85f : 0.2f);
+    emit(Vector3{kInteriorHalfW - 0.28f, 0.24f, -3.1f},
+         Vector3{0.18f, 0.06f, 4.4f}, kRustMetal, SurfaceKind::Metal);
+
+    // Same central mech service turntable pad + 4 hydraulic foot-lock clamps (cracked & tilted).
+    emit(Vector3{0.08f, 0.23f, 0.05f}, Vector3{3.6f, 0.06f, 3.6f},
+         kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.02f, -0.03f, 0.94f);
+    emit(Vector3{0.08f, 0.26f, 0.05f}, Vector3{3.0f, 0.05f, 3.0f},
+         kPanelDark, SurfaceKind::IndustrialFloor, false, 1.0f, 0.02f, -0.03f);
+    // Half-dead diagnostic turntable ring (left + rear bars flickering red/amber).
+    emit(Vector3{-1.34f, 0.29f, 0.05f}, Vector3{0.10f, 0.04f, 2.75f},
+         pulseOn ? kDamageRedGlow : kScorchChar, SurfaceKind::Default,
+         pulseOn, pulseOn ? 0.95f : 0.2f);
+    emit(Vector3{0.08f, 0.29f, -1.37f}, Vector3{2.40f, 0.04f, 0.10f},
+         kRustMetal, SurfaceKind::Metal);
+    for (int side = -1; side <= 1; side += 2) {
+        for (int end = -1; end <= 1; end += 2) {
+            const bool blasted = (side > 0 && end > 0);
+            emit(Vector3{static_cast<float>(side) * 1.68f + (blasted ? 0.25f : 0.0f),
+                         0.34f, static_cast<float>(end) * 1.68f},
+                 Vector3{0.52f, 0.26f, 0.52f},
+                 blasted ? kRustMetal : kFrameSteel, SurfaceKind::Metal,
+                 false, 1.0f, blasted ? 0.22f : 0.0f, blasted ? -0.35f : 0.0f);
+        }
+    }
+
+    // 2. Heavy armored side service walls (same full footprint & industrial detailing:
+    //    left wall mostly intact with upper front blast breach; right wall standing on
+    //    rear half and blown jagged on front half), plus exterior tanks & power cabinets!
     const float lx = -(kInteriorHalfW + kWallThickness * 0.5f);
-    emit(Vector3{lx, 0.95f, -0.55f}, Vector3{kWallThickness, 1.85f, kHalfLength * 1.45f},
-         kFrameSteel, SurfaceKind::Metal);
-    emit(Vector3{lx, 2.35f, -1.65f}, Vector3{kWallThickness * 0.86f, 1.35f, 2.4f},
-         kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.04f, -0.06f);
-    // Scorched dead console on left wall.
-    emit(Vector3{-(kInteriorHalfW + 0.02f), 1.9f, -1.55f},
-         Vector3{0.10f, 0.72f, 1.25f}, kScorchChar, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.08f);
+    const float rx =  (kInteriorHalfW + kWallThickness * 0.5f);
 
-    const float rx = (kInteriorHalfW + kWallThickness * 0.5f);
-    // Right wall shattered into two low broken concrete/steel segments.
-    emit(Vector3{rx, 0.62f, -2.1f}, Vector3{kWallThickness, 1.22f, 2.6f},
-         kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.05f, 0.09f);
-    emit(Vector3{rx, 0.88f, 2.15f}, Vector3{kWallThickness, 1.72f, 2.2f},
-         kFrameSteel, SurfaceKind::Metal, false, 1.0f, -0.06f, -0.05f);
+    // --- LEFT SIDE (-X): mostly intact armored wall, tracks, consoles & exterior tanks ---
+    emit(Vector3{lx, 1.55f, 0.0f},
+         Vector3{kWallThickness, 2.95f, kHalfLength * 1.94f},
+         kFrameSteel, SurfaceKind::IndustrialWall);
+    // Upper left wall intact across rear & mid sections, jaggedly blown out at front-top.
+    emit(Vector3{lx, 5.05f, -1.45f},
+         Vector3{kWallThickness * 0.86f, 4.15f, kHalfLength * 1.38f},
+         kArmorSteel, SurfaceKind::IndustrialWall);
+    emit(Vector3{lx, 4.15f, 4.15f},
+         Vector3{kWallThickness * 0.86f, 2.25f, 3.2f},
+         kRustMetal, SurfaceKind::IndustrialWall, false, 1.0f, 0.04f, -0.05f);
+    // Hazard floor bumper rail, longitudinal arm slide track & upper yellow bus conduit.
+    emit(Vector3{-(kInteriorHalfW + 0.04f), 0.56f, 0.0f},
+         Vector3{0.14f, 0.36f, kHalfLength * 1.88f}, kHazardYellow, SurfaceKind::Metal);
+    emit(Vector3{-(kInteriorHalfW - 0.04f), 3.60f, -0.45f},
+         Vector3{0.20f, 0.38f, kHalfLength * 1.48f}, kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{-(kInteriorHalfW - 0.08f), 3.60f, -0.45f},
+         Vector3{0.10f, 0.14f, kHalfLength * 1.44f}, kArmorSteel, SurfaceKind::Metal);
+    emit(Vector3{-(kInteriorHalfW - 0.04f), 5.65f, -1.55f},
+         Vector3{0.22f, 0.28f, kHalfLength * 1.22f}, kWeldArmYellow, SurfaceKind::Metal);
+    // Dual left diagnostic consoles (rear flickering dim amber, front shattered dark).
+    emit(Vector3{-(kInteriorHalfW + 0.02f), 2.15f, -3.6f},
+         Vector3{0.18f, 1.35f, 2.25f}, kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{-(kInteriorHalfW - 0.06f), 2.20f, -3.6f},
+         Vector3{0.06f, 0.92f, 1.85f},
+         flickerOn ? kDamageAmberGlow : kScorchChar, SurfaceKind::Default,
+         flickerOn, flickerOn ? 0.85f : 0.2f);
+    emit(Vector3{-(kInteriorHalfW + 0.02f), 2.15f, 3.6f},
+         Vector3{0.18f, 1.35f, 2.25f}, kScorchChar, SurfaceKind::Metal,
+         false, 1.0f, 0.05f, 0.08f);
+    // Left central vertical power core conduit bay (1 pulsing red cell, 2 dead).
+    emit(Vector3{-(kInteriorHalfW + 0.02f), 2.05f, 0.0f},
+         Vector3{0.24f, 2.60f, 1.65f}, kPanelDark, SurfaceKind::Metal);
+    for (int p = -1; p <= 1; ++p) {
+        const bool cellLit = (p == 0) && pulseOn;
+        emit(Vector3{-(kInteriorHalfW - 0.09f), 2.05f, static_cast<float>(p) * 0.48f},
+             Vector3{0.12f, 2.10f, 0.22f},
+             cellLit ? kDamageRedGlow : kScorchChar, SurfaceKind::Default,
+             cellLit, cellLit ? 1.15f : 0.2f);
+    }
+    // Left exterior coolant tanks (rear intact, front leaning/scorched) + power cabinet.
+    const float extL = -(kOuterHalfW + 0.48f);
+    emit(Vector3{extL, 2.65f, -3.55f}, Vector3{0.92f, 4.45f, 0.92f},
+         kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.92f);
+    emit(Vector3{extL, 1.55f, -3.55f}, Vector3{0.98f, 0.24f, 0.98f},
+         kHazardYellow, SurfaceKind::Metal);
+    emit(Vector3{extL, 3.75f, -3.55f}, Vector3{0.98f, 0.24f, 0.98f},
+         kHazardYellow, SurfaceKind::Metal);
+    emit(Vector3{extL, 5.05f, -3.55f}, Vector3{0.68f, 0.42f, 0.68f},
+         kPanelDark, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.72f);
+    // Front-left tank tilted & charred.
+    emit(Vector3{extL - 0.18f, 2.35f, 3.55f}, Vector3{0.92f, 4.25f, 0.92f},
+         kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.14f, 0.22f, 0.92f);
+    emit(Vector3{extL, 2.15f, 0.0f}, Vector3{0.82f, 3.65f, 2.55f},
+         kFrameSteel, SurfaceKind::IndustrialWall);
+    emit(Vector3{extL - 0.42f, 2.65f, 0.0f}, Vector3{0.08f, 1.85f, 1.95f},
+         kPanelDark, SurfaceKind::Metal);
 
-    // 3. Broken arches: rear arch standing tilted, middle arch missing roof,
-    //    front arch half-collapsed diagonally across the upper bay!
-    // Rear arch (tilted, cracked).
-    emit(Vector3{lx, 2.45f, -kHalfLength + 0.55f}, Vector3{0.96f, 4.9f, 0.68f},
-         kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0.03f, -0.04f);
-    emit(Vector3{rx, 2.10f, -kHalfLength + 0.55f}, Vector3{0.96f, 4.1f, 0.68f},
-         kRustMetal, SurfaceKind::Metal, false, 1.0f, -0.04f, 0.06f);
-    emit(Vector3{-0.35f, kPortalClearH + 0.15f, -kHalfLength + 0.55f},
-         Vector3{4.4f, 0.72f, 0.72f}, kRustMetal, SurfaceKind::Metal,
-         false, 1.0f, 0.0f, 0.14f);
+    // --- RIGHT SIDE (+X): rear half standing, front-mid blasted open ---
+    emit(Vector3{rx, 1.55f, -2.55f},
+         Vector3{kWallThickness, 2.95f, 7.2f},
+         kFrameSteel, SurfaceKind::IndustrialWall);
+    emit(Vector3{rx, 4.75f, -3.65f},
+         Vector3{kWallThickness * 0.86f, 3.55f, 4.8f},
+         kArmorSteel, SurfaceKind::IndustrialWall, false, 1.0f, -0.02f, 0.03f);
+    // Front-right lower jagged wall stub (blast gap in middle).
+    emit(Vector3{rx, 1.15f, 4.15f},
+         Vector3{kWallThickness, 2.15f, 3.9f},
+         kRustMetal, SurfaceKind::IndustrialWall, false, 1.0f, -0.04f, -0.06f);
+    emit(Vector3{kInteriorHalfW + 0.04f, 0.56f, -2.55f},
+         Vector3{0.14f, 0.36f, 7.0f}, kHazardYellow, SurfaceKind::Metal);
+    // Broken right slide rail + bent hydraulic bus pipe.
+    emit(Vector3{kInteriorHalfW - 0.04f, 3.60f, -3.15f},
+         Vector3{0.20f, 0.38f, 5.4f}, kPanelDark, SurfaceKind::Metal,
+         false, 1.0f, 0.06f, 0.04f);
+    emit(Vector3{kInteriorHalfW - 0.04f, 5.45f, -3.65f},
+         Vector3{0.22f, 0.28f, 4.6f}, kWeldArmYellow, SurfaceKind::Metal,
+         false, 1.0f, 0.14f, 0.0f);
+    // Right rear dead console + scorched central power core shell.
+    emit(Vector3{kInteriorHalfW + 0.02f, 2.15f, -3.6f},
+         Vector3{0.18f, 1.35f, 2.25f}, kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{kInteriorHalfW - 0.06f, 2.20f, -3.6f},
+         Vector3{0.06f, 0.92f, 1.85f}, kScorchChar, SurfaceKind::Metal);
+    emit(Vector3{kInteriorHalfW + 0.02f, 1.65f, 0.0f},
+         Vector3{0.24f, 1.80f, 1.65f}, kScorchChar, SurfaceKind::Metal);
+    // Right exterior machinery: intact rear coolant tank + toppled front coolant tank + cabinet.
+    const float extR = kOuterHalfW + 0.48f;
+    emit(Vector3{extR, 2.65f, -3.55f}, Vector3{0.92f, 4.45f, 0.92f},
+         kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.92f);
+    emit(Vector3{extR, 1.55f, -3.55f}, Vector3{0.98f, 0.24f, 0.98f},
+         kHazardYellow, SurfaceKind::Metal);
+    emit(Vector3{extR, 3.75f, -3.55f}, Vector3{0.98f, 0.24f, 0.98f},
+         kHazardYellow, SurfaceKind::Metal);
+    emit(Vector3{extR, 5.05f, -3.55f}, Vector3{0.68f, 0.42f, 0.68f},
+         kPanelDark, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.72f);
+    // Toppled ruptured front-right coolant tank lying on the ground beside the bay.
+    emit(Vector3{extR + 0.45f, 0.56f, 3.35f}, Vector3{0.92f, 0.92f, 4.1f},
+         kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.04f, 0.16f);
+    emit(Vector3{extR, 1.75f, 0.0f}, Vector3{0.82f, 2.85f, 2.55f},
+         kRustMetal, SurfaceKind::IndustrialWall, false, 1.0f, 0.03f, -0.08f);
 
-    // Front arch: left pillar standing, right pillar snapped off, roof girder collapsed at angle!
-    emit(Vector3{lx, 2.35f, kHalfLength - 0.55f}, Vector3{0.96f, 4.7f, 0.68f},
-         kFrameSteel, SurfaceKind::Metal);
-    emit(Vector3{rx, 1.05f, kHalfLength - 0.55f}, Vector3{0.96f, 2.1f, 0.68f},
-         kScorchChar, SurfaceKind::Metal, false, 1.0f, 0.08f, 0.12f);
-    // Collapsed tilted roof girder hanging down from left pillar toward right side.
-    emit(Vector3{-0.15f, 3.25f, kHalfLength - 0.55f}, Vector3{4.6f, 0.62f, 0.66f},
-         kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.04f, 0.42f);
+    // 3. Four full-size vaulted gantry arches (same 9.2u silhouette, flared plinths,
+    //    buttress fins, knee braces & tapered overhead box-girders — half destroyed!).
+    const float archZs[4] = {-kHalfLength + 0.85f, -2.05f, 2.05f, kHalfLength - 0.85f};
+    const float colHLeft[4]  = {kOuterHeight, kOuterHeight, 6.2f, kOuterHeight};
+    const float colHRight[4] = {kOuterHeight * 0.94f, 6.6f, 3.2f, 5.6f};
+    for (int a = 0; a < 4; ++a) {
+        const float az = archZs[a];
+        const float heights[2] = {colHLeft[a], colHRight[a]};
+        for (int sIdx = 0; sIdx < 2; ++sIdx) {
+            const int side = (sIdx == 0) ? -1 : 1;
+            const float fSide = static_cast<float>(side);
+            const float px = fSide * (kInteriorHalfW + kWallThickness * 0.5f);
+            const float h = heights[sIdx];
+            const bool broken = (h < kOuterHeight - 0.8f);
+            const float tilt = broken ? (fSide * 0.06f) : 0.0f;
+            // Ribbed gantry column + flared base plinth + exterior buttress fin.
+            emit(Vector3{px, h * 0.5f, az},
+                 Vector3{kWallThickness + 0.28f, h, 0.98f},
+                 broken ? kRustMetal : kFrameSteel, SurfaceKind::Metal,
+                 false, 1.0f, 0.0f, tilt);
+            emit(Vector3{px, 0.55f, az},
+                 Vector3{kWallThickness + 0.62f, 1.10f, 1.28f},
+                 kPanelDark, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.85f);
+            emit(Vector3{fSide * (kOuterHalfW + 0.52f), std::min(2.45f, h * 0.55f), az},
+                 Vector3{1.10f, std::min(4.70f, h * 0.92f), 0.56f},
+                 broken ? kRustMetal : kFrameSteel, SurfaceKind::Metal,
+                 false, 1.0f, 0.0f, fSide * -0.18f, 0.65f);
+            // Diagonal inner upper knee brace with hazard yellow stripe where column reaches top.
+            if (h >= kPortalClearH + 0.4f) {
+                emit(Vector3{fSide * (kInteriorHalfW - 0.28f), kPortalClearH - 0.35f, az},
+                     Vector3{1.05f, 0.62f, 0.72f}, kHazardYellow, SurfaceKind::Metal,
+                     false, 1.0f, 0.0f, fSide * 0.68f);
+            }
+        }
+    }
 
-    // Bent/dangling broken robotic welder arm hanging sideways.
-    emit(Vector3{-0.85f, 3.05f, -1.9f}, Vector3{0.24f, 1.25f, 0.24f},
-         kWeldArmYellow, SurfaceKind::Metal, false, 1.0f, 0.48f, -0.58f);
+    // Overhead tapered box-girder crossbeams across the 4 arches:
+    // Arch 0 (rear portal): intact full-span tapered crossbeam, cracked/tilted slightly on right!
+    emit(Vector3{0.0f, kPortalClearH + 0.82f, archZs[0]},
+         Vector3{kOuterHalfW * 2.0f + 0.75f, 1.35f, 1.05f},
+         kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.05f, 0.90f);
+    emit(Vector3{0.0f, kPortalClearH + 0.14f, archZs[0]},
+         Vector3{kInteriorHalfW * 1.85f, 0.22f, 0.88f},
+         kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.0f, 0.05f);
+    // Arch 1 (mid-rear): sagging fractured crossbeam sloping from intact left to broken right!
+    emit(Vector3{-0.15f, kPortalClearH - 0.15f, archZs[1]},
+         Vector3{kOuterHalfW * 1.92f, 1.28f, 1.02f},
+         kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.02f, 0.24f, 0.90f);
+    emit(Vector3{-0.20f, kPortalClearH - 0.80f, archZs[1]},
+         Vector3{kInteriorHalfW * 1.65f, 0.20f, 0.86f},
+         kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.02f, 0.24f);
+    // Arch 2 (mid-front): blown completely apart — snapped left stub jutting inward!
+    emit(Vector3{-2.45f, 5.95f, archZs[2]},
+         Vector3{3.6f, 1.12f, 0.98f},
+         kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.04f, 0.34f, 0.88f);
+    // Arch 3 (front portal): massive front portal header sagging diagonally onto broken right column!
+    emit(Vector3{-0.10f, kPortalClearH - 0.35f, archZs[3]},
+         Vector3{kOuterHalfW * 2.0f + 0.45f, 1.32f, 1.05f},
+         kArmorSteel, SurfaceKind::Metal, false, 1.0f, 0.02f, 0.30f, 0.90f);
+    emit(Vector3{-0.15f, kPortalClearH - 1.02f, archZs[3]},
+         Vector3{kInteriorHalfW * 1.75f, 0.22f, 0.88f},
+         kHazardYellow, SurfaceKind::Metal, false, 1.0f, 0.02f, 0.30f);
 
-    // 4. Scattered rubble & twisted metal debris along the damaged walls & edges.
+    // 4. Half-intact roof spine, twin crane rails, side roof cowlings, rooftop HVAC & beacon mast.
+    // Rear half of the roof spine & angled cowling plates intact over Arches 0..1!
+    emit(Vector3{-0.15f, kPortalClearH + 1.45f, -3.15f},
+         Vector3{3.8f, 0.62f, 6.4f}, kFrameSteel, SurfaceKind::Metal,
+         false, 1.0f, 0.04f, 0.06f);
+    emit(Vector3{-2.75f, kPortalClearH + 1.24f, -2.55f},
+         Vector3{1.85f, 0.36f, 7.6f}, kArmorSteel, SurfaceKind::Metal,
+         false, 1.0f, 0.02f, 0.14f);
+    emit(Vector3{2.75f, kPortalClearH + 0.92f, -3.85f},
+         Vector3{1.85f, 0.36f, 4.8f}, kRustMetal, SurfaceKind::Metal,
+         false, 1.0f, 0.06f, -0.22f);
+    // Twin ceiling crane rails (left extends 70% of bay, right sheared off at mid-bay).
+    emit(Vector3{-1.45f, kPortalClearH - 0.12f, -1.65f},
+         Vector3{0.34f, 0.36f, 8.2f}, kPanelDark, SurfaceKind::Metal,
+         false, 1.0f, 0.04f, 0.0f);
+    emit(Vector3{1.45f, kPortalClearH - 0.35f, -3.45f},
+         Vector3{0.34f, 0.36f, 4.8f}, kRustMetal, SurfaceKind::Metal,
+         false, 1.0f, 0.12f, 0.0f);
+    // Recessed overhead bay floodlight strip (rear section flickering dim amber-red).
+    emit(Vector3{-0.15f, kPortalClearH + 0.08f, -3.45f},
+         Vector3{0.82f, 0.14f, 4.8f},
+         flickerOn ? kDamageAmberGlow : kScorchChar, SurfaceKind::Default,
+         flickerOn, flickerOn ? 0.85f : 0.2f, 0.04f, 0.06f);
+
+    // Rooftop HVAC / coolant condenser housing (rear intact!) + bent central comms beacon mast.
+    emit(Vector3{0.0f, kOuterHeight + 0.36f, -3.4f},
+         Vector3{2.45f, 0.92f, 2.25f}, kPanelDark, SurfaceKind::Metal,
+         false, 1.0f, 0.03f, 0.06f, 0.92f);
+    emit(Vector3{0.0f, kOuterHeight + 0.86f, -3.4f},
+         Vector3{1.85f, 0.16f, 1.65f}, kArmorSteel, SurfaceKind::Metal,
+         false, 1.0f, 0.03f, 0.06f);
+    // Bent rooftop comms beacon mast + blinking red/amber hazard beacon!
+    emit(Vector3{-0.45f, kOuterHeight + 1.15f, -0.55f},
+         Vector3{0.34f, 2.35f, 0.34f}, kFrameSteel, SurfaceKind::Metal,
+         false, 1.0f, 0.18f, 0.26f, 0.65f);
+    emit(Vector3{-0.95f, kOuterHeight + 2.25f, -0.25f},
+         Vector3{0.48f, 0.36f, 0.48f},
+         pulseOn ? kDamageRedGlow : kDamageAmberGlow, SurfaceKind::Default,
+         true, pulseOn ? 1.65f : 0.85f);
+
+    // Portal header signboards above both +/-Z entrances (matching operational bay,
+    // cracked/tilted with flickering red-amber warning bars!).
+    for (int end = -1; end <= 1; end += 2) {
+        const float fEnd = static_cast<float>(end);
+        const float ez = fEnd * (kHalfLength - 0.12f);
+        const float hdrY = (end > 0) ? (kPortalClearH - 0.30f) : (kPortalClearH + 0.88f);
+        const float hdrRoll = (end > 0) ? 0.30f : 0.05f;
+        const bool signLit = (end > 0) ? pulseOn : !pulseOn;
+        emit(Vector3{-0.10f, hdrY, ez + fEnd * 0.45f},
+             Vector3{4.4f, 0.72f, 0.24f}, kPanelDark, SurfaceKind::Metal,
+             false, 1.0f, 0.0f, hdrRoll);
+        emit(Vector3{-0.55f, hdrY + (end > 0 ? 0.12f : 0.0f), ez + fEnd * 0.58f},
+             Vector3{2.45f, 0.36f, 0.10f},
+             signLit ? kDamageRedGlow : kDamageAmberGlow, SurfaceKind::Default,
+             signLit || flickerOn, signLit ? 1.35f : 0.55f, 0.0f, hdrRoll);
+    }
+
+    // 5. Six detailed multi-jointed robotic repair arms matching the operational bay's
+    //    exact silhouettes (4 side wall rail arms + 2 overhead gantry scanner arms) in
+    //    drooping, slumped, sparking, and collapsed states!
+    // (a) Front-left welder arm: slumped down & sparking intermittently!
+    emitDamagedSideArm(
+        -1,
+        Vector3{-(kInteriorHalfW - 0.14f), 3.55f, 2.15f},
+        Vector3{-(kInteriorHalfW - 0.44f), 3.48f, 2.15f},
+        Vector3{-2.05f, 2.65f, 1.85f},
+        Vector3{-1.65f, 1.85f, 1.95f},
+        Vector3{-1.45f, 1.45f, 2.05f},
+        /*welderTool=*/true, /*tornOff=*/false, /*dimAmberLight=*/pulseOn);
+    // (b) Rear-left hydraulic manipulator claw arm: powered down, folded crookedly on rail.
+    emitDamagedSideArm(
+        -1,
+        Vector3{-(kInteriorHalfW - 0.14f), 4.10f, -2.15f},
+        Vector3{-(kInteriorHalfW - 0.44f), 4.10f, -2.15f},
+        Vector3{-2.15f, 4.75f, -2.05f},
+        Vector3{-1.85f, 3.65f, -1.85f},
+        Vector3{-1.55f, 3.35f, -1.75f},
+        /*welderTool=*/false, /*tornOff=*/false, /*dimAmberLight=*/flickerOn);
+    // (c) Rear-right hydraulic manipulator claw arm: sagging limp toward center walkway.
+    emitDamagedSideArm(
+        1,
+        Vector3{kInteriorHalfW - 0.14f, 3.60f, -2.35f},
+        Vector3{kInteriorHalfW - 0.44f, 3.52f, -2.35f},
+        Vector3{2.10f, 3.05f, -2.10f},
+        Vector3{1.75f, 2.15f, -1.95f},
+        Vector3{1.45f, 1.85f, -1.85f},
+        /*welderTool=*/false, /*tornOff=*/false, /*dimAmberLight=*/false);
+    // (d) Front-right welder arm: sheared off blasted wall & collapsed onto floor rubble!
+    emitDamagedSideArm(
+        1,
+        Vector3{kInteriorHalfW - 0.20f, 1.40f, 2.45f},
+        Vector3{2.65f, 1.15f, 2.45f},
+        Vector3{1.95f, 0.72f, 1.95f},
+        Vector3{1.35f, 0.44f, 1.55f},
+        Vector3{1.05f, 0.34f, 1.35f},
+        /*welderTool=*/true, /*tornOff=*/true, /*dimAmberLight=*/false);
+
+    // (e) Two overhead gantry crane diagnostic scanner arms (rear-left hanging intact-crooked,
+    //     rear-right snapped & dangling off broken ceiling crane track).
+    const float railY = kPortalClearH - 0.25f;
+    // Left overhead scanner trolley + arm hanging crookedly.
+    emit(Vector3{-1.45f, railY, -1.25f}, Vector3{0.58f, 0.34f, 1.10f},
+         kPanelDark, SurfaceKind::Metal);
+    emit(Vector3{-1.45f, railY - 0.24f, -1.25f}, Vector3{0.44f, 0.24f, 0.54f},
+         kWeldArmYellow, SurfaceKind::Metal);
+    const Vector3 oLTop{-1.45f, railY - 0.34f, -1.25f};
+    const Vector3 oLMid{-1.15f, railY - 1.55f, -1.05f};
+    const Vector3 oLHead{-0.85f, railY - 2.45f, -0.95f};
+    emitSegment(oLTop, oLMid, 0.22f, 0.22f, kWeldArmYellow, SurfaceKind::Metal);
+    emit(oLMid, Vector3{0.34f, 0.34f, 0.34f}, kFrameSteel, SurfaceKind::Metal);
+    emitSegment(oLMid, oLHead, 0.18f, 0.18f, kArmorSteel, SurfaceKind::Metal);
+    emit(oLHead, Vector3{0.58f, 0.26f, 0.72f}, kPanelDark, SurfaceKind::Metal,
+         false, 1.0f, 0.28f, -0.32f);
+    emit(Vector3{oLHead.x, oLHead.y - 0.15f, oLHead.z}, Vector3{0.42f, 0.08f, 0.54f},
+         flickerOn ? kDamageAmberGlow : kScorchChar, SurfaceKind::Default,
+         flickerOn, flickerOn ? 0.95f : 0.2f, 0.28f, -0.32f);
+
+    // Right overhead scanner arm dangling sharply from the sheared rear-right rail.
+    emit(Vector3{1.45f, railY - 0.30f, -3.55f}, Vector3{0.58f, 0.34f, 1.10f},
+         kRustMetal, SurfaceKind::Metal, false, 1.0f, 0.18f, 0.12f);
+    const Vector3 oRTop{1.45f, railY - 0.58f, -3.55f};
+    const Vector3 oRMid{1.22f, railY - 1.95f, -3.15f};
+    const Vector3 oRHead{0.95f, railY - 2.95f, -2.85f};
+    emitSegment(oRTop, oRMid, 0.22f, 0.22f, kRustMetal, SurfaceKind::Metal);
+    emit(oRMid, Vector3{0.34f, 0.34f, 0.34f}, kScorchChar, SurfaceKind::Metal);
+    emitSegment(oRMid, oRHead, 0.18f, 0.18f, kWeldArmYellow, SurfaceKind::Metal);
+    emit(oRHead, Vector3{0.56f, 0.24f, 0.68f}, kScorchChar, SurfaceKind::Metal,
+         false, 1.0f, 0.45f, 0.38f);
+
+    // 6. Scattered scorched armor plating & concrete rubble tucked around the blown-out
+    //    front-right wall breach and bay perimeter (keeping the bay interior recognizable).
     const Vector3 rubblePos[6] = {
-        {1.35f, 0.34f, 0.25f},
-        {2.05f, 0.28f, -0.45f},
-        {-1.45f, 0.26f, 1.45f},
-        {1.55f, 0.24f, 2.65f},
-        {-1.85f, 0.30f, -2.55f},
-        {0.55f, 0.20f, -3.05f},
+        { 2.85f, 0.42f,  1.25f},
+        { 3.45f, 0.36f, -0.55f},
+        { 2.45f, 0.34f,  4.45f},
+        {-2.65f, 0.34f,  4.75f},
+        { 2.75f, 0.36f, -4.65f},
+        {-2.55f, 0.38f, -4.85f},
     };
     const Vector3 rubbleSize[6] = {
-        {1.15f, 0.55f, 0.95f},
-        {0.85f, 0.48f, 1.25f},
-        {0.95f, 0.42f, 0.88f},
-        {0.78f, 0.38f, 0.72f},
-        {1.05f, 0.52f, 0.92f},
-        {0.92f, 0.32f, 0.66f},
+        {1.35f, 0.64f, 1.25f},
+        {1.15f, 0.56f, 1.45f},
+        {1.05f, 0.48f, 0.98f},
+        {1.15f, 0.48f, 1.05f},
+        {1.20f, 0.52f, 1.00f},
+        {1.25f, 0.58f, 1.12f},
     };
     for (int i = 0; i < 6; ++i) {
         emit(rubblePos[i], rubbleSize[i], (i % 2 == 0) ? kRubbleGrey : kScorchChar,
@@ -1140,84 +1911,124 @@ void RepairBaySystem::drawDamagedBay3D(const Bay& bay, const LightingSystem& lig
              false, 1.0f, 0.14f * static_cast<float>(i - 2),
              0.18f * static_cast<float>((i % 3) - 1));
     }
-
-    // 5. Blinking red/amber warning beacons signaling facility damage.
-    const float blink = std::sin(timeSec * 4.5f + bay.position.x * 0.1f);
-    const bool pulseOn = blink > -0.15f;
-    emit(Vector3{lx, 4.88f, kHalfLength - 0.55f}, Vector3{0.42f, 0.32f, 0.42f},
-         pulseOn ? kDamageRedGlow : kScorchChar, SurfaceKind::Default,
-         pulseOn, pulseOn ? 1.45f : 0.2f);
-    emit(Vector3{lx, 4.95f, -kHalfLength + 0.55f}, Vector3{0.42f, 0.32f, 0.42f},
-         !pulseOn ? kDamageAmberGlow : kScorchChar, SurfaceKind::Default,
-         !pulseOn, !pulseOn ? 1.35f : 0.2f);
 }
 
 void RepairBaySystem::draw(const LightingSystem& lighting, const geom::Frustum* frustum,
-                           float timeSec) const {
+                           float timeSec, const Vector3* cameraPos) const {
+    const float fogMaxSq = (LightingSystem::kFogEnd + 24.0f) * (LightingSystem::kFogEnd + 24.0f);
     for (size_t i = 0; i < bays_.size(); ++i) {
         const Bay& bay = bays_[i];
+        const Vector3 center{bay.position.x, bay.position.y + kOuterHeight * 0.5f,
+                             bay.position.z};
+        if (cameraPos != nullptr) {
+            // Skip underground bay when outdoors and surface bays when deep underground.
+            if (bay.position.y < -1.0f && cameraPos->y >= 1.5f) continue;
+            if (bay.position.y >= -1.0f && cameraPos->y < -3.0f) continue;
+            if (Vector3DistanceSqr(*cameraPos, center) > fogMaxSq) continue;
+        }
         if (frustum) {
-            const Vector3 center{bay.position.x, bay.position.y + kOuterHeight * 0.5f,
-                                 bay.position.z};
-            if (!frustum->intersectsSphere(center, kHalfLength + 4.5f)) continue;
+            if (!frustum->intersectsSphere(center, kHalfLength + 6.5f)) continue;
         }
         const bool activeRepair =
             (cycleState_ == CycleState::Repairing && activeBayIndex_ == static_cast<int>(i));
+
+        // Lazily bake all static bay structure into a GPU StaticCubeMeshCache
+        // (automatically rebaked if a damaged bay gets repaired!).
+        if (!bay.cacheBuilt || bay.cacheDamaged != bay.damaged) {
+            BakedSurfaceBuffers buf;
+            if (bay.damaged) {
+                drawDamagedBay3D(bay, lighting, 0.0f, &buf);
+            } else {
+                drawOperationalBay3D(bay, lighting, 0.0f, false, &buf);
+            }
+            if (!bay.staticCache) bay.staticCache = std::make_unique<StaticCubeMeshCache>();
+            uploadBakedSurfaceBuffers(buf, *bay.staticCache);
+            bay.cacheBuilt = true;
+            bay.cacheDamaged = bay.damaged;
+        }
+        if (bay.staticCache) {
+            const bool farBand =
+                (cameraPos != nullptr &&
+                 Vector3DistanceSqr(*cameraPos, center) > 125.0f * 125.0f);
+            for (int s = 0; s < kSurfaceKindCount; ++s) {
+                if (bay.staticCache->meshes[s].vertexCount > 0) {
+                    lighting.queueStaticCubeMesh(bay.staticCache->meshes[s],
+                                                 static_cast<SurfaceKind>(s), farBand);
+                }
+            }
+        }
+
+        // Dynamic overlay: pulsing/flickering warning strips (+ 6 animated arms if operational).
         if (bay.damaged) {
-            drawDamagedBay3D(bay, lighting, timeSec);
+            drawDamagedBay3D(bay, lighting, timeSec, nullptr);
         } else {
-            drawOperationalBay3D(bay, lighting, timeSec, activeRepair);
+            drawOperationalBay3D(bay, lighting, timeSec, activeRepair, nullptr);
         }
     }
 }
 
-void RepairBaySystem::drawEffects(float timeSec) const {
-    // 1. Holographic scanning beam + welding sparks during active 5-second repair cycle.
+void RepairBaySystem::drawEffects(float timeSec, const Vector3* cameraPos) const {
+    // 1. Wide holographic scanning beam + plasma welding arcs from all 4 side repair arms!
     if (cycleState_ == CycleState::Repairing && activeBayIndex_ >= 0 &&
         activeBayIndex_ < static_cast<int>(bays_.size())) {
         const Bay& bay = bays_[static_cast<size_t>(activeBayIndex_)];
-        const float sweep = std::sin(timeSec * 4.2f) * 1.45f;
-        const float scanY = 0.6f + (std::sin(timeSec * 3.1f) * 0.5f + 0.5f) * 2.8f;
+        const float sweep = std::sin(timeSec * 3.4f) * 2.1f;
+        const float scanY = 0.7f + (std::sin(timeSec * 2.9f) * 0.5f + 0.5f) * 4.4f;
 
-        // Horizontal holographic scan ring sweeping up & down the player mech.
-        const Vector3 p0 = bayLocalToWorld(bay, Vector3{-1.35f, scanY, sweep - 0.55f});
-        const Vector3 p1 = bayLocalToWorld(bay, Vector3{1.35f, scanY, sweep - 0.55f});
-        const Vector3 p2 = bayLocalToWorld(bay, Vector3{1.35f, scanY, sweep + 0.55f});
-        const Vector3 p3 = bayLocalToWorld(bay, Vector3{-1.35f, scanY, sweep + 0.55f});
+        // Wide holographic diagnostic scan ring sweeping up & down the mech.
+        const Vector3 p0 = bayLocalToWorld(bay, Vector3{-2.15f, scanY, sweep - 0.85f});
+        const Vector3 p1 = bayLocalToWorld(bay, Vector3{ 2.15f, scanY, sweep - 0.85f});
+        const Vector3 p2 = bayLocalToWorld(bay, Vector3{ 2.15f, scanY, sweep + 0.85f});
+        const Vector3 p3 = bayLocalToWorld(bay, Vector3{-2.15f, scanY, sweep + 0.85f});
         DrawLine3D(p0, p1, kCyanGlow);
         DrawLine3D(p1, p2, kCyanGlow);
         DrawLine3D(p2, p3, kCyanGlow);
         DrawLine3D(p3, p0, kCyanGlow);
 
-        // Twin welder laser beams from overhead arms down to the mech torso/limbs.
-        for (int side = -1; side <= 1; side += 2) {
-            const float fSide = static_cast<float>(side);
-            const Vector3 tip = bayLocalToWorld(
-                bay, Vector3{fSide * 0.96f, kPortalClearH - 1.15f,
-                             fSide * 0.55f + std::sin(timeSec * 5.2f) * 0.45f * fSide});
+        // Plasma welding beams & spark bursts from the exact articulated side repair arm tips.
+        struct ArmSpec { int side; float railZ; float mountY; float phaseOff; bool welder; };
+        const ArmSpec arms[4] = {
+            {-1,  2.15f, 3.60f, 0.0f, true},
+            { 1,  2.15f, 3.60f, 1.8f, true},
+            {-1, -2.15f, 4.15f, 3.1f, false},
+            { 1, -2.15f, 4.15f, 4.7f, false},
+        };
+        for (const ArmSpec& a : arms) {
+            const float fSide = static_cast<float>(a.side);
+            const Vector3 tipLocal =
+                sideArmTipLocal(a.side, a.railZ, a.mountY, timeSec, true, a.phaseOff);
+            const Vector3 tip = bayLocalToWorld(bay, tipLocal);
             const Vector3 target = bayLocalToWorld(
-                bay, Vector3{fSide * 0.45f, 1.35f + std::sin(timeSec * 8.5f + fSide) * 0.85f,
-                             std::cos(timeSec * 6.4f + fSide) * 0.45f});
-            DrawLine3D(tip, target, Color{125, 255, 232, 235});
-            DrawSphere(target, 0.14f + 0.05f * std::sin(timeSec * 28.0f),
-                       Color{255, 240, 175, 220});
+                bay, Vector3{fSide * 0.42f,
+                             1.65f + std::sin(timeSec * 7.4f + a.phaseOff) * 1.15f,
+                             std::cos(timeSec * 5.8f + a.phaseOff) * 0.55f});
+            DrawLine3D(tip, target,
+                       a.welder ? Color{135, 255, 238, 240} : Color{255, 206, 118, 220});
+            DrawSphere(target, 0.16f + 0.06f * std::sin(timeSec * 28.0f + a.phaseOff),
+                       Color{255, 244, 185, 230});
         }
     }
 
-    // 2. Subtle intermittent electrical sparks on damaged bays.
+    // 2. Intermittent electrical sparks from the slumped front-left welder arm on damaged bays.
+    const float sparkRangeSq = 180.0f * 180.0f;
     for (const Bay& bay : bays_) {
         if (!bay.damaged) continue;
+        if (cameraPos != nullptr) {
+            if (bay.position.y < -1.0f && cameraPos->y >= 1.5f) continue;
+            if (bay.position.y >= -1.0f && cameraPos->y < -3.0f) continue;
+            if (Vector3DistanceSqr(*cameraPos, bay.position) > sparkRangeSq) continue;
+        }
         const float phase = std::fmod(timeSec * 2.3f + bay.position.x * 0.07f, 1.0f);
         if (phase > 0.24f) continue;
-        const Vector3 origin = bayLocalToWorld(bay, Vector3{-0.85f, 2.55f, -1.9f});
-        for (int s = 0; s < 4; ++s) {
-            const float a = static_cast<float>(s) * 1.57f + timeSec * 12.0f;
+        const Vector3 origin = bayLocalToWorld(bay, Vector3{-1.45f, 1.45f, 2.05f});
+        for (int s = 0; s < 5; ++s) {
+            const float a = static_cast<float>(s) * 1.26f + timeSec * 12.0f;
             const Vector3 end{
-                origin.x + std::cos(a) * (0.45f + phase * 1.6f),
+                origin.x + std::cos(a) * (0.55f + phase * 2.0f),
                 origin.y - 0.35f - phase * 2.2f,
-                origin.z + std::sin(a) * (0.45f + phase * 1.6f),
+                origin.z + std::sin(a) * (0.55f + phase * 2.0f),
             };
-            DrawLine3D(origin, end, Color{255, 210, 110, 220});
+            DrawLine3D(origin, end, Color{255, 210, 110, 225});
         }
     }
 }

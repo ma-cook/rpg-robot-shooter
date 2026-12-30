@@ -131,7 +131,8 @@ private:
     const Arena* arena_ = nullptr;
     const std::vector<Building>* buildings_ = nullptr;
     const Highway* highway_ = nullptr;
-    float navHalfExtent_ = 300.0f;
+    float navMinX_ = -300.0f;
+    float navMaxX_ = 300.0f;
     float navMinZ_ = -300.0f;
     float navMaxZ_ = 300.0f;
     float cellSize_ = kCellSize;
@@ -162,7 +163,8 @@ private:
     bool hasElevated_ = false;
     std::vector<CoverPoint> coverPoints_;
     static constexpr float kCoverCellSize = 60.0f;
-    int coverGridDim_ = 0;
+    int coverGridCols_ = 0;
+    int coverGridRows_ = 0;
     std::vector<std::vector<uint32_t>> coverGrid_;
     mutable int framePathBudget_ = -1;  // -1 = unlimited (tests); set per frame via beginFrame()
     // Reused A* work buffers avoid allocating several map-sized arrays for

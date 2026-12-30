@@ -159,6 +159,7 @@ public:
     [[nodiscard]] bool enabled() const { return spec_.enabled; }
     [[nodiscard]] bool isRuined() const { return spec_.ruined; }
     [[nodiscard]] bool isOperational() const { return spec_.enabled && !spec_.ruined; }
+    [[nodiscard]] Vector3 smallFactoryPad() const { return smallFactoryPad_; }
     [[nodiscard]] const MilitaryBaseSpec& spec() const { return spec_; }
     [[nodiscard]] int liveTurretCount() const {
         int n = 0;

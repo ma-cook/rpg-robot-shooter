@@ -32,6 +32,21 @@ enum class ItemId {
     PartLeg,
     PartReactor,
     PartJumpJets,
+    PartDashSR2,
+    PartDashSR1,
+    // Tier 2 Weapons & Mech Parts (+20% better in all stats than Tier 1 Basic).
+    LaserPistolT2,
+    LaserRifleT2,
+    ShoulderRocketPodT2,
+    ShoulderMissilePodT2,
+    PartHeadT2,
+    PartTorsoT2,
+    PartArmT2,
+    PartLegT2,
+    PartReactorT2,
+    PartJumpJetsT2,
+    PartDashSR2T2,
+    PartDashSR1T2,
 };
 
 struct ItemDef {
@@ -39,6 +54,7 @@ struct ItemDef {
     const char* shortLabel = "";
     float maxStackTons = 1.0f;
     float unitWeightTons = 1.0f;
+    int slotCost = 1;           // number of inventory slots occupied (e.g. 4=arm/reactor, 5=leg)
     bool isWeapon = false;
     bool isMechPart = false;
     bool twoHanded = false;
@@ -47,14 +63,22 @@ struct ItemDef {
     float weaponDamage = 0.0f;
     float weaponRange = 0.0f;
     Color accent{};
+    int tier = 1;               // 0 = raw material, 1 = Basic (Tier 1), 2 = Tier 2 (+20% all stats)
 };
 
 struct InventorySlot {
     ItemId id = ItemId::None;
     float weightTons = 0.0f;
+    /** For multi-slot items (slotCost > 1), points to the primary slot holding the weight.
+     *  Continuation slots carry `id`, `weightTons == 0.0f`, and `headSlot == primaryIndex`. */
+    int headSlot = -1;
+
+    [[nodiscard]] bool isContinuation() const {
+        return id != ItemId::None && headSlot >= 0 && weightTons <= 1e-4f;
+    }
 
     [[nodiscard]] bool empty() const {
-        return id == ItemId::None || weightTons <= 1e-4f;
+        return id == ItemId::None || (headSlot < 0 && weightTons <= 1e-4f);
     }
 };
 
@@ -88,6 +112,11 @@ public:
     };
 
     [[nodiscard]] static const ItemDef& itemDef(ItemId id);
+    /** Equipment tier: 0 for materials, 1 for Basic Tier 1, 2 for Tier 2 (+20% stats). */
+    [[nodiscard]] static int itemTier(ItemId id) { return itemDef(id).tier; }
+    [[nodiscard]] static bool isTier2Item(ItemId id) { return itemDef(id).tier >= 2; }
+    /** Map any Tier 1 weapon or mech part to its Tier 2 (+20%) equivalent (returns `id` if already T2 or material). */
+    [[nodiscard]] static ItemId tier2Counterpart(ItemId id);
     /** True for any equippable/scrappable weapon or mech part (excludes raw ScrapMetal & Steel). */
     [[nodiscard]] static bool isActionableItem(ItemId id) {
         return id != ItemId::None && id != ItemId::ScrapMetal && id != ItemId::Steel;
@@ -110,9 +139,14 @@ public:
      * @returns actual scrap-equivalent value spent.
      */
     float spendScrapEquivalent(float scrapCostTons);
-    /** Number of non-empty slots (0..10). */
+    /** Number of non-empty slots (0..10), counting every slot occupied by multi-slot parts. */
     [[nodiscard]] int usedSlotCount() const;
+    [[nodiscard]] int freeSlotCount() const { return kSlotCount - usedSlotCount(); }
     [[nodiscard]] bool isFullFor(ItemId id) const;
+    /** True when one full unit of `id` (respecting both weight AND multi-slot cost) fits. */
+    [[nodiscard]] bool canFitItem(ItemId id) const;
+    /** Resolve any continuation slot index back to its primary (head) slot index. */
+    [[nodiscard]] int resolveHeadSlot(int index) const;
 
     /**
      * Add up to `weightTons` of `id`, stacking into existing partial slots
@@ -131,23 +165,19 @@ public:
 
     void clear();
 
-    /** Clear a single slot (e.g. when dragging a weapon into a loadout slot). */
-    void clearSlot(int index) {
-        if (index < 0 || index >= kSlotCount) return;
-        slots_[static_cast<size_t>(index)] = InventorySlot{};
-        if (contextOpen_ && contextSlot_ == index) closeContextMenu();
-    }
+    /** Clear a slot (and every linked continuation slot if it holds a multi-slot item). */
+    void clearSlot(int index);
 
     /**
-     * Destroy the weapon/part in `index` and add kScrapItemYieldTons (0.2t) of
-     * Scrap Metal to the player's inventory. Returns true on success.
+     * Destroy the weapon/part in `index` (freeing all of its occupied slots) and
+     * add kScrapItemYieldTons (0.2t) of Scrap Metal to the player's inventory.
      */
     bool scrapSlot(int index, std::string* messageOut = nullptr);
 
     /** Restore exact slot contents when loading a saved game. */
-    void setSlot(int index, ItemId id, float weightTons) {
+    void setSlot(int index, ItemId id, float weightTons, int headSlot = -1) {
         if (index < 0 || index >= kSlotCount) return;
-        slots_[static_cast<size_t>(index)] = InventorySlot{id, weightTons};
+        slots_[static_cast<size_t>(index)] = InventorySlot{id, weightTons, headSlot};
     }
 
     /** Screen-space layout helpers (used by MechLoadout drag-and-drop). */

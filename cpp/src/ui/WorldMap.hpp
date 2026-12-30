@@ -91,7 +91,9 @@ private:
     float arenaSize_ = CityLayout::kDefaultArenaSize;
     float northExtension_ = 0.0f;
     float southExtension_ = 0.0f;
+    float eastExtension_ = 0.0f;
     std::vector<CityRoad> roads_;
+    std::vector<CraterSpec> craters_;
     CircularRoadSpec circularRoad_{};
     CentralTowerSpec centralTower_{};
     HighwaySpec highway_{};

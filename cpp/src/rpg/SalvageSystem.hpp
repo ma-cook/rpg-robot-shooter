@@ -30,6 +30,8 @@ class SalvageSystem {
 public:
     static constexpr float kExamineRange = 14.0f;
     static constexpr int kBuildingScrapChunks = 5;
+    /** 10% chance a destroyed robot yields a lootable mech part (arm/leg/reactor/internal). */
+    static constexpr float kDefaultPartDropChance = 0.10f;
 
     enum class PieceKind {
         FallenBody = 0,
@@ -49,6 +51,7 @@ public:
     /** Route 3D building scrap-metal meshes through the PBR point-light shader. */
     void setShader(const Shader& shader);
     void setMetalTexture(const Texture2D& texture);
+    void setWeaponTexture(const Texture2D& texture);
 
     struct SalvageWreck {
         const AIRobot* owner = nullptr;
@@ -56,6 +59,10 @@ public:
         ItemId itemId = ItemId::ScrapMetal;
         float scrapRemaining = 0.0f;
         bool collected = false;
+        ReactorChargeType reactorType = ReactorChargeType::None;
+        bool reactorConsumed = false;
+        ItemId lootPartId = ItemId::None;
+        bool lootPartCollected = false;
     };
 
     struct SalvagePiece {
@@ -79,8 +86,18 @@ public:
         Vector3 worldPos{};
         PieceKind kind = PieceKind::Legs;
         ItemId itemId = ItemId::ScrapMetal;
+        ItemId lootPartId = ItemId::None;  // non-None when wreck still holds an intact lootable mech part
         float scrapTons = 0.0f;
         float distance = 0.0f;
+    };
+
+    /** Active exposed glowing reactor inside a fallen head-destroyed robot's cracked torso. */
+    struct ReactorSpot {
+        size_t wreckIndex = 0;
+        size_t pieceIndex = 0;
+        Vector3 position{};
+        ReactorChargeType type = ReactorChargeType::None;
+        float radius = 4.2f;
     };
 
     /**
@@ -122,6 +139,32 @@ public:
     /** Draw torso explosion fireballs + subtle salvage beacons (additive pass). */
     void drawEffects(const Vector3& playerPos, float timeSec) const;
 
+    /** Find an active glowing cracked-torso reactor directly beneath `robotPos`. */
+    [[nodiscard]] std::optional<ReactorSpot> findReactorUnderRobot(
+        const Vector3& robotPos, float robotRadius) const;
+
+    /** Find the nearest active glowing reactor within `maxDist` (for AI reactor-seeking). */
+    [[nodiscard]] std::optional<ReactorSpot> findNearestActiveReactor(
+        const Vector3& robotPos, float maxDist,
+        bool wantLaser = true, bool wantRocket = true, bool wantMissile = true) const;
+
+    /** Consume (discharge) a wreck's glowing reactor once a robot completes its 3s charge. */
+    bool consumeReactor(size_t wreckIndex);
+
+    /** Fast check for whether any active glowing head-kill reactors exist on the map. */
+    [[nodiscard]] bool hasActiveReactors() const { return activeReactorCount_ > 0; }
+
+    /** World position of the exposed glowing reactor inside a FallenBody torso breach. */
+    [[nodiscard]] Vector3 reactorWorldPos(const SalvagePiece& piece) const;
+
+    /** Override a wreck's reactor color (deterministic diagnostics/smoke tests). */
+    void setWreckReactorType(size_t wreckIndex, ReactorChargeType type, bool consumed = false);
+    /** Override the 10% random part-loot drop probability (deterministic smoke tests). */
+    void setPartDropChance(float chance) { partDropChance_ = std::clamp(chance, 0.0f, 1.0f); }
+    [[nodiscard]] float partDropChance() const { return partDropChance_; }
+    /** Explicitly assign a lootable mech part onto a wreck (deterministic smoke tests). */
+    void setWreckLootPart(size_t wreckIndex, ItemId partId, bool collected = false);
+
     /** Human-readable label for a piece kind (HUD prompt). */
     [[nodiscard]] static const char* pieceLabel(PieceKind kind);
 
@@ -145,11 +188,15 @@ private:
 
     void ensureScrapMesh() const;
     void ensureRifleMesh() const;
+    void ensureReactorMeshes() const;
+    void recountActiveReactors();
 
     std::vector<SalvageWreck> wrecks_;
     std::vector<SalvagePiece> pieces_;
     std::vector<ExplosionFlash> flashes_;
     bool hasUnsettledPieces_ = false;
+    int activeReactorCount_ = 0;
+    float partDropChance_ = kDefaultPartDropChance;
 
     mutable Mesh scrapMesh_{};
     mutable Material scrapMaterial_{};
@@ -157,6 +204,13 @@ private:
     mutable Mesh rifleMesh_{};
     mutable Material rifleMaterial_{};
     mutable bool rifleMeshReady_ = false;
+    mutable Mesh reactorCavityMesh_{};
+    mutable Mesh reactorCoreMesh_{};
+    mutable Material reactorCavityMat_{};
+    mutable Material reactorShardMat_{};
+    mutable Material reactorCoreMat_{};
+    mutable bool reactorMeshesReady_ = false;
     Shader shader_{};
     Texture2D metalTexture_{};
+    Texture2D weaponTexture_{};
 };

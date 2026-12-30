@@ -37,12 +37,15 @@ public:
     static constexpr float kWallThickness = 1.5f;
 
     explicit Arena(float arenaSize = kArenaSize, float northExtension = 0.0f,
-                   float southExtension = 0.0f);
+                   float southExtension = 0.0f, float eastExtension = 0.0f);
     ~Arena();
 
     [[nodiscard]] float size() const { return arenaSize_; }
     [[nodiscard]] float northExtension() const { return northExtension_; }
     [[nodiscard]] float southExtension() const { return southExtension_; }
+    [[nodiscard]] float eastExtension() const { return eastExtension_; }
+    [[nodiscard]] float minX() const { return -arenaSize_ * 0.5f - eastExtension_; }
+    [[nodiscard]] float maxX() const { return arenaSize_ * 0.5f; }
     [[nodiscard]] float minZ() const { return -arenaSize_ * 0.5f - southExtension_; }
     [[nodiscard]] float maxZ() const { return arenaSize_ * 0.5f + northExtension_; }
 
@@ -80,6 +83,13 @@ public:
     [[nodiscard]] float basementGateOpenFrac() const { return basementGateOpenFrac_; }
     [[nodiscard]] bool inBasementSideRoom(float x, float z, float margin = 0.0f) const;
     [[nodiscard]] bool inBasementAllySideRoom(float x, float z, float margin = 0.0f) const;
+    [[nodiscard]] bool inBasementStorageRoom(float x, float z, float margin = 0.0f) const;
+    [[nodiscard]] bool inBasementCommandRoom(float x, float z, float margin = 0.0f) const;
+    [[nodiscard]] bool inBasementMediumFactoryRoom(float x, float z, float margin = 0.0f) const;
+    /** True when (x, z) lies inside the horizontal footprint of the main basement,
+     *  any excavated side room, or the ramp trench (prevents negative-Y craters/canyons
+     *  elsewhere on the map from triggering underground basement logic). */
+    [[nodiscard]] bool inBasementHorizontalBounds(float x, float z, float margin = 0.0f) const;
 
     /** True when (x, z) falls inside the open street ramp trench into the basement. */
     [[nodiscard]] bool inBasementRampOpening(float x, float z,
@@ -120,6 +130,21 @@ public:
      * exact surface the baked terrain cubes render.
      */
     [[nodiscard]] float hillGroundHeight(const Vector3& pos) const;
+
+    /**
+     * Signed terrain elevation combining sand hills (positive) and blasted
+     * traversable craters (negative bowls down to -22.2u + raised blast rims).
+     */
+    [[nodiscard]] float craterGroundDelta(const Vector3& pos) const;
+    [[nodiscard]] float terrainGroundHeight(const Vector3& pos) const;
+
+    /** Analytical heightfield raycast against the East Wasteland cratered ground. */
+    [[nodiscard]] bool rayHitTerrain(const Ray& ray, float maxDistance,
+                                     float& hitDistOut,
+                                     Vector3* normalOut = nullptr) const;
+
+    /** Blasted impact craters placed in the East Wasteland extension. */
+    [[nodiscard]] const std::vector<CraterSpec>& craters() const { return craters_; }
 
     /**
      * Register building pieces for movement and floor support. Ground-standing
@@ -204,13 +229,28 @@ public:
     [[nodiscard]] bool isBlockedXZAt(const Vector3& position, float radius,
                                      float levelY, float bodyTop = kRobotTopHeight) const;
 
+    /**
+     * Fast bulk ground-layer walkability rasterizer for TacticalMap::rebuildGrid().
+     * Produces identical results to testing isBlockedXZ() on every cell center,
+     * but rasterizes building pieces and shipping containers directly onto only
+     * their overlapped cells and evaluates facility bounds in parallel rows.
+     */
+    void fillGroundWalkableGrid(std::vector<uint8_t>& walkable,
+                                int cellsX, int cellsZ,
+                                float navMinX, float navMinZ, float cellSize,
+                                float radius, float bodyTop = kRobotTopHeight) const;
+
+    /** Pre-build the static spatial ground & basement VAO caches during load. */
+    void prewarmDrawCaches(const LightingSystem* lighting) const;
+
     /** Boundary walls that block aim/laser raycasts. */
     [[nodiscard]] const std::vector<BoundingBox>& obstacles() const { return obstacles_; }
 
     /** Draw ground, roads, boundary walls, and basement (frustum/fog-culled by tile). */
     void draw(const LightingSystem* lighting = nullptr,
               const Vector3* cameraPos = nullptr,
-              const geom::Frustum* frustum = nullptr) const;
+              const geom::Frustum* frustum = nullptr,
+              bool flushImmediately = true) const;
 
     /** Road network bounds for rendering. */
     struct RoadSegment {
@@ -237,14 +277,18 @@ private:
         float sinYaw = 0.0f;
         float top = 0.0f;       // piece top (y) at registration
         float bottom = 0.0f;    // piece bottom (y) at registration
-        bool navOnly = false;   // blocks nav only; bodies pass (walkable via ground height)
-        bool floorSlab = false; // elevated FloorPanel: support/side only, never a ground wall
-        bool sideSolid = false; // upright facade piece: blocks bodies over its y span
+        bool navOnly = false;     // blocks nav only; bodies pass (walkable via ground height)
+        bool floorSlab = false;   // elevated FloorPanel: support/side only, never a ground wall
+        bool walkableTop = false; // walkable top surface (FloorPanel, Foundation, FoundationStep)
+        bool sideSolid = false;   // upright facade piece: blocks bodies over its y span
     };
+
+    [[nodiscard]] float roadSidewalkHeight(const Vector3& pos) const;
 
     static constexpr float kGridCellSize = 24.0f;
 
     void rebuildGrid();
+    void ensureDrawCaches(const LightingSystem* lighting) const;
     void registerBoxInGrid(size_t index);
     [[nodiscard]] const std::vector<size_t>& queryCandidates(const Vector3& pos,
                                                              float radius) const;
@@ -256,7 +300,11 @@ private:
     float arenaSize_ = kArenaSize;
     float northExtension_ = 0.0f;
     float southExtension_ = 0.0f;
-    int gridDim_ = 25;
+    float eastExtension_ = 0.0f;
+    int gridCols_ = 25;
+    int gridRows_ = 25;
+    float gridOriginX_ = -300.0f;
+    float gridOriginZ_ = -300.0f;
     std::vector<std::vector<size_t>> grid_;
     std::vector<BuildingPiece*> rayPieces_;
     std::vector<std::vector<size_t>> rayGrid_;
@@ -267,8 +315,17 @@ private:
     mutable std::vector<int> visitStamp_;
     mutable int queryStamp_ = 0;
 
+    struct BuildingPathFootprint {
+        Vector3 position{};
+        float yaw = 0.0f;
+        float halfX = 6.0f;
+        float halfZ = 6.0f;
+        uint32_t seed = 0u;
+    };
+
     std::vector<RoadSegment> roads_;
     std::vector<GrassPatch> grassPatches_;
+    std::vector<BuildingPathFootprint> buildingPathFootprints_;
 
     /**
      * Static ground cover split into frustum/fog-culled ~300u spatial tiles
@@ -288,6 +345,8 @@ private:
 
     /** Traversable terrain hills (from the city layout). */
     std::vector<HillSpec> hills_;
+    /** Traversable blasted impact craters in the East Wasteland extension. */
+    std::vector<CraterSpec> craters_;
     /** Central underground basement with ramp, fortified gate, and side room. */
     BasementSpec basement_;
     float basementGateOpenFrac_ = 0.0f;

@@ -42,6 +42,7 @@ PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena,
     energyRegenRate = profile.energyRegen;
     maxJumpjetFuel_ = jumpjetFuel_ = profile.maxJumpjetFuel;
     maxDashFuel_ = dashFuel_ = profile.maxDashFuel;
+    dashPart_ = profile.dashPart;
 
     // Sectional health from the chosen chassis profile (SR1 = -30% HP/shield, SR2 = baseline).
     parts[static_cast<int>(RobotPart::Torso)] = {profile.torsoHealth, profile.torsoHealth, false};
@@ -78,10 +79,21 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         yaw = std::atan2(std::sin(yaw), std::cos(yaw));
     }
 
-    // 2. Dash input: Ctrl / Xbox RB + a movement direction ignites a dash
-    //    (grounded or airborne) that locks the normalized movement direction.
-    if (input.dashPressed() && !dashing_ && speedScale() > 0.0f &&
-        dashFuel_ >= kDashFuelCost) {
+    // 2. Hold-to-dash input: holding Ctrl / Xbox RB + a movement direction
+    //    ignites a dash (grounded or airborne) governed by the equipped Dash
+    //    Part's speed, max distance, and dash energy cost. Releasing Ctrl / RB
+    //    stops the dash immediately; holding it carries the robot until max
+    //    distance (spending dash energy proportionally). Even when both legs
+    //    are destroyed, emergency thrusters still allow dashing at half speed.
+    if (dashing_ && (!input.dashHeld() || !canDash())) {
+        dashing_ = false;
+        dashDistTraveled_ = 0.0f;
+        dashEnergySpent_ = 0.0f;
+        dashRegenTimer_ =
+            ((maxDashFuel_ - dashFuel_) / std::max(0.01f, maxDashFuel_)) * kDashCooldown;
+    }
+    if (input.dashPressed() && !dashing_ && canDash() &&
+        dashFuel_ + 1e-4f >= dashPart_.energyCost) {
         const float mx = input.moveX();
         const float mz = input.moveZ();
         if (mx != 0.0f || mz != 0.0f) {
@@ -92,8 +104,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
             dashDir_ = Vector3{(sinY * mz - cosY * mx) / len, 0.0f,
                                (cosY * mz + sinY * mx) / len};
             dashing_ = true;
-            dashTimer_ = kDashDuration;
-            dashFuel_ -= kDashFuelCost;
+            dashDistTraveled_ = 0.0f;
+            dashEnergySpent_ = 0.0f;
         }
     }
 
@@ -129,13 +141,26 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     float moveYaw = rig.pelvisYaw;
     float intendedSpeed = 0.0f;
     if (dashing_) {
-        // Dash movement: the locked direction at 2.5x chassis base speed (SR1 is
-        // +30% faster; leg damage and Leg Circuits still scale it), bypassing
-        // crouch/aim walk modifiers.
-        const float dashSpeed = rig.build().speed * speedBonusScale_ * kDashSpeedScale * speedScale();
-        position.x += dashDir_.x * dashSpeed * dt;
-        position.z += dashDir_.z * dashSpeed * dt;
-        intendedSpeed = dashSpeed;
+        // Dash movement governed by equipped Dash Part (speed, max distance,
+        // energy cost; Leg Circuits scales it; one or both destroyed legs dash
+        // at half speed), bypassing crouch/aim walk modifiers.
+        const float effDashSpeed =
+            dashPart_.speedUnitsPerSec * moveSpeedMultiplier() * dashSpeedScale();
+        const float effMaxDist =
+            dashPart_.maxDistanceUnits * moveSpeedMultiplier() * dashSpeedScale();
+        const float remainingDist = std::max(0.0f, effMaxDist - dashDistTraveled_);
+        const float stepDist = std::min(effDashSpeed * dt, remainingDist);
+        position.x += dashDir_.x * stepDist;
+        position.z += dashDir_.z * stepDist;
+        dashDistTraveled_ += stepDist;
+        const float distFrac = (effMaxDist > 1e-4f) ? (stepDist / effMaxDist) : 1.0f;
+        const float fuelDelta = std::min(
+            dashFuel_,
+            std::min(std::max(0.0f, dashPart_.energyCost - dashEnergySpent_),
+                     dashPart_.energyCost * distFrac));
+        dashFuel_ = std::max(0.0f, dashFuel_ - fuelDelta);
+        dashEnergySpent_ += fuelDelta;
+        intendedSpeed = effDashSpeed;
         moveYaw = std::atan2(dashDir_.x, dashDir_.z);
     } else if (moving) {
         const float len = std::sqrt(moveX * moveX + moveZ * moveZ);
@@ -146,7 +171,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         const float dirX = (sinY * moveZ - cosY * moveX) / len;
         const float dirZ = (cosY * moveZ + sinY * moveX) / len;
         const bool crouchWalking = input.crouchHeld() && grounded_;
-        float speed = rig.build().speed * speedBonusScale_ * speedScale() * throttle;
+        float speed = rig.build().speed * moveSpeedMultiplier() * speedScale() * throttle;
         if (crouchWalking) {
             speed *= kCrouchSpeedScale;
         } else if (input.raiseArms()) {
@@ -191,10 +216,12 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     }
 
     if (dashing_) {
-        dashTimer_ -= dt;
-        if (dashTimer_ <= 0.0f) {
+        const float effMaxDist =
+            dashPart_.maxDistanceUnits * speedBonusScale_ * dashSpeedScale();
+        if (dashDistTraveled_ >= effMaxDist - 1e-4f || dashFuel_ <= 1e-5f) {
             dashing_ = false;
-            dashTimer_ = 0.0f;
+            dashDistTraveled_ = 0.0f;
+            dashEnergySpent_ = 0.0f;
             // Refill resumes as soon as the dash ends proportional to fuel spent.
             dashRegenTimer_ =
                 ((maxDashFuel_ - dashFuel_) / std::max(0.01f, maxDashFuel_)) * kDashCooldown;
@@ -261,6 +288,12 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     const float actualDx = position.x - prevX;
     const float actualDz = position.z - prevZ;
     const float distXZ = std::sqrt(actualDx * actualDx + actualDz * actualDz);
+    actualSpeedUnitsPerSec_ = (dt > 1e-5f) ? (distXZ / dt) : 0.0f;
+    const float speedBlend = 1.0f - std::exp(-14.0f * dt);
+    displaySpeedUnitsPerSec_ += (actualSpeedUnitsPerSec_ - displaySpeedUnitsPerSec_) * speedBlend;
+    if (actualSpeedUnitsPerSec_ < 0.01f && displaySpeedUnitsPerSec_ < 0.08f) {
+        displaySpeedUnitsPerSec_ = 0.0f;
+    }
 
     if (!dashing_ && grounded_ && distXZ > kWalkMoveEpsilon) {
         // Project actual ground motion into pelvis frame so stride direction
@@ -281,8 +314,15 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
             refStanceSpeed *= kAimWalkSpeedScale;
         }
         const float strideScale = RobotRig::walkStrideScale(actualSpeed, refStanceSpeed);
+        const float prevPhase = walkPhase_;
         walkPhase_ += rig.walkPhaseDelta(distXZ, raiseBlend_, forwardWeight, strafeWeight,
                                          strideScale);
+        const int prevStep = static_cast<int>(std::floor((prevPhase + PI * 0.5f) / PI));
+        const int currStep = static_cast<int>(std::floor((walkPhase_ + PI * 0.5f) / PI));
+        if (currStep > prevStep && footstepCallback_) {
+            const bool leftFoot = (currStep & 1) != 0;
+            footstepCallback_(rig.footWorld(leftFoot));
+        }
         if (walkPhase_ > 2.0f * PI * 1000.0f) {
             walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
         }
@@ -301,6 +341,15 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     // Shield hit flash decay.
     if (rig.shieldFlashTimer > 0.0f) {
         rig.shieldFlashTimer = std::max(0.0f, rig.shieldFlashTimer - dt);
+    }
+    // Screen-edge weapon-hit glow decay (green for shield hits, red for body hits).
+    constexpr float kShieldEdgeGlowDuration = 0.55f;
+    constexpr float kBodyEdgeGlowDuration = 0.65f;
+    if (shieldEdgeGlow_ > 0.0f) {
+        shieldEdgeGlow_ = std::max(0.0f, shieldEdgeGlow_ - dt / kShieldEdgeGlowDuration);
+    }
+    if (bodyEdgeGlow_ > 0.0f) {
+        bodyEdgeGlow_ = std::max(0.0f, bodyEdgeGlow_ - dt / kBodyEdgeGlowDuration);
     }
 }
 
@@ -330,19 +379,29 @@ bool PlayerRobot::tryActivateJumpjet() {
 bool PlayerRobot::canJump() const { return speedScale() > 0.0f; }
 
 bool PlayerRobot::canActivateJumpjet() const {
-    return speedScale() >= 1.0f && jumpjetFuel_ > 0.0f;
+    return jumpJetsInstalled_ && speedScale() >= 1.0f && jumpjetFuel_ > 0.0f;
 }
 
 void PlayerRobot::updateVerticalMotion(float dt) {
     // Ground under the feet: the underground basement + access ramp when
-    // below street level, or the highway / walkable building floors / sand
-    // dunes on the surface.
+    // inside the basement footprint below street level, or the highway /
+    // walkable building floors / sand dunes / traversable craters on the surface.
       float ground = 0.0f;
+      const bool inBasementZone =
+          arena_ != nullptr && arena_->inBasementHorizontalBounds(position.x, position.z, 6.0f);
+      const bool undergroundBasement = inBasementZone && position.y < -0.45f;
       if (arena_ != nullptr) {
           ground = arena_->basementGroundHeight(position, position.y, kMaxStepUp, nullptr);
       }
-      if (position.y >= -0.45f &&
+      if (!undergroundBasement &&
           (arena_ == nullptr || !arena_->inBasementRampOpening(position.x, position.z, 0.35f))) {
+          if (arena_ != nullptr) {
+              const float terrain = arena_->terrainGroundHeight(position);
+              if (std::fabs(terrain) > 1e-4f) {
+                  // Signed terrain elevation: hills lift above 0, traversable craters dip below 0.
+                  ground = (ground < -0.01f) ? std::max(ground, terrain) : terrain;
+              }
+          }
           if (highway_ != nullptr) {
               const float h = highway_->groundHeight(position, position.y, kMaxStepUp, nullptr);
               if (h > 1e-4f) ground = std::max(ground, h);
@@ -350,8 +409,6 @@ void PlayerRobot::updateVerticalMotion(float dt) {
           if (arena_ != nullptr) {
               const float f = arena_->floorGroundHeight(position, position.y, kMaxStepUp);
               if (f > 1e-4f) ground = std::max(ground, f);
-              const float hill = arena_->hillGroundHeight(position);
-              if (hill > 1e-4f) ground = std::max(ground, hill);
           }
       }
 
@@ -367,8 +424,8 @@ void PlayerRobot::updateVerticalMotion(float dt) {
 
     verticalVelocity_ -= kJumpGravity * dt;
     if (jumpjetActive_) {
-        verticalVelocity_ += kJumpjetThrust * dt;
-        verticalVelocity_ = std::min(verticalVelocity_, kJumpjetMaxRise);
+        verticalVelocity_ += (kJumpjetThrust * jumpjetThrustScale_) * dt;
+        verticalVelocity_ = std::min(verticalVelocity_, kJumpjetMaxRise * jumpjetThrustScale_);
     } else {
         verticalVelocity_ = std::max(verticalVelocity_, -kJumpTerminalFall);
     }
@@ -425,6 +482,8 @@ void PlayerRobot::respawnAt(const Vector3& spawnPos, float facingYaw,
     rig.visible = true;
     rig.flashTimer = 0.0f;
     rig.shieldFlashTimer = 0.0f;
+    shieldEdgeGlow_ = 0.0f;
+    bodyEdgeGlow_ = 0.0f;
     rig.armDestroyed[0] = false;
     rig.armDestroyed[1] = false;
     rig.legDestroyed[0] = false;
@@ -435,11 +494,14 @@ void PlayerRobot::respawnAt(const Vector3& spawnPos, float facingYaw,
     crouched_ = false;
     jumpjetActive_ = false;
     dashing_ = false;
-    dashTimer_ = 0.0f;
+    dashDistTraveled_ = 0.0f;
+    dashEnergySpent_ = 0.0f;
     dashRegenTimer_ = 0.0f;
     jumpjetRegenTimer_ = 0.0f;
     walkPhase_ = 0.0f;
     raiseBlend_ = 0.0f;
+    actualSpeedUnitsPerSec_ = 0.0f;
+    displaySpeedUnitsPerSec_ = 0.0f;
     rig.setJumpAirborne(false);
     rig.setJumpjetActive(false);
     rig.setCrouched(false);
@@ -463,38 +525,67 @@ void PlayerRobot::respawnAt(const Vector3& spawnPos, float facingYaw,
     shieldRechargeTimer = 0.0f;
     energy = maxEnergy = profile.maxEnergy;
     energyRegenRate = profile.energyRegen;
+    jumpJetsInstalled_ = true;
+    for (int i = 0; i < kRobotPartCount; ++i) rig.partHidden[i] = false;
     applySkills(skills, /*preserveCurrentHp=*/false);
     jumpjetFuel_ = maxJumpjetFuel_;
     dashFuel_ = maxDashFuel_;
     damageSystem_.registerEntity(*this);
 }
 
-void PlayerRobot::applySkills(const SkillSystem& skills, bool preserveCurrentHp) {
+void PlayerRobot::setPartTierBonuses(const RobotPartTiers& tiers, bool preserveCurrentHp) {
+    partTiers_ = tiers;
     const RobotBuild& profile = rig.build();
-    speedBonusScale_ = skills.speedMultiplier();
-    swayScale_ = skills.armSwayMultiplier();
-    dashRegenSpeedScale_ = skills.dashRegenMultiplier();
-    energyRegenRate = profile.energyRegen * skills.energyRegenMultiplier();
+    const auto multFor = [](int tier) {
+        return (tier >= 2) ? RobotPartTiers::kTier2StatMult : 1.0f;
+    };
 
-    const float nextMaxFuel = profile.maxJumpjetFuel * skills.jumpFuelMultiplier();
+    const int t2Legs = (tiers.legL >= 2 ? 1 : 0) + (tiers.legR >= 2 ? 1 : 0);
+    legTierSpeedScale_ = 1.0f + 0.10f * static_cast<float>(t2Legs);
+    jumpjetThrustScale_ = multFor(tiers.jumpJets);
+
+    // Reactor: +20% max energy & +20% energy regen.
+    const float nextMaxEnergy = profile.maxEnergy * multFor(tiers.reactor);
+    if (!preserveCurrentHp && nextMaxEnergy > maxEnergy) {
+        energy = std::min(nextMaxEnergy, energy + (nextMaxEnergy - maxEnergy));
+    } else {
+        energy = std::min(energy, nextMaxEnergy);
+    }
+    maxEnergy = nextMaxEnergy;
+    energyRegenRate = profile.energyRegen * multFor(tiers.reactor) * skillEnergyRegenMult_;
+
+    // Torso shield capacity: +20% with Tier 2 Torso.
+    const float nextMaxShield = profile.shield * multFor(tiers.torso);
+    if (!preserveCurrentHp && nextMaxShield > maxShield) {
+        shield = std::min(nextMaxShield, shield + (nextMaxShield - maxShield));
+    } else {
+        shield = std::min(shield, nextMaxShield);
+    }
+    maxShield = nextMaxShield;
+
+    // Jump jets: +20% max fuel with Tier 2 Jump Jets.
+    const float nextMaxFuel =
+        jumpJetsInstalled_
+            ? (profile.maxJumpjetFuel * multFor(tiers.jumpJets) * skillJumpFuelMult_)
+            : 0.0f;
     if (!preserveCurrentHp && nextMaxFuel > maxJumpjetFuel_) {
         jumpjetFuel_ = std::min(nextMaxFuel, jumpjetFuel_ + (nextMaxFuel - maxJumpjetFuel_));
     } else {
         jumpjetFuel_ = std::min(jumpjetFuel_, nextMaxFuel);
     }
     maxJumpjetFuel_ = nextMaxFuel;
+    if (!jumpJetsInstalled_) jumpjetActive_ = false;
 
-    // Brace Defence (+10% health per point across every body section).
-    const float hpMult = skills.healthMultiplier();
+    // Sectional part max HP: base * partTierMult * skillHpMult.
     float baseMax[static_cast<int>(RobotPart::Count)]{};
-    baseMax[static_cast<int>(RobotPart::Torso)] = profile.torsoHealth;
-    baseMax[static_cast<int>(RobotPart::Head)] = profile.headHealth;
-    baseMax[static_cast<int>(RobotPart::ArmL)] = profile.armHealth;
-    baseMax[static_cast<int>(RobotPart::ArmR)] = profile.armHealth;
-    baseMax[static_cast<int>(RobotPart::LegL)] = profile.legHealth;
-    baseMax[static_cast<int>(RobotPart::LegR)] = profile.legHealth;
+    baseMax[static_cast<int>(RobotPart::Torso)] = profile.torsoHealth * multFor(tiers.torso);
+    baseMax[static_cast<int>(RobotPart::Head)] = profile.headHealth * multFor(tiers.head);
+    baseMax[static_cast<int>(RobotPart::ArmL)] = profile.armHealth * multFor(tiers.armL);
+    baseMax[static_cast<int>(RobotPart::ArmR)] = profile.armHealth * multFor(tiers.armR);
+    baseMax[static_cast<int>(RobotPart::LegL)] = profile.legHealth * multFor(tiers.legL);
+    baseMax[static_cast<int>(RobotPart::LegR)] = profile.legHealth * multFor(tiers.legR);
     for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
-        const float newMax = baseMax[i] * hpMult;
+        const float newMax = baseMax[i] * skillHpMult_;
         PartVitals& pv = parts[i];
         if (!preserveCurrentHp && !pv.destroyed && newMax > pv.max) {
             pv.health = std::min(newMax, pv.health + (newMax - pv.max));
@@ -510,7 +601,22 @@ void PlayerRobot::applySkills(const SkillSystem& skills, bool preserveCurrentHp)
     }
 }
 
+void PlayerRobot::applySkills(const SkillSystem& skills, bool preserveCurrentHp) {
+    speedBonusScale_ = skills.speedMultiplier();
+    swayScale_ = skills.armSwayMultiplier();
+    dashRegenSpeedScale_ = skills.dashRegenMultiplier();
+    skillEnergyRegenMult_ = skills.energyRegenMultiplier();
+    skillJumpFuelMult_ = skills.jumpFuelMultiplier();
+    skillHpMult_ = skills.healthMultiplier();
+    setPartTierBonuses(partTiers_, preserveCurrentHp);
+}
+
 void PlayerRobot::updateJumpjetFuel(float dt) {
+    if (!jumpJetsInstalled_) {
+        jumpjetActive_ = false;
+        jumpjetFuel_ = 0.0f;
+        return;
+    }
     if (jumpjetActive_) {
         jumpjetFuel_ = std::max(0.0f, jumpjetFuel_ - dt);
         jumpjetRegenTimer_ = kJumpjetRegenDelay;
@@ -546,15 +652,28 @@ void PlayerRobot::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     // Whole-body damage has already been applied by DamageSystem (torso-
     // mirrored health). This hook also runs with amount 0 when a shield
     // fully absorbed a section hit: only real body damage flashes red.
-    if (amount > 0.0f && health > 0.0f) rig.flashTimer = kDamageFlashTime;
+    if (amount > 0.0f) {
+        if (health > 0.0f) rig.flashTimer = kDamageFlashTime;
+        if (lastDamageWasWeaponFire && shield <= 0.0f) {
+            bodyEdgeGlow_ = std::min(
+                1.0f, std::max(bodyEdgeGlow_, 0.72f) + std::clamp(amount * 0.014f, 0.14f, 0.32f));
+            shieldEdgeGlow_ = 0.0f;
+        }
+    }
     parts[static_cast<int>(RobotPart::Torso)].health = health;
     if (health <= 0.0f) parts[static_cast<int>(RobotPart::Torso)].destroyed = true;
 }
 
-void PlayerRobot::takeShieldDamage(float /*absorbed*/, const Vector3& /*hitPoint*/) {
+void PlayerRobot::takeShieldDamage(float absorbed, const Vector3& /*hitPoint*/) {
     // Any shield absorption (full or overflow) flashes the green overlay,
     // even when the last shield points are spent by this hit.
-    if (health > 0.0f) rig.shieldFlashTimer = kShieldFlashTime;
+    if (health > 0.0f) {
+        rig.shieldFlashTimer = kShieldFlashTime;
+        if (lastDamageWasWeaponFire && absorbed > 0.0f) {
+            shieldEdgeGlow_ = std::min(
+                1.0f, std::max(shieldEdgeGlow_, 0.68f) + std::clamp(absorbed * 0.012f, 0.12f, 0.30f));
+        }
+    }
 }
 
 void PlayerRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*hitPoint*/) {
@@ -565,6 +684,11 @@ void PlayerRobot::takePartDamage(RobotPart part, float amount, const Vector3& /*
 
     vital.health = std::max(0.0f, vital.health - amount);
     rig.flashTimer = kDamageFlashTime;
+    if (lastDamageWasWeaponFire && shield <= 0.0f) {
+        bodyEdgeGlow_ = std::min(
+            1.0f, std::max(bodyEdgeGlow_, 0.72f) + std::clamp(amount * 0.014f, 0.14f, 0.32f));
+        shieldEdgeGlow_ = 0.0f;
+    }
     if (vital.health > 0.0f) {
         if (part == RobotPart::Torso) health = vital.health;  // torso mirrors overall health
         return;
@@ -605,6 +729,11 @@ float PlayerRobot::speedScale() const {
     if (leftDead && rightDead) return kRobotNoLegSpeedScale;
     if (leftDead || rightDead) return kRobotOneLegSpeedScale;
     return 1.0f;
+}
+
+float PlayerRobot::dashSpeedScale() const {
+    const float walkScale = speedScale();
+    return (walkScale > 0.0f) ? walkScale : robotMove::kNoLegDashSpeedScale;
 }
 
 float PlayerRobot::totalPartsHealth() const {

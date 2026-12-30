@@ -124,6 +124,8 @@ struct Damageable {
     bool isDebris = false;
     /** True while registered in DamageSystem (enables O(1) isAlive()). */
     bool registered = false;
+    /** True when the most recent applyDamage() call came from weapons fire. */
+    bool lastDamageWasWeaponFire = false;
 };
 
 class DamageSystem {
@@ -133,6 +135,13 @@ public:
      * health bars. The entity must outlive its registration.
      */
     void registerEntity(Damageable& entity);
+
+    /** Pre-reserve capacity in the registry hash set and entity vector. */
+    void reserveAdditional(size_t extraCount) {
+        const size_t target = entities_.size() + extraCount;
+        entities_.reserve(target);
+        registered_.reserve(target);
+    }
 
     /**
      * Remove an entity from the registry (e.g. debris chunks that despawn
@@ -153,7 +162,7 @@ public:
      * @returns true if damage was applied
      */
     bool applyDamage(Damageable& entity, float amount, const Vector3& hitPoint = Vector3{},
-                     RobotPart part = RobotPart::None);
+                     RobotPart part = RobotPart::None, bool isWeaponFire = true);
 
     /** Advance shield + energy recharge. Call once per simulated frame. */
     void update(float dt);

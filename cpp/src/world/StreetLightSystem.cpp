@@ -84,6 +84,10 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
 
     for (size_t roadIndex = 0; roadIndex < roads.size(); ++roadIndex) {
         const Arena::RoadSegment& road = roads[roadIndex];
+        // Keep the East Cratered Wasteland extension completely unlit (no street lamps).
+        if (arena != nullptr && road.center.x + road.half.x < -arena->size() * 0.5f + 4.0f) {
+            continue;
+        }
         const bool alongX = road.half.x >= road.half.z;
         const float halfLength = alongX ? road.half.x : road.half.z;
         const float length = halfLength * 2.0f;
@@ -231,14 +235,12 @@ void StreetLightSystem::update(float dt, const Vector3& cameraPos) {
     if (lodRefreshTimer_ > 0.0f) return;
     lodRefreshTimer_ = 0.25f;
 
-    // Radius activation: every lamp within LightingSystem::kStaticLightRadius
-    // of the camera is lit — no nearest-N budget. Lamps stay active to
-    // radius * hysteresis so boundary lamps do not pop; the nearest fill
-    // first only when the shared light pool overflows.
-    const float radiusSq =
-        LightingSystem::kStaticLightRadius * LightingSystem::kStaticLightRadius;
-    const float hysteresis = LightingSystem::kStaticLightRadius *
-                             LightingSystem::kLightHysteresis;
+    // Radius activation: every lamp within 220u of the camera is lit (beyond
+    // 220u dense night fog already fades lamp pools, while emissive lenses
+    // remain visible out to 750u).
+    constexpr float kLampLightRadius = 220.0f;
+    const float radiusSq = kLampLightRadius * kLampLightRadius;
+    const float hysteresis = kLampLightRadius * LightingSystem::kLightHysteresis;
     const float hysteresisSq = hysteresis * hysteresis;
 
     // Deactivate lamps beyond the hysteresis radius.

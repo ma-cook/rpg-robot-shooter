@@ -8,17 +8,19 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "common.hpp"
 #include "rpg/Inventory.hpp"
 #include "world/CityLayout.hpp"
+#include "world/LightingSystem.hpp"
 
 class Arena;
 class CameraController;
-class LightingSystem;
 class PlayerRobot;
+struct BakedSurfaceBuffers;
 
 namespace geom {
 struct Frustum;
@@ -26,16 +28,16 @@ struct Frustum;
 
 class RepairBaySystem {
 public:
-    // Bay geometry dimensions — proportioned specifically for Standard (small)
-    // robots (radius 0.7u, height ~3.25u) with open walk-through portals along
-    // local +/-Z and solid side walls along local +/-X.
-    static constexpr float kHalfLength = 3.8f;      // 7.6u long tunnel
-    static constexpr float kInteriorHalfW = 1.8f;   // 3.6u clear walkway width
-    static constexpr float kWallThickness = 0.9f;   // 0.9u structural side walls
-    static constexpr float kOuterHalfW = kInteriorHalfW + kWallThickness;  // 2.7u
-    static constexpr float kPortalClearH = 4.4f;    // 4.4u interior clearance
-    static constexpr float kOuterHeight = 5.5f;     // 5.5u total gantry height
-    static constexpr float kInteractRange = 5.8f;   // E-key reach for damaged bay
+    // Bay geometry dimensions — large industrial walk-through mech service
+    // gantry with open portals along local +/-Z, heavy armored side walls and
+    // articulated robotic repair arms lining both sides and overhead rails.
+    static constexpr float kHalfLength = 6.4f;       // 12.8u long service bay
+    static constexpr float kInteriorHalfW = 3.1f;    // 6.2u wide interior walkway
+    static constexpr float kWallThickness = 1.35f;   // 1.35u structural side walls
+    static constexpr float kOuterHalfW = kInteriorHalfW + kWallThickness;  // 4.45u (8.9u total width)
+    static constexpr float kPortalClearH = 7.4f;     // 7.4u interior clearance
+    static constexpr float kOuterHeight = 9.2f;      // 9.2u total gantry height
+    static constexpr float kInteractRange = 7.5f;    // E-key reach for damaged bay
 
     // Scrap metal economy & timing rules.
     static constexpr float kFacilityRepairCostTons = 5.0f;
@@ -52,6 +54,9 @@ public:
         /** +1 if player last approached from +forward, -1 if from -forward. */
         float lastApproachSign = -1.0f;
         bool approachKnown = false;
+        mutable std::unique_ptr<StaticCubeMeshCache> staticCache;
+        mutable bool cacheBuilt = false;
+        mutable bool cacheDamaged = true;
     };
 
     struct RepairBreakdown {
@@ -133,10 +138,10 @@ public:
 
     /** Draw 3D repair bay geometry inside the PBR world pass. */
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
-              float timeSec) const;
+              float timeSec, const Vector3* cameraPos = nullptr) const;
 
     /** Draw additive scanner/welding/spark effects (unlit additive pass). */
-    void drawEffects(float timeSec) const;
+    void drawEffects(float timeSec, const Vector3* cameraPos = nullptr) const;
 
     [[nodiscard]] bool isModalOpen() const { return uiMode_ != UiMode::None; }
     [[nodiscard]] UiMode uiMode() const { return uiMode_; }
@@ -179,9 +184,20 @@ private:
     void drawDamagedModal(const Inventory& inventory) const;
     void drawRepairModal(const PlayerRobot& player, const Inventory& inventory) const;
     void drawOperationalBay3D(const Bay& bay, const LightingSystem& lighting,
-                              float timeSec, bool activeRepair) const;
+                              float timeSec, bool activeRepair,
+                              BakedSurfaceBuffers* bakeOut = nullptr) const;
     void drawDamagedBay3D(const Bay& bay, const LightingSystem& lighting,
-                          float timeSec) const;
+                          float timeSec,
+                          BakedSurfaceBuffers* bakeOut = nullptr) const;
+    void drawSideRepairArm(const Bay& bay, const LightingSystem& lighting,
+                           int side, float railZ, float mountY, float timeSec,
+                           bool activeRepair, bool welderTool, float phaseOff) const;
+    void drawOverheadScannerArm(const Bay& bay, const LightingSystem& lighting,
+                                int side, float railZ, float timeSec,
+                                bool activeRepair, float phaseOff) const;
+    [[nodiscard]] Vector3 sideArmTipLocal(int side, float railZ, float mountY,
+                                          float timeSec, bool activeRepair,
+                                          float phaseOff) const;
 
     std::vector<Bay> bays_;
 

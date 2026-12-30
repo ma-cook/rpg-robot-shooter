@@ -49,8 +49,10 @@ AIRobot::AIRobot(DamageSystem& damageSystem, DebrisSystem* debris,
     shield = maxShield = profile.shield;
     energy = maxEnergy = profile.maxEnergy;
     energyRegenRate = profile.energyRegen;
-    jumpjetFuel_ = profile.maxJumpjetFuel;
-    dashFuel_ = profile.maxDashFuel;
+    maxJumpjetFuel_ = profile.maxJumpjetFuel;
+    jumpjetFuel_ = maxJumpjetFuel_;
+    dashPart_ = profile.dashPart;
+    dashFuel_ = canDash() ? profile.maxDashFuel : 0.0f;
 
     // Sectional health from the class profile (heavy has +30% on each part).
     parts[static_cast<int>(RobotPart::Torso)] = {health, health, false};
@@ -92,7 +94,8 @@ void AIRobot::setPatrolWaypoints(std::vector<Vector3> waypoints) {
 void AIRobot::setCompanionMode(bool isCompanion, AllyCommandMode mode,
                                const Vector3& followPos,
                                const Damageable* priorityTarget,
-                               const Vector3& factoryHome) {
+                               const Vector3& factoryHome,
+                               float arrivalRadius) {
     isCompanion_ = isCompanion;
     if (companionMode_ != mode) {
         companionMode_ = mode;
@@ -101,6 +104,7 @@ void AIRobot::setCompanionMode(bool isCompanion, AllyCommandMode mode,
         companionRepathTimer_ = 0.0f;
     }
     companionFollowPos_ = followPos;
+    companionArrivalRadius_ = std::max(1.5f, arrivalRadius);
     companionPriorityTarget_ = priorityTarget;
     companionFactoryHome_ = factoryHome;
     if (isCompanion_) {
@@ -123,7 +127,96 @@ void AIRobot::setJumpJetsInstalled(bool installed) {
         jumpjetFuel_ = 0.0f;
         jumpjetActive_ = false;
     } else if (jumpjetFuel_ <= 0.0f) {
-        jumpjetFuel_ = build().maxJumpjetFuel;
+        jumpjetFuel_ = maxJumpjetFuel_;
+    }
+}
+
+void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
+    partTiers_ = tiers;
+    const RobotBuild& base = buildForClass(build().robotClass);
+    const auto multFor = [](int tier) {
+        return (tier >= 2) ? RobotPartTiers::kTier2StatMult : 1.0f;
+    };
+
+    const auto setPartMax = [&](RobotPart p, float newMax) {
+        PartVitals& pv = parts[static_cast<int>(p)];
+        if (pv.destroyed) {
+            pv.max = newMax;
+            return;
+        }
+        const float ratio = (pv.max > 1e-4f) ? std::clamp(pv.health / pv.max, 0.0f, 1.0f) : 1.0f;
+        pv.max = newMax;
+        pv.health = newMax * ratio;
+    };
+
+    setPartMax(RobotPart::Head, base.headHealth * multFor(tiers.head));
+    setPartMax(RobotPart::Torso, base.torsoHealth * multFor(tiers.torso));
+    setPartMax(RobotPart::ArmL, base.armHealth * multFor(tiers.armL));
+    setPartMax(RobotPart::ArmR, base.armHealth * multFor(tiers.armR));
+    setPartMax(RobotPart::LegL, base.legHealth * multFor(tiers.legL));
+    setPartMax(RobotPart::LegR, base.legHealth * multFor(tiers.legR));
+
+    maxHealth = parts[static_cast<int>(RobotPart::Torso)].max;
+    if (!parts[static_cast<int>(RobotPart::Torso)].destroyed &&
+        !parts[static_cast<int>(RobotPart::Head)].destroyed) {
+        health = parts[static_cast<int>(RobotPart::Torso)].health;
+    }
+
+    const float shieldRatio =
+        (maxShield > 1e-4f) ? std::clamp(shield / maxShield, 0.0f, 1.0f) : 1.0f;
+    maxShield = base.shield * multFor(tiers.torso);
+    shield = maxShield * shieldRatio;
+
+    const float energyRatio =
+        (maxEnergy > 1e-4f) ? std::clamp(energy / maxEnergy, 0.0f, 1.0f) : 1.0f;
+    maxEnergy = base.maxEnergy * multFor(tiers.reactor);
+    energy = maxEnergy * energyRatio;
+    energyRegenRate = base.energyRegen * multFor(tiers.reactor);
+
+    // Legs: +10% movement speed per Tier 2 leg (+20% with both legs Tier 2).
+    const int t2Legs = (tiers.legL >= 2 ? 1 : 0) + (tiers.legR >= 2 ? 1 : 0);
+    legTierSpeedScale_ = 1.0f + 0.10f * static_cast<float>(t2Legs);
+
+    // Jump Jets: +20% fuel capacity and +20% vertical thrust.
+    const float jetMult = multFor(tiers.jumpJets);
+    maxJumpjetFuel_ = base.maxJumpjetFuel * jetMult;
+    jumpjetThrustScale_ = jetMult;
+    if (jumpJetsInstalled_) {
+        jumpjetFuel_ = maxJumpjetFuel_;
+    }
+
+    // Dash Unit: +20% speed, +20% distance, -20% energy cost.
+    if (base.robotClass == RobotClass::Titan) {
+        dashPart_ = dashPartSpecNone();
+    } else if (base.robotClass == RobotClass::ScoutSR1) {
+        dashPart_ = (tiers.dash >= 2) ? dashPartSpecSR1T2() : dashPartSpecSR1();
+    } else {
+        dashPart_ = (tiers.dash >= 2) ? dashPartSpecSR2T2() : dashPartSpecSR2();
+    }
+
+    // Hand Weapons: +20% damage, +20% range, -20% laser energy cost.
+    const float weapMult = multFor(tiers.handWeapon);
+    const bool rifle = base.weaponLoadout == WeaponLoadout::TwoHandedRifle;
+    const bool rightPistol =
+        base.weaponLoadout == WeaponLoadout::DualPistols ||
+        base.weaponLoadout == WeaponLoadout::TwoHandedPistol;
+    const bool leftPistol = base.weaponLoadout == WeaponLoadout::DualPistols;
+    if (rifle || rightPistol || leftPistol) {
+        rig.setEquippedHandWeapons(rightPistol, leftPistol, rifle,
+                                   base.weaponRange * weapMult,
+                                   base.weaponDamage * weapMult);
+    }
+    handWeaponEnergyCost_ =
+        (tiers.handWeapon >= 2) ? (kLaserCostPerBolt * RobotPartTiers::kTier2CostMult) : -1.0f;
+}
+
+void AIRobot::setReactorSeekTarget(std::optional<Vector3> target) {
+    if (target.has_value()) {
+        reactorSeekActive_ = true;
+        reactorSeekPos_ = *target;
+        activeTimer_ = std::max(activeTimer_, 1.5f);
+    } else {
+        reactorSeekActive_ = false;
     }
 }
 
@@ -151,6 +244,10 @@ void AIRobot::onFireShoulderTurret(std::function<void(const LaserShot&)> callbac
 
 void AIRobot::onFireMissile(std::function<void(const MissileLaunchEvent&)> callback) {
     if (callback) missileCallbacks_.push_back(std::move(callback));
+}
+
+void AIRobot::onFootstep(std::function<void(const Vector3& footPos)> callback) {
+    if (callback) footstepCallbacks_.push_back(std::move(callback));
 }
 
 void AIRobot::notifyHostileShot(const Vector3& shotPosition, int sourceTeam) {
@@ -235,7 +332,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         if (thinkAccumulator_ < 0.0f) thinkAccumulator_ = 0.0f;
         const AiSelfSnapshot self{
             position, yaw, health, maxHealth, shield, maxShield, speedScale(), teamId,
-            this, grounded_, dashing_, position.y > 0.5f, dashFuel_, jumpjetFuel_,
+            this, grounded_, dashing_, position.y > 0.5f, canDash() ? dashFuel_ : 0.0f, jumpjetFuel_,
             build().radius, build().weaponRange, build().robotClass,
             (build().shoulderRocketRight || build().shoulderRocketLeft) &&
                 rocketCooldownTimer_ <= 0.0f,
@@ -257,7 +354,9 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         companionRepathTimer_ = std::max(0.0f, companionRepathTimer_ - dt);
 
         const Vector3 eyePos = rig.eyeWorld();
-        const float engageRange = std::max(build().weaponRange, 200.0f);
+        const float engageRange = build().shoulderArtillery
+                                      ? 500.0f
+                                      : std::max(build().weaponRange, 200.0f);
         const auto pickTargetAim = [&](const AiTargetSnapshot& t) -> Vector3 {
             static constexpr RobotPart kOrder[6] = {
                 RobotPart::Torso, RobotPart::Head, RobotPart::ArmL,
@@ -298,8 +397,11 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
             Vector3 steer = dest;
             if (useNav && tacticalMap_ != nullptr && tacticalMap_->ready() &&
                 position.y >= -6.0f && dest.y >= -6.0f) {
-                if (companionRepathTimer_ <= 0.0f || companionNavPath_.empty()) {
-                    companionRepathTimer_ = 1.25f;
+                const bool staleGoal =
+                    !companionNavPath_.empty() &&
+                    Vector3Distance(companionNavPath_.back(), dest) > 10.0f;
+                if (companionRepathTimer_ <= 0.0f || companionNavPath_.empty() || staleGoal) {
+                    companionRepathTimer_ = 0.85f;
                     companionNavPath_.clear();
                     companionNavIdx_ = 0;
                     const Vector3 snapped =
@@ -339,11 +441,17 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                 const float dTarget = Vector3Distance(position, chosenTarget->position);
                 if (companionFireCooldown_ <= 0.0f && dTarget <= build().weaponRange) {
                     compIntent.fire = true;
-                    companionFireCooldown_ = 0.26f;
+                    companionFireCooldown_ =
+                        (build().weaponLoadout == WeaponLoadout::DualGatlings) ? 0.0f : 0.26f;
                 }
                 if (dTarget >= 16.0f && dTarget <= 200.0f && rocketCooldownTimer_ <= 0.0f &&
                     (build().shoulderRocketRight || build().shoulderRocketLeft)) {
                     compIntent.fireRocket = true;
+                }
+                if (build().shoulderArtillery && artilleryCooldownTimer_ <= 0.0f &&
+                    dTarget >= 28.0f && dTarget <= 500.0f) {
+                    compIntent.fireArtillery = true;
+                    compIntent.artilleryTarget = chosenTarget->position;
                 }
             } else {
                 const float sweep = yaw + 0.32f * dt;
@@ -383,12 +491,12 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                 position, Vector3{lookDir.x * 24.0f, build().shoulderY, lookDir.z * 24.0f});
             compIntent.armRaise = 0.0f;
         } else {
-            // FOLLOW MODE: follow player across rooms/ramp/city while attacking targets in range.
+            // FOLLOW MODE: follow player (or formation slot) while attacking targets in range.
             const bool allyUnderground = position.y < -6.0f;
             const bool playerUnderground = companionFollowPos_.y < -6.0f;
             const float distToPlayer = Vector3Distance(position, companionFollowPos_);
             const bool needMove =
-                (allyUnderground != playerUnderground) || (distToPlayer > 11.5f);
+                (allyUnderground != playerUnderground) || (distToPlayer > companionArrivalRadius_);
             if (needMove) {
                 Vector3 goal = companionFollowPos_;
                 bool useSurfaceNav = false;
@@ -416,17 +524,52 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                 compIntent.moveDir = steerTowardPoint(goal, useSurfaceNav);
             }
 
+            // Friendly formation separation: keep squad wingmen from crowding
+            // or clipping shoulders while marching or holding formation slots.
+            Vector3 sep{};
+            constexpr float kAllySepDist = 7.5f;
+            for (const AiTargetSnapshot& cand : targets) {
+                if (cand.entity == nullptr || cand.dead || cand.entity == this ||
+                    cand.teamId != teamId) {
+                    continue;
+                }
+                const float dx = position.x - cand.position.x;
+                const float dz = position.z - cand.position.z;
+                const float dSq = dx * dx + dz * dz;
+                if (dSq > 1e-4f && dSq < kAllySepDist * kAllySepDist) {
+                    const float d = std::sqrt(dSq);
+                    const float push = (kAllySepDist - d) / kAllySepDist;
+                    sep.x += (dx / d) * push;
+                    sep.z += (dz / d) * push;
+                }
+            }
+            const float sepLen = Vector3Length(sep);
+            if (sepLen > 1e-3f) {
+                if (needMove) {
+                    compIntent.moveDir = Vector3Normalize(
+                        Vector3Add(compIntent.moveDir, Vector3Scale(sep, 0.85f)));
+                } else if (sepLen > 0.25f) {
+                    compIntent.moveDir = Vector3Scale(sep, 1.0f / sepLen);
+                }
+            }
+
             if (chosenTarget != nullptr) {
                 compIntent.aimPoint = pickTargetAim(*chosenTarget);
                 compIntent.armRaise = 1.0f;
                 const float dTarget = Vector3Distance(position, chosenTarget->position);
                 if (companionFireCooldown_ <= 0.0f && dTarget <= build().weaponRange) {
                     compIntent.fire = true;
-                    companionFireCooldown_ = 0.28f;
+                    companionFireCooldown_ =
+                        (build().weaponLoadout == WeaponLoadout::DualGatlings) ? 0.0f : 0.28f;
                 }
                 if (dTarget >= 16.0f && dTarget <= 200.0f && rocketCooldownTimer_ <= 0.0f &&
                     (build().shoulderRocketRight || build().shoulderRocketLeft)) {
                     compIntent.fireRocket = true;
+                }
+                if (build().shoulderArtillery && artilleryCooldownTimer_ <= 0.0f &&
+                    dTarget >= 28.0f && dTarget <= 500.0f) {
+                    compIntent.fireArtillery = true;
+                    compIntent.artilleryTarget = chosenTarget->position;
                 }
             } else if (Vector3LengthSqr(compIntent.moveDir) > 1e-4f) {
                 compIntent.aimPoint = Vector3Add(
@@ -443,7 +586,31 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
 
         cachedIntent_ = compIntent;
         hasThinkIntent_ = true;
-        applyIntent(cachedIntent_, dt);
+        // Nearby fallen glowing reactor: walk directly over the cracked torso and
+    // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
+    if (reactorSeekActive_ && health > 0.0f) {
+        const float dx = reactorSeekPos_.x - position.x;
+        const float dz = reactorSeekPos_.z - position.z;
+        const float distXz = std::sqrt(dx * dx + dz * dz);
+        const float crouchReach = std::max(2.6f, build().radius + 1.2f);
+        if (distXz <= crouchReach) {
+            cachedIntent_.moveDir = Vector3{};
+            cachedIntent_.crouch = true;
+            cachedIntent_.dash = false;
+            cachedIntent_.jump = false;
+            cachedIntent_.jetting = false;
+        } else {
+            cachedIntent_.moveDir = Vector3{dx / distXz, 0.0f, dz / distXz};
+            cachedIntent_.crouch = false;
+            cachedIntent_.dash = false;
+        }
+    }
+
+    applyIntent(cachedIntent_, dt);
+        if (build().shoulderTurret &&
+            companionMode_ != AllyCommandMode::ReturningToFactory) {
+            updateShoulderTurret(dt, targets);
+        }
         if (rig.hasAnyShoulderMissile() &&
             companionMode_ != AllyCommandMode::ReturningToFactory) {
             updateShoulderMissiles(dt, targets);
@@ -538,6 +705,26 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         }
     }
 
+    // Nearby fallen glowing reactor: walk directly over the cracked torso and
+    // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
+    if (reactorSeekActive_ && health > 0.0f) {
+        const float dx = reactorSeekPos_.x - position.x;
+        const float dz = reactorSeekPos_.z - position.z;
+        const float distXz = std::sqrt(dx * dx + dz * dz);
+        const float crouchReach = std::max(2.6f, build().radius + 1.2f);
+        if (distXz <= crouchReach) {
+            cachedIntent_.moveDir = Vector3{};
+            cachedIntent_.crouch = true;
+            cachedIntent_.dash = false;
+            cachedIntent_.jump = false;
+            cachedIntent_.jetting = false;
+        } else {
+            cachedIntent_.moveDir = Vector3{dx / distXz, 0.0f, dz / distXz};
+            cachedIntent_.crouch = false;
+            cachedIntent_.dash = false;
+        }
+    }
+
     applyIntent(cachedIntent_, dt);
     if (build().shoulderTurret) {
         updateShoulderTurret(dt, targets);
@@ -623,14 +810,15 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         }
     }
 
-    // 1. Dash ignition: a movement direction is required; the charge is spent
-    //    at ignition and the direction locks for the dash duration.
-    if (intent.dash && !dashing_ && speedScale() > 0.0f &&
-        dashFuel_ >= robotMove::kDashFuelCost && moveLength > 1e-5f) {
+    // 1. Dash ignition: governed by the robot's Dash Part (SR1 = Vector Dash,
+    //    SR2/Medium/Large = SR2 Dash Drive, Titan = disabled). Robots whose
+    //    legs are destroyed can still dash at half speed.
+    if (intent.dash && !dashing_ && canDash() &&
+        dashFuel_ + 1e-4f >= dashPart_.energyCost && moveLength > 1e-5f) {
         dashing_ = true;
-        dashTimer_ = robotMove::kDashDuration;
+        dashDistTraveled_ = 0.0f;
         dashDir_ = move;
-        dashFuel_ -= robotMove::kDashFuelCost;
+        dashFuel_ = std::max(0.0f, dashFuel_ - dashPart_.energyCost);
     }
 
     // 2. Jump edge while grounded; jetting sustains (and ignites) airborne.
@@ -650,12 +838,17 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     const float prevX = position.x;
     const float prevZ = position.z;
     float intendedSpeed = 0.0f;
-    if (dashing_ && speedScale() > 0.0f) {
-        intendedSpeed = build().speed * robotMove::kDashSpeedScale * speedScale();
-        position.x += dashDir_.x * intendedSpeed * dt;
-        position.z += dashDir_.z * intendedSpeed * dt;
+    if (dashing_ && canDash()) {
+        const float effDashSpeed = dashPart_.speedUnitsPerSec * dashSpeedScale();
+        const float effMaxDist = dashPart_.maxDistanceUnits * dashSpeedScale();
+        const float stepDist = std::min(effDashSpeed * dt,
+                                        std::max(0.0f, effMaxDist - dashDistTraveled_));
+        intendedSpeed = effDashSpeed;
+        position.x += dashDir_.x * stepDist;
+        position.z += dashDir_.z * stepDist;
+        dashDistTraveled_ += stepDist;
     } else if (speedScale() > 0.0f && Vector3LengthSqr(move) > 1e-6f) {
-        float speed = build().speed * speedScale();
+        float speed = build().speed * legTierSpeedScale_ * speedScale();
         if (crouching_) speed *= robotMove::kCrouchSpeedScale;
         intendedSpeed = speed;
         position.x += move.x * intendedSpeed * dt;
@@ -695,14 +888,14 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     }
 
     if (dashing_) {
-        dashTimer_ -= dt;
-        if (dashTimer_ <= 0.0f) {
+        const float effMaxDist = dashPart_.maxDistanceUnits * dashSpeedScale();
+        if (!canDash() || dashDistTraveled_ >= effMaxDist - 1e-4f) {
             dashing_ = false;
-            dashTimer_ = 0.0f;
+            dashDistTraveled_ = 0.0f;
             // Refill resumes as soon as the dash ends proportional to fuel spent.
+            const float maxDash = std::max(0.01f, build().maxDashFuel);
             dashRegenTimer_ =
-                ((robotMove::kDashFuelMax - dashFuel_) / robotMove::kDashFuelMax) *
-                robotMove::kDashCooldown;
+                ((maxDash - dashFuel_) / maxDash) * robotMove::kDashCooldown;
         }
     }
 
@@ -837,8 +1030,15 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
                 build().speed * (crouching_ ? robotMove::kCrouchSpeedScale : 1.0f);
             const float strideScale =
                 RobotRig::walkStrideScale(actualSpeed, refStanceSpeed);
+            const float prevPhase = walkPhase_;
             walkPhase_ += rig.walkPhaseDelta(distXZ, raiseBlend_, forwardWeight,
                                              strafeWeight, strideScale);
+            const int prevStep = static_cast<int>(std::floor((prevPhase + PI * 0.5f) / PI));
+            const int currStep = static_cast<int>(std::floor((walkPhase_ + PI * 0.5f) / PI));
+            if (currStep > prevStep && !footstepCallbacks_.empty()) {
+                const Vector3 footPos = rig.footWorld((currStep & 1) != 0);
+                for (auto& cb : footstepCallbacks_) cb(footPos);
+            }
             if (walkPhase_ > 2.0f * PI * 1000.0f) {
                 walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
             }
@@ -1085,6 +1285,8 @@ void AIRobot::fireSingleGatlingBolt() {
         (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale * 0.7f,
         (static_cast<float>(GetRandomValue(-100, 100)) / 100.0f) * jitterScale,
     };
+    const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
+    const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
     const LaserShot shot{
         useLeft ? muzzle : Vector3{},
         useLeft ? Vector3{} : muzzle,
@@ -1097,8 +1299,10 @@ void AIRobot::fireSingleGatlingBolt() {
         false,
         false,
         b.weaponRange,
-        b.weaponDamage,
+        b.weaponDamage * laserMult,
         kGatlingEnergyCost,
+        LaserWeaponKind::Gatling,
+        laserTier,
     };
     for (const auto& callback : fireCallbacks_) {
         callback(shot);
@@ -1229,6 +1433,8 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
     if (shoulderTurretCooldownTimer_ <= 0.0f && !shoulderTurretCallbacks_.empty() &&
         yawErr < 0.24f && pitchErr < 0.24f &&
         rig.canShoulderTurretFireAt(targetAim)) {
+        const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
+        const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
         const LaserShot shot{
             rig.shoulderTurretMuzzleWorld(false),  // left rifle barrel
             rig.shoulderTurretMuzzleWorld(true),   // right rifle barrel
@@ -1241,8 +1447,10 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
             false,
             false,
             LaserSystem::kRifleRange,
-            LaserSystem::kRifleDamage,
+            LaserSystem::kRifleDamage * laserMult,
             0.0f,  // independent turret runs on its own auxiliary capacitor
+            LaserWeaponKind::Rifle,
+            laserTier,
         };
         shoulderTurretCooldownTimer_ = kShoulderTurretCooldown;
         for (const auto& cb : shoulderTurretCallbacks_) {
@@ -1277,11 +1485,14 @@ void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapsho
     const AiTargetSnapshot* lockedSnap = nullptr;
     bool trackedValid = false;
 
+    const float maxMslRange =
+        (partTiers_.shoulderMissile >= 2) ? RocketSystem::kMissileT2MaxRange
+                                          : RocketSystem::kMissileMaxRange;
     for (const AiTargetSnapshot& cand : targets) {
         if (cand.entity == nullptr || cand.dead || cand.teamId == teamId) continue;
         const Vector3 chest = Vector3Add(cand.position, Vector3{0.0f, cand.torsoHeight, 0.0f});
         const float dist = Vector3Distance(eyePos, chest);
-        const bool inRange = dist <= RocketSystem::kMissileMaxRange && dist >= 6.0f;
+        const bool inRange = dist <= maxMslRange && dist >= 6.0f;
 
         if (cand.entity == missileLock_.target) {
             if (inRange) {
@@ -1342,7 +1553,9 @@ void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapsho
             });
         }
 
-        missileCooldownTimer_ = RocketSystem::kMissileCooldown;
+        missileCooldownTimer_ =
+            (partTiers_.shoulderMissile >= 2) ? RocketSystem::kMissileT2Cooldown
+                                              : RocketSystem::kMissileCooldown;
         rig.shoulderMissileLoaded = false;
         missileLock_.reset();
         for (const auto& cb : missileCallbacks_) {
@@ -1359,7 +1572,9 @@ void AIRobot::fireShoulderRocket() {
     const bool fireLeft = build().shoulderRocketLeft;
     if (!fireRight && !fireLeft) return;
 
-    rocketCooldownTimer_ = kShoulderRocketCooldown;
+    rocketCooldownTimer_ =
+        kShoulderRocketCooldown *
+        (partTiers_.shoulderRocket >= 2 ? RobotPartTiers::kTier2CostMult : 1.0f);
     rig.shoulderRocketLoaded = false;
 
     const auto launchPod = [&](bool rightSide) {
@@ -1398,15 +1613,25 @@ bool AIRobot::tryActivateJumpjet() {
 }
 
 void AIRobot::updateVerticalMotion(float dt) {
-    // Ground under the feet: basement + ramp when underground, or highway /
-    // walkable building floors / sand dunes on the surface (same as player).
+    // Ground under the feet: basement + ramp when inside basement footprint
+    // below street level, or highway / walkable building floors / sand dunes /
+    // traversable craters on the surface (same as player).
     float ground = 0.0f;
+    const bool inBasementZone =
+        arena_ != nullptr && arena_->inBasementHorizontalBounds(position.x, position.z, 6.0f);
+    const bool undergroundBasement = inBasementZone && position.y < -0.45f;
     if (arena_ != nullptr) {
         ground = arena_->basementGroundHeight(position, position.y,
                                               robotMove::kMaxStepUp, nullptr);
     }
-    if (position.y >= -0.45f &&
+    if (!undergroundBasement &&
         (arena_ == nullptr || !arena_->inBasementRampOpening(position.x, position.z, 0.35f))) {
+        if (arena_ != nullptr) {
+            const float terrain = arena_->terrainGroundHeight(position);
+            if (std::fabs(terrain) > 1e-4f) {
+                ground = (ground < -0.01f) ? std::max(ground, terrain) : terrain;
+            }
+        }
         if (highway_ != nullptr) {
             const float h = highway_->groundHeight(position, position.y,
                                                    robotMove::kMaxStepUp, nullptr);
@@ -1416,8 +1641,6 @@ void AIRobot::updateVerticalMotion(float dt) {
             const float f = arena_->floorGroundHeight(position, position.y,
                                                       robotMove::kMaxStepUp);
             if (f > 1e-4f) ground = std::max(ground, f);
-            const float hill = arena_->hillGroundHeight(position);
-            if (hill > 1e-4f) ground = std::max(ground, hill);
         }
     }
 
@@ -1433,8 +1656,9 @@ void AIRobot::updateVerticalMotion(float dt) {
 
     verticalVelocity_ -= robotMove::kJumpGravity * dt;
     if (jumpjetActive_) {
-        verticalVelocity_ += robotMove::kJumpjetThrust * dt;
-        verticalVelocity_ = std::min(verticalVelocity_, robotMove::kJumpjetMaxRise);
+        verticalVelocity_ += (robotMove::kJumpjetThrust * jumpjetThrustScale_) * dt;
+        verticalVelocity_ =
+            std::min(verticalVelocity_, robotMove::kJumpjetMaxRise * jumpjetThrustScale_);
     } else {
         verticalVelocity_ = std::max(verticalVelocity_, -robotMove::kJumpTerminalFall);
     }
@@ -1490,7 +1714,7 @@ void AIRobot::updateJumpjetFuel(float dt) {
     if (jumpjetRegenTimer_ > 0.0f) {
         jumpjetRegenTimer_ = std::max(0.0f, jumpjetRegenTimer_ - dt);
     }
-    const float maxJet = build().maxJumpjetFuel;
+    const float maxJet = maxJumpjetFuel_;
     if (jumpjetRegenTimer_ <= 0.0f && jumpjetFuel_ < maxJet) {
         jumpjetFuel_ =
             std::min(maxJet, jumpjetFuel_ + robotMove::kJumpjetRegenRate * dt);
@@ -1498,9 +1722,19 @@ void AIRobot::updateJumpjetFuel(float dt) {
 }
 
 void AIRobot::updateDashFuel(float dt) {
+    if (!canDash()) {
+        dashFuel_ = 0.0f;
+        dashRegenTimer_ = 0.0f;
+        return;
+    }
     if (dashing_) return;  // fuel refills continuously once a dash ends
 
     const float maxDash = build().maxDashFuel;
+    if (maxDash <= 1e-4f) {
+        dashFuel_ = 0.0f;
+        dashRegenTimer_ = 0.0f;
+        return;
+    }
     if (dashFuel_ < maxDash) {
         dashFuel_ = std::min(
             maxDash,
@@ -1587,6 +1821,11 @@ float AIRobot::speedScale() const {
     return 1.0f;
 }
 
+float AIRobot::dashSpeedScale() const {
+    const float walkScale = speedScale();
+    return (walkScale > 0.0f) ? walkScale : robotMove::kNoLegDashSpeedScale;
+}
+
 float AIRobot::totalPartsHealth() const {
     float total = 0.0f;
     for (const PartVitals& vital : parts) total += vital.health;
@@ -1610,6 +1849,8 @@ void AIRobot::fire() {
                         : (rightAlive && rig.handWeaponVisible[1]);
     if (!fireLeftSlot && !fireRightSlot && !hasShoulderLasers) return;
 
+    const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
+    const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
     const LaserShot shot{
         rig.muzzleWorld(true),
         rig.muzzleWorld(false),
@@ -1622,7 +1863,10 @@ void AIRobot::fire() {
         hasShoulderLasers,
         hasShoulderLasers,
         b.weaponRange,
-        b.weaponDamage,
+        b.weaponDamage * laserMult,
+        handWeaponEnergyCost_,
+        LaserWeaponKind::Handgun,
+        laserTier,
     };
     for (const auto& callback : fireCallbacks_) {
         callback(shot);

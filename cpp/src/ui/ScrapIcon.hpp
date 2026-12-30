@@ -262,7 +262,7 @@ inline void drawSteelIcon(float x, float y, float size, Color tint = WHITE) {
                std::max(1.0f, s * 0.05f), bright);
 }
 
-/** Crisp 2D vector icon for a salvageable Mech Part (kind: 0=Head, 1=Torso, 2=Arm, 3=Leg, 4=Reactor, 5=JumpJets). */
+/** Crisp 2D vector icon for a salvageable Mech Part (kind: 0=Head, 1=Torso, 2=Arm, 3=Leg, 4=Reactor, 5=JumpJets, 6=DashDrive). */
 inline void drawMechPartIcon(int kind, float x, float y, float size, Color accent) {
     const float s = std::max(12.0f, size);
     const float cx = x + s * 0.5f;
@@ -300,6 +300,21 @@ inline void drawMechPartIcon(int kind, float x, float y, float size, Color accen
             DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.36f, dark);
             DrawCircleLines(static_cast<int>(cx), static_cast<int>(cy), s * 0.34f, steel);
             DrawCircle(static_cast<int>(cx), static_cast<int>(cy), s * 0.18f, accent);
+            break;
+        case 6:  // DashDrive (horizontal twin vector thruster + double speed chevrons)
+            DrawRectangleRounded(Rectangle{cx - s * 0.34f, cy - s * 0.24f, s * 0.42f, s * 0.48f}, 0.18f, 4, steel);
+            DrawRectangle(static_cast<int>(cx - s * 0.26f), static_cast<int>(cy - s * 0.14f),
+                          static_cast<int>(s * 0.26f), static_cast<int>(s * 0.10f), dark);
+            DrawRectangle(static_cast<int>(cx - s * 0.26f), static_cast<int>(cy + s * 0.04f),
+                          static_cast<int>(s * 0.26f), static_cast<int>(s * 0.10f), dark);
+            // Forward speed chevrons
+            DrawTriangle(Vector2{cx + s * 0.36f, cy},
+                         Vector2{cx + s * 0.12f, cy - s * 0.24f},
+                         Vector2{cx + s * 0.12f, cy + s * 0.24f}, accent);
+            DrawLineEx(Vector2{cx - s * 0.36f, cy - s * 0.10f},
+                       Vector2{cx - s * 0.14f, cy - s * 0.10f}, std::max(1.5f, s * 0.07f), accent);
+            DrawLineEx(Vector2{cx - s * 0.36f, cy + s * 0.10f},
+                       Vector2{cx - s * 0.14f, cy + s * 0.10f}, std::max(1.5f, s * 0.07f), accent);
             break;
         default:  // JumpJets
             DrawRectangle(static_cast<int>(cx - s * 0.28f), static_cast<int>(cy - s * 0.28f),

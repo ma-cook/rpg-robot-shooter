@@ -77,10 +77,11 @@ void NorthFrontierSystem::shutdown(LightingSystem* lighting) {
 }
 
 void NorthFrontierSystem::configure(const NorthFrontierSpec& spec, float arenaSize,
-                                    LightingSystem* lighting) {
+                                    LightingSystem* lighting, float eastExtension) {
     shutdown(lighting);
     spec_ = spec;
     arenaSize_ = arenaSize;
+    eastExtension_ = std::max(0.0f, eastExtension);
     if (!spec_.enabled) return;
     buildGeometry(lighting);
 }
@@ -99,17 +100,19 @@ bool NorthFrontierSystem::onBridgeDeck(float x, float z, float margin) const {
 }
 
 void NorthFrontierSystem::buildGeometry(LightingSystem* lighting) {
-    const float halfX = arenaSize_ * 0.5f;
+    const float minX = -arenaSize_ * 0.5f - eastExtension_;
+    const float maxX = arenaSize_ * 0.5f;
     compoundBounds_ = BoundingBox{
-        Vector3{-halfX - 4.0f, spec_.canyonFloorY - 4.0f, spec_.southRimZ - 14.0f},
-        Vector3{ halfX + 4.0f, 185.0f, spec_.northLimitZ + 6.0f}};
+        Vector3{minX - 4.0f, spec_.canyonFloorY - 4.0f, spec_.southRimZ - 14.0f},
+        Vector3{maxX + 4.0f, 185.0f, spec_.northLimitZ + 6.0f}};
     buildCanyon(lighting);
     buildIndustrialBridge(lighting);
     buildMountainRangeAndBlockedTunnel(lighting);
 }
 
 void NorthFrontierSystem::buildCanyon(LightingSystem* lighting) {
-    const float halfX = arenaSize_ * 0.5f;
+    const float minX = -arenaSize_ * 0.5f - eastExtension_;
+    const float maxX = arenaSize_ * 0.5f;
     const float zSouth = spec_.southRimZ;      // 632
     const float zNorth = spec_.northRimZ;      // 768
     const float floorY = spec_.canyonFloorY;   // -42
@@ -124,12 +127,12 @@ void NorthFrontierSystem::buildCanyon(LightingSystem* lighting) {
             VisualBox{center, size, col, surf, yaw, pitch, roll, taper, emissive});
     };
 
-    // 1. Deep rocky canyon floor slabs (spanning full E-W across the map).
+    // 1. Deep rocky canyon floor slabs (spanning full E-W across the map including east extension).
     const float canyonMidZ = (zSouth + zNorth) * 0.5f;
     const float canyonW = zNorth - zSouth;
     constexpr float kFloorChunk = 120.0f;
-    for (float x0 = -halfX; x0 < halfX - 1.0f; x0 += kFloorChunk) {
-        const float x1 = std::min(halfX, x0 + kFloorChunk);
+    for (float x0 = minX; x0 < maxX - 1.0f; x0 += kFloorChunk) {
+        const float x1 = std::min(maxX, x0 + kFloorChunk);
         addVis(Vector3{(x0 + x1) * 0.5f, floorY - 1.0f, canyonMidZ},
                Vector3{x1 - x0 + 0.5f, 2.0f, canyonW + 8.0f}, kCanyonFloor,
                SurfaceKind::Sand);
@@ -140,8 +143,8 @@ void NorthFrontierSystem::buildCanyon(LightingSystem* lighting) {
     // with deterministic organic jagged crags so the canyon looks natural & deep.
     constexpr float kCliffStep = 36.0f;
     int colIdx = 0;
-    for (float x0 = -halfX; x0 < halfX - 1.0f; x0 += kCliffStep, ++colIdx) {
-        const float x1 = std::min(halfX, x0 + kCliffStep);
+    for (float x0 = minX; x0 < maxX - 1.0f; x0 += kCliffStep, ++colIdx) {
+        const float x1 = std::min(maxX, x0 + kCliffStep);
         const float cx = (x0 + x1) * 0.5f;
         const float cw = (x1 - x0) + 1.5f;
         const uint32_t sS = 0x4100u + static_cast<uint32_t>(colIdx) * 197u;
@@ -192,8 +195,8 @@ void NorthFrontierSystem::buildCanyon(LightingSystem* lighting) {
     //    clipping under the plateau slabs) + rim concrete safety guardwalls
     //    outside the bridge opening (|x| > bridgeHalfWidth).
     for (const int side : {-1, 1}) {
-        const float xA = (side < 0) ? -halfX : (bHalf + 1.0f);
-        const float xB = (side < 0) ? -(bHalf + 1.0f) : halfX;
+        const float xA = (side < 0) ? minX : (bHalf + 1.0f);
+        const float xB = (side < 0) ? -(bHalf + 1.0f) : maxX;
         const float segMidX = (xA + xB) * 0.5f;
         const float segLen = xB - xA;
 
@@ -456,9 +459,13 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
 
     // 1. Towering Jagged Multi-Peak Mountain Range blocking the entire north edge!
     // Three overlapping geological ridge bands (foothills, main crags, colossal skyline peaks).
+    const float minX = -halfX - eastExtension_;
+    const float spanX = halfX - minX;
     // Band A: Rocky foothill spurs (z ~ 830..865, h = 42..76u), leaving tunnel forecourt clear.
-    for (int i = 0; i < 24; ++i) {
-        const float px = -halfX + 25.0f + static_cast<float>(i) * 50.0f;
+    const int bandACount = std::max(24, static_cast<int>(std::ceil(spanX / 50.0f)));
+    for (int i = 0; i < bandACount; ++i) {
+        const float px = minX + 25.0f + static_cast<float>(i) * 50.0f;
+        if (px > halfX - 12.0f) break;
         if (std::fabs(px) < tHalfW + 24.0f) continue;  // tunnel massif handled cleanly below
         const uint32_t s = 0xA100u + static_cast<uint32_t>(i) * 313u;
         const float h = randRange(s ^ 1u, 44.0f, 78.0f);
@@ -471,8 +478,10 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     }
 
     // Band B: Mid-range jagged mountain walls (z ~ 868..912, h = 80..128u).
-    for (int i = 0; i < 18; ++i) {
-        const float px = -halfX + 34.0f + static_cast<float>(i) * 66.5f;
+    const int bandBCount = std::max(18, static_cast<int>(std::ceil(spanX / 66.5f)));
+    for (int i = 0; i < bandBCount; ++i) {
+        const float px = minX + 34.0f + static_cast<float>(i) * 66.5f;
+        if (px > halfX - 14.0f) break;
         const uint32_t s = 0xB200u + static_cast<uint32_t>(i) * 419u;
         const float h = randRange(s ^ 1u, 82.0f, 128.0f);
         const float w = randRange(s ^ 2u, 88.0f, 124.0f);
@@ -488,8 +497,10 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     }
 
     // Band C: Colossal back skyline massif peaks sealing off the horizon (z ~ 915..955, h = 125..170u).
-    for (int i = 0; i < 12; ++i) {
-        const float px = -halfX + 50.0f + static_cast<float>(i) * 100.0f;
+    const int bandCCount = std::max(12, static_cast<int>(std::ceil(spanX / 100.0f)));
+    for (int i = 0; i < bandCCount; ++i) {
+        const float px = minX + 50.0f + static_cast<float>(i) * 100.0f;
+        if (px > halfX - 18.0f) break;
         const uint32_t s = 0xC300u + static_cast<uint32_t>(i) * 571u;
         const float h = randRange(s ^ 1u, 124.0f, 168.0f);
         const float w = randRange(s ^ 2u, 125.0f, 165.0f);
@@ -518,7 +529,7 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     // Solid mountain collision barrier wall across the entire north frontier
     // (leaving only the shallow tunnel forecourt up to the blocked mouth).
     solids_.push_back(SolidBox{
-        Vector3{-halfX, 0.0f, mStartZ - 2.0f},
+        Vector3{minX, 0.0f, mStartZ - 2.0f},
         Vector3{-(tHalfW + 5.0f), 90.0f, mLimitZ},
         /*blocksNav=*/true, /*walkableTop=*/false, /*ceilingBlock=*/false});
     solids_.push_back(SolidBox{
@@ -655,15 +666,15 @@ void NorthFrontierSystem::ensureStaticCache() const {
         bool any = false;
     };
     std::vector<SectionAccum> secAcc(kSectionCount);
-    const float halfX = arenaSize_ * 0.5f;
-    const float spanX = std::max(1.0f, arenaSize_);
+    const float minX = -arenaSize_ * 0.5f - eastExtension_;
+    const float spanX = std::max(1.0f, arenaSize_ + eastExtension_);
 
     Vector3 p[LightingSystem::kCubeVertexCount];
     Vector3 n[LightingSystem::kCubeVertexCount];
     Vector2 t[LightingSystem::kCubeVertexCount];
 
     for (const VisualBox& vb : staticVisuals_) {
-        const float u = (vb.center.x + halfX) / spanX;
+        const float u = (vb.center.x - minX) / spanX;
         const int secIdx = std::clamp(static_cast<int>(std::floor(u * kSectionCount)),
                                       0, kSectionCount - 1);
         SectionAccum& sa = secAcc[static_cast<size_t>(secIdx)];

@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <random>
+#include <thread>
 
 // --- Building dimensions ------------------------------------------------------
 namespace {
@@ -955,11 +957,38 @@ void Building::appendMidLodGeometry(BakedSurfaceBuffers& out) const {
                                                        : ColorHex(kColRoofEdge),
                     SurfaceKind::FacadeTrim, 0.86f);
     // 4. Futuristic / Hybrid emissive roofline band (5 faces -> 34 total)
-    if (style == BuildingStyle::Futuristic || style == BuildingStyle::Hybrid) {
+    if (!noLights && (style == BuildingStyle::Futuristic || style == BuildingStyle::Hybrid)) {
         appendShellBox(Vector3{origin.x, foundH + bodyH - 0.25f, origin.z},
                        Vector3{w + 0.28f, 0.26f, d + 0.28f},
                        primaryAccentColor, SurfaceKind::Default, true);
     }
+}
+
+void BakedSurfaceBuffers::appendBox(SurfaceKind surface, const Vector3& center,
+                                    const Vector3& size, float yaw, float pitch,
+                                    float roll, Color color, uint8_t faceMask,
+                                    float taper) {
+    const int si = static_cast<int>(surface);
+    if (si < 0 || si >= kSurfaceKindCount) return;
+    Vector3 vPos[LightingSystem::kCubeVertexCount];
+    Vector3 vNrm[LightingSystem::kCubeVertexCount];
+    Vector2 vUv[LightingSystem::kCubeVertexCount];
+    const int vCount = LightingSystem::writeCubeVerticesMasked(
+        center, size, yaw, pitch, roll, LightingSystem::tileSizeFor(surface),
+        taper, faceMask, vPos, vNrm, vUv);
+    if (vCount <= 0) return;
+    auto& pOut = pos[si];
+    auto& nOut = nrm[si];
+    auto& uOut = uv[si];
+    auto& cOut = col[si];
+    for (int i = 0; i < vCount; ++i) {
+        pOut.push_back(vPos[i].x); pOut.push_back(vPos[i].y); pOut.push_back(vPos[i].z);
+        nOut.push_back(vNrm[i].x); nOut.push_back(vNrm[i].y); nOut.push_back(vNrm[i].z);
+        uOut.push_back(vUv[i].x);  uOut.push_back(vUv[i].y);
+        cOut.push_back(color.r);   cOut.push_back(color.g);
+        cOut.push_back(color.b);   cOut.push_back(color.a);
+    }
+    faces[si] += vCount / 4;
 }
 
 void uploadBakedSurfaceBuffers(const BakedSurfaceBuffers& buf, StaticCubeMeshCache& out) {
@@ -1513,6 +1542,12 @@ void Building::schedulePillarCollapse(int floor, float delaySec) {
     }
 }
 
+namespace {
+// When true on a worker thread, addBuildingPiece skips DamageSystem::registerEntity
+// so buildings can be built in parallel and registered in one main-thread pass.
+thread_local bool gDeferDamageRegister = false;
+}  // namespace
+
 // --- Helper: add a piece to the building --------------------------------------
 
 BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
@@ -1532,7 +1567,9 @@ BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
     piece->baseColor = baseColor;
     piece->scorch = 1.0f;
     piece->ownerCacheDirty = building.cacheDirtyFlag_.get();
-    damageSystem.registerEntity(*piece);
+    if (!gDeferDamageRegister) {
+        damageSystem.registerEntity(*piece);
+    }
     BuildingPiece* raw = piece.get();
     building.pieces.push_back(std::move(piece));
     if (type == PieceType::LightFixture) {
@@ -1754,6 +1791,8 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     building.yaw = spec.yaw;
     building.shape = spec.shape;
     building.decay = spec.decay;
+    building.pieces.reserve(spec.isLandmark ? 512u : 180u);
+    building.visualDecors.reserve(spec.isLandmark ? 256u : 128u);
     // Pre-decayed layouts intentionally omit facade/floor pieces; drop the
     // single-box silhouette so those gaps stay visible at long range too.
     building.silhouetteValid = spec.decay == BuildingDecay::None;
@@ -2458,6 +2497,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         }
 
         // Wall-mounted light fixtures on surviving wall segments.
+        if (!spec.noLights) {
         for (int seg = 0; seg <= lay.windows; ++seg) {
             if (wallSurvived[static_cast<size_t>(seg)] == 0 ||
                 wallIsDoor[static_cast<size_t>(seg)] != 0) {
@@ -2494,6 +2534,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             registerFixture(fixture);
         }
         }
+        }
 
         // Floor line ledge bands: cantilevered metallic visor overhangs on
         // Futuristic/Hybrid buildings, tapered concrete cornices on Classic.
@@ -2528,7 +2569,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             // dark armored bezel housing + machined endcaps + louvered emitter cells.
             const bool isAccentTier =
                 (f == floors - 1) || (f > 0 && f % 4 == 0 && (side % 2 == 0));
-            if (hasFuturisticPieces && isAccentTier && ledge != nullptr &&
+            if (!spec.noLights && hasFuturisticPieces && isAccentTier && ledge != nullptr &&
                 e.len - pillarW >= 3.2f &&
                 randBoolFromSeed(ledgeSeed ^ 0x9Au, decayed ? 0.45f : 0.62f)) {
                 const int ledgeIdx = static_cast<int>(building.pieces.size()) - 1;
@@ -2644,7 +2685,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                             ColorHex(kColFutDark), SurfaceKind::Metal, false,
                             LightingSystem::kFaceAll, DecorShape::Box, 0.55f});
                     }
-                    if (hasFuturisticPieces && (f % 4 == 0)) {
+                    if (!spec.noLights && hasFuturisticPieces && (f % 4 == 0)) {
                         // Recessed twin handrail edge sconces with dark corner caps
                         for (const float sSide : {-1.0f, 1.0f}) {
                             building.visualDecors.push_back(VisualDecor{
@@ -2721,15 +2762,17 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 spire->taper = 0.16f;
                 spire->surfaceOverride = SurfaceKind::Metal;
             }
-            BuildingPiece* tip = addPiece(
-                building, damageSystem, PieceType::RoofFeature, -1,
-                localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f,
-                                roofTop + spireH + 0.35f),
-                Vector3{0.26f, 0.70f, 0.26f}, spec.yaw,
-                futNeonColor, buildingSeed ^ 0x891u);
-            if (tip != nullptr) {
-                tip->emissiveStrip = true;
-                tip->surfaceOverride = SurfaceKind::Default;
+            if (!spec.noLights) {
+                BuildingPiece* tip = addPiece(
+                    building, damageSystem, PieceType::RoofFeature, -1,
+                    localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f,
+                                    roofTop + spireH + 0.35f),
+                    Vector3{0.26f, 0.70f, 0.26f}, spec.yaw,
+                    futNeonColor, buildingSeed ^ 0x891u);
+                if (tip != nullptr) {
+                    tip->emissiveStrip = true;
+                    tip->surfaceOverride = SurfaceKind::Default;
+                }
             }
             // Angled solar-collector / cooling wing panels.
             for (const float sideX : {-bboxHalfX * 0.42f, bboxHalfX * 0.42f}) {
@@ -2813,7 +2856,7 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 feature->fallRoll = randFromSeed(featSeed ^ 0x62u, -0.18f, 0.18f);
             }
 
-            if (randBoolFromSeed(buildingSeed ^ (0x1000 + i), 0.07f)) {
+            if (!spec.noLights && randBoolFromSeed(buildingSeed ^ (0x1000 + i), 0.07f)) {
                 const bool skipLight =
                     spec.decay == BuildingDecay::Weathered &&
                     rand01FromSeed(featSeed ^ 0x71u) < 0.30f;
@@ -2901,16 +2944,18 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                 fallenSpire->surfaceOverride = SurfaceKind::Metal;
             }
             // Flickering damaged cyan/amber rooftop conduit fragment.
-            BuildingPiece* brokenGlow = addPiece(
-                building, damageSystem, PieceType::RoofFeature, -1,
-                localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f, roofTop + 2.35f),
-                Vector3{0.14f, 2.2f, 0.14f}, spec.yaw,
-                futNeonColor, spireSeed ^ 0x7u);
-            if (brokenGlow != nullptr) {
-                brokenGlow->emissiveStrip = true;
-                brokenGlow->fallPitch = 0.65f;
-                brokenGlow->fallRoll = -0.35f;
-                brokenGlow->surfaceOverride = SurfaceKind::Default;
+            if (!spec.noLights) {
+                BuildingPiece* brokenGlow = addPiece(
+                    building, damageSystem, PieceType::RoofFeature, -1,
+                    localWorldPoint(spec.position, spec.yaw, 0.0f, 0.0f, roofTop + 2.35f),
+                    Vector3{0.14f, 2.2f, 0.14f}, spec.yaw,
+                    futNeonColor, spireSeed ^ 0x7u);
+                if (brokenGlow != nullptr) {
+                    brokenGlow->emissiveStrip = true;
+                    brokenGlow->fallPitch = 0.65f;
+                    brokenGlow->fallRoll = -0.35f;
+                    brokenGlow->surfaceOverride = SurfaceKind::Default;
+                }
             }
         }
 
@@ -2960,12 +3005,177 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                       spec.position, spec.yaw, 2, 0.9f, 4);
     }
 
+    // --- Large banked debris piles piled up against 20% of buildings up to a
+    //     random level between the 1st, 2nd, and 3rd floors (spilling freely
+    //     out across surrounding walkways and roads) ----------------------------
+    if (spec.wallDebrisHeightFloors > 0.05f && !spec.isLandmark &&
+        floors >= 1 && !edges.empty()) {
+        const uint32_t pileSeed = buildingSeed ^ 0xD3B512u;
+        const float maxAllowedFloors =
+            (floors >= 3) ? 3.0f : std::max(1.0f, static_cast<float>(floors) - 0.12f);
+        const float effFloors = std::clamp(spec.wallDebrisHeightFloors, 1.0f, maxAllowedFloors);
+        const float peakH = foundH + effFloors * floorH;  // 1st ~3.6u, 2nd ~6.6u, 3rd ~9.6u
+
+        // Pick a wide exterior wall edge (avoiding the main entrance door side when possible).
+        int chosenEdge = static_cast<int>(hash32(pileSeed ^ 0x17u) % static_cast<uint32_t>(edges.size()));
+        if (edges.size() >= 2 && chosenEdge == doorSide) {
+            chosenEdge = (chosenEdge + 1) % static_cast<int>(edges.size());
+        }
+        const FootEdge& pe = edges[static_cast<size_t>(chosenEdge)];
+        const float edgeLen = std::max(6.0f, pe.len);
+        const float outSpan = std::clamp(peakH * 1.18f + 3.0f, 6.8f, 15.8f);
+        const float alongHalf = std::max(3.8f, edgeLen * 0.56f);
+
+        // Build a solid, grounded talus mountain of destructible Rubble core
+        // blocks banked flush against the facade from ground level (y = 0) up
+        // to peakH (1st..3rd floor), sloping outward across sidewalks/roads,
+        // dressed with tilted concrete/brick slabs, masonry chunks, and
+        // protruding steel girders (VisualDecor).
+        const int crestCount = 4;
+        const int midCount = (effFloors >= 1.6f) ? 6 : 4;
+        const int skirtCount = (effFloors >= 2.1f) ? 6 : 4;
+        const int coreCount = crestCount + midCount + skirtCount;
+        std::vector<int> coreIndices;
+        coreIndices.reserve(static_cast<size_t>(coreCount));
+
+        for (int c = 0; c < coreCount; ++c) {
+            const uint32_t cs = hash32(pileSeed ^ (static_cast<uint32_t>(c) * 0x9e3779b1u + 0x51u));
+            float uOut = 0.0f;
+            float uAlong = 0.0f;
+            float tierScale = 1.0f;
+            if (c < crestCount) {
+                // Inner crest tier: grounded columns banked right up against the wall to peakH.
+                const float frac = (crestCount > 1)
+                    ? (static_cast<float>(c) / static_cast<float>(crestCount - 1)) * 2.0f - 1.0f
+                    : 0.0f;
+                uOut = randFromSeed(cs ^ 0x11u, 0.02f, 0.14f);
+                uAlong = frac * 0.62f + randFromSeed(cs ^ 0x12u, -0.08f, 0.08f);
+                tierScale = (c == 1 || c == 2) ? 1.0f : 0.86f;
+            } else if (c < crestCount + midCount) {
+                // Mid-slope tier: thick banked rubble stepping down from ~72% to ~42% of peakH.
+                const int m = c - crestCount;
+                const float frac = (midCount > 1)
+                    ? (static_cast<float>(m) / static_cast<float>(midCount - 1)) * 2.0f - 1.0f
+                    : 0.0f;
+                uOut = randFromSeed(cs ^ 0x13u, 0.24f, 0.52f);
+                uAlong = frac * 0.82f + randFromSeed(cs ^ 0x14u, -0.10f, 0.10f);
+                tierScale = randFromSeed(cs ^ 0x15u, 0.88f, 1.04f);
+            } else {
+                // Outer skirt apron: low broken chunks spilling outward across sidewalks/roads.
+                const int sIdx = c - crestCount - midCount;
+                const float frac = (skirtCount > 1)
+                    ? (static_cast<float>(sIdx) / static_cast<float>(skirtCount - 1)) * 2.0f - 1.0f
+                    : 0.0f;
+                uOut = randFromSeed(cs ^ 0x16u, 0.58f, 0.94f);
+                uAlong = frac * 0.96f + randFromSeed(cs ^ 0x17u, -0.10f, 0.10f);
+                tierScale = randFromSeed(cs ^ 0x18u, 0.82f, 1.05f);
+            }
+            const float outSlope = std::pow(std::max(0.0f, 1.0f - uOut), 1.12f);
+            const float sideFalloff = std::max(0.32f, 1.0f - 0.52f * uAlong * uAlong);
+            const float localTop =
+                (c == 1) ? peakH
+                         : std::max(1.05f, peakH * outSlope * sideFalloff * tierScale);
+
+            const float sx = randFromSeed(cs ^ 0x21u, 2.3f, 3.6f) * (1.0f - 0.14f * uOut);
+            const float sz = randFromSeed(cs ^ 0x22u, 2.1f, 3.3f) * (1.0f - 0.14f * uOut);
+            // Ground every core block solidly below y=0 all the way up to localTop so
+            // the rubble mountain has zero floating gaps underneath upper tiers!
+            const float coreTop = (c < crestCount) ? (localTop * 0.92f) : localTop;
+            const float sy = coreTop + 0.30f;
+            const float centerY = coreTop * 0.5f - 0.15f;
+            const float outDist = kFoundationExtra * 0.30f + uOut * outSpan + sz * 0.36f;
+            const float alongDist = uAlong * alongHalf;
+            const Vector3 wp = edgePoint(pe, alongDist, outDist, centerY);
+
+            const float rYaw = spec.yaw + pe.yaw + randFromSeed(cs ^ 0x31u, -0.42f, 0.42f);
+            // Pitch core blocks outward down the talus slope so tops read as angled wreckage.
+            const float rPitch = (c < crestCount)
+                ? randFromSeed(cs ^ 0x32u, 0.14f, 0.28f)
+                : randFromSeed(cs ^ 0x32u, -0.14f, 0.18f);
+            const float rRoll = randFromSeed(cs ^ 0x33u, -0.16f, 0.16f);
+
+            const int pIdx = static_cast<int>(building.pieces.size());
+            BuildingPiece* core = addRubbleChunk(building, damageSystem, cs, wp,
+                                                 Vector3{sx, sy, sz}, rYaw, rPitch, rRoll, -1);
+            if (core != nullptr) {
+                core->health = 110.0f;
+                core->maxHealth = 110.0f;
+                coreIndices.push_back(pIdx);
+            }
+        }
+
+        // Rich dense VisualDecor rubble skin: fractured concrete/brick wall slabs,
+        // masonry blocks, and protruding bent steel girders blanketing the slope!
+        if (!coreIndices.empty()) {
+            const int decorChunks = (effFloors >= 2.2f) ? 66 : ((effFloors >= 1.5f) ? 52 : 38);
+            for (int d = 0; d < decorChunks; ++d) {
+                const uint32_t ds = hash32(pileSeed ^ (static_cast<uint32_t>(d) * 0x85ebca6bu + 0xA9u));
+                const bool isCrestCap = (d < 10);
+                const float uOut = isCrestCap
+                    ? randFromSeed(ds ^ 0x11u, 0.03f, 0.28f)
+                    : std::pow(rand01FromSeed(ds ^ 0x11u), 0.85f);
+                const float uAlong = isCrestCap
+                    ? randFromSeed(ds ^ 0x12u, -0.68f, 0.68f)
+                    : randFromSeed(ds ^ 0x12u, -1.04f, 1.04f);
+                const float outSlope = std::pow(std::max(0.0f, 1.0f - uOut), 1.10f);
+                const float sideFalloff = std::max(0.24f, 1.0f - 0.56f * uAlong * uAlong);
+                const float slopeY = peakH * outSlope * sideFalloff;
+
+                const bool isGirder = (d % 6 == 0) && (uOut < 0.78f);
+                const bool isSlab = !isGirder && (isCrestCap || (d % 3 != 0));
+                Vector3 sz{};
+                SurfaceKind surf = SurfaceKind::Concrete;
+                Color col = weatherColor(rubbleColorFromSeed(ds), ds ^ 0x3Cu, 0.85f);
+                float pitch = 0.0f;
+                float roll = 0.0f;
+                if (isGirder) {
+                    // Protruding twisted steel I-beam / rebar girder jutting out of the slope.
+                    sz = Vector3{randFromSeed(ds ^ 0x21u, 0.26f, 0.44f),
+                                 randFromSeed(ds ^ 0x22u, 0.26f, 0.44f),
+                                 randFromSeed(ds ^ 0x23u, 3.0f, 5.6f)};
+                    surf = SurfaceKind::Metal;
+                    col = weatherColor(ColorHex(0x5a4c46), ds ^ 0x29u, 0.85f);
+                    pitch = randFromSeed(ds ^ 0x24u, -0.52f, 0.52f);
+                    roll = randFromSeed(ds ^ 0x25u, -0.40f, 0.40f);
+                } else if (isSlab) {
+                    // Tilted fractured concrete floor / wall slab resting along the talus slope.
+                    sz = Vector3{randFromSeed(ds ^ 0x21u, 1.8f, 3.8f),
+                                 randFromSeed(ds ^ 0x22u, 0.42f, 0.82f),
+                                 randFromSeed(ds ^ 0x23u, 1.8f, 3.5f)};
+                    surf = (d % 4 == 0) ? SurfaceKind::Brick : SurfaceKind::Concrete;
+                    pitch = randFromSeed(ds ^ 0x24u, 0.26f, 0.58f);  // tilted down the slope
+                    roll = randFromSeed(ds ^ 0x25u, -0.32f, 0.32f);
+                } else {
+                    // Angular masonry chunk clustering on the slopes & base skirt.
+                    sz = Vector3{randFromSeed(ds ^ 0x21u, 1.2f, 2.7f),
+                                 randFromSeed(ds ^ 0x22u, 0.95f, 2.15f),
+                                 randFromSeed(ds ^ 0x23u, 1.2f, 2.5f)};
+                    pitch = randFromSeed(ds ^ 0x24u, -0.34f, 0.34f);
+                    roll = randFromSeed(ds ^ 0x25u, -0.34f, 0.34f);
+                }
+                const float outDist = kFoundationExtra * 0.25f + uOut * (outSpan + 1.8f) + 0.8f;
+                const float alongDist = uAlong * (alongHalf + 1.4f);
+                // Keep surface dressing nestled right onto the sloped talus surface.
+                const float cy = std::max(sz.y * 0.42f,
+                                          slopeY * randFromSeed(ds ^ 0x26u, 0.80f, 1.00f));
+                const Vector3 dp = edgePoint(pe, alongDist, outDist, cy);
+                const float dYaw = spec.yaw + pe.yaw + randFromSeed(ds ^ 0x27u, -0.58f, 0.58f);
+                const int parentIdx = coreIndices[static_cast<size_t>(d) % coreIndices.size()];
+                building.visualDecors.push_back(VisualDecor{
+                    parentIdx, dp, sz, dYaw, pitch, roll, col, surf,
+                    false, LightingSystem::kFaceAll, DecorShape::Box,
+                    isSlab ? 0.94f : 0.86f});
+            }
+        }
+    }
+
     // Store Mid-LOD architectural summary and generate decoupled visual-only
     // architectural decor (rooftop HVAC/tanks/antennas, facade AC units, corner
     // drainpipes, and exposed ruin rebar). Zero DamageSystem / Arena entries!
     building.primaryWallSurface = wallSurface;
     building.primaryWallColor = wallBaseColor;
     building.primaryAccentColor = futNeonColor;
+    building.noLights = spec.noLights;
     building.localHalfX = bboxHalfX;
     building.localHalfZ = bboxHalfZ;
 
@@ -3482,6 +3692,14 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
         }
     }
 
+    // Guarantee zero emissive visual decor when spec.noLights is requested.
+    if (spec.noLights) {
+        building.visualDecors.erase(
+            std::remove_if(building.visualDecors.begin(), building.visualDecors.end(),
+                           [](const VisualDecor& d) { return d.emissive; }),
+            building.visualDecors.end());
+    }
+
     // Wire exactly half of the building's fixtures (alternating in creation
     // order) to the occasional-flicker pattern.
     const int fixtureTotal = static_cast<int>(fixtures.size());
@@ -3530,6 +3748,60 @@ Building createBuilding(const Vector3& position, DamageSystem& damageSystem, int
     spec.decay = decay;
     spec.floorsOverride = 0;
     return createBuilding(spec, damageSystem);
+}
+
+void createBuildingsRangeParallel(const std::vector<BuildingSpec>& specs,
+                                  size_t startIdx, size_t endIdx,
+                                  DamageSystem& damageSystem,
+                                  std::vector<Building>& out) {
+    if (startIdx >= endIdx || startIdx >= specs.size()) return;
+    endIdx = std::min(endIdx, specs.size());
+    const size_t count = endIdx - startIdx;
+    if (count < 8) {
+        for (size_t i = startIdx; i < endIdx; ++i) {
+            out.push_back(createBuilding(specs[i], damageSystem));
+        }
+        return;
+    }
+
+    const size_t hw = std::max<size_t>(2, std::min<size_t>(4, std::thread::hardware_concurrency()));
+    const size_t workerCount = std::min(hw, count);
+    std::vector<Building> batch(count);
+
+    auto runSlice = [&](size_t s0, size_t s1) {
+        struct DeferGuard {
+            bool prev;
+            DeferGuard() : prev(gDeferDamageRegister) { gDeferDamageRegister = true; }
+            ~DeferGuard() { gDeferDamageRegister = prev; }
+        } guard;
+        DamageSystem dummyDamage;
+        for (size_t k = s0; k < s1; ++k) {
+            batch[k] = createBuilding(specs[startIdx + k], dummyDamage);
+        }
+    };
+
+    std::vector<std::future<void>> futures;
+    futures.reserve(workerCount - 1);
+    const size_t chunk = (count + workerCount - 1) / workerCount;
+    for (size_t w = 1; w < workerCount; ++w) {
+        const size_t s0 = w * chunk;
+        const size_t s1 = std::min(count, s0 + chunk);
+        if (s0 < s1) {
+            futures.push_back(std::async(std::launch::async, runSlice, s0, s1));
+        }
+    }
+    runSlice(0, std::min(count, chunk));
+    for (auto& f : futures) f.get();
+
+    size_t totalPieces = 0;
+    for (const Building& b : batch) totalPieces += b.pieces.size();
+    damageSystem.reserveAdditional(totalPieces);
+    for (Building& b : batch) {
+        for (const auto& piece : b.pieces) {
+            if (piece) damageSystem.registerEntity(*piece);
+        }
+        out.push_back(std::move(b));
+    }
 }
 
 // --- Street props ----------------------------------------------------------------
