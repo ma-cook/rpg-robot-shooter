@@ -3078,14 +3078,17 @@ bool runCombatSmokeTests() {
                 rampMiddleClear = false;
             }
         }
+        const float bZMin = b.center.z - b.halfZ;
         basementSpecOk = b.enabled &&
                          std::fabs(b.floorY - (-24.0f)) < 0.1f &&
+                         b.halfZ * 2.0f <= 260.0f &&
+                         std::fabs(bZMin - b.rampBottomZ) < 0.05f &&
                          b.rampHalfWidth >= 8.0f &&
                          (b.rampBottomZ - b.rampTopZ) >= 60.0f &&
                          b.rampTopZ < -100.0f &&
                          b.hasGate && b.hasSideRoom && b.hasSmallRobotFactory &&
                          b.hasAllySideRoom &&
-                         b.pillars.size() == 14 && b.sideRoomPillars.size() == 2 &&
+                         b.pillars.size() == 13 && b.sideRoomPillars.size() == 2 &&
                          b.allyRoomPillars.size() == 2 &&
                          hasEastBypass && hasWestBypass && rampMiddleClear;
 
@@ -3169,6 +3172,29 @@ bool runCombatSmokeTests() {
         basementRampWalkUp = walker.position.z <= b.rampTopZ + 1.0f &&
                              std::fabs(walker.position.y) < 0.2f;
 
+        // Verify South basement walls flanking the ramp line up flush with the basement doors
+        // (at z = rampBottomZ): pushing South at x=30 stops at z = rampBottomZ + radius,
+        // raycast at x=30 hits the South wall right at z = rampBottomZ, and raycast through
+        // the open blast doorway (x=0) passes straight onto the ramp unobstructed!
+        Vector3 wallProbe{30.0f, -24.0f, b.rampBottomZ - 5.0f};
+        (void)basementArena.collide(wallProbe, walker.rig.build().radius, walker.rig.build().topHeight);
+        const bool southWallClamps =
+            std::fabs(wallProbe.x - 30.0f) < 0.1f &&
+            wallProbe.z >= b.rampBottomZ + walker.rig.build().radius - 0.1f;
+
+        float tSouthWall = 0.0f;
+        const bool hitSouthWall = basementArena.rayHitBasement(
+            Ray{Vector3{30.0f, -16.0f, b.rampBottomZ + 20.0f}, Vector3{0.0f, 0.0f, -1.0f}},
+            40.0f, tSouthWall);
+        // Open the blast gate and verify line-of-sight straight through the open doorway!
+        for (int f = 0; f < 100; ++f) {
+            basementArena.updateBasement(1.0f / 60.0f, {Vector3{0.0f, -24.0f, b.rampBottomZ + 4.0f}});
+        }
+        float tOpenDoor = 0.0f;
+        const bool hitOpenDoor = basementArena.rayHitBasement(
+            Ray{Vector3{0.0f, -16.0f, b.rampBottomZ + 12.0f}, Vector3{0.0f, 0.0f, -1.0f}},
+            20.0f, tOpenDoor);
+
         // Raycast down into open South ramp trench hits ramp (midpoint -> y=-12.0),
         // while raycast straight up inside basement hits ceilingY (-0.8).
         const float rampMidZ = (b.rampTopZ + b.rampBottomZ) * 0.5f;
@@ -3179,7 +3205,9 @@ bool runCombatSmokeTests() {
         const bool hitCeil = basementArena.rayHitBasement(
             Ray{Vector3{0.0f, -14.0f, 0.0f}, Vector3{0.0f, 1.0f, 0.0f}}, 30.0f, tCeil);
         basementRayOk = hitRamp && tRamp > 14.0f && tRamp < 20.0f &&
-                        hitCeil && std::fabs((-14.0f + tCeil) - b.ceilingY) < 0.25f;
+                        hitCeil && std::fabs((-14.0f + tCeil) - b.ceilingY) < 0.25f &&
+                        southWallClamps && hitSouthWall && std::fabs(tSouthWall - 20.0f) < 0.35f &&
+                        !hitOpenDoor;
     }
     passed = passed && basementSpecOk && basementRampWalkDown &&
              basementRampWalkUp && basementCeilingBonk && basementRayOk &&
@@ -3359,10 +3387,12 @@ bool runCombatSmokeTests() {
         headToppleSalvageOk =
             headBot->deathCause() == RobotDeathCause::HeadDestroyed &&
             !headBot->rig.visible && hasFallenBody &&
+            std::fabs(Inventory::kTorsoExplosionScrapTons - 1.0f) < 1e-4f &&
+            std::fabs(Inventory::kHeadKillScrapTons - 1.0f) < 1e-4f &&
             std::fabs(afterHeadCollect -
                       (Inventory::kTorsoExplosionScrapTons +
                        Inventory::kHeadKillScrapTons)) < 1e-4f &&
-            rpgGame.inventory.usedSlotCount() == 1;  // 0.2 + 0.5 = 0.7t stacks in 1 slot!
+            rpgGame.inventory.usedSlotCount() == 2;  // 1.0 + 1.0 = 2.0t stacks across 2 slots!
     }
     passed = passed && invStackAndCapOk && torsoExplodeSalvageOk && headToppleSalvageOk;
     TraceLog(LOG_INFO,
@@ -3635,23 +3665,26 @@ bool runCombatSmokeTests() {
         Game bayGame(MatchConfig::survival());
         bayGame.smokeMode = true;
 
-        // 1. Verify 3 bays (North, South, Basement side), all initially damaged.
+        // 1. Verify 3 bays: North & South start damaged, Basement Repair Bay starts operational.
         const auto& bays = bayGame.repairBays.bays();
-        bool hasNorth = false, hasSouth = false, hasBasement = false, allDamaged = true;
+        bool hasNorth = false, hasSouth = false, hasBasement = false;
+        bool surfaceDamaged = true, basementOperational = false;
         int northIdx = -1;
         for (size_t i = 0; i < bays.size(); ++i) {
-            if (!bays[i].damaged) allDamaged = false;
             if (bays[i].position.y < -10.0f) {
                 hasBasement = true;
+                basementOperational = !bays[i].damaged;
             } else if (bays[i].position.z > 60.0f) {
                 hasNorth = true;
                 northIdx = static_cast<int>(i);
+                if (!bays[i].damaged) surfaceDamaged = false;
             } else if (bays[i].position.z < -60.0f) {
                 hasSouth = true;
+                if (!bays[i].damaged) surfaceDamaged = false;
             }
         }
         repairPlacementOk = bays.size() == 3 && hasNorth && hasSouth &&
-                            hasBasement && allDamaged && northIdx >= 0 &&
+                            hasBasement && surfaceDamaged && basementOperational && northIdx >= 0 &&
                             RepairBaySystem::kHalfLength >= 6.0f &&
                             RepairBaySystem::kInteriorHalfW >= 3.0f &&
                             RepairBaySystem::kOuterHeight >= 9.0f;
@@ -3799,7 +3832,7 @@ bool runCombatSmokeTests() {
             stillRepairingAtMid && enteredWalkOut && !bayGame.repairBays.isBusy() &&
             allRepaired && exitAlongFwd > RepairBaySystem::kHalfLength + 2.0f;
 
-        // 5. Save/Load persistence: North bay stays operational while South & Basement stay damaged.
+        // 5. Save/Load persistence: North & Basement bays stay operational while South stays damaged.
         const std::string baySaveDir = "build/test_bay_saves";
         std::error_code ec;
         std::filesystem::remove_all(baySaveDir, ec);
@@ -3811,11 +3844,15 @@ bool runCombatSmokeTests() {
         reloadedGame.smokeMode = true;
         reloadedGame.applySaveData(bayLoaded);
         const auto& rb = reloadedGame.repairBays.bays();
+        bool reloadedNorthOk = false, reloadedSouthDamaged = false, reloadedBasementOk = false;
+        for (const auto& b : rb) {
+            if (b.position.y < -10.0f) reloadedBasementOk = !b.damaged;
+            else if (b.position.z > 60.0f) reloadedNorthOk = !b.damaged;
+            else if (b.position.z < -60.0f) reloadedSouthDamaged = b.damaged;
+        }
         repairSaveRoundTripOk =
             savedBay && loadedBay && rb.size() == 3 &&
-            !rb[static_cast<size_t>(northIdx)].damaged &&
-            rb[(static_cast<size_t>(northIdx) + 1) % 3].damaged &&
-            rb[(static_cast<size_t>(northIdx) + 2) % 3].damaged;
+            reloadedNorthOk && reloadedSouthDamaged && reloadedBasementOk;
         std::filesystem::remove_all(baySaveDir, ec);
     }
     passed = passed && repairPlacementOk && repairFacilityFlowOk &&
@@ -8714,7 +8751,7 @@ bool runCombatSmokeTests() {
         const float eastD  = b.allyRoomMaxX - b.allyRoomMinX;
         afPillarsAndRoomOk =
             b.enabled && b.hasAllySideRoom &&
-            b.pillars.size() == 14 &&
+            b.pillars.size() == 13 &&
             std::fabs(northW - eastW) < 0.5f &&
             std::fabs(northD - eastD) < 0.5f &&
             afGame.arena.inBasementAllySideRoom(b.allyFactoryPos.x, b.allyFactoryPos.z);
@@ -8982,18 +9019,75 @@ bool runCombatSmokeTests() {
             }
         }
 
-        // 1. Torso kill must NOT expose a head-kill reactor; head kills MUST expose
-        //    a random Green (Laser), Orange (Rocket), or Red (Missile) reactor!
+        // 1. Torso kill MUST fling an EjectedReactor power-charge pickup out of the
+        //    destroyed torso onto the ground, AND head kills MUST expose a random
+        //    Green (Laser), Orange (Rocket), or Red (Missile) reactor!
         const size_t wrecksBefore = rcGame.salvageSystem.wrecks().size();
+        const Vector3 torsoVictimPos =
+            rcGame.tacticalMap.snapToWalkable(Vector3{-180.0f, 0.0f, 218.0f})
+                .value_or(Vector3{-180.0f, 0.0f, 218.0f});
         if (torsoVictim != nullptr) {
-            torsoVictim->position = Vector3{-120.0f, 0.0f, -120.0f};
+            torsoVictim->position = Vector3{torsoVictimPos.x, 0.0f, torsoVictimPos.z};
             torsoVictim->rig.position = torsoVictim->position;
+            torsoVictim->yaw = 0.0f;
+            torsoVictim->rig.yaw = 0.0f;
             rcGame.damageSystem.applyDamage(*torsoVictim, 1.0e6f, torsoVictim->position,
                                             RobotPart::Torso);
         }
-        const bool torsoNoReactor =
-            rcGame.salvageSystem.wrecks().size() > wrecksBefore &&
-            rcGame.salvageSystem.wrecks()[wrecksBefore].reactorType == ReactorChargeType::None;
+        for (int f = 0; f < 180; ++f) {
+            rcGame.salvageSystem.update(kSmokeDelta, &rcGame.arena);
+        }
+        bool torsoEjectedReactorOk = false;
+        Vector3 ejectedReactorPos{};
+        if (rcGame.salvageSystem.wrecks().size() > wrecksBefore &&
+            rcGame.salvageSystem.wrecks()[wrecksBefore].reactorType != ReactorChargeType::None) {
+            for (const auto& p : rcGame.salvageSystem.pieces()) {
+                if (p.wreckIndex == wrecksBefore &&
+                    p.kind == SalvageSystem::PieceKind::EjectedReactor &&
+                    p.settled && distanceXz(p.position, torsoVictimPos) > 2.5f) {
+                    ejectedReactorPos = p.position;
+                    const auto spot = rcGame.salvageSystem.findReactorUnderRobot(
+                        Vector3{p.position.x, p.position.y - p.restRadius, p.position.z},
+                        rcGame.player.rig.build().radius);
+                    torsoEjectedReactorOk =
+                        spot.has_value() && spot->wreckIndex == wrecksBefore;
+                    break;
+                }
+            }
+        }
+        // Deterministically test crouching over the torso-ejected reactor for 3s -> power charge!
+        if (torsoEjectedReactorOk) {
+            rcGame.salvageSystem.setWreckReactorType(wrecksBefore, ReactorChargeType::Laser, false);
+            rcGame.player.position = Vector3{ejectedReactorPos.x, 0.0f, ejectedReactorPos.z - 5.5f};
+            rcGame.player.rig.position = rcGame.player.position;
+            rcGame.player.yaw = 0.0f;
+            rcGame.player.rig.yaw = 0.0f;
+            rcGame.cameraController.firstPerson = true;
+            rcGame.cameraController.yaw = 0.0f;
+            rcGame.cameraController.pitch = -0.52f;
+            rcGame.cameraController.syncTransformAndAim();
+            rcGame.lighting.update(kSmokeDelta);
+            rcGame.draw();
+            rcGame.draw();
+            TakeScreenshot("smoke-ejected-reactor.png");
+
+            rcGame.player.position = Vector3{ejectedReactorPos.x, 0.0f, ejectedReactorPos.z};
+            rcGame.player.rig.position = rcGame.player.position;
+            rcGame.player.powerCharge.resetAll();
+            rcGame.input.setMoveState(false, false, false, false);
+            rcGame.input.setCrouchState(true);
+            for (int f = 0; f < 200; ++f) {
+                rcGame.player.update(kSmokeDelta, rcGame.input, 0.0f,
+                                     Vector3Add(rcGame.player.position, Vector3{0.0f, 3.0f, 20.0f}));
+                rcGame.updateReactorPowerCharges(kSmokeDelta);
+                if (rcGame.player.powerCharge.tierFor(ReactorChargeType::Laser) >= 1) break;
+            }
+            rcGame.input.setCrouchState(false);
+            torsoEjectedReactorOk =
+                rcGame.player.powerCharge.tierFor(ReactorChargeType::Laser) == 1 &&
+                rcGame.salvageSystem.wrecks()[wrecksBefore].reactorConsumed;
+            rcGame.player.powerCharge.resetAll();
+        }
 
         std::vector<size_t> headWreckIds;
         int colorSeen[3] = {0, 0, 0};
@@ -9023,7 +9117,7 @@ bool runCombatSmokeTests() {
             rcGame.salvageSystem.update(kSmokeDelta, &rcGame.arena);
         }
         rcHeadKillReactorOk =
-            torsoNoReactor && headWreckIds.size() >= 8 &&
+            torsoEjectedReactorOk && headWreckIds.size() >= 8 &&
             colorSeen[0] > 0 && colorSeen[1] > 0 && colorSeen[2] > 0;
 
         // Helper: find FallenBody piece world reactor position for a given wreck index.
@@ -10076,12 +10170,12 @@ bool runCombatSmokeTests() {
             b.commandRoomMaxZ < b.allyRoomMinZ &&
             b.mediumRoomMinX == b.halfX && b.mediumRoomMaxX > b.mediumRoomMinX + 60.0f &&
             b.mediumRoomMaxZ < b.commandRoomMinZ &&
-            bmGame.arena.inBasementCommandRoom(134.0f, 18.0f) &&
-            bmGame.arena.inBasementMediumFactoryRoom(146.0f, -92.0f);
+            bmGame.arena.inBasementCommandRoom(134.0f, b.commandDoorCenterZ) &&
+            bmGame.arena.inBasementMediumFactoryRoom(b.mediumFactoryPos.x, b.mediumFactoryPos.z);
 
         // 2. Walk into the Command Room, stand near the bottom console, verify [E]
         //    prompt & empty Journal menu, and capture interior + Journal UI screenshots!
-        bmGame.player.position = Vector3{108.0f, b.floorY, 18.0f};
+        bmGame.player.position = Vector3{108.0f, b.floorY, b.commandDoorCenterZ};
         bmGame.player.yaw = PI * 0.5f;  // looking +X directly across the Command Room
         bmGame.player.rig.position = bmGame.player.position;
         bmGame.player.rig.yaw = bmGame.player.yaw;
@@ -10095,7 +10189,7 @@ bool runCombatSmokeTests() {
         TakeScreenshot("smoke-basement-command-room.png");
 
         // Walk forward up to the East sloped console desk & press [E]
-        bmGame.player.position = Vector3{148.0f, b.floorY, 18.0f};
+        bmGame.player.position = Vector3{148.0f, b.floorY, b.commandDoorCenterZ};
         bmGame.player.rig.position = bmGame.player.position;
         (void)bmGame.arena.collide(bmGame.player.position, bmGame.player.rig.build().radius,
                                    bmGame.player.rig.build().topHeight);
@@ -10138,14 +10232,41 @@ bool runCombatSmokeTests() {
         // 4. Verify raycasts hit Command Room console/wall and Medium Construction Building rear wall.
         float cmdT = 0.0f;
         const bool hitCmdWall = bmGame.arena.rayHitBasement(
-            Ray{Vector3{130.0f, b.floorY + 2.0f, 18.0f}, Vector3{1.0f, 0.0f, 0.0f}},
+            Ray{Vector3{130.0f, b.floorY + 2.0f, b.commandDoorCenterZ}, Vector3{1.0f, 0.0f, 0.0f}},
             60.0f, cmdT);
         float medT = 0.0f;
         const bool hitMedCore = bmGame.arena.rayHitBasement(
-            Ray{Vector3{130.0f, b.floorY + 6.0f, -92.0f}, Vector3{1.0f, 0.0f, 0.0f}},
+            Ray{Vector3{130.0f, b.floorY + 6.0f, b.mediumDoorCenterZ}, Vector3{1.0f, 0.0f, 0.0f}},
             60.0f, medT);
         bmRayHitOk = hitCmdWall && cmdT > 15.0f && cmdT < 40.0f &&
                      hitMedCore && medT > 25.0f && medT < 45.0f;
+
+        // 5. Capture visual verification screenshots of the South basement walls
+        //    aligned flush with the basement blast doors (interior & ramp approach views).
+        bmGame.player.position = Vector3{0.0f, b.floorY, b.rampBottomZ + 44.0f};
+        bmGame.player.yaw = PI;  // looking South (-Z) directly at the blast doors & aligned South walls
+        bmGame.player.rig.position = bmGame.player.position;
+        bmGame.player.rig.yaw = bmGame.player.yaw;
+        bmGame.cameraController.yaw = PI;
+        bmGame.cameraController.pitch = 0.02f;
+        bmGame.cameraController.syncTransformAndAim();
+        bmGame.frame(kSmokeDelta);
+        bmGame.draw();
+        bmGame.draw();
+        TakeScreenshot("smoke-basement-ramp-doors-in.png");
+
+        const float midRampZ = (b.rampTopZ + b.rampBottomZ) * 0.5f;
+        bmGame.player.position = Vector3{0.0f, bmGame.arena.basementRampY(midRampZ), midRampZ};
+        bmGame.player.yaw = 0.0f;  // looking North (+Z) down the ramp straight at the blast doors
+        bmGame.player.rig.position = bmGame.player.position;
+        bmGame.player.rig.yaw = bmGame.player.yaw;
+        bmGame.cameraController.yaw = 0.0f;
+        bmGame.cameraController.pitch = -0.22f;
+        bmGame.cameraController.syncTransformAndAim();
+        bmGame.frame(kSmokeDelta);
+        bmGame.draw();
+        bmGame.draw();
+        TakeScreenshot("smoke-basement-ramp-doors-out.png");
     }
     passed = passed && bmBoundsOk && bmJournalUiOk && bmMediumBayOk && bmRayHitOk;
     TraceLog(LOG_INFO,
@@ -11454,6 +11575,66 @@ bool runCombatSmokeTests() {
     passed = passed && edgeGlowShieldOk && edgeGlowBodySwitchOk && edgeGlowNonWeaponAndDecayOk;
     TraceLog(LOG_INFO, "player-hit-edge-glow-smoke: shield=%d bodySwitch=%d nonWeaponDecay=%d",
              edgeGlowShieldOk, edgeGlowBodySwitchOk, edgeGlowNonWeaponAndDecayOk);
+
+    // --- Enemy SR1 restrained AI dash frequency check ---
+    bool sr1RestrainedDashOk = false;
+    {
+        Arena dArena(400.0f);
+        std::vector<Building> dEmpty;
+        TacticalMap dMap;
+        dMap.configure(&dArena, &dEmpty);
+        dMap.refreshIfNeeded(1);
+        Damageable sr1Dummy{}, sr2Dummy{}, playerDummy{};
+
+        AiTactics sr1Tactics, sr2Tactics;
+        sr1Tactics.setMap(&dMap);
+        sr2Tactics.setMap(&dMap);
+
+        AiSelfSnapshot sr1Self{};
+        sr1Self.position = Vector3{0.0f, 0.0f, 20.0f};
+        sr1Self.health = sr1Self.maxHealth = 175.0f;
+        sr1Self.shield = sr1Self.maxShield = 140.0f;
+        sr1Self.teamId = kEnemyTeam;
+        sr1Self.entity = &sr1Dummy;
+        sr1Self.dashFuel = 1.30f;
+        sr1Self.robotClass = RobotClass::ScoutSR1;
+
+        AiSelfSnapshot sr2Self = sr1Self;
+        sr2Self.entity = &sr2Dummy;
+        sr2Self.dashFuel = 1.0f;
+        sr2Self.robotClass = RobotClass::Standard;
+
+        AiTargetSnapshot pSnap{};
+        pSnap.entity = &playerDummy;
+        pSnap.position = Vector3{0.0f, 0.0f, 0.0f};
+        pSnap.aimDirection = Vector3{0.0f, 0.0f, 1.0f};  // aiming directly at bot at 20u
+        pSnap.health = pSnap.maxHealth = 250.0f;
+        pSnap.teamId = kPlayerTeam;
+        pSnap.isPlayer = true;
+        std::vector<AiTargetSnapshot> tgts{pSnap};
+
+        // At 20u (mid-close range): enemy SR2 dodge-dashes when aimed at, whereas
+        // enemy SR1 does NOT spam dodge-dashes at 20u!
+        const AiIntent sr1Mid = sr1Tactics.update(0.1f, sr1Self, tgts);
+        const AiIntent sr2Mid = sr2Tactics.update(0.1f, sr2Self, tgts);
+
+        // Even at point-blank (10u), after one dodge-dash enemy SR1 must NOT
+        // immediately dash again 3s later (9.5s cooldown holds it back).
+        AiTactics sr1CloseTactics;
+        sr1CloseTactics.setMap(&dMap);
+        sr1Self.position = Vector3{0.0f, 0.0f, 10.0f};
+        const AiIntent sr1Close1 = sr1CloseTactics.update(0.1f, sr1Self, tgts);
+        sr1Self.dashFuel = 1.0f;
+        bool sr1SecondDashWithin5s = false;
+        for (int i = 0; i < 50; ++i) {
+            const AiIntent step = sr1CloseTactics.update(0.1f, sr1Self, tgts);
+            if (step.dash) sr1SecondDashWithin5s = true;
+        }
+        sr1RestrainedDashOk = !sr1Mid.dash && sr2Mid.dash &&
+                              sr1Close1.dash && !sr1SecondDashWithin5s;
+    }
+    passed = passed && sr1RestrainedDashOk;
+    TraceLog(LOG_INFO, "sr1-restrained-dash-smoke: ok=%d", sr1RestrainedDashOk);
 
     passed = passed && hiddenFaceCullOk && facadeTrimOk && visualDecorOk &&
              instancedPropsOk && midLodOk && chunkDetachOk;

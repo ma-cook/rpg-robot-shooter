@@ -2,12 +2,12 @@
  * SalvageSystem — physical remains and RPG salvage for destroyed enemy AI mechs.
  *
  * - Torso destroyed: triggers a torso explosion; the legs + pelvis topple to
- *   the ground and surviving arms fling outward with ballistic physics.
- *   Examining ANY one arm or leg with [E] collects 0.2 tons of Scrap Metal
- *   from the entire robot.
- * - Head destroyed: the intact headless body tips over and falls to the ground.
- *   Examining the fallen body with [E] collects 0.5 tons of Scrap Metal from
- *   the entire robot.
+ *   the ground, surviving arms fling outward, and the glowing reactor power
+ *   charge core flings out of the destroyed torso onto the ground. Examining
+ *   ANY one arm or leg with [E] collects 1.0 ton of Scrap Metal from the robot.
+ * - Head destroyed: the intact headless body tips over and falls to the ground,
+ *   cracking open its torso to expose a glowing reactor. Examining the fallen
+ *   body with [E] collects 1.0 ton of Scrap Metal from the entire robot.
  */
 
 #pragma once
@@ -40,6 +40,7 @@ public:
         ArmRight,
         ScrapMetal,
         DroppedRifle,
+        EjectedReactor,
     };
 
     SalvageSystem() = default;

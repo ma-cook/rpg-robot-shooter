@@ -396,10 +396,11 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
     if (basement_.hasAllySideRoom) boundMaxX = std::max(boundMaxX, basement_.allyRoomMaxX);
     if (basement_.hasCommandSideRoom) boundMaxX = std::max(boundMaxX, basement_.commandRoomMaxX);
     if (basement_.hasMediumFactorySideRoom) boundMaxX = std::max(boundMaxX, basement_.mediumRoomMaxX);
+    const float boundMinZ = std::min(zMin, rz0);
     const float boundMaxZ =
         basement_.hasSideRoom ? std::max(zMax, basement_.sideRoomMaxZ) : zMax;
     const BoundingBox basementBounds{
-        Vector3{boundMinX - 2.0f, fy - 2.0f, zMin - 2.0f},
+        Vector3{boundMinX - 2.0f, fy - 2.0f, boundMinZ - 2.4f},
         Vector3{boundMaxX + 2.0f, 1.5f, boundMaxZ + 2.0f}};
     if (geom::rayAabb(ray.position, ray.direction, basementBounds, bestT) < 0.0f) {
         if (hit) {
@@ -437,11 +438,17 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
     // 1. Basement floor slab.
     testBox(BoundingBox{Vector3{xMin, fy - 1.5f, zMin}, Vector3{xMax, fy, zMax}});
 
-    // 2. Ceiling slab (4 strips around the open ramp cutout).
-    testBox(BoundingBox{Vector3{xMin, cy, zMin}, Vector3{rx0, 0.0f, zMax}});
-    testBox(BoundingBox{Vector3{rx1, cy, zMin}, Vector3{xMax, 0.0f, zMax}});
-    testBox(BoundingBox{Vector3{rx0, cy, zMin}, Vector3{rx1, 0.0f, rz0}});
-    testBox(BoundingBox{Vector3{rx0, cy, rz1}, Vector3{rx1, 0.0f, zMax}});
+    // 2. Ceiling slab (4 strips around any open ramp cutout overlapping [zMin, zMax]).
+    if (zMin < rz1 - 0.1f) {
+        testBox(BoundingBox{Vector3{xMin, cy, zMin}, Vector3{rx0, 0.0f, zMax}});
+        testBox(BoundingBox{Vector3{rx1, cy, zMin}, Vector3{xMax, 0.0f, zMax}});
+        if (zMin < rz0) {
+            testBox(BoundingBox{Vector3{rx0, cy, zMin}, Vector3{rx1, 0.0f, rz0}});
+        }
+        testBox(BoundingBox{Vector3{rx0, cy, rz1}, Vector3{rx1, 0.0f, zMax}});
+    } else {
+        testBox(BoundingBox{Vector3{xMin, cy, zMin}, Vector3{xMax, 0.0f, zMax}});
+    }
 
     // 3. Four concrete perimeter walls (North wall split around North side-room archway;
     //    +X wall split around Ally side-room archway; -X wall split around West Storage room).
@@ -569,7 +576,15 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
         testBox(BoundingBox{Vector3{mx - 24.0f, fy, mz + 24.0f},
                             Vector3{mx + 28.0f, fy + 19.6f, mz + 30.0f}});
     }
-    testBox(BoundingBox{Vector3{xMin, fy, zMin - kWallT}, Vector3{xMax, 0.0f, zMin}});
+    // South perimeter wall aligned flush with the ramp bottom blast doors (z = zMin = rz1):
+    // split cleanly around the ramp doorway [rx0, rx1] so rays pass through open doors!
+    constexpr float kSouthWallT = 2.4f;
+    if (zMin >= rz1 - 0.5f) {
+        testBox(BoundingBox{Vector3{xMin, fy, zMin - kSouthWallT}, Vector3{rx0, 0.0f, zMin}});
+        testBox(BoundingBox{Vector3{rx1, fy, zMin - kSouthWallT}, Vector3{xMax, 0.0f, zMin}});
+    } else {
+        testBox(BoundingBox{Vector3{xMin, fy, zMin - kWallT}, Vector3{xMax, 0.0f, zMin}});
+    }
     if (basement_.hasSideRoom) {
         const float doorHalf = basement_.sideDoorHalfW;
         const float srMinX = basement_.sideRoomMinX;
@@ -613,16 +628,17 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
                             Vector3{p.x + pHalf, cy, p.z + pHalf}});
     }
 
-    // 4b. Fortified ramp-bottom bulkhead lintel & closed sliding blast gate leaves (at z = rz1).
+    // 4b. Fortified ramp-bottom bulkhead lintel & closed sliding blast gate leaves (flush in South wall).
     if (basement_.hasGate) {
         const float gateTopY = std::min(cy, fy + basement_.gateClearHeight);
-        testBox(BoundingBox{Vector3{rx0 - 1.2f, gateTopY, rz1 - 1.6f},
-                            Vector3{rx1 + 1.2f, cy, rz1 + 1.6f}});
+        const float gateZ = (zMin >= rz1 - 0.5f) ? (rz1 - 1.2f) : rz1;
+        testBox(BoundingBox{Vector3{rx0 - 2.4f, gateTopY, gateZ - 1.6f},
+                            Vector3{rx1 + 2.4f, cy, gateZ + 1.6f}});
         if (basementGateOpenFrac_ < 0.92f) {
             const float leafW = basement_.rampHalfWidth;
             const float slide = leafW * basementGateOpenFrac_;
-            const float gz0 = rz1 - 1.1f;
-            const float gz1 = rz1 + 1.1f;
+            const float gz0 = gateZ - 0.95f;
+            const float gz1 = gateZ + 0.95f;
             testBox(BoundingBox{Vector3{basement_.rampX - slide - leafW, fy, gz0},
                                 Vector3{basement_.rampX - slide, gateTopY, gz1}});
             testBox(BoundingBox{Vector3{basement_.rampX + slide, fy, gz0},
@@ -630,13 +646,15 @@ bool Arena::rayHitBasement(const Ray& ray, float maxDistance, float& hitDistOut,
         }
     }
 
-    // 5. Ramp retaining walls, street parapets, and south closure wall.
+    // 5. Ramp retaining walls (flush with the basement door jambs at x = rx0, rx1),
+    //    street parapets, and south closure wall.
     constexpr float kParapetW = 0.8f;
     constexpr float kParapetTop = 1.05f;
+    const float rampWallMaxZ = (zMin >= rz1 - 0.5f) ? rz1 : (rz1 + kParapetW);
     testBox(BoundingBox{Vector3{rx0 - kParapetW, fy, rz0 - kParapetW},
-                        Vector3{rx0, kParapetTop, rz1 + kParapetW}});
+                        Vector3{rx0, kParapetTop, rampWallMaxZ}});
     testBox(BoundingBox{Vector3{rx1, fy, rz0 - kParapetW},
-                        Vector3{rx1 + kParapetW, kParapetTop, rz1 + kParapetW}});
+                        Vector3{rx1 + kParapetW, kParapetTop, rampWallMaxZ}});
     testBox(BoundingBox{Vector3{rx0 - kParapetW, cy, rz1},
                         Vector3{rx1 + kParapetW, kParapetTop, rz1 + kParapetW}});
     testBox(BoundingBox{Vector3{rx0, fy, rz0 - kParapetW}, Vector3{rx1, cy, rz0}});
@@ -1212,8 +1230,15 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
 
         if (position.y < basement_.ceilingY + 0.35f &&
             inBasementHorizontalBounds(position.x, position.z, 10.0f)) {
-            // Underground: stay inside the main basement hall OR any excavated side room.
-            if (basement_.hasSideRoom && position.z > zMax) {
+            // Underground: stay inside the main basement hall, the South ramp corridor,
+            // OR any excavated side room.
+            const bool southWallFlushWithDoors = (zMin >= rz1 - 0.5f);
+            if (southWallFlushWithDoors && position.z < zMin &&
+                std::fabs(position.x - rx) <= rhw + 2.0f) {
+                // Inside the South ramp trench heading between street mouth (rz0) and blast doors (rz1).
+                position.x = std::clamp(position.x, rx - rhw + radius, rx + rhw - radius);
+                position.z = std::clamp(position.z, rz0 - 2.0f, zMin + 1.0f);
+            } else if (basement_.hasSideRoom && position.z > zMax) {
                 position.x = std::clamp(position.x, basement_.sideRoomMinX + radius,
                                         basement_.sideRoomMaxX - radius);
                 position.z = std::clamp(position.z, zMax, basement_.sideRoomMaxZ - radius);
@@ -1268,7 +1293,30 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                      std::fabs(position.x) <= basement_.sideDoorHalfW)
                         ? (basement_.sideRoomMaxZ - radius)
                         : (zMax - radius);
-                position.z = std::clamp(position.z, zMin + radius, northClamp);
+                const float southClamp =
+                    (southWallFlushWithDoors &&
+                     std::fabs(position.x - rx) <= rhw)
+                        ? (rz0 - 2.0f)
+                        : (zMin + radius);
+                position.z = std::clamp(position.z, southClamp, northClamp);
+            }
+
+            // South bunker perimeter wall segments flanking the ramp blast doorway (flush at z = zMin = rz1).
+            if (southWallFlushWithDoors) {
+                const float westLen = (rx - rhw) - xMin;
+                const float eastLen = xMax - (rx + rhw);
+                if (westLen > 0.5f) {
+                    geom::pushOutCircleObbXz(
+                        position, radius,
+                        Vector3{xMin + westLen * 0.5f, 0.0f, zMin - 1.2f},
+                        Vector3{westLen * 0.5f, 0.0f, 1.2f}, 0.0f);
+                }
+                if (eastLen > 0.5f) {
+                    geom::pushOutCircleObbXz(
+                        position, radius,
+                        Vector3{(rx + rhw) + eastLen * 0.5f, 0.0f, zMin - 1.2f},
+                        Vector3{eastLen * 0.5f, 0.0f, 1.2f}, 0.0f);
+                }
             }
 
             // -X dividing wall segments flanking the 24u West Storage room archway + side-wall racks.
@@ -1444,24 +1492,26 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
                                          Vector3{pHalf, 0.0f, pHalf}, 0.0f);
             }
 
-            // Closed fortified blast gate leaves at bottom of South ramp (z = rz1).
+            // Closed fortified blast gate leaves recessed cleanly inside South bunker wall.
             if (basement_.hasGate && basementGateOpenFrac_ < 0.92f &&
                 position.y < basement_.floorY + basement_.gateClearHeight) {
+                const float gateZ = southWallFlushWithDoors ? (rz1 - 1.2f) : rz1;
                 const float leafW = rhw;
                 const float slide = rhw * basementGateOpenFrac_;
-                const Vector3 gateHalf{leafW * 0.5f, 0.0f, 1.1f};
+                const Vector3 gateHalf{leafW * 0.5f, 0.0f, 0.95f};
                 geom::pushOutCircleObbXz(
                     position, radius,
-                    Vector3{rx - slide - leafW * 0.5f, 0.0f, rz1}, gateHalf, 0.0f);
+                    Vector3{rx - slide - leafW * 0.5f, 0.0f, gateZ}, gateHalf, 0.0f);
                 geom::pushOutCircleObbXz(
                     position, radius,
-                    Vector3{rx + slide + leafW * 0.5f, 0.0f, rz1}, gateHalf, 0.0f);
+                    Vector3{rx + slide + leafW * 0.5f, 0.0f, gateZ}, gateHalf, 0.0f);
             }
 
-            // Ramp east & west retaining walls (bound only the South ramp wedge
-            // [rz0-0.8 .. rz1+0.8] so the rest of the underground hall stays wide open).
-            const float wallLen = (rz1 - rz0) + 1.6f;
-            const float wallMidZ = (rz0 + rz1) * 0.5f;
+            // Ramp east & west retaining walls aligned flush with the basement door jambs at x = rx +/- rhw.
+            const float wallMinZ = rz0 - 0.8f;
+            const float wallMaxZ = southWallFlushWithDoors ? rz1 : (rz1 + 0.8f);
+            const float wallLen = wallMaxZ - wallMinZ;
+            const float wallMidZ = (wallMinZ + wallMaxZ) * 0.5f;
             geom::pushOutCircleObbXz(
                 position, radius, Vector3{rx - rhw - kWallHalf, 0.0f, wallMidZ},
                 Vector3{kWallHalf, 0.0f, wallLen * 0.5f}, 0.0f);
@@ -2773,15 +2823,17 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     });
 
                 // Heavy reinforced concrete ceiling beams connecting the pillar grid.
-                static constexpr float kBeamCoords[6] = {
+                static constexpr float kBeamXs[6] = {
                     -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f};
-                for (float bx : kBeamCoords) {
+                static constexpr float kBeamZs[8] = {
+                    -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f, 106.0f, 136.0f};
+                for (float bx : kBeamXs) {
                     if (bx < xMin + 1.0f || bx > xMax - 1.0f) continue;
                     appendBBox(SurfaceKind::Concrete,
                                Vector3{bx, cy - 0.35f, basement_.center.z},
                                Vector3{1.1f, 0.7f, basement_.halfZ * 2.0f}, ribCol);
                 }
-                for (float bz : kBeamCoords) {
+                for (float bz : kBeamZs) {
                     if (bz < zMin + 1.0f || bz > zMax - 1.0f) continue;
                     if (bz >= rz0 - 1.0f && bz <= rz1 + 1.0f) {
                         const float eLen = (rx - rhw) - xMin;
@@ -3140,7 +3192,7 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                         appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 3.4f, fy + 4.9f, crMidZ},
                                    Vector3{2.0f, 3.4f, crW - 4.0f}, slopeSteel, 0.0f, 1.0f, 0.0f, -0.52f);
                         // 4 vertical angled structural divider ribs creating 3 distinct recessed alcoves
-                        for (const float rz : {crMinZ + 5.0f, crMidZ - 14.5f, crMidZ + 14.5f, crMaxZ - 5.0f}) {
+                        for (const float rz : {crMinZ + 4.5f, crMidZ - 13.0f, crMidZ + 13.0f, crMaxZ - 4.5f}) {
                             appendBBox(SurfaceKind::Metal, Vector3{wallX - 3.2f, fy + 11.6f, rz},
                                        Vector3{6.4f, 22.8f, 2.2f}, slopeSteel);
                             appendBBox(SurfaceKind::Default, Vector3{wallX - 6.45f, fy + 11.6f, rz},
@@ -3148,8 +3200,8 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                         }
 
                         // 3 Large Recessed Panoramic Wall Monitors (angled gently downward toward operator)
-                        const float monZs[3] = {crMidZ - 26.5f, crMidZ, crMidZ + 26.5f};
-                        const float monWs[3] = {20.0f, 24.5f, 20.0f};
+                        const float monZs[3] = {crMidZ - 24.0f, crMidZ, crMidZ + 24.0f};
+                        const float monWs[3] = {18.0f, 22.0f, 18.0f};
                         const Color monCols[3] = {scrTeal, scrCyan, scrAmber};
                         for (int m = 0; m < 3; ++m) {
                             const float mz = monZs[m];
@@ -3187,7 +3239,7 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                         appendBBox(SurfaceKind::Default, Vector3{wallX - 7.7f, fy + 2.35f, crMidZ},
                                    Vector3{0.20f, 0.26f, crW - 10.0f}, keyCyan);
                         for (int k = 0; k < 9; ++k) {
-                            const float kz = crMinZ + 11.0f + static_cast<float>(k) * 8.2f;
+                            const float kz = crMinZ + 10.0f + static_cast<float>(k) * 7.5f;
                             const Color kc = (k == 4) ? keyCyan : ((k % 3 == 0) ? keyAmber : keyGreen);
                             appendBBox(SurfaceKind::Default, Vector3{wallX - 4.85f, fy + 3.72f, kz},
                                        Vector3{2.4f, 0.16f, 4.6f}, kc,
@@ -3409,9 +3461,28 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     appendBBox(SurfaceKind::Default, Vector3{mx - 21.95f, fy + 4.7f, mz - 12.5f},
                                Vector3{0.18f, 1.55f, 2.4f}, ambGlow);
                 }
-                appendBBox(SurfaceKind::Concrete,
-                           Vector3{basement_.center.x, wallMidY, zMin - 0.6f},
-                           Vector3{basement_.halfX * 2.0f, totalWallH, 1.2f}, wallCol);
+                // South perimeter wall aligned flush with the basement blast doors (z = zMin = rz1):
+                // split cleanly on either side of the ramp opening so the ramp walls meet the
+                // blast door jambs seamlessly and the sliding doors retract inside the thick wall.
+                const bool southWallFlushWithDoors = (zMin >= rz1 - 0.5f);
+                if (southWallFlushWithDoors) {
+                    const float westLen = (rx - rhw) - xMin;
+                    const float eastLen = xMax - (rx + rhw);
+                    if (westLen > 0.25f) {
+                        appendBBox(SurfaceKind::Concrete,
+                                   Vector3{xMin + westLen * 0.5f, wallMidY, zMin - 1.2f},
+                                   Vector3{westLen, totalWallH, 2.4f}, wallCol);
+                    }
+                    if (eastLen > 0.25f) {
+                        appendBBox(SurfaceKind::Concrete,
+                                   Vector3{(rx + rhw) + eastLen * 0.5f, wallMidY, zMin - 1.2f},
+                                   Vector3{eastLen, totalWallH, 2.4f}, wallCol);
+                    }
+                } else {
+                    appendBBox(SurfaceKind::Concrete,
+                               Vector3{basement_.center.x, wallMidY, zMin - 0.6f},
+                               Vector3{basement_.halfX * 2.0f, totalWallH, 1.2f}, wallCol);
+                }
                 if (basement_.hasSideRoom) {
                     const float doorHalf = basement_.sideDoorHalfW;
                     const float srMinX = basement_.sideRoomMinX;
@@ -3530,7 +3601,7 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                        Vector3{1.8f, 9.6f, 0.45f}, facCyan);
                         }
                         // Flanking spare SR1/SR2 chassis parts crates along the side alcoves
-                        for (const float cxCrate : {-34.0f, 34.0f}) {
+                        for (const float cxCrate : {-32.0f, 32.0f}) {
                             appendBBox(SurfaceKind::Metal, Vector3{cxCrate, fy + 1.8f, fz + 8.0f},
                                        Vector3{5.8f, 3.6f, 10.5f}, facSteel);
                             appendBBox(SurfaceKind::Default, Vector3{cxCrate, fy + 3.7f, fz + 8.0f},
@@ -3543,31 +3614,34 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                Vector3{basement_.halfX * 2.0f, totalWallH, 1.2f}, wallCol);
                 }
 
-                // Fortified bunker gatehouse frame at the bottom of the South ramp (z = rz1).
+                // Fortified bunker gatehouse frame at the bottom of the South ramp,
+                // aligned flush with both the ramp retaining walls (inner face x = rx +/- rhw)
+                // and the South basement perimeter wall (interior face z = zMin = rz1).
                 if (basement_.hasGate) {
+                    const float gateZ = southWallFlushWithDoors ? (rz1 - 1.2f) : rz1;
                     const float gateTopY = std::min(cy, fy + basement_.gateClearHeight);
                     const Color armorDark = ColorHex(0x3a424e);
                     const Color armorMid = ColorHex(0x545e6c);
                     // Overhead armored bunker bulkhead lintel above the blast doors.
                     appendBBox(SurfaceKind::Metal,
-                               Vector3{rx, (gateTopY + cy) * 0.5f, rz1},
-                               Vector3{rhw * 2.0f + 3.2f, cy - gateTopY, 3.2f}, armorDark);
+                               Vector3{rx, (gateTopY + cy) * 0.5f, gateZ},
+                               Vector3{rhw * 2.0f + 4.8f, cy - gateTopY, 3.2f}, armorDark);
                     appendBBox(SurfaceKind::Default,
-                               Vector3{rx, gateTopY + 0.7f, rz1 - 1.65f},
+                               Vector3{rx, gateTopY + 0.7f, gateZ - 1.65f},
                                Vector3{rhw * 2.0f + 1.0f, 0.75f, 0.25f}, stripeCol);
                     appendBBox(SurfaceKind::Default,
-                               Vector3{rx, gateTopY + 0.7f, rz1 + 1.65f},
+                               Vector3{rx, gateTopY + 0.7f, gateZ + 1.65f},
                                Vector3{rhw * 2.0f + 1.0f, 0.75f, 0.25f}, stripeCol);
-                    // Heavy flanking armored bunker gate jamb pylons.
+                    // Heavy flanking armored bunker gate jamb pylons (inner face flush at x = rx +/- rhw).
                     for (const float side : {-1.0f, 1.0f}) {
                         appendBBox(SurfaceKind::Metal,
-                                   Vector3{rx + side * (rhw + 1.3f), fy + clearH * 0.5f, rz1},
-                                   Vector3{2.4f, clearH, 3.6f}, armorMid);
+                                   Vector3{rx + side * (rhw + 1.2f), fy + clearH * 0.5f, gateZ},
+                                   Vector3{2.4f, clearH, 3.2f}, armorMid);
                     }
                 }
 
                 for (float bx = xMin + 16.0f; bx <= xMax - 16.0f; bx += 20.0f) {
-                    if (std::fabs(bx - rx) > rhw + 2.0f) {
+                    if (std::fabs(bx - rx) > rhw + 3.0f) {
                         appendBBox(SurfaceKind::Concrete, Vector3{bx, fy + clearH * 0.5f, zMin + 0.35f},
                                    Vector3{1.0f, clearH, 0.7f}, ribCol);
                     }
@@ -3658,9 +3732,12 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     }
                 }
 
-                // South ramp retaining walls + street safety parapets.
-                const float underLen = (rz1 - rz0) + 1.6f;
-                const float underMidZ = (rz0 + rz1) * 0.5f;
+                // South ramp retaining walls (inner faces at x = rx +/- rhw, terminating cleanly
+                // flush with the South basement wall & blast gate jambs at z = rz1) + street parapets.
+                const float underMinZ = rz0 - 0.8f;
+                const float underMaxZ = southWallFlushWithDoors ? (rz1 - 1.2f) : (rz1 + 0.8f);
+                const float underLen = underMaxZ - underMinZ;
+                const float underMidZ = (underMinZ + underMaxZ) * 0.5f;
                 appendBBox(SurfaceKind::Concrete,
                            Vector3{rx - rhw - 0.4f, (cy + fy) * 0.5f, underMidZ},
                            Vector3{0.8f, cy - fy, underLen}, wallCol);
@@ -3839,6 +3916,11 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                                        Vector3{basement_.rampX, basement_.floorY * 0.5f,
                                                basement_.rampBottomZ}) < 190.0f * 190.0f;
                 if (drawGate) {
+                    const bool southWallFlush =
+                        (basement_.center.z - basement_.halfZ) >= (basement_.rampBottomZ - 0.5f);
+                    const float gateZ = southWallFlush
+                                            ? (basement_.rampBottomZ - 1.2f)
+                                            : basement_.rampBottomZ;
                     const float leafW = basement_.rampHalfWidth;
                     const float slide = leafW * basementGateOpenFrac_;
                     const float gateH =
@@ -3853,21 +3935,21 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                                                 : Color{255, 62, 48, 255};
                     for (const float side : {-1.0f, 1.0f}) {
                         const float lx = basement_.rampX + side * (slide + leafW * 0.5f);
-                        lighting->drawCube(Vector3{lx, baseY + gateH * 0.5f, basement_.rampBottomZ},
-                                           Vector3{leafW - 0.14f, gateH, 2.0f},
+                        lighting->drawCube(Vector3{lx, baseY + gateH * 0.5f, gateZ},
+                                           Vector3{leafW - 0.14f, gateH, 1.8f},
                                            armorCol, 0.0f, false, 1.0f, 0.0f, 0.0f,
                                            SurfaceKind::Metal);
                         for (const float ry : {2.4f, 8.2f, 13.8f}) {
                             if (ry > gateH - 1.0f) continue;
                             lighting->drawCube(
-                                Vector3{lx, baseY + ry, basement_.rampBottomZ},
-                                Vector3{leafW - 0.4f, 0.85f, 2.32f},
+                                Vector3{lx, baseY + ry, gateZ},
+                                Vector3{leafW - 0.4f, 0.85f, 2.08f},
                                 ry < 3.0f ? hazardCol : ribCol, 0.0f, false, 1.0f, 0.0f, 0.0f,
                                 SurfaceKind::Metal);
                         }
                         lighting->drawCube(
-                            Vector3{lx, baseY + gateH * 0.5f, basement_.rampBottomZ},
-                            Vector3{0.42f, gateH * 0.68f, 2.42f},
+                            Vector3{lx, baseY + gateH * 0.5f, gateZ},
+                            Vector3{0.42f, gateH * 0.68f, 2.18f},
                             statusCol, 0.0f, true, 1.9f);
                     }
                 }

@@ -474,12 +474,13 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                     goal = Vector3{0.0f, -24.0f, -98.0f};
                 }
             } else if (position.x < 96.0f) {
-                if (position.z < 92.0f && std::fabs(position.x) > 12.0f) {
+                const float allyDoorZ = companionFactoryHome_.z;
+                if (position.z < allyDoorZ - 36.0f && std::fabs(position.x) > 12.0f) {
                     goal = Vector3{0.0f, -24.0f, position.z + 24.0f};
-                } else if (position.z < 104.0f) {
-                    goal = Vector3{0.0f, -24.0f, 108.0f};
+                } else if (position.z < allyDoorZ - 24.0f) {
+                    goal = Vector3{0.0f, -24.0f, allyDoorZ - 20.0f};
                 } else {
-                    goal = Vector3{98.0f, -24.0f, 128.0f};
+                    goal = Vector3{98.0f, -24.0f, allyDoorZ};
                 }
             }
             compIntent.moveDir = steerTowardPoint(goal, useSurfaceNav);
@@ -502,7 +503,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
                 bool useSurfaceNav = false;
                 if (allyUnderground && position.x > 98.0f &&
                     (!playerUnderground || companionFollowPos_.x <= 98.0f)) {
-                    goal = Vector3{92.0f, -24.0f, 128.0f};  // exit East Ally Side Room archway
+                    goal = Vector3{92.0f, -24.0f, companionFactoryHome_.z};  // exit East Ally Side Room archway
                 } else if (allyUnderground && !playerUnderground) {
                     if (position.z > -94.0f && std::fabs(position.x) > 14.0f) {
                         goal = Vector3{0.0f, -24.0f, std::max(-94.0f, position.z - 20.0f)};

@@ -88,49 +88,49 @@ struct CentralTowerSpec {
  */
 struct BasementSpec {
     bool enabled = false;
-    Vector3 center{0.0f, 0.0f, 0.0f};
+    Vector3 center{0.0f, 0.0f, 27.0f};
     float halfX = 100.0f;         // 200u wide
-    float halfZ = 172.0f;         // 344u deep (6u clear past rampTopZ = -166)
+    float halfZ = 127.0f;         // 254u deep (z in [-100, +154]; South wall flush with blast doors at -100)
     float floorY = -24.0f;        // deep underground hall (~23.2u clear headroom)
     float ceilingY = -0.8f;       // concrete roof slab underside (0.8u thick slab)
     // Enlarged, extended ramp on the SOUTH (-Z) side of the larger Central Ring Road:
     // descends going North (+Z) from street level (rampTopZ = -166, y = 0) down
     // to basement floor (rampBottomZ = -100, y = floorY), centered on rampX = 0.
     float rampTopZ = -166.0f;     // street-level entry mouth (south avenue)
-    float rampBottomZ = -100.0f;  // 66u run -> ~20 deg smooth slope down to -24.0u
+    float rampBottomZ = -100.0f;  // 66u run -> ~20 deg smooth slope down to -24.0u (flush with South wall)
     float rampX = 0.0f;           // centered along south central avenue
     float rampHalfWidth = 8.5f;   // 17u wide ramp carriageway
     // Fortified animated blast gate at the bottom of the ramp (z = rampBottomZ).
     bool hasGate = true;
     float gateClearHeight = 16.5f;
-    // Excavated fortified side room off the north wall (z in [halfZ, sideRoomMaxZ])
+    // Excavated fortified side room off the north wall (z in [zMax, sideRoomMaxZ])
     // housing the player's Small Robot Factory (starting spawn & respawn bay).
     bool hasSideRoom = true;
     bool hasSmallRobotFactory = true;
-    Vector3 factorySpawnPos{0.0f, -24.0f, 208.0f};
-    float sideRoomMinX = -44.0f;
-    float sideRoomMaxX = 44.0f;
-    float sideRoomMinZ = 172.0f;
-    float sideRoomMaxZ = 236.0f;
+    Vector3 factorySpawnPos{0.0f, -24.0f, 190.0f};
+    float sideRoomMinX = -40.0f;
+    float sideRoomMaxX = 40.0f;
+    float sideRoomMinZ = 154.0f;
+    float sideRoomMaxZ = 218.0f;
     float sideDoorHalfW = 12.0f;  // 24u wide reinforced archway into the side room
     // Second fortified side room off the +X wall close to the North side room
-    // (same 88u x 64u dimensions) housing the Ally Small Robot Factory!
+    // (same 80u x 64u dimensions) housing the Ally Small Robot Factory!
     bool hasAllySideRoom = true;
-    Vector3 allyFactoryPos{136.0f, -24.0f, 128.0f};  // faces -X (yaw = -PI/2) out archway
+    Vector3 allyFactoryPos{136.0f, -24.0f, 114.0f};  // faces -X (yaw = -PI/2) out archway
     float allyRoomMinX = 100.0f;                     // = halfX
     float allyRoomMaxX = 164.0f;                     // 64u deep (same as North side room)
-    float allyRoomMinZ = 84.0f;                      // 88u wide (same as North side room)
-    float allyRoomMaxZ = 172.0f;                     // adjacent to North side room!
-    float allyDoorCenterZ = 128.0f;
+    float allyRoomMinZ = 74.0f;                      // 80u wide (same as North side room)
+    float allyRoomMaxZ = 154.0f;                     // adjacent to North side room!
+    float allyDoorCenterZ = 114.0f;
     float allyDoorHalfW = 12.0f;                     // 24u wide reinforced archway
     // Third fortified side room off the -X (West) wall housing heavy industrial
     // storage racks along both side walls with 10-slot / 10-ton storage containers!
     bool hasStorageSideRoom = true;
     float storageRoomMinX = -164.0f;                 // 64u deep west of -halfX
     float storageRoomMaxX = -100.0f;                 // = -halfX
-    float storageRoomMinZ = 58.0f;                   // 88u wide (matches other side rooms)
-    float storageRoomMaxZ = 146.0f;
-    float storageDoorCenterZ = 102.0f;               // centered cleanly between z=68 & z=136 pillars
+    float storageRoomMinZ = 42.0f;                   // 88u wide
+    float storageRoomMaxZ = 130.0f;
+    float storageDoorCenterZ = 86.0f;
     float storageDoorHalfW = 12.0f;                  // 24u wide reinforced archway
     // Fourth fortified side room off the +X (East) wall South of the Ally Small Factory:
     // Command & Monitoring Room with sloped recessed monitor walls, bottom control
@@ -138,21 +138,21 @@ struct BasementSpec {
     bool hasCommandSideRoom = true;
     float commandRoomMinX = 100.0f;                  // = halfX
     float commandRoomMaxX = 164.0f;                  // 64u deep
-    float commandRoomMinZ = -26.0f;                  // 88u wide (22u buffer below Ally room z=84)
-    float commandRoomMaxZ = 62.0f;
-    float commandDoorCenterZ = 18.0f;
+    float commandRoomMinZ = -14.0f;                  // 80u wide (8u buffer below Ally room z=74)
+    float commandRoomMaxZ = 66.0f;
+    float commandDoorCenterZ = 26.0f;
     float commandDoorHalfW = 12.0f;                  // 24u wide reinforced archway
-    Vector3 commandConsolePos{150.0f, -24.0f, 18.0f};
+    Vector3 commandConsolePos{150.0f, -24.0f, 26.0f};
     // Fifth fortified side room off the +X (East) wall South of the Command Room:
     // spacious chamber housing an empty Allied Medium Robot Construction Building.
     bool hasMediumFactorySideRoom = true;
     float mediumRoomMinX = 100.0f;                   // = halfX
     float mediumRoomMaxX = 180.0f;                   // 80u deep (oversized for Medium class)
-    float mediumRoomMinZ = -142.0f;                  // 100u wide (16u buffer below Command room)
-    float mediumRoomMaxZ = -42.0f;
-    float mediumDoorCenterZ = -92.0f;
+    float mediumRoomMinZ = -98.0f;                   // 76u wide (8u buffer below Command room)
+    float mediumRoomMaxZ = -22.0f;
+    float mediumDoorCenterZ = -60.0f;
     float mediumDoorHalfW = 14.0f;                   // 28u wide x 18.5u tall archway for Medium mechs
-    Vector3 mediumFactoryPos{146.0f, -24.0f, -92.0f};
+    Vector3 mediumFactoryPos{146.0f, -24.0f, -60.0f};
     float pillarSize = 2.6f;
     std::vector<Vector3> pillars;          // main hall pillar centers at (x, 0, z)
     std::vector<Vector3> sideRoomPillars;  // North side room pillar centers at (x, 0, z)

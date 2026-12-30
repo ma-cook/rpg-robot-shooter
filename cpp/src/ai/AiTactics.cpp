@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "core/MatchConfig.hpp"
 #include "robot/RobotFactory.hpp"
 #include "weapons/RocketSystem.hpp"
 #include "world/Arena.hpp"
@@ -28,6 +29,11 @@ constexpr float kWaypointRadius = 0.9f;
 constexpr float kDodgeDashRange = 28.0f;   // aim-on-me dash replaces strafe
 constexpr float kRetreatDashRange = 10.0f; // too-close escape dash
 constexpr float kDashTriggerCooldown = 1.5f;
+// Enemy SR1 scouts have higher base speed & dash fuel; keep their AI dash
+// pacing much more restrained so they don't zip across fights constantly.
+constexpr float kEnemySr1DashCooldown = 9.5f;
+constexpr float kEnemySr1DashMinFuel = 0.90f;
+constexpr float kEnemySr1DodgeDashRange = 14.0f;
 constexpr float kJetRetreatRange = 14.0f;  // cornered Recharge rocket-away
 constexpr float kJetRetreatFuel = 2.5f;
 constexpr float kJetRetreatBurn = 1.5f;    // thrust seconds per retreat
@@ -864,13 +870,18 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 enterState(AiState::Engage, self, threat);
             } else {
                 move = navigateTo(flank_, self);
+                const bool enemySr1 =
+                    (self.robotClass == RobotClass::ScoutSR1 && self.teamId != kPlayerTeam);
+                const float dashMinFuel =
+                    enemySr1 ? kEnemySr1DashMinFuel : robotMove::kDashFuelCost;
+                const float dashCd = enemySr1 ? kEnemySr1DashCooldown : kDashTriggerCooldown;
                 // Burst across the danger zone: dash the open first stretch.
-                if (stateTimer_ < 0.25f && self.dashFuel >= robotMove::kDashFuelCost &&
+                if (stateTimer_ < 0.25f && self.dashFuel >= dashMinFuel &&
                     dashTriggerCooldown_ <= 0.0f && !self.dashing &&
                     Vector3LengthSqr(move) > 1e-6f &&
                     map_->isWalkable(Vector3Add(self.position, Vector3Scale(move, 3.0f)))) {
                     intent_.dash = true;
-                    dashTriggerCooldown_ = kDashTriggerCooldown;
+                    dashTriggerCooldown_ = dashCd;
                 }
                 fireAllowed = playerVisible;
             }
@@ -890,13 +901,18 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
             }
             if (hasRepositionTarget_) {
                 move = navigateTo(repositionTarget_, self);
+                const bool enemySr1 =
+                    (self.robotClass == RobotClass::ScoutSR1 && self.teamId != kPlayerTeam);
+                const float dashMinFuel =
+                    enemySr1 ? kEnemySr1DashMinFuel : robotMove::kDashFuelCost;
+                const float dashCd = enemySr1 ? kEnemySr1DashCooldown : kDashTriggerCooldown;
                 // Dash to the clear firing point when it just opened up.
-                if (stateTimer_ < 0.25f && self.dashFuel >= robotMove::kDashFuelCost &&
+                if (stateTimer_ < 0.25f && self.dashFuel >= dashMinFuel &&
                     dashTriggerCooldown_ <= 0.0f && !self.dashing &&
                     Vector3LengthSqr(move) > 1e-6f &&
                     map_->isWalkable(Vector3Add(self.position, Vector3Scale(move, 3.0f)))) {
                     intent_.dash = true;
-                    dashTriggerCooldown_ = kDashTriggerCooldown;
+                    dashTriggerCooldown_ = dashCd;
                 }
             }
 
@@ -954,12 +970,17 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 fireAllowed = false;
             }
             // Retreat dash when the threat presses too close.
+            const bool enemySr1 =
+                (self.robotClass == RobotClass::ScoutSR1 && self.teamId != kPlayerTeam);
+            const float dashMinFuel =
+                enemySr1 ? kEnemySr1DashMinFuel : robotMove::kDashFuelCost;
+            const float dashCd = enemySr1 ? kEnemySr1DashCooldown : kDashTriggerCooldown;
             if (distancePlayer < kRetreatDashRange &&
-                self.dashFuel >= robotMove::kDashFuelCost &&
+                self.dashFuel >= dashMinFuel &&
                 dashTriggerCooldown_ <= 0.0f && !self.dashing &&
                 Vector3LengthSqr(move) > 1e-6f) {
                 intent_.dash = true;
-                dashTriggerCooldown_ = kDashTriggerCooldown;
+                dashTriggerCooldown_ = dashCd;
             }
             break;
         }
@@ -1003,14 +1024,21 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
                 evadeDirection_ = Vector3Negate(evadeDirection_);
             }
             if (map_->isWalkable(Vector3Add(self.position, Vector3Scale(evadeDirection_, 2.0f)))) {
-                if (distancePlayer < kDodgeDashRange &&
-                    self.dashFuel >= robotMove::kDashFuelCost && !self.dashing) {
+                const bool enemySr1 =
+                    (self.robotClass == RobotClass::ScoutSR1 && self.teamId != kPlayerTeam);
+                const float dodgeRange = enemySr1 ? kEnemySr1DodgeDashRange : kDodgeDashRange;
+                const float dodgeMinFuel =
+                    enemySr1 ? kEnemySr1DashMinFuel : robotMove::kDashFuelCost;
+                const bool dashCooldownOk = !enemySr1 || (dashTriggerCooldown_ <= 0.0f);
+                if (distancePlayer < dodgeRange && dashCooldownOk &&
+                    self.dashFuel >= dodgeMinFuel && !self.dashing) {
                     // Dodge-dash: ignite along the evade direction; hold the
                     // strafe move for the dash duration so the body commits.
                     evadeTimer_ = robotMove::kDashDuration;
-                    evadeCooldown_ = 2.2f;
+                    evadeCooldown_ = enemySr1 ? 3.2f : 2.2f;
                     intent_.dash = true;
-                } else if (!self.grounded || distancePlayer >= kDodgeDashRange) {
+                    if (enemySr1) dashTriggerCooldown_ = kEnemySr1DashCooldown;
+                } else if (!self.grounded || distancePlayer >= dodgeRange) {
                     // Airborne or far: the plain strafe still applies.
                     evadeTimer_ = 0.45f;
                     evadeCooldown_ = 2.2f;

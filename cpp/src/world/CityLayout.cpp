@@ -1199,9 +1199,9 @@ void addMidMapFuturisticRuins(CityLayout& layout, int& buildingIndex,
 BasementSpec makeCentralBasementSpec() {
     BasementSpec b;
     b.enabled = true;
-    b.center = Vector3{0.0f, 0.0f, 0.0f};
-    b.halfX = 100.0f;                 // 200u x 344u deep underground hall
-    b.halfZ = 172.0f;                 // 6u clear past shifted South ramp mouth (-166)
+    b.center = Vector3{0.0f, 0.0f, 27.0f};
+    b.halfX = 100.0f;                 // 200u x 254u compact underground hall (z in [-100, +154])
+    b.halfZ = 127.0f;                 // South wall zMin=-100 aligns flush with the basement blast doors!
     b.floorY = -24.0f;                // deep cavern (~23.2u clear headroom underground)
     b.ceilingY = -0.8f;
     b.rampTopZ = -166.0f;             // smooth street entrance south of the larger circular ring road
@@ -1212,61 +1212,62 @@ BasementSpec makeCentralBasementSpec() {
     b.gateClearHeight = 16.5f;
     b.hasSideRoom = true;
     b.hasSmallRobotFactory = true;
-    b.factorySpawnPos = Vector3{0.0f, b.floorY, 208.0f};
-    b.sideRoomMinX = -44.0f;
-    b.sideRoomMaxX = 44.0f;
-    b.sideRoomMinZ = 172.0f;
-    b.sideRoomMaxZ = 236.0f;
+    b.factorySpawnPos = Vector3{0.0f, b.floorY, 190.0f};
+    b.sideRoomMinX = -40.0f;
+    b.sideRoomMaxX = 40.0f;
+    b.sideRoomMinZ = 154.0f;
+    b.sideRoomMaxZ = 218.0f;
     b.sideDoorHalfW = 12.0f;          // 24u wide fortified archway into North side room
     b.hasAllySideRoom = true;
-    b.allyFactoryPos = Vector3{136.0f, b.floorY, 128.0f};
+    b.allyFactoryPos = Vector3{136.0f, b.floorY, 114.0f};
     b.allyRoomMinX = 100.0f;
     b.allyRoomMaxX = 164.0f;
-    b.allyRoomMinZ = 84.0f;
-    b.allyRoomMaxZ = 172.0f;
-    b.allyDoorCenterZ = 128.0f;
+    b.allyRoomMinZ = 74.0f;
+    b.allyRoomMaxZ = 154.0f;
+    b.allyDoorCenterZ = 114.0f;
     b.allyDoorHalfW = 12.0f;
     b.hasStorageSideRoom = true;
     b.storageRoomMinX = -164.0f;
     b.storageRoomMaxX = -100.0f;
-    b.storageRoomMinZ = 58.0f;
-    b.storageRoomMaxZ = 146.0f;
-    b.storageDoorCenterZ = 102.0f;
+    b.storageRoomMinZ = 42.0f;
+    b.storageRoomMaxZ = 130.0f;
+    b.storageDoorCenterZ = 86.0f;
     b.storageDoorHalfW = 12.0f;
     b.hasCommandSideRoom = true;
     b.commandRoomMinX = 100.0f;
     b.commandRoomMaxX = 164.0f;
-    b.commandRoomMinZ = -26.0f;
-    b.commandRoomMaxZ = 62.0f;
-    b.commandDoorCenterZ = 18.0f;
+    b.commandRoomMinZ = -14.0f;
+    b.commandRoomMaxZ = 66.0f;
+    b.commandDoorCenterZ = 26.0f;
     b.commandDoorHalfW = 12.0f;
-    b.commandConsolePos = Vector3{150.0f, b.floorY, 18.0f};
+    b.commandConsolePos = Vector3{150.0f, b.floorY, 26.0f};
     b.hasMediumFactorySideRoom = true;
     b.mediumRoomMinX = 100.0f;
     b.mediumRoomMaxX = 180.0f;
-    b.mediumRoomMinZ = -142.0f;
-    b.mediumRoomMaxZ = -42.0f;
-    b.mediumDoorCenterZ = -92.0f;
+    b.mediumRoomMinZ = -98.0f;
+    b.mediumRoomMaxZ = -22.0f;
+    b.mediumDoorCenterZ = -60.0f;
     b.mediumDoorHalfW = 14.0f;
-    b.mediumFactoryPos = Vector3{146.0f, b.floorY, -92.0f};
+    b.mediumFactoryPos = Vector3{146.0f, b.floorY, -60.0f};
     b.pillarSize = 2.6f;
 
-    // Sparse concrete support pillars across the deeper main hall (~60% fewer pillars
-    // than the original 40-pillar grid: 16 wide-spaced pillars keeping wide open sightlines
-    // and clear corridors for the ramp, blast gate, repair bay, and both side-room arches).
+    // Sparse concrete support pillars across the compact main hall (13 wide-spaced
+    // pillars keeping wide open sightlines and clear corridors for the South blast
+    // gate landing, west repair bay, and all five side-room archways).
     static constexpr float kPillarXs[4] = {-74.0f, -26.0f, 26.0f, 74.0f};
-    static constexpr float kPillarZs[5] = {-136.0f, -68.0f, 0.0f, 68.0f, 136.0f};
+    static constexpr float kPillarZs[4] = {-54.0f, 0.0f, 54.0f, 114.0f};
     for (float px : kPillarXs) {
         for (float pz : kPillarZs) {
-            // Keep the shifted South ramp trench and blast gate landing corridor wide open.
+            // Keep the South blast gate landing corridor wide open.
             if (pz >= b.rampTopZ - 6.0f && pz <= b.rampBottomZ + 20.0f &&
                 std::fabs(px - b.rampX) < 30.0f) {
                 continue;
             }
             // Keep the west-side basement repair bay (-76, -36) and portals clear.
             if (px <= -58.0f && pz >= -72.0f && pz <= -14.0f) continue;
-            // Keep the North, Ally, Command, and Medium Factory archway approaches clear.
-            if (std::fabs(px) < 20.0f && pz > 128.0f) continue;
+            // Keep the North, Storage, Ally, Command, and Medium Factory archway approaches clear.
+            if (std::fabs(px) < 20.0f && pz > 110.0f) continue;
+            if (px < -58.0f && std::fabs(pz - b.storageDoorCenterZ) < 24.0f) continue;
             if (px > 58.0f && std::fabs(pz - b.allyDoorCenterZ) < 24.0f) continue;
             if (px > 58.0f && std::fabs(pz - b.commandDoorCenterZ) < 24.0f) continue;
             if (px > 58.0f && std::fabs(pz - b.mediumDoorCenterZ) < 26.0f) continue;
@@ -1274,19 +1275,19 @@ BasementSpec makeCentralBasementSpec() {
         }
     }
 
-    // 2 sparse support pillars inside each excavated 88u x 64u side room.
+    // 2 sparse support pillars inside each excavated 80u x 64u side room.
     b.sideRoomPillars = {
-        Vector3{-26.0f, 0.0f, 204.0f},
-        Vector3{ 26.0f, 0.0f, 204.0f},
+        Vector3{-26.0f, 0.0f, 186.0f},
+        Vector3{ 26.0f, 0.0f, 186.0f},
     };
     b.allyRoomPillars = {
-        Vector3{132.0f, 0.0f, 102.0f},
-        Vector3{132.0f, 0.0f, 154.0f},
+        Vector3{132.0f, 0.0f, 90.0f},
+        Vector3{132.0f, 0.0f, 138.0f},
     };
 
-    // Overhead industrial lights illuminating main hall, South ramp, and both side rooms.
+    // Overhead industrial lights illuminating main hall, South ramp, and all side rooms.
     static constexpr float kLightXs[5] = {-76.0f, -38.0f, 0.0f, 38.0f, 76.0f};
-    static constexpr float kLightZs[7] = {-136.0f, -96.0f, -48.0f, 0.0f, 48.0f, 96.0f, 136.0f};
+    static constexpr float kLightZs[6] = {-72.0f, -32.0f, 8.0f, 48.0f, 88.0f, 128.0f};
     for (float lx : kLightXs) {
         for (float lz : kLightZs) {
             if (lz >= b.rampTopZ - 2.0f && lz <= b.rampBottomZ + 4.0f &&
@@ -1297,29 +1298,29 @@ BasementSpec makeCentralBasementSpec() {
         }
     }
     // North side room & Player Small Robot Factory overhead ceiling strip lights.
-    b.lights.push_back(Vector3{-18.0f, b.ceilingY - 0.35f, 204.0f});
-    b.lights.push_back(Vector3{ 18.0f, b.ceilingY - 0.35f, 204.0f});
-    b.lights.push_back(Vector3{  0.0f, b.ceilingY - 0.35f, 214.0f});
+    b.lights.push_back(Vector3{-18.0f, b.ceilingY - 0.35f, 186.0f});
+    b.lights.push_back(Vector3{ 18.0f, b.ceilingY - 0.35f, 186.0f});
+    b.lights.push_back(Vector3{  0.0f, b.ceilingY - 0.35f, 196.0f});
     // Ally side room & Ally Small Robot Factory overhead ceiling strip lights.
-    b.lights.push_back(Vector3{132.0f, b.ceilingY - 0.35f, 110.0f});
-    b.lights.push_back(Vector3{132.0f, b.ceilingY - 0.35f, 146.0f});
-    b.lights.push_back(Vector3{142.0f, b.ceilingY - 0.35f, 128.0f});
+    b.lights.push_back(Vector3{132.0f, b.ceilingY - 0.35f, 96.0f});
+    b.lights.push_back(Vector3{132.0f, b.ceilingY - 0.35f, 132.0f});
+    b.lights.push_back(Vector3{142.0f, b.ceilingY - 0.35f, 114.0f});
     // West Storage Vault overhead lights illuminating both North & South rack walls.
-    b.lights.push_back(Vector3{-120.0f, b.ceilingY - 0.35f, 102.0f});
-    b.lights.push_back(Vector3{-146.0f, b.ceilingY - 0.35f, 102.0f});
-    b.lights.push_back(Vector3{-132.0f, b.ceilingY - 0.35f, 128.0f});
-    b.lights.push_back(Vector3{-132.0f, b.ceilingY - 0.35f, 76.0f});
+    b.lights.push_back(Vector3{-120.0f, b.ceilingY - 0.35f, 86.0f});
+    b.lights.push_back(Vector3{-146.0f, b.ceilingY - 0.35f, 86.0f});
+    b.lights.push_back(Vector3{-132.0f, b.ceilingY - 0.35f, 112.0f});
+    b.lights.push_back(Vector3{-132.0f, b.ceilingY - 0.35f, 60.0f});
     // East Command & Monitor Room overhead tactical ceiling lights.
-    b.lights.push_back(Vector3{120.0f, b.ceilingY - 0.35f, 18.0f});
-    b.lights.push_back(Vector3{146.0f, b.ceilingY - 0.35f, 18.0f});
-    b.lights.push_back(Vector3{134.0f, b.ceilingY - 0.35f, 44.0f});
-    b.lights.push_back(Vector3{134.0f, b.ceilingY - 0.35f, -8.0f});
+    b.lights.push_back(Vector3{120.0f, b.ceilingY - 0.35f, 26.0f});
+    b.lights.push_back(Vector3{146.0f, b.ceilingY - 0.35f, 26.0f});
+    b.lights.push_back(Vector3{134.0f, b.ceilingY - 0.35f, 50.0f});
+    b.lights.push_back(Vector3{134.0f, b.ceilingY - 0.35f, 2.0f});
     // South-East Allied Medium Robot Construction Room overhead industrial lights.
-    b.lights.push_back(Vector3{122.0f, b.ceilingY - 0.35f, -92.0f});
-    b.lights.push_back(Vector3{148.0f, b.ceilingY - 0.35f, -92.0f});
-    b.lights.push_back(Vector3{166.0f, b.ceilingY - 0.35f, -92.0f});
-    b.lights.push_back(Vector3{146.0f, b.ceilingY - 0.35f, -62.0f});
-    b.lights.push_back(Vector3{146.0f, b.ceilingY - 0.35f, -122.0f});
+    b.lights.push_back(Vector3{122.0f, b.ceilingY - 0.35f, -60.0f});
+    b.lights.push_back(Vector3{148.0f, b.ceilingY - 0.35f, -60.0f});
+    b.lights.push_back(Vector3{166.0f, b.ceilingY - 0.35f, -60.0f});
+    b.lights.push_back(Vector3{146.0f, b.ceilingY - 0.35f, -34.0f});
+    b.lights.push_back(Vector3{146.0f, b.ceilingY - 0.35f, -86.0f});
     // South ramp approach beacons & wall-mounted descent sconce lights along the shifted trench.
     b.lights.push_back(Vector3{b.rampX - b.rampHalfWidth - 0.6f, 2.0f, b.rampTopZ - 0.5f});
     b.lights.push_back(Vector3{b.rampX + b.rampHalfWidth + 0.6f, 2.0f, b.rampTopZ - 0.5f});
@@ -1339,7 +1340,8 @@ std::vector<RepairBaySpec> makeCityRepairBays(const BasementSpec& basement,
                       "North Repair Bay"},
         RepairBaySpec{Vector3{32.0f, 0.0f, -130.0f}, PI * 0.5f, initiallyDamaged,
                       "South Repair Bay"},
-        RepairBaySpec{Vector3{-76.0f, basement.floorY, -36.0f}, 0.0f, initiallyDamaged,
+        // Basement Repair Bay starts fully repaired and operational for the player.
+        RepairBaySpec{Vector3{-76.0f, basement.floorY, -36.0f}, 0.0f, /*initiallyDamaged=*/false,
                       "Basement Repair Bay"},
     };
 }

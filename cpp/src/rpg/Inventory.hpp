@@ -87,10 +87,10 @@ public:
     static constexpr int kSlotCount = 10;
     static constexpr float kMaxWeightTons = 10.0f;
     static constexpr float kScrapMaxStackTons = 1.0f;
-    /** Scrap recovered from examining a fallen leg or flung arm of a torso-exploded robot. */
-    static constexpr float kTorsoExplosionScrapTons = 0.2f;
-    /** Scrap recovered from examining the intact fallen body of a head-destroyed robot. */
-    static constexpr float kHeadKillScrapTons = 0.5f;
+    /** Scrap recovered from examining a fallen leg or flung arm of a torso-exploded robot (1 ton). */
+    static constexpr float kTorsoExplosionScrapTons = 1.0f;
+    /** Scrap recovered from examining the intact fallen body of a head-destroyed robot (1 ton). */
+    static constexpr float kHeadKillScrapTons = 1.0f;
     /** Scrap recovered from the scattered metal of a destroyed building (1 ton). */
     static constexpr float kBuildingScrapTons = 1.0f;
     /** Scrap recovered when scrapping a weapon or part from the inventory dropdown menu. */

@@ -438,13 +438,24 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                       14, 8, Color{220, 62, 48, 255});
     }
 
-    // 2. Central underground basement footprint (+ North side room outline).
+    // 2. Central underground basement footprint (+ South ramp & side rooms).
     if (basement_.enabled) {
-        const Vector2 bTL = worldToMapPixel(basement_.halfX, basement_.halfZ, mapRect);
-        const Vector2 bBR = worldToMapPixel(-basement_.halfX, -basement_.halfZ, mapRect);
+        const Vector2 bTL = worldToMapPixel(basement_.center.x + basement_.halfX,
+                                            basement_.center.z + basement_.halfZ, mapRect);
+        const Vector2 bBR = worldToMapPixel(basement_.center.x - basement_.halfX,
+                                            basement_.center.z - basement_.halfZ, mapRect);
         const Rectangle bRect{bTL.x, bTL.y, bBR.x - bTL.x, bBR.y - bTL.y};
         DrawRectangleRec(bRect, kBasementFill);
         DrawRectangleLinesEx(bRect, 1.2f, kBasementOutline);
+        // South ramp corridor leading from street mouth to the flush South basement doors.
+        const Vector2 rTL = worldToMapPixel(basement_.rampX + basement_.rampHalfWidth,
+                                            basement_.rampBottomZ, mapRect);
+        const Vector2 rBR = worldToMapPixel(basement_.rampX - basement_.rampHalfWidth,
+                                            basement_.rampTopZ, mapRect);
+        const Rectangle rRect{rTL.x, rTL.y, std::max(3.0f, rBR.x - rTL.x),
+                              std::max(3.0f, rBR.y - rTL.y)};
+        DrawRectangleRec(rRect, kBasementFill);
+        DrawRectangleLinesEx(rRect, 1.1f, kBasementOutline);
         if (basement_.hasSideRoom) {
             const Vector2 sTL = worldToMapPixel(basement_.sideRoomMaxX, basement_.sideRoomMaxZ, mapRect);
             const Vector2 sBR = worldToMapPixel(basement_.sideRoomMinX, basement_.sideRoomMinZ, mapRect);
