@@ -368,3 +368,41 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
 
     return chunkRenderedBuildings;
 }
+
+void CityChunkRenderer::drawShadowOccluders(const std::vector<Building>& buildings,
+                                            const LightingSystem& lighting,
+                                            const geom::Frustum& lightFrustum,
+                                            const Vector3& lightOrigin,
+                                            float maxRange) const {
+    const float maxRangeSq = maxRange * maxRange;
+    for (const Chunk& chunk : chunks_) {
+        const Vector3 clamped{
+            std::clamp(lightOrigin.x, chunk.boundsMin.x, chunk.boundsMax.x),
+            std::clamp(lightOrigin.y, chunk.boundsMin.y, chunk.boundsMax.y),
+            std::clamp(lightOrigin.z, chunk.boundsMin.z, chunk.boundsMax.z)};
+        if (Vector3DistanceSqr(lightOrigin, clamped) > maxRangeSq) continue;
+        if (!lightFrustum.intersectsSphere(chunk.boundsCenter, chunk.boundsRadius)) continue;
+
+        const bool hasNear = chunk.nearBuilt && !chunk.nearDirty;
+        const bool hasMid = chunk.midBuilt && !chunk.midDirty;
+        if (hasNear || hasMid) {
+            const SurfaceSubMeshes& sub = hasNear ? chunk.nearMeshes : chunk.midLodMeshes;
+            for (int si = 0; si < kSurfaceKindCount; ++si) {
+                for (const Mesh& m : sub.meshes[si]) {
+                    lighting.queueStaticCubeMesh(m, static_cast<SurfaceKind>(si), false);
+                }
+            }
+            for (const size_t bIdx : chunk.buildingIndices) {
+                if (detached_[bIdx] != 0) {
+                    buildings[bIdx].draw(&lighting, &lightFrustum, &lightOrigin,
+                                         /*allowStaticCache=*/false);
+                }
+            }
+        } else {
+            for (const size_t bIdx : chunk.buildingIndices) {
+                buildings[bIdx].draw(&lighting, &lightFrustum, &lightOrigin,
+                                     /*allowStaticCache=*/false);
+            }
+        }
+    }
+}

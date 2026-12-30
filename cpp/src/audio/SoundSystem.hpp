@@ -18,7 +18,7 @@
  *   - medium_robot_destroyed.ogg   -> MediumRobotDestroyed
  *   - Large_robot_destroyed.ogg    -> LargeRobotDestroyed
  *   - titan_robot_destroyed.ogg    -> TitanRobotDestroyed
- *   - footsteps.ogg                -> Footstep (last half of clip, all robot footsteps)
+ *   - footsteps.ogg                -> Footstep (full clip, all robot footsteps)
  *
  * Uses Sound aliases (LoadSoundAlias) for overlapping polyphony, 3D distance
  * attenuation + stereo panning relative to the camera listener, and rate
@@ -55,7 +55,7 @@ enum class WeaponSound : int {
 class SoundSystem {
 public:
     static constexpr int kSoundKindCount = static_cast<int>(WeaponSound::Count);
-    static constexpr int kVoicesPerSound = 8;
+    static constexpr int kVoicesPerSound = 12;
     /** Minimum interval between gatling audio triggers (keeps 100/s crisp, no clipping). */
     static constexpr double kGatlingMinInterval = 0.045;
     /** Minimum interval between rapid handgun/gatling impact triggers. */
@@ -92,19 +92,39 @@ public:
     void playWeapon(WeaponSound kind, const Vector3& sourcePos,
                     bool isPlayer = false, float pitchOverride = 0.0f);
 
+    /**
+     * Trigger a 3D spatialized robot footstep at `sourcePos`.
+     * Nearby AI robots play clearly with stereo panning and class-scaled range/weight,
+     * independent of the player's own footstep timing, while distant robots beyond
+     * `maxRangeOverride` stay silent without consuming voices or throttling close steps.
+     */
+    void playFootstep(const Vector3& sourcePos, bool isPlayer = false,
+                      float pitchOverride = 1.0f, float volumeScale = 1.0f,
+                      float maxRangeOverride = 0.0f);
+
     /** Diagnostics / smoke-test inspection. */
     [[nodiscard]] bool isReady() const { return ready_; }
     [[nodiscard]] unsigned int frameCount(WeaponSound kind) const {
         const int idx = static_cast<int>(kind);
         return (idx >= 0 && idx < kSoundKindCount) ? frameCounts_[idx] : 0u;
     }
-    /** Uncropped source frame count of footsteps.ogg (for verifying last-half crop). */
+    /** Source frame count of footsteps.ogg (for verifying full uncropped clip). */
     [[nodiscard]] unsigned int footstepSourceFrames() const { return footstepSourceFrames_; }
     [[nodiscard]] uint64_t playCount(WeaponSound kind) const {
         const int idx = static_cast<int>(kind);
         return (idx >= 0 && idx < kSoundKindCount) ? playCounts_[idx] : 0u;
     }
-    void resetPlayCounts() { playCounts_.fill(0u); }
+    [[nodiscard]] uint64_t audibleFootstepCount() const { return audibleFootstepCount_; }
+    [[nodiscard]] float lastFootstepVolume() const { return lastFootstepVolume_; }
+    [[nodiscard]] float lastFootstepPan() const { return lastFootstepPan_; }
+    void resetPlayCounts() {
+        playCounts_.fill(0u);
+        lastAiFootstepTime_ = -10.0;
+        lastAiFootstepVol_ = 0.0f;
+        audibleFootstepCount_ = 0u;
+        lastFootstepVolume_ = 0.0f;
+        lastFootstepPan_ = 0.5f;
+    }
 
 private:
     struct SoundBank {
@@ -119,6 +139,11 @@ private:
     unsigned int footstepSourceFrames_ = 0u;
     std::array<uint64_t, kSoundKindCount> playCounts_{};
     std::array<double, kSoundKindCount> lastPlayTime_{};
+    double lastAiFootstepTime_ = -10.0;
+    float lastAiFootstepVol_ = 0.0f;
+    uint64_t audibleFootstepCount_ = 0u;
+    float lastFootstepVolume_ = 0.0f;
+    float lastFootstepPan_ = 0.5f;
 
     Vector3 listenerPos_{};
     Vector3 listenerRight_{1.0f, 0.0f, 0.0f};

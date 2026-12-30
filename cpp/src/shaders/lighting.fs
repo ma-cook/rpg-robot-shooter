@@ -63,6 +63,18 @@ layout(std140) uniform LightTileBlock {
 uniform vec2 invScreenSize;
 uniform int useTiledLights;
 
+// Real-time depth shadow atlas for robot cone spotlights (3x3 tiles in a
+// 1024x1024 depth texture -> up to 9 simultaneous shadow-casting robot beams
+// so headlights never bleed through buildings, walls, pillars, or floors).
+#define MAX_SPOT_SHADOWS 9
+layout(std140) uniform SpotShadowBlock {
+    mat4 spotLightVP[MAX_SPOT_SHADOWS];
+    vec4 spotAtlasRect[MAX_SPOT_SHADOWS];  // xy = tile min UV, zw = tile UV size
+};
+uniform sampler2D spotShadowAtlas;
+uniform int useSpotShadows;
+uniform vec2 spotShadowTexelSize;
+
 uniform sampler2D texture0;
 uniform sampler2D normalMap;
 uniform int useNormalMap;
@@ -149,6 +161,35 @@ float spotConeFactor(vec3 L, vec3 spotDirection, float cosInner, float cosOuter)
     float outer = smoothstep(cosOuter, cosInner, cosTheta);
     float core = smoothstep(mix(cosOuter, cosInner, 0.55), min(1.0, cosInner + 0.02), cosTheta);
     return outer * (0.55 + 0.45 * core);
+}
+
+// 4-tap PCF depth shadow lookup into the 3x3 spotlight shadow atlas so robot
+// cone lights are cleanly blocked by buildings, walls, pillars, and objects.
+float sampleSpotShadow(int slot, vec3 worldPos, vec3 geomN, vec3 L) {
+    float slope = 1.0 - clamp(dot(geomN, L), 0.0, 1.0);
+    vec3 biasedPos = worldPos + geomN * (0.06 + 0.16 * slope) + L * 0.05;
+    vec4 clip = spotLightVP[slot] * vec4(biasedPos, 1.0);
+    if (clip.w <= 0.001) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 ||
+        ndc.z <= -1.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    float fragDepth = ndc.z * 0.5 + 0.5;
+    vec4 rect = spotAtlasRect[slot];
+    vec2 atlasUv = rect.xy + uv * rect.zw;
+    vec2 texel = spotShadowTexelSize;
+    vec2 uvMin = rect.xy + texel;
+    vec2 uvMax = rect.xy + rect.zw - texel;
+    float bias = 0.00045 + 0.00095 * slope;
+    vec2 off = texel * 0.75;
+    float vis = 0.0;
+    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2(-off.x, -off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
+    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2( off.x, -off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
+    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2(-off.x,  off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
+    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2( off.x,  off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
+    return vis * 0.25;
 }
 
 void main() {
@@ -297,8 +338,11 @@ void main() {
         float distSq = dot(offset, offset);
         if (distSq >= spotCosActive.w) continue;
         bool isSpot = spotCosActive.y > -1.5;
-        // Early back-face reject for omni lights BEFORE inversesqrt().
-        if (!isSpot && dot(geomN, offset) <= 0.0 && dot(N, offset) <= 0.0) continue;
+        // Early back-face reject BEFORE inversesqrt() (both omni lights and
+        // back sides of walls facing away from a spotlight).
+        float geomSide = dot(geomN, offset);
+        if (!isSpot && geomSide <= 0.0 && dot(N, offset) <= 0.0) continue;
+        if (isSpot && geomSide <= 0.0) continue;
         float invDist = inversesqrt(max(distSq, 1e-8));
         float dist = distSq * invDist;
 
@@ -312,11 +356,24 @@ void main() {
                             : 1.0;
         if (cone <= 0.0) continue;
 
+        float flicker = spotDirFlicker.w;
+        int shadowSlot = -1;
+        if (isSpot && flicker >= 9.5) {
+            shadowSlot = int(floor(flicker - 9.5));
+            flicker = 1.0;
+        }
+
         float baseAtten = isSpot
             ? spotLightAttenuation(dist, spotCosActive.z)
             : pointLightAttenuation(dist, distSq, spotCosActive.z);
-        float attenuation = baseAtten * spotDirFlicker.w * cone;
+        float attenuation = baseAtten * flicker * cone;
         if (attenuation <= 0.0) continue;
+
+        if (useSpotShadows != 0 && shadowSlot >= 0 && shadowSlot < MAX_SPOT_SHADOWS) {
+            float shadowVis = sampleSpotShadow(shadowSlot, FragPos, geomN, L);
+            if (shadowVis <= 0.001) continue;
+            attenuation *= shadowVis;
+        }
 
         vec4 colorIntensity = lights[i].colorIntensity;
         vec3 radiance = colorIntensity.rgb * colorIntensity.a * attenuation;

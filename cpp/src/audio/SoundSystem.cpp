@@ -69,48 +69,6 @@ void applyTailFadeOut(Wave& wave) {
     }
 }
 
-/**
- * Apply a brief smooth linear fade-in on the leading ~2% (<= 160 frames) of a
- * mid-file cropped Wave (e.g., last half of footsteps.ogg) to prevent click/pop.
- */
-void applyHeadFadeIn(Wave& wave) {
-    if (wave.data == nullptr || wave.frameCount == 0 || wave.channels == 0) return;
-    const unsigned int fadeFrames =
-        std::max(1u, std::min(160u, std::min(wave.frameCount, wave.frameCount / 40u)));
-    const unsigned int ch = wave.channels;
-
-    if (wave.sampleSize == 16) {
-        auto* samples = static_cast<short*>(wave.data);
-        for (unsigned int f = 0; f < fadeFrames; ++f) {
-            const float gain = static_cast<float>(f) / static_cast<float>(fadeFrames);
-            for (unsigned int c = 0; c < ch; ++c) {
-                const size_t idx = static_cast<size_t>(f) * ch + c;
-                samples[idx] = static_cast<short>(std::lround(samples[idx] * gain));
-            }
-        }
-    } else if (wave.sampleSize == 32) {
-        auto* samples = static_cast<float*>(wave.data);
-        for (unsigned int f = 0; f < fadeFrames; ++f) {
-            const float gain = static_cast<float>(f) / static_cast<float>(fadeFrames);
-            for (unsigned int c = 0; c < ch; ++c) {
-                const size_t idx = static_cast<size_t>(f) * ch + c;
-                samples[idx] *= gain;
-            }
-        }
-    } else if (wave.sampleSize == 8) {
-        auto* samples = static_cast<unsigned char*>(wave.data);
-        for (unsigned int f = 0; f < fadeFrames; ++f) {
-            const float gain = static_cast<float>(f) / static_cast<float>(fadeFrames);
-            for (unsigned int c = 0; c < ch; ++c) {
-                const size_t idx = static_cast<size_t>(f) * ch + c;
-                const float centered = (static_cast<float>(samples[idx]) - 128.0f) * gain;
-                samples[idx] = static_cast<unsigned char>(
-                    std::clamp(centered + 128.0f, 0.0f, 255.0f));
-            }
-        }
-    }
-}
-
 float maxAudibleRangeFor(WeaponSound kind) {
     switch (kind) {
         case WeaponSound::Handgun:              return 220.0f;
@@ -255,7 +213,7 @@ PreparedWaves decodeAllWavesParallel() {
     auto fC = std::async(std::launch::async, [&]() { return decodeRange(9, 13); });
 
     // Current thread decodes handgun.ogg + half-length Gatling copy and
-    // footsteps.ogg cropped strictly to its last half for all robot footsteps.
+    // the full footsteps.ogg clip for all robot footsteps.
     PreparedWaves out;
     char path[256];
     if (resolveSoundPath("handgun.ogg", path, sizeof(path))) {
@@ -274,10 +232,6 @@ PreparedWaves decodeAllWavesParallel() {
         Wave footWave = LoadWave(path);
         if (footWave.frameCount > 0 && footWave.data != nullptr) {
             out.footstepSourceFrames = footWave.frameCount;
-            const int totalFrames = static_cast<int>(footWave.frameCount);
-            const int startFrame = totalFrames / 2;
-            WaveCrop(&footWave, startFrame, totalFrames);
-            applyHeadFadeIn(footWave);
             out.waves[static_cast<int>(WeaponSound::Footstep)] = footWave;
         }
     }
@@ -437,8 +391,96 @@ void SoundSystem::setListener(const Camera3D& camera) {
     }
 }
 
+void SoundSystem::playFootstep(const Vector3& sourcePos, bool isPlayer,
+                               float pitchOverride, float volumeScale,
+                               float maxRangeOverride) {
+    const int idx = static_cast<int>(WeaponSound::Footstep);
+    ++playCounts_[idx];
+
+    const double now = GetTime();
+    float volume = 0.0f;
+    float pan = 0.5f;  // 0.5 = center, 1.0 = left, 0.0 = right in raylib
+
+    if (isPlayer) {
+        volume = std::clamp(baseVolumeFor(WeaponSound::Footstep, true) * volumeScale,
+                            0.0f, 1.0f);
+    } else {
+        const Vector3 toSrc = Vector3Subtract(sourcePos, listenerPos_);
+        const float dist = Vector3Length(toSrc);
+        const float maxRange =
+            (maxRangeOverride > 1.0f) ? maxRangeOverride
+                                      : maxAudibleRangeFor(WeaponSound::Footstep);
+        if (dist >= maxRange) return;
+
+        // Near-field full presence out to 12u, then smooth inverse-distance rolloff
+        // to 0 at maxRange so robots walking nearby are clearly audible and directional.
+        constexpr float kNearFullDist = 12.0f;
+        float atten = 1.0f;
+        if (dist > kNearFullDist) {
+            const float effDist = dist - kNearFullDist;
+            const float effSpan = std::max(1.0f, maxRange - kNearFullDist);
+            const float t = effDist / effSpan;
+            atten = (1.0f / (1.0f + 0.010f * effDist)) * (1.0f - t * t);
+        }
+        volume = std::clamp(0.90f * volumeScale * std::clamp(atten, 0.0f, 1.0f),
+                            0.0f, 1.0f);
+        if (volume < 0.025f) return;
+
+        // Prevent simultaneous clipping from dozens of steps without letting
+        // player footsteps or distant bots suppress a closer/louder nearby robot.
+        constexpr double kAiFootstepMinInterval = 0.025;
+        if ((now - lastAiFootstepTime_ < kAiFootstepMinInterval) &&
+            volume <= lastAiFootstepVol_ * 1.15f) {
+            return;
+        }
+        lastAiFootstepTime_ = now;
+        lastAiFootstepVol_ = volume;
+
+        if (dist > 0.75f) {
+            const float rightDot =
+                std::clamp(Vector3DotProduct(toSrc, listenerRight_) / dist, -1.0f, 1.0f);
+            // raylib pan: 0.5 center, 0.0 right, 1.0 left.
+            pan = std::clamp(0.5f - rightDot * 0.44f, 0.06f, 0.94f);
+        }
+    }
+
+    ++audibleFootstepCount_;
+    lastFootstepVolume_ = volume;
+    lastFootstepPan_ = pan;
+
+    if (muted_ || !IsAudioDeviceReady()) return;
+    SoundBank& bank = banks_[idx];
+    if (!bank.loaded) return;
+
+    // Subtle organic pitch jitter so repeated steps sound natural.
+    const float jitter =
+        static_cast<float>(GetRandomValue(-35, 35)) * 0.001f;  // +-3.5%
+    const float pitch = (pitchOverride > 0.05f ? pitchOverride : 1.0f) + jitter;
+
+    // Prefer a free voice so active footsteps play through their full clip length.
+    int chosen = bank.nextVoice;
+    for (int i = 0; i < kVoicesPerSound; ++i) {
+        const int cand = (bank.nextVoice + i) % kVoicesPerSound;
+        if (!IsSoundPlaying(bank.voices[cand])) {
+            chosen = cand;
+            break;
+        }
+    }
+    bank.nextVoice = (chosen + 1) % kVoicesPerSound;
+
+    Sound& voice = bank.voices[chosen];
+    SetSoundVolume(voice, volume);
+    SetSoundPan(voice, pan);
+    SetSoundPitch(voice, std::clamp(pitch, 0.4f, 2.0f));
+    PlaySound(voice);
+}
+
 void SoundSystem::playWeapon(WeaponSound kind, const Vector3& sourcePos,
                              bool isPlayer, float pitchOverride) {
+    if (kind == WeaponSound::Footstep) {
+        playFootstep(sourcePos, isPlayer, pitchOverride > 0.05f ? pitchOverride : 1.0f);
+        return;
+    }
     const int idx = static_cast<int>(kind);
     if (idx < 0 || idx >= kSoundKindCount) return;
 

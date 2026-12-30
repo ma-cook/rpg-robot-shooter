@@ -98,6 +98,9 @@ Vector3 localToWorldXz(float lx, float lz, float yaw);
 struct Frustum {
     Vector4 planes[6]{};
 
+    /** Extract the six culling planes from an arbitrary view-projection matrix (P * V). */
+    [[nodiscard]] static Frustum fromViewProj(const Matrix& vp);
+
     /** Extract the six culling planes from a camera's view-projection. */
     [[nodiscard]] static Frustum fromCamera(const Camera3D& camera, float aspect = 0.0f);
 

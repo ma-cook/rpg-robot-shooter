@@ -6256,13 +6256,12 @@ bool runCombatSmokeTests() {
                     detailGame.soundSystem.playCount(WeaponSound::LargeRobotDestroyed) >= 1u &&
                     detailGame.soundSystem.playCount(WeaponSound::TitanRobotDestroyed) >= 1u;
             }
-            // Footstep SFX: footsteps.ogg cropped strictly to its last half, triggered
-            // by walking for the player AND all AI robot classes (SR1, SR2, Med, Large, Titan).
+            // Footstep SFX: full uncropped footsteps.ogg clip, triggered by walking
+            // for the player AND all AI robot classes (SR1, SR2, Med, Large, Titan).
             {
                 const unsigned int ftSrc = detailGame.soundSystem.footstepSourceFrames();
-                const unsigned int ftCrop = detailGame.soundSystem.frameCount(WeaponSound::Footstep);
-                const bool halfCropOk =
-                    (ftSrc > 0u) && (ftCrop == ftSrc - (ftSrc / 2u));
+                const unsigned int ftLoaded = detailGame.soundSystem.frameCount(WeaponSound::Footstep);
+                const bool fullClipOk = (ftSrc > 0u) && (ftLoaded == ftSrc);
 
                 detailGame.soundSystem.resetPlayCounts();
                 const Vector3 savedP = detailGame.player.position;
@@ -6302,7 +6301,43 @@ bool runCombatSmokeTests() {
                     }
                     if (stepsFired < 1) allClassesStepOk = false;
                 }
-                sfxFootstepHalfAndTriggersOk = halfCropOk && playerStepsOk && allClassesStepOk;
+                // Verify vicinity spatial footstep audibility:
+                // 1) A nearby AI robot walking 28u to the listener's right produces
+                //    strong audible footsteps with right-channel stereo panning (< 0.42),
+                //    even when the player is stepping at the exact same instant.
+                // 2) A distant AI robot walking 260u away stays silent (does not consume
+                //    audible footstep triggers).
+                Camera3D listenCam{};
+                listenCam.position = Vector3{0.0f, 3.0f, 0.0f};
+                listenCam.target   = Vector3{0.0f, 3.0f, 10.0f};  // looking +Z -> right is -X
+                listenCam.up       = Vector3{0.0f, 1.0f, 0.0f};
+                detailGame.soundSystem.setListener(listenCam);
+                detailGame.soundSystem.resetPlayCounts();
+
+                // Player steps first, then nearby AI steps on the right (-X = -28u).
+                detailGame.handleFootstep(Vector3{0.0f, 0.0f, 0.0f}, RobotClass::Standard, true);
+                const uint64_t afterPlayerAudible = detailGame.soundSystem.audibleFootstepCount();
+                detailGame.handleFootstep(Vector3{-28.0f, 0.0f, 4.0f}, RobotClass::Standard, false);
+                const bool nearbyHeardOk =
+                    detailGame.soundSystem.audibleFootstepCount() == afterPlayerAudible + 1u &&
+                    detailGame.soundSystem.lastFootstepVolume() >= 0.55f &&
+                    detailGame.soundSystem.lastFootstepPan() < 0.42f;
+
+                // Distant SR2 beyond 160u range must remain silent.
+                const uint64_t beforeFarAudible = detailGame.soundSystem.audibleFootstepCount();
+                detailGame.handleFootstep(Vector3{0.0f, 0.0f, 260.0f}, RobotClass::Standard, false);
+                const bool distantSilentOk =
+                    detailGame.soundSystem.audibleFootstepCount() == beforeFarAudible;
+
+                // Giant Titan at 240u is still audible due to its larger vicinity radius (330u).
+                detailGame.soundSystem.resetPlayCounts();
+                detailGame.handleFootstep(Vector3{0.0f, 0.0f, 240.0f}, RobotClass::Titan, false);
+                const bool titanRangeOk =
+                    detailGame.soundSystem.audibleFootstepCount() == 1u;
+
+                sfxFootstepHalfAndTriggersOk =
+                    fullClipOk && playerStepsOk && allClassesStepOk &&
+                    nearbyHeardOk && distantSilentOk && titanRangeOk;
             }
         }
         const bool sfxAllOk =

@@ -164,20 +164,7 @@ bool pushOutCircleObbXz(Vector3& position, float radius, const Vector3& center,
 
 namespace geom {
 
-Frustum Frustum::fromCamera(const Camera3D& camera, float aspect) {
-    const Matrix view = GetCameraMatrix(camera);
-    if (aspect <= 0.0f) {
-        aspect = static_cast<float>(std::max(1, GetScreenWidth())) /
-                 static_cast<float>(std::max(1, GetScreenHeight()));
-    }
-    const Matrix projection = MatrixPerspective(
-        camera.fovy * DEG2RAD, aspect,
-        static_cast<float>(rlGetCullDistanceNear()),
-        static_cast<float>(rlGetCullDistanceFar()));
-    // raymath's MatrixMultiply(a, b) applies `a` after `b` (column-vector
-    // terms), so this yields the view-projection product P * V.
-    const Matrix vp = MatrixMultiply(view, projection);
-
+Frustum Frustum::fromViewProj(const Matrix& vp) {
     // Gribb-Hartmann: the six clip planes are each matrix row combined with
     // the w row (rows 3 +/- rowN), normalized to unit inward normals.
     // raylib stores matrices column-major: m0..m3 are the first column, so
@@ -208,6 +195,21 @@ Frustum Frustum::fromCamera(const Camera3D& camera, float aspect) {
         frustum.planes[p] = plane;
     }
     return frustum;
+}
+
+Frustum Frustum::fromCamera(const Camera3D& camera, float aspect) {
+    const Matrix view = GetCameraMatrix(camera);
+    if (aspect <= 0.0f) {
+        aspect = static_cast<float>(std::max(1, GetScreenWidth())) /
+                 static_cast<float>(std::max(1, GetScreenHeight()));
+    }
+    const Matrix projection = MatrixPerspective(
+        camera.fovy * DEG2RAD, aspect,
+        static_cast<float>(rlGetCullDistanceNear()),
+        static_cast<float>(rlGetCullDistanceFar()));
+    // raymath's MatrixMultiply(a, b) applies `a` after `b` (column-vector
+    // terms), so this yields the view-projection product P * V.
+    return fromViewProj(MatrixMultiply(view, projection));
 }
 
 bool Frustum::intersectsSphere(const Vector3& center, float radius) const {

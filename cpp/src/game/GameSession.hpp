@@ -1278,7 +1278,7 @@ struct Game {
                     playerFpArmLightId_ = lighting.registerSpotLight(
                         fpPos, lookDir, lampColor, kFpArmLightIntensity, kFpArmLightRadius,
                         kFpArmLightCosInner, kFpArmLightCosOuter, /*managed=*/true,
-                        /*reserved=*/true);
+                        /*reserved=*/true, /*castsShadow=*/false);
                     if (playerFpArmLightId_ < 0) {
                         TraceLog(LOG_WARNING,
                                  "HEADLIGHTS: first-person arm light failed to register");
@@ -1593,16 +1593,52 @@ struct Game {
     }
 
     /**
+     * Raycast along a robot headlight beam against solid world geometry
+     * (buildings, facilities, basement walls/doors, arena bounds, ground)
+     * so volumetric headlight cones stop cleanly at walls instead of poking
+     * through buildings.
+     */
+    float raycastConeLength(const Vector3& origin, const Vector3& dir,
+                            float maxDist) const {
+        float bestT = maxDist;
+        const Ray ray{origin, dir};
+        for (const BoundingBox& box : arena.obstacles()) {
+            const float t = geom::rayAabb(origin, dir, box, bestT);
+            if (t >= 0.0f && t < bestT) bestT = t;
+        }
+        {
+            float basementT = 0.0f;
+            if (arena.rayHitBasement(ray, bestT, basementT) && basementT < bestT) {
+                bestT = basementT;
+            }
+        }
+        for (BuildingPiece* piece : arena.rayCandidates(origin, dir, bestT)) {
+            if (piece == nullptr || piece->health <= 0.0f) continue;
+            const float t = piece->rayHit(ray, bestT, nullptr);
+            if (t >= 0.0f && t < bestT) bestT = t;
+        }
+        if (origin.y > 0.05f && dir.y < -0.005f) {
+            const float groundT = -origin.y / dir.y;
+            if (groundT >= 0.0f && groundT < bestT) {
+                const Vector3 hitPt = Vector3Add(origin, Vector3Scale(dir, groundT));
+                if (!arena.inBasementRampOpening(hitPt.x, hitPt.z, 0.5f)) {
+                    bestT = groundT;
+                }
+            }
+        }
+        return std::clamp(bestT, 0.25f, maxDist);
+    }
+
+    /**
      * Subtle translucent additive volumetric beam cones on robot torches so
      * sweeping AI searchlights are legible across streets without stacking
-     * 20+ full-screen additive cones in massive crowds.
+     * 20+ full-screen additive cones in massive crowds, clipped cleanly by
+     * world raycasts so cones never poke through buildings or walls.
      */
     void drawVolumetricHeadlightCones(const geom::Frustum& frustum) const {
         const float outerTan =
             std::sqrt(std::max(0.0f, 1.0f - kHeadlightCosOuter * kHeadlightCosOuter)) /
             kHeadlightCosOuter;
-        const float endRadius = kVolumetricConeLength * outerTan * 0.85f;
-        const float boundRadius = kVolumetricConeLength * 0.62f;
 
         BeginBlendMode(BLEND_ADDITIVE);
         rlDisableDepthMask();
@@ -1615,13 +1651,19 @@ struct Game {
             if (dist > 205.0f) {
                 return;
             }
-            const Vector3 mid = Vector3Add(origin, Vector3Scale(dir, kVolumetricConeLength * 0.5f));
-            if (!frustum.intersectsSphere(mid, boundRadius)) return;
+            const float maxBoundR = kVolumetricConeLength * 0.62f;
+            const Vector3 roughMid =
+                Vector3Add(origin, Vector3Scale(dir, kVolumetricConeLength * 0.5f));
+            if (!frustum.intersectsSphere(roughMid, maxBoundR)) return;
+
+            const float coneLen = raycastConeLength(origin, dir, kVolumetricConeLength);
+            if (coneLen <= 0.35f) return;
+            const float endRadius = coneLen * outerTan * 0.85f;
             const float fogFade =
                 1.0f - std::clamp((dist - LightingSystem::kFogStart) /
                                       (205.0f - LightingSystem::kFogStart),
                                   0.0f, 1.0f) * 0.72f;
-            lighting.drawVolumetricCone(origin, dir, kVolumetricConeLength, endRadius,
+            lighting.drawVolumetricCone(origin, dir, coneLen, endRadius,
                                         color, kVolumetricConeOpacity * 1.15f * fogFade);
         };
 
@@ -2602,14 +2644,21 @@ struct Game {
 
     void handleFootstep(const Vector3& footPos, RobotClass cls, bool isPlayer) {
         float pitch = 1.0f;
+        float volumeScale = 1.0f;
+        float maxRange = 160.0f;
         switch (cls) {
             case RobotClass::ScoutSR1:
-            case RobotClass::Standard: pitch = 1.00f; break;
-            case RobotClass::Heavy:    pitch = 0.92f; break;
-            case RobotClass::Large:    pitch = 0.82f; break;
-            case RobotClass::Titan:    pitch = 0.72f; break;
+                pitch = 1.06f; volumeScale = 0.90f; maxRange = 145.0f; break;
+            case RobotClass::Standard:
+                pitch = 1.00f; volumeScale = 1.00f; maxRange = 160.0f; break;
+            case RobotClass::Heavy:
+                pitch = 0.90f; volumeScale = 1.08f; maxRange = 195.0f; break;
+            case RobotClass::Large:
+                pitch = 0.78f; volumeScale = 1.15f; maxRange = 250.0f; break;
+            case RobotClass::Titan:
+                pitch = 0.65f; volumeScale = 1.25f; maxRange = 330.0f; break;
         }
-        soundSystem.playWeapon(WeaponSound::Footstep, footPos, isPlayer, pitch);
+        soundSystem.playFootstep(footPos, isPlayer, pitch, volumeScale, maxRange);
     }
 
     void handleAiMissile(AIRobot& robot, const AIRobot::MissileLaunchEvent& ev) {

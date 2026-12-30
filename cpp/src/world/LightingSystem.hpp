@@ -13,14 +13,11 @@
 #pragma once
 
 #include "common.hpp"
+#include "math/Geom.hpp"
 #include "world/SurfaceTextures.hpp"
 
 #include <algorithm>
 #include <unordered_map>
-
-namespace geom {
-struct Frustum;
-}
 
 class LightingSystem {
 public:
@@ -79,6 +76,47 @@ public:
      * Release process-wide cached shaders and surface textures once before CloseWindow().
      */
     static void releaseProcessCache();
+
+    /** Hard cap on simultaneous real-time shadow-casting robot cone spotlights (3x3 atlas). */
+    static constexpr int kMaxSpotShadows = 9;
+    static constexpr int kSpotShadowAtlasSize = 1024;
+    static constexpr int kSpotShadowTileSize = 340;  // 3 * 340 = 1020 <= 1024
+
+    struct SpotShadowSlotInfo {
+        int lightId = -1;
+        Vector3 origin{};
+        Vector3 direction{0.0f, 0.0f, 1.0f};
+        float radius = 0.0f;
+        geom::Frustum frustum{};
+    };
+
+    /**
+     * Begin the hardware depth-only spotlight shadow atlas pass before main 3D
+     * rendering. Selects up to kMaxSpotShadows visible robot cone lights, binds
+     * the 1024x1024 depth atlas FBO, and returns the active shadow slot count.
+     */
+    int beginShadowAtlasPass(const Camera3D& camera,
+                             const geom::Frustum* camFrustum = nullptr,
+                             bool skipOutdoorLights = false) const;
+
+    /** Read back the frustum/origin/radius for an active shadow slot (0..count-1). */
+    [[nodiscard]] const SpotShadowSlotInfo& shadowSlotInfo(int slotIndex) const {
+        return spotShadowSlots_[slotIndex];
+    }
+
+    /** Set viewport & depth shader view/projection matrices for shadow slot `slotIndex`. */
+    void beginShadowSlot(int slotIndex) const;
+
+    /** Flush queued static VAOs and non-emissive dynamic cubes into the active shadow slot. */
+    void flushShadowSlotMeshes() const;
+
+    /** Finish the shadow atlas pass and restore default framebuffer & viewport. */
+    void endShadowAtlasPass(int restoreViewportW, int restoreViewportH) const;
+
+    /** True if the GPU depth FBO shadow atlas initialized cleanly. */
+    [[nodiscard]] bool spotShadowsReady() const { return spotShadowReady_; }
+    /** Number of robot cone lights rendered into the shadow atlas this frame. */
+    [[nodiscard]] int activeSpotShadowCount() const { return activeSpotShadowCount_; }
 
     /**
      * Begin lighting frame: bind PBR shader and set global uniforms. Lit world
@@ -147,7 +185,7 @@ public:
     int registerSpotLight(const Vector3& position, const Vector3& direction,
                           const Vector3& color, float intensity, float radius,
                           float cosInner, float cosOuter, bool managed,
-                          bool reserved = false);
+                          bool reserved = false, bool castsShadow = true);
 
     /**
      * Move/aim a registered light in place (headlights follow the look
@@ -414,6 +452,7 @@ private:
           Vector3 spotDirection{0.0f, 0.0f, 1.0f};
           float spotCosInner = 0.0f;
           float spotCosOuter = -2.0f;
+          bool castsShadow = false;
       };
 
     struct PendingCube {
@@ -463,6 +502,9 @@ private:
     int instNormalStrengthLoc_ = -1;
     int instInvScreenSizeLoc_ = -1;
     int instUseTiledLightsLoc_ = -1;
+    int instSpotShadowMapLoc_ = -1;
+    int instUseSpotShadowsLoc_ = -1;
+    int instSpotShadowTexelLoc_ = -1;
     mutable Material instancedMaterials_[kSurfaceKindCount]{};
     mutable bool instancedMaterialsReady_ = false;
     void ensureInstancedMaterials() const;
@@ -506,6 +548,9 @@ private:
     int fogEndLoc_ = -1;
     int invScreenSizeLoc_ = -1;
     int useTiledLightsLoc_ = -1;
+    int spotShadowMapLoc_ = -1;
+    int useSpotShadowsLoc_ = -1;
+    int spotShadowTexelLoc_ = -1;
     mutable Vector3 lastCameraPos_{};  // drives farthest-first eviction
     /** Backing store for the std140 light block (capacity * 16 floats). */
     unsigned int lightUbo_ = 0;
@@ -514,6 +559,23 @@ private:
     unsigned int tileUbo_ = 0;
     bool tiledLightingReady_ = false;
     static constexpr unsigned int kTileBlockBinding = 1;
+    /** Backing store + depth FBO atlas for real-time robot cone-light shadows. */
+    unsigned int spotShadowUbo_ = 0;
+    unsigned int spotShadowFbo_ = 0;
+    unsigned int spotShadowTex_ = 0;
+    unsigned int shadowDynVao_ = 0;
+    unsigned int shadowDynVbo_ = 0;
+    bool spotShadowReady_ = false;
+    static constexpr unsigned int kSpotShadowBlockBinding = 2;
+    mutable bool shadowPassActive_ = false;
+    mutable int activeSpotShadowCount_ = 0;
+    mutable SpotShadowSlotInfo spotShadowSlots_[kMaxSpotShadows]{};
+    mutable Matrix spotShadowView_[kMaxSpotShadows]{};
+    mutable Matrix spotShadowProj_[kMaxSpotShadows]{};
+    mutable std::vector<float> spotShadowUploadScratch_;
+    mutable std::vector<const Mesh*> shadowStaticMeshes_;
+    mutable std::vector<PendingCube> pendingShadowCubes_;
+    mutable std::vector<float> shadowDynVertsScratch_;
     static constexpr int kTileCols = 16;
     static constexpr int kTileRows = 12;
     static constexpr int kTileCount = kTileCols * kTileRows;

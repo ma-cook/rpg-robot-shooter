@@ -50,6 +50,17 @@ public:
     int draw(const std::vector<Building>& buildings, const LightingSystem& lighting,
              const geom::Frustum* frustum, const Vector3& cameraPos) const;
 
+    /**
+     * Lightweight shadow-caster submission for a spotlight frustum: submits
+     * already-baked city chunk VAOs (plus detached/unbaked buildings) within
+     * `maxRange` of `lightOrigin` without mutating LOD state or bake budgets.
+     */
+    void drawShadowOccluders(const std::vector<Building>& buildings,
+                             const LightingSystem& lighting,
+                             const geom::Frustum& lightFrustum,
+                             const Vector3& lightOrigin,
+                             float maxRange) const;
+
     /** Free all GPU chunk VBOs cleanly before CloseWindow(). */
     void shutdown();
 
