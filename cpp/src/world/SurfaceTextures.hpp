@@ -13,6 +13,7 @@ enum class SurfaceKind {
     FacadeTrim,
     IndustrialFloor,  // factory floor: saw-cut slabs, diamond tread plate, drain grates, oil stains
     IndustrialWall,   // factory wall: corrugated steel cladding, riveted lap seams, rust streaks
+    EmissivePanel,    // armored industrial light-diffuser panel: louvers, mullions, LED cells, frosted glass
     Count,
 };
 
@@ -35,6 +36,10 @@ public:
      * right after InitWindow() so textures are ready before a match starts.
      */
     static void startBackgroundPrewarm();
+    /** Non-blocking check: true once CPU texture decode/synthesis is ready to upload. */
+    [[nodiscard]] static bool isBackgroundPrewarmReady();
+    /** Upload prewarmed textures into the process-wide GPU cache on the main GL thread. */
+    static void finishBackgroundPrewarmUpload();
     /**
      * Release the process-wide cached GPU textures once before CloseWindow().
      */

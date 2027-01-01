@@ -25,11 +25,18 @@ PlayerRobot::PlayerRobot(DamageSystem& damageSystem, const Arena* arena,
       rig(buildForClass(robotClass)) {
     const RobotBuild& profile = rig.build();
     const bool isScout = robotClass == RobotClass::ScoutSR1;
+    const bool isSr3 = robotClass == RobotClass::SmallSR3;
     if (isScout) {
         // Player SR1: deep glossy dark obsidian-slate finish with vivid cyan accent
         // and a left-shoulder mounted rocket pod.
         rig.setColors(0x1c2530u, 0x38b6ffu);
         rig.setShoulderRockets(/*rightSide=*/false, /*leftSide=*/true);
+    } else if (isSr3) {
+        // Player SR3: heavy dark olive-titanium plating with siege amber-crimson trim
+        // and shoulder-mounted homing missile launchers on BOTH shoulders.
+        rig.setColors(profile.colors.body, profile.colors.accent);
+        rig.setShoulderRockets(/*rightSide=*/false, /*leftSide=*/false);
+        rig.setShoulderMissiles(/*rightSide=*/true, /*leftSide=*/true);
     } else {
         rig.setShoulderRockets(/*rightSide=*/true, /*leftSide=*/false);
     }
@@ -104,6 +111,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
             dashDir_ = Vector3{(sinY * mz - cosY * mx) / len, 0.0f,
                                (cosY * mz + sinY * mx) / len};
             dashing_ = true;
+        turningAround_ = false;
             dashDistTraveled_ = 0.0f;
             dashEnergySpent_ = 0.0f;
         }
@@ -139,7 +147,10 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     const float prevX = position.x;
     const float prevZ = position.z;
     float moveYaw = rig.pelvisYaw;
+    float pelvisTarget = rig.pelvisYaw;
+    float pelvisTurnStep = 0.0f;
     float intendedSpeed = 0.0f;
+    bool walkingBackward = false;
     if (dashing_) {
         // Dash movement governed by equipped Dash Part (speed, max distance,
         // energy cost; Leg Circuits scales it; one or both destroyed legs dash
@@ -162,6 +173,10 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         dashEnergySpent_ += fuelDelta;
         intendedSpeed = effDashSpeed;
         moveYaw = std::atan2(dashDir_.x, dashDir_.z);
+        pelvisTarget = moveYaw;
+        float dyaw = pelvisTarget - rig.pelvisYaw;
+        dyaw = std::atan2(std::sin(dyaw), std::cos(dyaw));
+        rig.pelvisYaw += dyaw * (1.0f - std::exp(-kPelvisTurnRate * dt));
     } else if (moving) {
         const float len = std::sqrt(moveX * moveX + moveZ * moveZ);
         const float throttle = std::min(1.0f, len);
@@ -170,17 +185,59 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         // forward = (sin, 0, cos); right = forward x up = (-cos, 0, sin)
         const float dirX = (sinY * moveZ - cosY * moveX) / len;
         const float dirZ = (cosY * moveZ + sinY * moveX) / len;
+        moveYaw = std::atan2(dirX, dirZ);
+
+        // Walking backwards (S / stick back): legs face forward (reverse stride)
+        // at half forward walking speed. For diagonal back-left / back-right
+        // (S+A / S+D), keep whichever pelvis orientation is closer to the legs'
+        // current facing so holding A/D and pressing S (or holding S and pressing
+        // A/D) curves smoothly without triggering a 180-deg pivot stop.
+        const float revYaw = std::atan2(std::sin(moveYaw + PI), std::cos(moveYaw + PI));
+        if (moveZ < -0.15f && std::fabs(moveX) < 0.25f) {
+            walkingBackward = true;
+        } else if (moveZ < -0.15f && std::fabs(moveZ) >= std::fabs(moveX) * 0.75f) {
+            walkingBackward = robotMove::absYawDiff(revYaw, rig.pelvisYaw) <=
+                              robotMove::absYawDiff(moveYaw, rig.pelvisYaw);
+        }
+        if (input.raiseArms()) {
+            pelvisTarget = aimYaw;
+        } else if (walkingBackward) {
+            pelvisTarget = revYaw;
+        } else {
+            pelvisTarget = moveYaw;
+        }
+
+        const float prevPelvisYaw = rig.pelvisYaw;
+        rig.pelvisYaw = robotMove::stepPelvisYaw(rig.pelvisYaw, pelvisTarget, dt, &pelvisTurnStep);
+
         const bool crouchWalking = input.crouchHeld() && grounded_;
         float speed = rig.build().speed * moveSpeedMultiplier() * speedScale() * throttle;
+        if (walkingBackward) {
+            speed *= robotMove::kBackwardWalkSpeedScale;
+        }
         if (crouchWalking) {
             speed *= kCrouchSpeedScale;
         } else if (input.raiseArms()) {
             speed *= kAimWalkSpeedScale;
         }
+        // Smooth W/S <-> A/D transitions keep moving while legs turn; only
+        // near-opposite reversals (e.g. Right <-> Left, >= ~125 deg) hold in
+        // place to pivot the legs around before walking off.
+        if (grounded_ && !input.raiseArms()) {
+            speed *= robotMove::updateTurnaroundWalkScale(
+                turningAround_, prevPelvisYaw, rig.pelvisYaw, pelvisTarget);
+        } else {
+            turningAround_ = false;
+        }
         position.x += dirX * speed * dt;
         position.z += dirZ * speed * dt;
         intendedSpeed = speed;
-        moveYaw = std::atan2(dirX, dirZ);
+    } else if (input.raiseArms()) {
+        turningAround_ = false;
+        pelvisTarget = aimYaw;
+        rig.pelvisYaw = robotMove::stepPelvisYaw(rig.pelvisYaw, pelvisTarget, dt, &pelvisTurnStep);
+    } else {
+        turningAround_ = false;
     }
 
     // Ground-height gate: ramp sides and deck rails wall off moves that would
@@ -228,17 +285,8 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         }
     }
 
-    // Twist the pelvis (lower torso + legs): toward the movement direction
-    // while walking (the locked dash direction while dashing), toward the aim
-    // direction while aiming (even when idle, so the side-step shuffle stays
-    // lateral), keeping its last facing otherwise.
-    {
-        const float pelvisTarget =
-            dashing_ ? moveYaw : (input.raiseArms() ? aimYaw : moveYaw);
-        float dyaw = pelvisTarget - rig.pelvisYaw;
-        dyaw = std::atan2(std::sin(dyaw), std::cos(dyaw));
-        rig.pelvisYaw += dyaw * (1.0f - std::exp(-kPelvisTurnRate * dt));
-    }
+    // Pelvis rotation is already integrated above prior to grounded walk
+    // alignment gating so legs turn at 180 deg / 1.5s before striding off.
 
     // 5. Fuel + vertical physics + horizontal collision. Walking into a
     //    standing building piece grinds it: damage per second scales with the
@@ -327,6 +375,31 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
             walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
         }
         rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight, strideScale);
+        rig.swaggerAimYaw *= swayScale_;
+        rig.swaggerAimPitch *= swayScale_;
+    } else if (!dashing_ && grounded_ && std::fabs(pelvisTurnStep) > 1e-4f) {
+        // Realistic pivot-in-place stepping & rhythmic upper-body sway while legs
+        // rotate around (e.g. A -> D / D -> A turnaround): ~3 alternating footsteps
+        // per 180-deg turn with clear weight-shift sway/bob/roll so first-person
+        // players immediately feel the legs actively stepping around.
+        const float prevPhase = walkPhase_;
+        walkPhase_ += std::fabs(pelvisTurnStep) * 3.0f;
+        const int prevStep = static_cast<int>(std::floor((prevPhase + PI * 0.5f) / PI));
+        const int currStep = static_cast<int>(std::floor((walkPhase_ + PI * 0.5f) / PI));
+        if (currStep > prevStep && footstepCallback_) {
+            const bool leftFoot = (currStep & 1) != 0;
+            footstepCallback_(rig.footWorld(leftFoot));
+        }
+        if (walkPhase_ > 2.0f * PI * 1000.0f) {
+            walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
+        }
+        rig.poseWalk(walkPhase_, dt, raiseBlend_, 0.35f,
+                     pelvisTurnStep >= 0.0f ? 0.90f : -0.90f, 0.92f);
+        // Emphasize foot-to-foot weight-shift sway during in-place pivot turns
+        // so first-person view clearly conveys active leg turning motion.
+        rig.swaggerRoll *= 1.65f;
+        rig.swaggerSway *= 1.65f;
+        rig.swaggerBob *= 1.65f;
         rig.swaggerAimYaw *= swayScale_;
         rig.swaggerAimPitch *= swayScale_;
     } else {
@@ -492,6 +565,7 @@ void PlayerRobot::respawnAt(const Vector3& spawnPos, float facingYaw,
     verticalVelocity_ = 0.0f;
     grounded_ = true;
     crouched_ = false;
+    turningAround_ = false;
     jumpjetActive_ = false;
     dashing_ = false;
     dashDistTraveled_ = 0.0f;

@@ -226,13 +226,30 @@ void main() {
         return;
     }
 
-    vec3 albedo = baseColor.rgb * texture(texture0, TexCoord).rgb;
+    vec4 texSample = texture(texture0, TexCoord);
+    vec3 albedo = baseColor.rgb * texSample.rgb;
 
     // Batched world cubes reserve alpha=0 for emissive surfaces. Emissive glows
     // fade 4x slower through the fog than lit geometry so building fixtures,
     // billboards, visors and lamp lenses read across the district at night.
+    // Armored light-diffuser panels (SurfaceKind::EmissivePanel) encode a diode
+    // hot-core mask in texSample.a (< 0.98) so bright emitter cores bloom softly
+    // toward warm incandescent highlights while dark metallic louvers/mullions
+    // stay crisp and high-contrast at grazing and direct angles.
     if (isEmissive) {
-        gl_FragColor = vec4(mix(albedo, fogColor, fogFactor * 0.25), 1.0);
+        vec3 emColor = albedo;
+        if (texSample.a < 0.98) {
+            float hotCore = clamp(texSample.a / 0.933, 0.0, 1.0);
+            vec3 N = normalize(Normal);
+            vec3 V = viewDelta / max(fragDist, 0.0001);
+            float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+            // Recessed diffuser parallax/glare: hotter when viewed straight-on,
+            // slightly deeper saturated hue at steep oblique angles.
+            float angleLift = 0.72 + 0.28 * pow(ndv, 0.75);
+            vec3 hotTint = mix(emColor, vec3(1.0, 0.96, 0.90), 0.44 * hotCore);
+            emColor = mix(emColor * (0.82 + 0.18 * angleLift), hotTint * (0.94 + 0.16 * angleLift), hotCore);
+        }
+        gl_FragColor = vec4(mix(emColor, fogColor, fogFactor * 0.25), 1.0);
         return;
     }
 

@@ -561,12 +561,20 @@ void MilitaryBaseSystem::addDetailedFactoryFacade(
             addDecorBox(Vector3{am, winMidY, face + outSign * 0.42f},
                         Vector3{winW, winH, 0.16f}, Color{36, 46, 56, 255},
                         SurfaceKind::Metal);
-            addDecorBox(Vector3{am, winMidY - winH * 0.22f, face + outSign * 0.52f},
-                        Vector3{winW - 0.4f, winH * 0.32f, 0.12f}, glowCol,
-                        SurfaceKind::Default, true, 1.25f);
-            for (const float mf : {-0.26f, 0.26f}) {
-                addDecorBox(Vector3{am + winW * mf, winMidY, face + outSign * 0.54f},
-                            Vector3{0.26f, winH + 0.2f, 0.30f}, kDarkSteel,
+            // Multi-pane louvered industrial foundry glazing (3 framed glowing bays
+            // with recessed bezel backing, horizontal transom bar & brow hood).
+            addDecorBox(Vector3{am, winMidY + winH * 0.5f + 0.22f, face + outSign * 0.56f},
+                        Vector3{winW + 1.15f, 0.34f, 0.72f}, kDarkSteel,
+                        SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.82f);
+            addDecorBox(Vector3{am, winMidY - winH * 0.08f, face + outSign * 0.50f},
+                        Vector3{winW - 0.35f, winH * 0.62f, 0.14f}, glowCol,
+                        SurfaceKind::EmissivePanel, true, 1.38f);
+            addDecorBox(Vector3{am, winMidY + winH * 0.04f, face + outSign * 0.56f},
+                        Vector3{winW + 0.1f, 0.24f, 0.28f}, kDarkSteel,
+                        SurfaceKind::Metal);
+            for (const float mf : {-0.30f, 0.0f, 0.30f}) {
+                addDecorBox(Vector3{am + winW * mf, winMidY, face + outSign * 0.58f},
+                            Vector3{0.26f, winH + 0.2f, 0.32f}, kDarkSteel,
                             SurfaceKind::Metal);
             }
             if (b % 2 == 0) {
@@ -589,12 +597,18 @@ void MilitaryBaseSystem::addDetailedFactoryFacade(
             addDecorBox(Vector3{face + outSign * 0.42f, winMidY, am},
                         Vector3{0.16f, winH, winW}, Color{36, 46, 56, 255},
                         SurfaceKind::Metal);
-            addDecorBox(Vector3{face + outSign * 0.52f, winMidY - winH * 0.22f, am},
-                        Vector3{0.12f, winH * 0.32f, winW - 0.4f}, glowCol,
-                        SurfaceKind::Default, true, 1.25f);
-            for (const float mf : {-0.26f, 0.26f}) {
-                addDecorBox(Vector3{face + outSign * 0.54f, winMidY, am + winW * mf},
-                            Vector3{0.30f, winH + 0.2f, 0.26f}, kDarkSteel,
+            addDecorBox(Vector3{face + outSign * 0.56f, winMidY + winH * 0.5f + 0.22f, am},
+                        Vector3{0.72f, 0.34f, winW + 1.15f}, kDarkSteel,
+                        SurfaceKind::Metal, false, 1.0f, 0.0f, 0.0f, 0.82f);
+            addDecorBox(Vector3{face + outSign * 0.50f, winMidY - winH * 0.08f, am},
+                        Vector3{0.14f, winH * 0.62f, winW - 0.35f}, glowCol,
+                        SurfaceKind::EmissivePanel, true, 1.38f);
+            addDecorBox(Vector3{face + outSign * 0.56f, winMidY + winH * 0.04f, am},
+                        Vector3{0.28f, 0.24f, winW + 0.1f}, kDarkSteel,
+                        SurfaceKind::Metal);
+            for (const float mf : {-0.30f, 0.0f, 0.30f}) {
+                addDecorBox(Vector3{face + outSign * 0.58f, winMidY, am + winW * mf},
+                            Vector3{0.32f, winH + 0.2f, 0.26f}, kDarkSteel,
                             SurfaceKind::Metal);
             }
             if (b % 2 == 0) {
@@ -603,6 +617,130 @@ void MilitaryBaseSystem::addDetailedFactoryFacade(
                               SurfaceKind::Metal, 1.0f);
             }
         }
+    }
+}
+
+void MilitaryBaseSystem::addArmoredLightStrip(
+    const Vector3& center, const Vector3& size, Color glowCol,
+    float emissiveScale, int axis, int segments, bool addHood, bool isBasement) {
+    // Emit a physical armored industrial light housing: recessed dark-steel
+    // channel frame, structural steel divider ribs breaking the run into
+    // segmented EmissivePanel diffuser modules, optional armored top visor
+    // brow hood, and end-cap clamp brackets.
+    const auto emitBox = [&](const Vector3& c, const Vector3& s, Color col,
+                             SurfaceKind surf, bool em = false, float emScale = 1.0f,
+                             float taper = 1.0f) {
+        if (isBasement) {
+            addBasementDecor(c, s, col, surf, em, emScale, 0.0f, 0.0f, taper);
+        } else {
+            addDecorBox(c, s, col, surf, em, emScale, 0.0f, 0.0f, taper);
+        }
+    };
+
+    const Color housingCol = kDarkSteel;
+    const Color ribCol{28, 33, 40, 255};
+    const int segs = std::max(1, segments);
+
+    // Outer recessed steel housing frame slightly proud in width/height.
+    Vector3 frameSize = size;
+    if (axis == 0) {          // runs along X
+        frameSize.x += 0.44f;
+        frameSize.y += 0.26f;
+        frameSize.z = std::max(0.24f, size.z - 0.06f);
+    } else if (axis == 2) {   // runs along Z
+        frameSize.z += 0.44f;
+        frameSize.y += 0.26f;
+        frameSize.x = std::max(0.24f, size.x - 0.06f);
+    } else {                  // runs along Y (vertical)
+        frameSize.y += 0.44f;
+        frameSize.x += 0.26f;
+        frameSize.z += 0.26f;
+    }
+    emitBox(center, frameSize, housingCol, SurfaceKind::Metal);
+
+    // Optional overhanging armored brow hood along top of horizontal strips.
+    if (addHood && axis != 1) {
+        Vector3 hoodSize = frameSize;
+        hoodSize.y = std::max(0.22f, size.y * 0.34f);
+        if (axis == 0) hoodSize.z += 0.42f;
+        else hoodSize.x += 0.42f;
+        emitBox(Vector3{center.x, center.y + frameSize.y * 0.5f + hoodSize.y * 0.35f, center.z},
+                hoodSize, kFactoryTrim, SurfaceKind::FacadeTrim, false, 1.0f, 0.84f);
+    }
+
+    // Subdivide glowing diffuser bar into `segs` armored cells with physical
+    // dark-steel cage dividers & end-cap clamps between cells.
+    const float span = (axis == 0) ? size.x : ((axis == 2) ? size.z : size.y);
+    const float ribThick = std::clamp(span * 0.028f, 0.16f, 0.38f);
+    const float cellStep = span / static_cast<float>(segs);
+    const float cellLen = std::max(0.22f, cellStep - ribThick);
+
+    for (int i = 0; i < segs; ++i) {
+        const float offset = -span * 0.5f + (static_cast<float>(i) + 0.5f) * cellStep;
+        Vector3 segC = center;
+        Vector3 segS = size;
+        if (axis == 0) {
+            segC.x += offset;
+            segS.x = cellLen;
+        } else if (axis == 2) {
+            segC.z += offset;
+            segS.z = cellLen;
+        } else {
+            segC.y += offset;
+            segS.y = cellLen;
+        }
+        emitBox(segC, segS, glowCol, SurfaceKind::EmissivePanel, true, emissiveScale);
+    }
+
+    // End-caps + intermediate structural steel louver dividers proud of the glass face.
+    for (int i = 0; i <= segs; ++i) {
+        const float offset = -span * 0.5f + static_cast<float>(i) * cellStep;
+        Vector3 ribC = center;
+        Vector3 ribS = frameSize;
+        if (axis == 0) {
+            ribC.x += offset;
+            ribS.x = (i == 0 || i == segs) ? (ribThick * 1.25f) : ribThick;
+            ribS.y = frameSize.y + 0.08f;
+            ribS.z = size.z + 0.14f;
+        } else if (axis == 2) {
+            ribC.z += offset;
+            ribS.z = (i == 0 || i == segs) ? (ribThick * 1.25f) : ribThick;
+            ribS.y = frameSize.y + 0.08f;
+            ribS.x = size.x + 0.14f;
+        } else {
+            ribC.y += offset;
+            ribS.y = (i == 0 || i == segs) ? (ribThick * 1.25f) : ribThick;
+            ribS.x = size.x + 0.14f;
+            ribS.z = size.z + 0.14f;
+        }
+        emitBox(ribC, ribS, ribCol, SurfaceKind::Metal);
+    }
+}
+
+void MilitaryBaseSystem::addReactorCoreColumn(
+    const Vector3& center, float width, float height, float depth,
+    float faceSignX, Color glowCol, float emissiveScale) {
+    // Heavy industrial fabrication reactor column: armored spine, top/bottom
+    // manifold end-caps, segmented EmissivePanel plasma cells, and horizontal
+    // containment clamp rings.
+    const float spineOffset = -faceSignX * (depth * 0.5f + 0.45f);
+    addDecorBox(Vector3{center.x + spineOffset, center.y, center.z},
+                Vector3{depth + 1.15f, height + 2.2f, width + 1.4f},
+                kDarkSteel, SurfaceKind::Metal);
+    for (const float capSign : {-1.0f, 1.0f}) {
+        addDecorBox(Vector3{center.x, center.y + capSign * (height * 0.5f + 0.55f), center.z},
+                    Vector3{depth + 0.65f, 1.05f, width + 1.1f},
+                    kFactoryTrim, SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.88f);
+    }
+    const int segs = std::clamp(static_cast<int>(std::lround(height / 2.2f)), 3, 6);
+    addArmoredLightStrip(center, Vector3{depth, height, width}, glowCol, emissiveScale,
+                         /*axis=*/1, segs, false, false);
+    // Flanking vertical side containment guard rails.
+    for (const float sideZ : {-1.0f, 1.0f}) {
+        addDecorBox(Vector3{center.x + faceSignX * 0.08f, center.y,
+                            center.z + sideZ * (width * 0.5f + 0.22f)},
+                    Vector3{depth + 0.26f, height + 0.5f, 0.30f},
+                    kFactoryTrim, SurfaceKind::Metal);
     }
 }
 
@@ -935,9 +1073,9 @@ void MilitaryBaseSystem::buildPerimeterAndTowers(DamageSystem& damageSystem,
                 addDecorPrism(Vector3{x, wH * 0.50f, zWall + outSign * (wT * 0.5f + 0.70f)},
                               Vector3{2.8f, wH + 0.8f, 2.4f}, kDarkSteel,
                               SurfaceKind::FacadeTrim, 0.90f);
-                addDecorBox(Vector3{x, wH - 1.2f, zWall + outSign * (wT * 0.5f + 1.85f)},
-                            Vector3{1.5f, 0.48f, 0.26f}, accent,
-                            SurfaceKind::Default, true, 1.55f);
+                addArmoredLightStrip(
+                    Vector3{x, wH - 1.2f, zWall + outSign * (wT * 0.5f + 1.85f)},
+                    Vector3{1.7f, 0.52f, 0.28f}, accent, 1.60f, /*axis=*/0, /*segments=*/2, true);
                 addDecorBox(Vector3{x, wH + 2.35f, zWall + outSign * (wT * 0.35f)},
                             Vector3{6.5f, 1.6f, 1.6f}, kDarkSteel, SurfaceKind::FacadeTrim,
                             false, 1.0f, 0.0f, 0.0f, 0.86f);
@@ -979,9 +1117,9 @@ void MilitaryBaseSystem::buildPerimeterAndTowers(DamageSystem& damageSystem,
                 addDecorPrism(Vector3{xWall + outSign * (wT * 0.5f + 0.70f), wH * 0.50f, z},
                               Vector3{2.4f, wH + 0.8f, 2.8f}, kDarkSteel,
                               SurfaceKind::FacadeTrim, 0.90f);
-                addDecorBox(Vector3{xWall + outSign * (wT * 0.5f + 1.85f), wH - 1.2f, z},
-                            Vector3{0.26f, 0.48f, 1.5f}, accent,
-                            SurfaceKind::Default, true, 1.55f);
+                addArmoredLightStrip(
+                    Vector3{xWall + outSign * (wT * 0.5f + 1.85f), wH - 1.2f, z},
+                    Vector3{0.28f, 0.52f, 1.7f}, accent, 1.60f, /*axis=*/2, /*segments=*/2, true);
                 addDecorBox(Vector3{xWall + outSign * (wT * 0.35f), wH + 2.35f, z},
                             Vector3{1.6f, 1.6f, 6.5f}, kDarkSteel, SurfaceKind::FacadeTrim,
                             false, 1.0f, 0.0f, 0.0f, 0.86f);
@@ -1037,9 +1175,20 @@ void MilitaryBaseSystem::buildPerimeterAndTowers(DamageSystem& damageSystem,
                             Vector3{1.4f, 2.1f, 3.2f}, kWallConcrete, SurfaceKind::FacadeTrim,
                             false, 1.0f, 0.0f, 0.0f, 0.68f);
             }
-            addDecorBox(Vector3{cx, gH + 1.2f, gateZs[g] + faceSign * 3.75f},
-                        Vector3{gHalf * 1.85f, 0.65f, 0.35f}, accent,
-                        SurfaceKind::Default, true, 1.8f);
+            // Armored 5-bay gatehouse overhead signal marquee with steel louver
+            // dividers, brow visor hood, and flanking amber clearance strobes.
+            addArmoredLightStrip(
+                Vector3{cx, gH + 1.25f, gateZs[g] + faceSign * 3.78f},
+                Vector3{gHalf * 1.68f, 0.82f, 0.36f}, accent, 1.85f,
+                /*axis=*/0, /*segments=*/5, /*addHood=*/true);
+            for (const float sxStrobe : {-1.0f, 1.0f}) {
+                const float stX = cx + sxStrobe * (gHalf * 0.96f);
+                addDecorBox(Vector3{stX, gH + 1.25f, gateZs[g] + faceSign * 3.76f},
+                            Vector3{1.15f, 1.05f, 0.54f}, kDarkSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{stX, gH + 1.25f, gateZs[g] + faceSign * 3.98f},
+                            Vector3{0.68f, 0.58f, 0.22f}, kAmberGlow,
+                            SurfaceKind::EmissivePanel, true, 1.75f);
+            }
             addDecorBox(Vector3{cx, gH + 3.6f, gateZs[g] + faceSign * 3.75f},
                         Vector3{gHalf * 1.40f, 0.45f, 0.35f}, kHazardYellow,
                         SurfaceKind::Metal);
@@ -1047,11 +1196,13 @@ void MilitaryBaseSystem::buildPerimeterAndTowers(DamageSystem& damageSystem,
                 addDecorBox(Vector3{cx + gx, gH + 6.4f, gateZs[g]},
                             Vector3{1.4f, 2.4f, 5.2f}, kDarkSteel, SurfaceKind::Metal);
             }
-            // Central gatehouse sensor spire & twin beacon pods
+            // Central gatehouse sensor spire & armored twin beacon cage
             addDecorPrism(Vector3{cx, gH + 7.6f, gateZs[g]},
                           Vector3{1.4f, 5.2f, 1.4f}, kFactoryTrim, SurfaceKind::Metal, 0.45f);
             addDecorBox(Vector3{cx, gH + 10.4f, gateZs[g]},
-                        Vector3{0.75f, 0.75f, 0.75f}, accent, SurfaceKind::Default, true, 2.2f);
+                        Vector3{0.92f, 0.92f, 0.92f}, accent, SurfaceKind::EmissivePanel, true, 2.2f);
+            addDecorBox(Vector3{cx, gH + 10.95f, gateZs[g]},
+                        Vector3{1.12f, 0.24f, 1.12f}, kDarkSteel, SurfaceKind::Metal);
         }
         if (lighting != nullptr) {
             const Vector3 lightRgb = (spec_.teamId == kPlayerTeam)
@@ -1108,24 +1259,39 @@ void MilitaryBaseSystem::buildPerimeterAndTowers(DamageSystem& damageSystem,
             addDecorPrism(Vector3{tp.x, tH + 0.4f, tp.z},
                           Vector3{kTowerHalf * 2.18f, 1.1f, kTowerHalf * 2.18f},
                           kWallArmor, SurfaceKind::FacadeTrim, 0.88f);
-            addDecorBox(Vector3{tp.x, tH - 2.6f, tp.z},
-                        Vector3{kTowerHalf * 2.12f, 0.45f, kTowerHalf * 2.12f},
-                        accent, SurfaceKind::Default, true, 1.7f);
+            // Segmented 4-face armored tower collar light-slots with steel mullions & hoods
+            const float collarFace = kTowerHalf * 1.08f;
+            for (const float fSign : {-1.0f, 1.0f}) {
+                addArmoredLightStrip(
+                    Vector3{tp.x, tH - 2.6f, tp.z + fSign * collarFace},
+                    Vector3{kTowerHalf * 1.62f, 0.56f, 0.32f}, accent, 1.75f,
+                    /*axis=*/0, /*segments=*/4, /*addHood=*/true);
+                addArmoredLightStrip(
+                    Vector3{tp.x + fSign * collarFace, tH - 2.6f, tp.z},
+                    Vector3{0.32f, 0.56f, kTowerHalf * 1.62f}, accent, 1.75f,
+                    /*axis=*/2, /*segments=*/4, /*addHood=*/true);
+            }
             addDecorBox(Vector3{tp.x, 12.2f, tp.z},
                         Vector3{kTowerHalf * 2.08f, 3.2f, kTowerHalf * 2.08f},
                         kWallArmor, SurfaceKind::FacadeTrim);
             addDecorBox(Vector3{tp.x, 12.2f, tp.z},
-                        Vector3{kTowerHalf * 2.14f, 0.95f, 5.2f},
+                        Vector3{kTowerHalf * 2.14f, 1.15f, 5.4f},
                         kDarkSteel, SurfaceKind::Metal);
             addDecorBox(Vector3{tp.x, 12.2f, tp.z},
-                        Vector3{5.2f, 0.95f, kTowerHalf * 2.14f},
+                        Vector3{5.4f, 1.15f, kTowerHalf * 2.14f},
                         kDarkSteel, SurfaceKind::Metal);
-            addDecorBox(Vector3{tp.x, 12.2f, tp.z},
-                        Vector3{kTowerHalf * 2.16f, 0.34f, 3.8f},
-                        kAmberGlow, SurfaceKind::Default, true, 1.35f);
-            addDecorBox(Vector3{tp.x, 12.2f, tp.z},
-                        Vector3{3.8f, 0.34f, kTowerHalf * 2.16f},
-                        kAmberGlow, SurfaceKind::Default, true, 1.35f);
+            // Mid-tower armored 3-pane observation slits (blast-shutter mullions + brow hoods)
+            const float slitFace = kTowerHalf * 1.07f;
+            for (const float fSign : {-1.0f, 1.0f}) {
+                addArmoredLightStrip(
+                    Vector3{tp.x + fSign * slitFace, 12.2f, tp.z},
+                    Vector3{0.26f, 0.52f, 4.1f}, kAmberGlow, 1.45f,
+                    /*axis=*/2, /*segments=*/3, /*addHood=*/true);
+                addArmoredLightStrip(
+                    Vector3{tp.x, 12.2f, tp.z + fSign * slitFace},
+                    Vector3{4.1f, 0.52f, 0.26f}, kAmberGlow, 1.45f,
+                    /*axis=*/0, /*segments=*/3, /*addHood=*/true);
+            }
             turretSupportIdx = addSolidVisual(
                 Vector3{tp.x - 1.9f, tH, tp.z - 1.9f},
                 Vector3{tp.x + 1.9f, tH + 2.55f, tp.z + 1.9f},
@@ -1258,8 +1424,16 @@ void MilitaryBaseSystem::buildSmallFactory(LightingSystem* lighting) {
         if (!spec_.ruined) {
             addDecorPrism(Vector3{x0 + 8.0f, h + 10.5f, sz}, Vector3{4.3f, 1.1f, 4.3f},
                           kHazardYellow, SurfaceKind::FacadeTrim, 1.0f);
-            addDecorBox(Vector3{x0 + 8.0f, h + 13.8f, sz}, Vector3{3.6f, 0.6f, 3.6f},
-                        kAmberGlow, SurfaceKind::Default, true, 1.7f);
+            addDecorBox(Vector3{x0 + 8.0f, h + 13.8f, sz}, Vector3{3.6f, 0.72f, 3.6f},
+                        kAmberGlow, SurfaceKind::EmissivePanel, true, 1.75f);
+            addDecorBox(Vector3{x0 + 8.0f, h + 14.32f, sz}, Vector3{4.0f, 0.28f, 4.0f},
+                        kDarkSteel, SurfaceKind::Metal);
+            for (const float vOff : {-1.85f, 1.85f}) {
+                addDecorBox(Vector3{x0 + 8.0f + vOff, h + 13.8f, sz}, Vector3{0.26f, 1.05f, 0.75f},
+                            kDarkSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{x0 + 8.0f, h + 13.8f, sz + vOff}, Vector3{0.75f, 1.05f, 0.26f},
+                            kDarkSteel, SurfaceKind::Metal);
+            }
         }
     }
     // Interior overhead assembly gantry, rear fabrication core & articulated welder arms!
@@ -1275,17 +1449,16 @@ void MilitaryBaseSystem::buildSmallFactory(LightingSystem* lighting) {
                         Vector3{0.7f, 2.8f, 0.7f}, kFactoryTrim, SurfaceKind::Metal,
                         false, 1.0f, 0.0f, wz < midZ ? -0.45f : 0.45f);
         }
-        // Rear glowing fabrication core columns & floor umbilical cables feeding the pad
+        // Rear armored fabrication core columns & segmented plasma cells
         for (const float coreZ : {midZ - 7.5f, midZ, midZ + 7.5f}) {
-            addDecorBox(Vector3{x0 + wallT + 0.8f, 6.2f, coreZ},
-                        Vector3{1.4f, 10.0f, 3.2f}, kDarkSteel, SurfaceKind::Metal);
-            addDecorBox(Vector3{x0 + wallT + 1.6f, 6.2f, coreZ},
-                        Vector3{0.24f, 7.6f, 1.4f}, kAmberGlow, SurfaceKind::Default, true, 1.6f);
+            addReactorCoreColumn(Vector3{x0 + wallT + 1.55f, 6.2f, coreZ},
+                                 1.5f, 7.8f, 0.30f, +1.0f, kAmberGlow, 1.65f);
         }
         addDecorBox(Vector3{x1 + 0.35f, bayH + 0.7f, midZ}, Vector3{0.5f, 0.9f, bayHalfZ * 2.0f + 2.0f},
                     kHazardYellow, SurfaceKind::Default);
-        addDecorBox(Vector3{x1 + 0.45f, bayH + 2.1f, midZ}, Vector3{0.4f, 0.55f, bayHalfZ * 1.6f},
-                    kAmberGlow, SurfaceKind::Default, true, 1.8f);
+        addArmoredLightStrip(Vector3{x1 + 0.48f, bayH + 2.15f, midZ},
+                             Vector3{0.38f, 0.68f, bayHalfZ * 1.68f}, kAmberGlow, 1.85f,
+                             /*axis=*/2, /*segments=*/4, /*addHood=*/true);
         // Exterior safety collision bollards flanking the Small Factory rollout portal
         for (const float bz : {midZ - bayHalfZ - 1.2f, midZ + bayHalfZ + 1.2f}) {
             addDecorPrism(Vector3{x1 + 2.0f, 1.15f, bz}, Vector3{0.95f, 2.3f, 0.95f},
@@ -1296,8 +1469,9 @@ void MilitaryBaseSystem::buildSmallFactory(LightingSystem* lighting) {
                 kWallArmor, SurfaceKind::Metal);
     if (!spec_.ruined) {
         for (const float sz : {midZ - 4.7f, midZ + 4.7f}) {
-            addDecorBox(Vector3{smallFactoryPad_.x, 0.26f, sz}, Vector3{9.6f, 0.06f, 0.32f},
-                        kAmberGlow, SurfaceKind::Default, true, 1.5f);
+            addArmoredLightStrip(Vector3{smallFactoryPad_.x, 0.26f, sz},
+                                 Vector3{9.2f, 0.08f, 0.36f}, kAmberGlow, 1.55f,
+                                 /*axis=*/0, /*segments=*/4, false);
         }
     }
 
@@ -1400,8 +1574,16 @@ void MilitaryBaseSystem::buildMediumFactory(LightingSystem* lighting) {
         if (!spec_.ruined) {
             addDecorPrism(Vector3{x1 - 10.0f, h + 13.5f, sz}, Vector3{5.3f, 1.3f, 5.3f},
                           kHazardYellow, SurfaceKind::FacadeTrim, 1.0f);
-            addDecorBox(Vector3{x1 - 10.0f, h + 18.2f, sz}, Vector3{4.4f, 0.7f, 4.4f},
-                        accent, SurfaceKind::Default, true, 1.8f);
+            addDecorBox(Vector3{x1 - 10.0f, h + 18.2f, sz}, Vector3{4.4f, 0.85f, 4.4f},
+                        accent, SurfaceKind::EmissivePanel, true, 1.85f);
+            addDecorBox(Vector3{x1 - 10.0f, h + 18.8f, sz}, Vector3{4.9f, 0.32f, 4.9f},
+                        kDarkSteel, SurfaceKind::Metal);
+            for (const float vOff : {-2.25f, 2.25f}) {
+                addDecorBox(Vector3{x1 - 10.0f + vOff, h + 18.2f, sz}, Vector3{0.32f, 1.25f, 0.9f},
+                            kDarkSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{x1 - 10.0f, h + 18.2f, sz + vOff}, Vector3{0.9f, 1.25f, 0.32f},
+                            kDarkSteel, SurfaceKind::Metal);
+            }
         }
     }
     if (!spec_.ruined) {
@@ -1415,10 +1597,8 @@ void MilitaryBaseSystem::buildMediumFactory(LightingSystem* lighting) {
         }
         // Rear fabrication core plasma columns & elevated interior inspection catwalks!
         for (const float coreZ : {midZ - 11.0f, midZ, midZ + 11.0f}) {
-            addDecorBox(Vector3{x1 - wallT - 0.9f, 8.0f, coreZ},
-                        Vector3{1.6f, 13.0f, 3.8f}, kDarkSteel, SurfaceKind::Metal);
-            addDecorBox(Vector3{x1 - wallT - 1.8f, 8.0f, coreZ},
-                        Vector3{0.26f, 10.2f, 1.6f}, kAmberGlow, SurfaceKind::Default, true, 1.65f);
+            addReactorCoreColumn(Vector3{x1 - wallT - 1.75f, 8.0f, coreZ},
+                                 1.8f, 10.4f, 0.32f, -1.0f, kAmberGlow, 1.70f);
         }
         for (const float side : {-1.0f, 1.0f}) {
             const float catZ = (side < 0.0f) ? (z0 + wallT + 2.6f) : (z1 - wallT - 2.6f);
@@ -1431,8 +1611,9 @@ void MilitaryBaseSystem::buildMediumFactory(LightingSystem* lighting) {
                     kWallArmor, SurfaceKind::Metal);
         addDecorBox(Vector3{x0 - 0.35f, bayH + 0.8f, midZ}, Vector3{0.5f, 1.0f, bayHalfZ * 2.0f + 2.0f},
                     kHazardYellow, SurfaceKind::Default);
-        addDecorBox(Vector3{x0 - 0.45f, bayH + 2.4f, midZ}, Vector3{0.4f, 0.65f, bayHalfZ * 1.6f},
-                    kAmberGlow, SurfaceKind::Default, true, 1.9f);
+        addArmoredLightStrip(Vector3{x0 - 0.48f, bayH + 2.45f, midZ},
+                             Vector3{0.42f, 0.78f, bayHalfZ * 1.68f}, kAmberGlow, 1.90f,
+                             /*axis=*/2, /*segments=*/5, /*addHood=*/true);
         for (const float bz : {midZ - bayHalfZ - 1.4f, midZ + bayHalfZ + 1.4f}) {
             addDecorPrism(Vector3{x0 - 2.2f, 1.3f, bz}, Vector3{1.1f, 2.6f, 1.1f},
                           kHazardYellow, SurfaceKind::Metal, 0.84f);
@@ -1442,8 +1623,9 @@ void MilitaryBaseSystem::buildMediumFactory(LightingSystem* lighting) {
                 kWallArmor, SurfaceKind::Metal);
     if (!spec_.ruined) {
         for (const float sz : {midZ - 6.2f, midZ + 6.2f}) {
-            addDecorBox(Vector3{mediumFactoryPad_.x, 0.26f, sz}, Vector3{12.4f, 0.06f, 0.36f},
-                        kAmberGlow, SurfaceKind::Default, true, 1.55f);
+            addArmoredLightStrip(Vector3{mediumFactoryPad_.x, 0.26f, sz},
+                                 Vector3{12.0f, 0.08f, 0.40f}, kAmberGlow, 1.60f,
+                                 /*axis=*/0, /*segments=*/5, false);
         }
     }
 
@@ -1549,8 +1731,16 @@ void MilitaryBaseSystem::buildLargeFactory(LightingSystem* lighting) {
         if (!spec_.ruined) {
             addDecorPrism(Vector3{x1 - 14.0f, h + 12.5f, sz}, Vector3{6.8f, 1.6f, 6.8f},
                           kHazardYellow, SurfaceKind::FacadeTrim, 1.0f);
-            addDecorBox(Vector3{x1 - 14.0f, h + 16.4f, sz}, Vector3{5.8f, 0.9f, 5.8f},
-                        accent, SurfaceKind::Default, true, 2.0f);
+            addDecorBox(Vector3{x1 - 14.0f, h + 16.4f, sz}, Vector3{5.8f, 1.05f, 5.8f},
+                        accent, SurfaceKind::EmissivePanel, true, 2.0f);
+            addDecorBox(Vector3{x1 - 14.0f, h + 17.1f, sz}, Vector3{6.4f, 0.38f, 6.4f},
+                        kDarkSteel, SurfaceKind::Metal);
+            for (const float vOff : {-2.95f, 2.95f}) {
+                addDecorBox(Vector3{x1 - 14.0f + vOff, h + 16.4f, sz}, Vector3{0.38f, 1.45f, 1.15f},
+                            kDarkSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{x1 - 14.0f, h + 16.4f, sz + vOff}, Vector3{1.15f, 1.45f, 0.38f},
+                            kDarkSteel, SurfaceKind::Metal);
+            }
         }
     }
     if (!spec_.ruined) {
@@ -1564,10 +1754,8 @@ void MilitaryBaseSystem::buildLargeFactory(LightingSystem* lighting) {
         }
         // Towering rear Titan fabrication reactor columns + elevated side inspection catwalks!
         for (const float coreZ : {midZ - 16.0f, midZ - 5.5f, midZ + 5.5f, midZ + 16.0f}) {
-            addDecorBox(Vector3{x1 - wallT - 1.1f, 11.5f, coreZ},
-                        Vector3{2.0f, 18.5f, 4.4f}, kDarkSteel, SurfaceKind::Metal);
-            addDecorBox(Vector3{x1 - wallT - 2.2f, 11.5f, coreZ},
-                        Vector3{0.32f, 14.5f, 2.0f}, accent, SurfaceKind::Default, true, 1.8f);
+            addReactorCoreColumn(Vector3{x1 - wallT - 2.15f, 11.5f, coreZ},
+                                 2.1f, 14.8f, 0.38f, -1.0f, accent, 1.85f);
         }
         for (const float side : {-1.0f, 1.0f}) {
             const float catZ = (side < 0.0f) ? (z0 + wallT + 3.2f) : (z1 - wallT - 3.2f);
@@ -1580,8 +1768,9 @@ void MilitaryBaseSystem::buildLargeFactory(LightingSystem* lighting) {
                     kDarkSteel, SurfaceKind::Metal);
         addDecorBox(Vector3{x0 - 0.45f, bayH + 1.1f, midZ}, Vector3{0.6f, 1.3f, bayHalfZ * 2.0f + 3.0f},
                     kHazardYellow, SurfaceKind::Default);
-        addDecorBox(Vector3{x0 - 0.55f, bayH + 3.2f, midZ}, Vector3{0.5f, 0.85f, bayHalfZ * 1.75f},
-                    accent, SurfaceKind::Default, true, 2.0f);
+        addArmoredLightStrip(Vector3{x0 - 0.58f, bayH + 3.25f, midZ},
+                             Vector3{0.52f, 0.96f, bayHalfZ * 1.82f}, accent, 2.0f,
+                             /*axis=*/2, /*segments=*/6, /*addHood=*/true);
         for (const float bz : {midZ - bayHalfZ - 1.8f, midZ + bayHalfZ + 1.8f}) {
             addDecorPrism(Vector3{x0 - 2.6f, 1.6f, bz}, Vector3{1.4f, 3.2f, 1.4f},
                           kHazardYellow, SurfaceKind::Metal, 0.84f);
@@ -1591,8 +1780,9 @@ void MilitaryBaseSystem::buildLargeFactory(LightingSystem* lighting) {
                 kDarkSteel, SurfaceKind::Metal);
     if (!spec_.ruined) {
         for (const float sz : {midZ - 8.6f, midZ + 8.6f}) {
-            addDecorBox(Vector3{largeFactoryPad_.x, 0.30f, sz}, Vector3{17.2f, 0.08f, 0.45f},
-                        accent, SurfaceKind::Default, true, 1.75f);
+            addArmoredLightStrip(Vector3{largeFactoryPad_.x, 0.30f, sz},
+                                 Vector3{16.8f, 0.10f, 0.48f}, accent, 1.80f,
+                                 /*axis=*/0, /*segments=*/6, false);
         }
     }
 
@@ -1654,8 +1844,10 @@ void MilitaryBaseSystem::buildPowerStation(LightingSystem* lighting) {
                           kDarkSteel, SurfaceKind::Metal, 0.96f);
             addDecorPrism(Vector3{sx, hallH + 17.3f, coolZ}, Vector3{7.4f, 1.3f, 7.4f},
                           kDarkSteel, SurfaceKind::Metal, 1.08f);
-            addDecorBox(Vector3{sx, hallH + 18.1f, coolZ}, Vector3{5.8f, 0.7f, 5.8f},
-                        kFusionCyan, SurfaceKind::Default, true, 2.2f);
+            addDecorBox(Vector3{sx, hallH + 18.1f, coolZ}, Vector3{5.8f, 0.85f, 5.8f},
+                        kFusionCyan, SurfaceKind::EmissivePanel, true, 2.2f);
+            addDecorBox(Vector3{sx, hallH + 18.65f, coolZ}, Vector3{6.4f, 0.34f, 6.4f},
+                        kDarkSteel, SurfaceKind::Metal);
         }
     }
 
@@ -1675,8 +1867,19 @@ void MilitaryBaseSystem::buildPowerStation(LightingSystem* lighting) {
             addDecorPrism(Vector3{cx, 15.6f, coilZ}, Vector3{7.2f, 1.8f, 7.2f},
                           kFactoryTrim, SurfaceKind::Metal, 0.45f);
             for (const float ry : {4.5f, 8.5f, 12.5f}) {
-                addDecorBox(Vector3{cx, ry, coilZ}, Vector3{8.8f, 0.85f, 8.8f},
-                            kFusionCyan, SurfaceKind::Default, true, 2.0f);
+                addDecorBox(Vector3{cx, ry, coilZ}, Vector3{8.8f, 0.92f, 8.8f},
+                            kFusionCyan, SurfaceKind::EmissivePanel, true, 2.0f);
+                addDecorBox(Vector3{cx, ry + 0.58f, coilZ}, Vector3{9.05f, 0.22f, 9.05f},
+                            kDarkSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{cx, ry - 0.58f, coilZ}, Vector3{9.05f, 0.22f, 9.05f},
+                            kDarkSteel, SurfaceKind::Metal);
+            }
+            // 4 vertical magnetic containment clamp ribs strapping the glowing coil rings
+            for (const float rOff : {-4.45f, 4.45f}) {
+                addDecorBox(Vector3{cx + rOff, 8.2f, coilZ}, Vector3{0.48f, 12.6f, 1.15f},
+                            kFactoryTrim, SurfaceKind::Metal);
+                addDecorBox(Vector3{cx, 8.2f, coilZ + rOff}, Vector3{1.15f, 12.6f, 0.48f},
+                            kFactoryTrim, SurfaceKind::Metal);
             }
             // High-voltage conduit strut linking each capacitor coil into the turbine hall
             const float hallEdgeZ = (coilZ < (hallZ0 + hallZ1) * 0.5f) ? hallZ0 : hallZ1;
@@ -1690,8 +1893,8 @@ void MilitaryBaseSystem::buildPowerStation(LightingSystem* lighting) {
         // Overhead steel service catwalk spanning all 4 capacitor coils
         addDecorBox(Vector3{x0 + 32.5f, 10.4f, coilZ}, Vector3{52.0f, 0.55f, 2.2f},
                     kFactoryTrim, SurfaceKind::Metal);
-        addDecorBox(Vector3{x0 + 32.5f, 11.6f, coilZ}, Vector3{52.0f, 0.25f, 0.35f},
-                    kFusionCyan, SurfaceKind::Default, true, 1.7f);
+        addArmoredLightStrip(Vector3{x0 + 32.5f, 11.6f, coilZ}, Vector3{51.0f, 0.34f, 0.40f},
+                             kFusionCyan, 1.7f, /*axis=*/0, /*segments=*/8, false);
     }
 
     // High-voltage conduit busbar running East from the power yard toward HQ & Central Spine.
@@ -1700,7 +1903,11 @@ void MilitaryBaseSystem::buildPowerStation(LightingSystem* lighting) {
                    kFactorySteel, SurfaceKind::Metal);
     if (!spec_.ruined) {
         addDecorBox(Vector3{x1 - 6.0f, 13.0f, (busZ0 + busZ1) * 0.5f}, Vector3{12.0f, 1.4f, 16.0f},
-                    kFusionCyan, SurfaceKind::Default, true, 1.6f);
+                    kFusionCyan, SurfaceKind::EmissivePanel, true, 1.65f);
+        for (const float bRib : {-5.2f, 0.0f, 5.2f}) {
+            addDecorBox(Vector3{x1 - 6.0f, 13.05f, (busZ0 + busZ1) * 0.5f + bRib},
+                        Vector3{12.4f, 1.65f, 0.65f}, kDarkSteel, SurfaceKind::Metal);
+        }
     }
 
     if (lighting != nullptr) {
@@ -1748,8 +1955,10 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
                 addSolidVisual(Vector3{midX - 7.0f, yTop - 1.4f, wz0},
                                Vector3{midX + 7.0f, yTop, wz1},
                                kWallArmor, SurfaceKind::Metal, false, false, true);
-                addDecorBox(Vector3{midX, yTop - 0.7f, (wz0 + wz1) * 0.5f + glowOutSign * (wallT * 0.5f + 0.25f)},
-                            Vector3{15.0f, 0.55f, 0.35f}, accent, SurfaceKind::Default, true, 1.7f);
+                addArmoredLightStrip(
+                    Vector3{midX, yTop - 0.7f, (wz0 + wz1) * 0.5f + glowOutSign * (wallT * 0.5f + 0.28f)},
+                    Vector3{14.6f, 0.62f, 0.36f}, accent, 1.75f,
+                    /*axis=*/0, /*segments=*/4, /*addHood=*/true);
             } else {
                 addSolidVisual(Vector3{x0, yBot, wz0}, Vector3{x1, yBot + 4.0f, wz1},
                                kHqWall, SurfaceKind::IndustrialWall, navFloor);
@@ -1791,8 +2000,9 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
             addSolidVisual(Vector3{x1 - wallT, yTop - 1.4f, midZ - 7.0f},
                            Vector3{x1, yTop, midZ + 7.0f},
                            kWallArmor, SurfaceKind::Metal, false, false, true);
-            addDecorBox(Vector3{x1 + 0.25f, yTop - 0.7f, midZ}, Vector3{0.35f, 0.55f, 15.0f},
-                        kFusionCyan, SurfaceKind::Default, true, 1.8f);
+            addArmoredLightStrip(
+                Vector3{x1 + 0.28f, yTop - 0.7f, midZ}, Vector3{0.36f, 0.62f, 14.6f},
+                kFusionCyan, 1.85f, /*axis=*/2, /*segments=*/4, /*addHood=*/true);
         } else {
             addSolidVisual(Vector3{x1 - wallT, yBot, z0}, Vector3{x1, yBot + 3.8f, z1},
                            kHqWall, SurfaceKind::IndustrialWall, false);
@@ -1843,7 +2053,7 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
                         kDarkSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, pitch, 1.0f, rampPiece);
             addDecorBox(Vector3{ex, mid.y + thick * 0.56f, mid.z},
                         Vector3{0.25f, 0.14f, len * 0.96f},
-                        kFusionCyan, SurfaceKind::Default, true, 1.4f, 0.0f, pitch, 1.0f, rampPiece);
+                        kFusionCyan, SurfaceKind::EmissivePanel, true, 1.45f, 0.0f, pitch, 1.0f, rampPiece);
         }
     }
 
@@ -1898,7 +2108,7 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
             addDecorBox(Vector3{midX, yBot - 0.12f, lz}, Vector3{19.0f, 0.22f, 1.65f},
                         kDarkSteel, SurfaceKind::Metal);
             addDecorBox(Vector3{midX, yBot - 0.26f, lz}, Vector3{18.0f, 0.20f, 1.05f},
-                        Color{215, 236, 255, 255}, SurfaceKind::Default, true, 1.5f);
+                        Color{215, 236, 255, 255}, SurfaceKind::EmissivePanel, true, 1.55f);
         }
         if (!spec_.ruined) {
             // Flush illuminated tactical floor frame in the central operations deck (zero trip hazard!)
@@ -1906,25 +2116,27 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
             addDecorBox(Vector3{midX, yTop + 0.03f, midZ}, Vector3{13.0f, 0.03f, 16.0f},
                         kDarkSteel, SurfaceKind::Metal);
             for (const float ez : {midZ - 7.8f, midZ + 7.8f}) {
-                addDecorBox(Vector3{midX, yTop + 0.055f, ez}, Vector3{12.6f, 0.025f, 0.28f},
-                            deckGlow, SurfaceKind::Default, true, 1.5f);
+                addDecorBox(Vector3{midX, yTop + 0.055f, ez}, Vector3{12.6f, 0.025f, 0.30f},
+                            deckGlow, SurfaceKind::EmissivePanel, true, 1.55f);
             }
             for (const float ex : {midX - 6.3f, midX + 6.3f}) {
-                addDecorBox(Vector3{ex, yTop + 0.055f, midZ}, Vector3{0.28f, 0.025f, 15.8f},
-                            deckGlow, SurfaceKind::Default, true, 1.5f);
+                addDecorBox(Vector3{ex, yTop + 0.055f, midZ}, Vector3{0.30f, 0.025f, 15.8f},
+                            deckGlow, SurfaceKind::EmissivePanel, true, 1.55f);
             }
             // Wall-mounted tactical monitor console & flanking server rack on clear side opposite ramp
             const float consX = (cutX0 < midX) ? (inX1 - 2.2f) : (inX0 + 2.2f);
             const float screenFaceX = (cutX0 < midX) ? (consX - 1.55f) : (consX + 1.55f);
             addDecorBox(Vector3{consX, yTop + 1.6f, midZ}, Vector3{2.8f, 3.2f, 12.0f},
                         kDarkSteel, SurfaceKind::Metal);
-            addDecorBox(Vector3{screenFaceX, yTop + 3.6f, midZ}, Vector3{0.24f, 2.2f, 9.6f},
-                        deckGlow, SurfaceKind::Default, true, 1.55f);
+            addArmoredLightStrip(Vector3{screenFaceX, yTop + 3.6f, midZ},
+                                 Vector3{0.24f, 2.2f, 9.6f}, deckGlow, 1.6f,
+                                 /*axis=*/2, /*segments=*/3, false);
             for (const float rz : {midZ - 11.5f, midZ + 11.5f}) {
                 addDecorBox(Vector3{consX, yTop + 4.0f, rz}, Vector3{2.6f, 8.0f, 3.4f},
                             kDarkSteel, SurfaceKind::Metal);
-                addDecorBox(Vector3{screenFaceX, yTop + 5.2f, rz}, Vector3{0.18f, 3.6f, 1.8f},
-                            kAmberGlow, SurfaceKind::Default, true, 1.4f);
+                addArmoredLightStrip(Vector3{screenFaceX, yTop + 5.2f, rz},
+                                     Vector3{0.18f, 3.6f, 1.8f}, kAmberGlow, 1.45f,
+                                     /*axis=*/1, /*segments=*/3, false);
             }
         }
     }
@@ -1933,15 +2145,16 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
         addDecorBox(Vector3{midX, 0.105f, midZ}, Vector3{13.0f, 0.025f, 14.0f},
                     kDarkSteel, SurfaceKind::Metal);
         for (const float ez : {midZ - 6.8f, midZ + 6.8f}) {
-            addDecorBox(Vector3{midX, 0.125f, ez}, Vector3{12.6f, 0.02f, 0.28f},
-                        kFusionCyan, SurfaceKind::Default, true, 1.45f);
+            addDecorBox(Vector3{midX, 0.125f, ez}, Vector3{12.6f, 0.02f, 0.30f},
+                        kFusionCyan, SurfaceKind::EmissivePanel, true, 1.5f);
         }
         // Flanking security telemetry cabinets tucked against the West inner corners
         for (const float kz : {inZ0 + 4.5f, inZ1 - 4.5f}) {
             addDecorBox(Vector3{inX1 - 2.2f, 3.8f, kz}, Vector3{2.6f, 7.6f, 4.4f},
                         kDarkSteel, SurfaceKind::Metal);
-            addDecorBox(Vector3{inX1 - 3.6f, 5.0f, kz}, Vector3{0.18f, 2.2f, 2.8f},
-                        kFusionCyan, SurfaceKind::Default, true, 1.45f);
+            addArmoredLightStrip(Vector3{inX1 - 3.6f, 5.0f, kz},
+                                 Vector3{0.18f, 2.2f, 2.8f}, kFusionCyan, 1.5f,
+                                 /*axis=*/2, /*segments=*/2, false);
         }
     }
 
@@ -1961,8 +2174,17 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
         }
         addDecorBox(Vector3{midX, totalH + 4.0f, midZ}, Vector3{26.0f, 8.0f, 30.0f},
                     kWallArmor, SurfaceKind::FacadeTrim, false, 1.0f, 0.0f, 0.0f, 0.86f);
-        addDecorBox(Vector3{midX, totalH + 5.4f, midZ}, Vector3{26.8f, 1.1f, 30.8f},
-                    accent, SurfaceKind::Default, true, 2.0f);
+        // Armored multi-bay Command Bridge observation viewport decks (5 framed bays/side)
+        for (const float fSign : {-1.0f, 1.0f}) {
+            addArmoredLightStrip(
+                Vector3{midX, totalH + 5.45f, midZ + fSign * 14.1f},
+                Vector3{22.0f, 1.25f, 0.44f}, accent, 2.0f,
+                /*axis=*/0, /*segments=*/5, /*addHood=*/true);
+            addArmoredLightStrip(
+                Vector3{midX + fSign * 12.1f, totalH + 5.45f, midZ},
+                Vector3{0.44f, 1.25f, 25.4f}, accent, 2.0f,
+                /*axis=*/2, /*segments=*/6, /*addHood=*/true);
+        }
         // Rooftop parapet battlements & twin tactical comms dish arrays flanking the Command Bridge!
         for (const float sideX : {x0 + 3.2f, x1 - 3.2f}) {
             addDecorBox(Vector3{sideX, totalH + 1.1f, midZ}, Vector3{1.2f, 2.2f, (z1 - z0) - 10.0f},
@@ -1979,7 +2201,7 @@ void MilitaryBaseSystem::buildHeadquarters(LightingSystem* lighting) {
         addDecorPrism(Vector3{midX, totalH + 14.5f, mapZ(450.0f)}, Vector3{3.0f, 15.0f, 3.0f},
                       kDarkSteel, SurfaceKind::Metal, 0.35f);
         addDecorBox(Vector3{midX, totalH + 22.4f, mapZ(450.0f)}, Vector3{1.4f, 1.4f, 1.4f},
-                    accent, SurfaceKind::Default, true, 2.6f);
+                    accent, SurfaceKind::EmissivePanel, true, 2.6f);
     } else {
         // Sheared lower corner buttresses + collapsed upper-floor concrete debris on Level 1!
         for (const float sx : {x0 - 0.3f, x1 + 0.3f}) {
@@ -2057,9 +2279,10 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
     addBasementSolid(Vector3{rx0 - 1.6f, 3.8f, rzBot - 1.6f},
                      Vector3{rx1 + 1.6f, 4.8f, rzBot + 7.5f},
                      bunkerSteel, SurfaceKind::Metal, false, false, true);
-    // Dim emergency cyan/amber entrance beacon bar on the hood front face.
-    addBasementDecor(Vector3{basement_.rampX, 4.25f, rzBot + 7.65f},
-                     Vector3{9.2f, 0.38f, 0.24f}, termCyan, SurfaceKind::Default, true, 1.45f);
+    // Armored segmented emergency cyan beacon bar on the bunker entrance hood front face.
+    addArmoredLightStrip(Vector3{basement_.rampX, 4.25f, rzBot + 7.68f},
+                         Vector3{9.0f, 0.48f, 0.26f}, termCyan, 1.50f,
+                         /*axis=*/0, /*segments=*/4, /*addHood=*/true, /*isBasement=*/true);
     addBasementDecor(Vector3{basement_.rampX, 0.08f, rzTop + 1.5f},
                      Vector3{10.4f, 0.04f, 1.4f}, kHazardYellow, SurfaceKind::Metal);
 
@@ -2080,8 +2303,8 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
                              Vector3{0.44f, thick + 0.36f, len},
                              bunkerSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, pitch);
             addBasementDecor(Vector3{ex, mid.y + thick * 0.56f, mid.z},
-                             Vector3{0.20f, 0.12f, len * 0.94f},
-                             termCyan, SurfaceKind::Default, true, 1.25f, 0.0f, pitch);
+                             Vector3{0.22f, 0.12f, len * 0.94f},
+                             termCyan, SurfaceKind::EmissivePanel, true, 1.35f, 0.0f, pitch);
         }
     }
 
@@ -2102,9 +2325,10 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
     // Doorway lintel beam above the ramp portal (10.8u clear headroom).
     addBasementSolid(Vector3{rx0, cy - 1.2f, z1}, Vector3{rx1, cy, z1 + wallT},
                      bunkerSteel, SurfaceKind::Metal, false, false, true);
-    // Portal doorway steel frame jambs & overhead status strip.
-    addBasementDecor(Vector3{basement_.rampX, cy - 1.32f, z1 - 0.08f},
-                     Vector3{9.6f, 0.24f, 0.24f}, termCyan, SurfaceKind::Default, true, 1.4f);
+    // Portal doorway steel frame jambs & segmented armored status bar.
+    addArmoredLightStrip(Vector3{basement_.rampX, cy - 1.34f, z1 - 0.12f},
+                         Vector3{9.2f, 0.34f, 0.26f}, termCyan, 1.45f,
+                         /*axis=*/0, /*segments=*/4, /*addHood=*/false, /*isBasement=*/true);
 
     // --- 2b. Fortified Bunker Blast Door at the Bottom of the Ramp ----------
     // Heavy armored bulkhead surround, twin hydraulic slide actuators, steel
@@ -2239,8 +2463,10 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
 
             const int pIdx = registerDestructiblePiece(
                 center, half, d.yaw, 0.0f, d.color, d.surface,
-                PieceType::Rubble, d.health, 0);
+                PieceType::Rubble, 5.0f, 0);
             if (pIdx < 0) continue;
+            // Single laser shot destroys each ramp debris chunk and clears remnants immediately.
+            destructiblePieces_[static_cast<size_t>(pIdx)]->skipDeathDebris = true;
             basementRampDebrisPieces_.push_back(pIdx);
 
             // Physical collision + ray-blocking SolidBox tied to this destructible chunk.
@@ -2332,7 +2558,7 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
                              Vector3{7.2f, 0.18f, 0.95f}, bunkerTrim, SurfaceKind::Metal);
             addBasementDecor(Vector3{lx, cy - 0.80f, bz},
                              Vector3{6.4f, 0.14f, 0.55f}, Color{198, 232, 245, 255},
-                             SurfaceKind::Default, true, 1.55f);
+                             SurfaceKind::EmissivePanel, true, 1.55f);
         }
     }
 
@@ -2347,8 +2573,9 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
         addBasementSolid(Vector3{x1 - 2.4f, fy, czCab - 3.2f},
                          Vector3{x1, fy + 5.6f, czCab + 3.2f},
                          bunkerSteel, SurfaceKind::Metal, false);
-        addBasementDecor(Vector3{x1 - 2.46f, fy + 3.6f, czCab},
-                         Vector3{0.14f, 1.4f, 3.8f}, kAmberGlow, SurfaceKind::Default, true, 1.15f);
+        addArmoredLightStrip(Vector3{x1 - 2.48f, fy + 3.6f, czCab},
+                             Vector3{0.16f, 1.35f, 3.6f}, kAmberGlow, 1.25f,
+                             /*axis=*/2, /*segments=*/3, false, /*isBasement=*/true);
     }
     for (const float czRack : {-746.0f, -768.0f}) {
         addBasementSolid(Vector3{x0, fy, czRack - 3.4f},
@@ -2405,9 +2632,15 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
                      kHazardYellow, SurfaceKind::Metal);
     addBasementDecor(Vector3{fx, gTop - 0.95f, fz}, Vector3{2.4f, 0.95f, 2.2f},
                      bunkerSteel, SurfaceKind::Metal);
-    // Overhead diagnostic work-light ring mounted under the gantry hoist.
-    addBasementDecor(Vector3{fx, gTop - 1.46f, fz}, Vector3{1.9f, 0.14f, 1.9f},
-                     termCyan, SurfaceKind::Default, true, 1.6f);
+    // Overhead diagnostic work-light cage mounted under the gantry hoist.
+    addBasementDecor(Vector3{fx, gTop - 1.40f, fz}, Vector3{2.25f, 0.24f, 2.25f},
+                     bunkerSteel, SurfaceKind::Metal);
+    addBasementDecor(Vector3{fx, gTop - 1.50f, fz}, Vector3{1.90f, 0.14f, 1.90f},
+                     termCyan, SurfaceKind::EmissivePanel, true, 1.65f);
+    addBasementDecor(Vector3{fx, gTop - 1.54f, fz}, Vector3{2.02f, 0.14f, 0.18f},
+                     bunkerSteel, SurfaceKind::Metal);
+    addBasementDecor(Vector3{fx, gTop - 1.54f, fz}, Vector3{0.18f, 0.14f, 2.02f},
+                     bunkerSteel, SurfaceKind::Metal);
 
     // Rear power/diagnostic backboard behind the inactive SR1 (z = fz - 5.2).
     addBasementSolid(Vector3{fx - 3.6f, fy, fz - 5.8f},
@@ -2415,8 +2648,9 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
                      bunkerSteel, SurfaceKind::IndustrialWall, false);
     addBasementDecor(Vector3{fx, fy + 4.4f, fz - 4.62f}, Vector3{4.8f, 1.8f, 0.16f},
                      Color{26, 36, 44, 255}, SurfaceKind::Metal);
-    addBasementDecor(Vector3{fx, fy + 5.65f, fz - 4.60f}, Vector3{5.2f, 0.24f, 0.18f},
-                     termCyan, SurfaceKind::Default, true, 1.35f);
+    addArmoredLightStrip(Vector3{fx, fy + 5.65f, fz - 4.58f},
+                         Vector3{5.0f, 0.34f, 0.20f}, termCyan, 1.45f,
+                         /*axis=*/0, /*segments=*/3, /*addHood=*/true, /*isBasement=*/true);
     // Vertical gantry cables & twin mechanical waist-stabilizer arms cradling the inactive SR1!
     for (const float side : {-1.0f, 1.0f}) {
         // Vertical crane tether cables from hoist to SR1 shoulder mounts.
@@ -2437,8 +2671,10 @@ void MilitaryBaseSystem::buildBasement(LightingSystem* lighting) {
     addBasementSolid(Vector3{tp.x - 1.25f, fy, tp.z - 1.05f},
                      Vector3{tp.x + 1.25f, fy + 3.8f, tp.z + 1.05f},
                      bunkerSteel, SurfaceKind::Metal, false);
-    addBasementDecor(Vector3{tp.x, fy + 2.95f, tp.z + 1.10f},
-                     Vector3{1.9f, 1.25f, 0.14f}, termCyan, SurfaceKind::Default, true, 1.55f);
+    addBasementDecor(Vector3{tp.x, fy + 2.95f, tp.z + 1.06f},
+                     Vector3{2.18f, 1.50f, 0.18f}, Color{22, 28, 36, 255}, SurfaceKind::Metal);
+    addBasementDecor(Vector3{tp.x, fy + 2.95f, tp.z + 1.14f},
+                     Vector3{1.86f, 1.20f, 0.10f}, termCyan, SurfaceKind::EmissivePanel, true, 1.55f);
     // Floor power conduit connecting terminal console to the assembly pad.
     addBasementDecor(Vector3{(tp.x + fx) * 0.5f, fy + 0.07f, (tp.z + fz) * 0.5f},
                      Vector3{11.5f, 0.14f, 0.55f}, bunkerSteel, SurfaceKind::Metal,
@@ -3462,11 +3698,47 @@ void MilitaryBaseSystem::drawBlastGate(const BlastGate& gate,
                               Vector3{leafW - 0.4f, 0.85f, gate.thickness + 0.32f},
                               ribCol, ruinedYaw, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
         }
-        // Emissive gate lock/open status bar (suppressed on dead ruined gates).
+        // Recessed armored vertical status light channel + segmented EmissivePanel
+        // lock-status bays + protective steel cage rungs & deadbolt indicator LEDs.
         if (!spec_.ruined) {
+            const float barH = h * 0.72f;
+            const float barY0 = h * 0.5f - barH * 0.5f;
+            // Armored dark-steel channel housing & top/bottom actuator caps.
             lighting.drawCube(Vector3{cx, h * 0.5f, gate.center.z},
-                              Vector3{0.45f, h * 0.72f, gate.thickness + 0.38f},
-                              statusCol, 0.0f, true, 1.8f);
+                              Vector3{0.96f, barH + 0.75f, gate.thickness + 0.26f},
+                              kDarkSteel, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            for (const float capY : {barY0 - 0.32f, barY0 + barH + 0.32f}) {
+                lighting.drawCube(Vector3{cx, capY, gate.center.z},
+                                  Vector3{1.18f, 0.44f, gate.thickness + 0.46f},
+                                  kFactoryTrim, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            }
+            // Segmented armored diffuser light cells with horizontal protective cage rungs.
+            constexpr int kGateSegs = 6;
+            const float segStep = barH / static_cast<float>(kGateSegs);
+            for (int s = 0; s < kGateSegs; ++s) {
+                const float sy = barY0 + (static_cast<float>(s) + 0.5f) * segStep;
+                lighting.drawCube(Vector3{cx, sy, gate.center.z},
+                                  Vector3{0.58f, segStep - 0.34f, gate.thickness + 0.40f},
+                                  statusCol, 0.0f, true, 1.85f, 0.0f, 0.0f,
+                                  SurfaceKind::EmissivePanel);
+            }
+            for (int r = 1; r < kGateSegs; ++r) {
+                const float ry = barY0 + static_cast<float>(r) * segStep;
+                lighting.drawCube(Vector3{cx, ry, gate.center.z},
+                                  Vector3{1.06f, 0.26f, gate.thickness + 0.48f},
+                                  kDarkSteel, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            }
+            // Central interlocking lock-seam bolt status nodes facing the center seam.
+            const float seamX = cx - side * (leafW * 0.5f - 0.55f);
+            for (const float ly : {4.8f, 9.0f, 13.2f}) {
+                lighting.drawCube(Vector3{seamX, ly, gate.center.z},
+                                  Vector3{0.62f, 0.85f, gate.thickness + 0.36f},
+                                  kDarkSteel, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+                lighting.drawCube(Vector3{seamX, ly, gate.center.z},
+                                  Vector3{0.28f, 0.42f, gate.thickness + 0.46f},
+                                  kAmberGlow, 0.0f, true, 1.6f, 0.0f, 0.0f,
+                                  SurfaceKind::EmissivePanel);
+            }
         }
     }
 }
@@ -3551,25 +3823,53 @@ void MilitaryBaseSystem::drawBasementDoor(const LightingSystem& lighting,
                               boltCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
         }
 
-        // Emissive vertical lock/status light bar on both ramp & interior faces.
+        // Recessed armored vertical status light channel + segmented EmissivePanel
+        // cells & horizontal steel cage rungs on both ramp & interior faces.
         const float statusX = cx + sideSign * (leafW * 0.20f);
-        lighting.drawCube(Vector3{statusX, fy + h * 0.52f, dz},
-                          Vector3{0.26f, h * 0.58f, thick + 0.40f},
-                          statusCol, 0.0f, true, 1.55f);
+        const float barH = h * 0.58f;
+        const float barMidY = fy + h * 0.52f;
+        const float barY0 = barMidY - barH * 0.5f;
+        lighting.drawCube(Vector3{statusX, barMidY, dz},
+                          Vector3{0.62f, barH + 0.52f, thick + 0.28f},
+                          ribCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+        for (const float capY : {barY0 - 0.22f, barY0 + barH + 0.22f}) {
+            lighting.drawCube(Vector3{statusX, capY, dz},
+                              Vector3{0.76f, 0.32f, thick + 0.46f},
+                              boltCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+        }
+        constexpr int kDoorSegs = 4;
+        const float segStep = barH / static_cast<float>(kDoorSegs);
+        for (int s = 0; s < kDoorSegs; ++s) {
+            const float sy = barY0 + (static_cast<float>(s) + 0.5f) * segStep;
+            lighting.drawCube(Vector3{statusX, sy, dz},
+                              Vector3{0.34f, segStep - 0.24f, thick + 0.42f},
+                              statusCol, 0.0f, true, 1.65f, 0.0f, 0.0f,
+                              SurfaceKind::EmissivePanel);
+        }
+        for (int r = 1; r < kDoorSegs; ++r) {
+            const float ry = barY0 + static_cast<float>(r) * segStep;
+            lighting.drawCube(Vector3{statusX, ry, dz},
+                              Vector3{0.70f, 0.18f, thick + 0.48f},
+                              ribCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+        }
     };
 
     drawLeaf(-1.0f, basementDoor_.leftPieceIndex);
     drawLeaf(+1.0f, basementDoor_.rightPieceIndex);
 
-    // Keypad override screen glow on both ramp & interior jamb faces.
+    // Framed keypad override screen + segmented security LED on both jamb faces.
     const bool anyAlive = pieceAlive(basementDoor_.leftPieceIndex) ||
                           pieceAlive(basementDoor_.rightPieceIndex);
     if (anyAlive) {
         const float rx1 = basement_.rampX + basement_.rampHalfWidth;
         for (const float kz : {dz + 1.84f, dz - 1.74f}) {
             lighting.drawCube(Vector3{rx1 - 0.15f, fy + 3.25f, kz},
-                              Vector3{0.34f, 0.54f, 0.08f},
-                              statusCol, 0.0f, true, 1.65f);
+                              Vector3{0.42f, 0.64f, 0.06f},
+                              ribCol, 0.0f, false, 1.0f, 0.0f, 0.0f, SurfaceKind::Metal);
+            lighting.drawCube(Vector3{rx1 - 0.15f, fy + 3.28f, kz + (kz > dz ? 0.03f : -0.03f)},
+                              Vector3{0.30f, 0.44f, 0.06f},
+                              statusCol, 0.0f, true, 1.65f, 0.0f, 0.0f,
+                              SurfaceKind::EmissivePanel);
         }
     }
 }
@@ -3668,9 +3968,13 @@ void MilitaryBaseSystem::draw(const LightingSystem& lighting,
                 }
             }
             const bool structuralChange = (aliveNow != zc.lastAliveCount);
-            const double cooldown = structuralChange ? 0.085 : 0.65;
+            // Zone 6 (South Base basement & ramp debris) re-bakes immediately on destruction
+            // so blasted ramp debris chunks vanish on the exact next frame.
+            const double cooldown =
+                structuralChange ? ((z == 6) ? 0.0 : 0.085) : 0.65;
             if ((now - zc.lastBakeTime) >= cooldown &&
-                tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange)) {
+                (z == 6 && structuralChange ||
+                 tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange))) {
                 bakeZoneCache(z);
             }
         }

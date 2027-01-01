@@ -291,6 +291,7 @@ private:
     // Vertical jump/jet state.
     bool grounded_ = true;
     bool crouched_ = false;
+    bool turningAround_ = false;
     bool jumpJetsInstalled_ = true;
     bool jumpjetActive_ = false;
     float verticalVelocity_ = 0.0f;

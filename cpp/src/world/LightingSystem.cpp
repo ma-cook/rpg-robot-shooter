@@ -835,7 +835,7 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
         if (Vector3DistanceSqr(camera.position, cullCenter) > maxReach * maxReach) continue;
         if (!frustum.intersectsSphere(cullCenter, cullRadius)) continue;
         const float dist = Vector3Distance(camera.position, light.position);
-        const float key = (light.reserved ? -1000.0f : 0.0f) + dist;
+        const float key = (light.reserved ? -2000.0f : 0.0f) + dist;
         if (candCount < kMaxPointLightsHard) {
             cands[candCount++] = ShadowCandidate{&light, dist, key};
         }
@@ -1363,8 +1363,12 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         if (!frustum.intersectsSphere(cullCenter, cullRadius)) continue;
         const float dist = Vector3Distance(camera.position, light.position);
         const float effDist = std::max(0.0f, dist - light.radius);
-        // Reserved lights (player torch, FP arm fill, nearby AI cones) sort first.
-        const float key = (light.reserved ? -1000.0f : 0.0f) + effDist;
+        // Reserved robot spotlights ALWAYS sort strictly ahead of omni/ceiling
+        // lights so player & nearby robot headlights can never be crowded out
+        // of the 12-light-per-tile budget in basements or deep craters.
+        const float key = light.reserved
+                              ? ((isSpot ? -2000.0f : -1500.0f) + (isSpot ? dist : effDist))
+                              : effDist;
         rankedLightsScratch_.push_back(
             RankedLightRef{&light, cullCenter, cullRadius, key, isSpot});
     }
@@ -2147,6 +2151,7 @@ float LightingSystem::tileSizeFor(SurfaceKind surface) {
         case SurfaceKind::FacadeTrim:      return 3.2f;
         case SurfaceKind::IndustrialFloor: return 8.0f;
         case SurfaceKind::IndustrialWall:  return 6.0f;
+        case SurfaceKind::EmissivePanel:   return 1.35f;
         default:                           return 1.0f;
     }
 }
@@ -2195,6 +2200,11 @@ void LightingSystem::bindSurfacePbrAndNormal(SurfaceKind surface) const {
             metallic = 0.38f;
             roughness = 0.56f;
             normalStrength = 0.95f;
+            break;
+        case SurfaceKind::EmissivePanel:
+            metallic = 0.25f;
+            roughness = 0.35f;
+            normalStrength = 0.0f;
             break;
         default:
             break;
@@ -2309,6 +2319,7 @@ void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
         case SurfaceKind::FacadeTrim:      metallic = 0.34f; roughness = 0.62f; normalStrength = 0.95f; break;
         case SurfaceKind::IndustrialFloor: metallic = 0.22f; roughness = 0.64f; normalStrength = 0.92f; break;
         case SurfaceKind::IndustrialWall:  metallic = 0.38f; roughness = 0.56f; normalStrength = 0.95f; break;
+        case SurfaceKind::EmissivePanel:   metallic = 0.25f; roughness = 0.35f; normalStrength = 0.0f; break;
         default: break;
     }
     const float ao = 1.0f;
@@ -2903,7 +2914,7 @@ void LightingSystem::flushWorldDraws() const {
         SurfaceKind::Concrete, SurfaceKind::Brick, SurfaceKind::Metal,
         SurfaceKind::FacadeTrim, SurfaceKind::IndustrialFloor,
         SurfaceKind::IndustrialWall, SurfaceKind::Asphalt, SurfaceKind::Sidewalk,
-        SurfaceKind::Sand, SurfaceKind::Default};
+        SurfaceKind::Sand, SurfaceKind::EmissivePanel, SurfaceKind::Default};
     int surfaceGroups = 0;
     int concreteCubes = 0;
     int metalCubes = 0;

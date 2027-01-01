@@ -1570,6 +1570,7 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     layout.northExtension = CityLayout::kSurvivalNorthExtension;
     layout.southExtension = CityLayout::kSurvivalSouthExtension;
     layout.eastExtension = CityLayout::kSurvivalEastExtension;
+    layout.westExtension = CityLayout::kSurvivalWestExtension;
 
     // 1. Scaled 4-lane oval highway + South E-W raised railway + North Frontier
     //    canyon/bridge/mountains FIRST so every building respects all corridors.
@@ -1585,18 +1586,18 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     }
     // Extend all 4 diagonal corner spurs (NW, NE, SE, SW) all the way to the
     // outer edges of the expanded survival/skirmish map (East Wasteland edge,
-    // West wall, South plateau wall, and North Canyon cliff rim).
+    // West Wasteland edge, South plateau wall, and North Canyon cliff rim).
     layout.highway.spurs = makeCornerHighwaySpurs(
         layout.highway,
         -layout.arenaSize * 0.5f - layout.eastExtension + 6.0f,
-         layout.arenaSize * 0.5f - 6.0f,
+         layout.arenaSize * 0.5f + layout.westExtension - 6.0f,
         -layout.arenaSize * 0.5f - layout.southExtension + 6.0f,
          620.0f);  // right at North Frontier canyon south cliff rim (632)
 
     layout.railway.enabled = true;
     layout.railway.z = -265.0f;
     layout.railway.xMin = -layout.arenaSize * 0.5f - layout.eastExtension + 2.0f;
-    layout.railway.xMax = layout.arenaSize * 0.5f - 2.0f;
+    layout.railway.xMax = layout.arenaSize * 0.5f + layout.westExtension - 2.0f;
     layout.railway.deckTop = 22.8f;
     layout.railway.deckBottom = 20.4f;
     layout.railway.width = 14.0f;
@@ -1924,7 +1925,11 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         const float eastOuterEdge = eastCityEdge - layout.eastExtension; // -1200
         const float railZ = layout.railway.z;                            // -265
         const Vector3 titanCenter{eastCityEdge - layout.eastExtension * 0.5f, 0.0f, 0.0f};
+        const Vector3 eastSr3NorthPad{-845.0f, 0.0f,  285.0f};
+        const Vector3 eastSr3SouthPad{-845.0f, 0.0f, -410.0f};
         layout.survivalTitanSpawn = titanCenter;
+        layout.survivalSR3EastNorthSpawn = eastSr3NorthPad;
+        layout.survivalSR3EastSouthSpawn = eastSr3SouthPad;
 
         // 1. Place craters (Large = Titan class height 22.2u, Medium = 9.5..13.5u, Small = 4..6.5u).
         //    Strictly exclude the extended railway corridor (z around -265) so zero
@@ -1954,11 +1959,13 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
                 const float sc = radius * 1.24f + spur.width * 0.5f + 12.0f;
                 if (dx * dx + dz * dz < sc * sc) return false;
             }
-            // Keep Titan central wasteland spawn pad level and unobstructed.
-            const float tdx = cx - titanCenter.x;
-            const float tdz = cz - titanCenter.z;
-            const float tClear = radius * 1.26f + 26.0f;
-            if (tdx * tdx + tdz * tdz < tClear * tClear) return false;
+            // Keep Titan central wasteland spawn pad & 2 East SR3 patrol pads level and unobstructed.
+            for (const Vector3& pad : {titanCenter, eastSr3NorthPad, eastSr3SouthPad}) {
+                const float tdx = cx - pad.x;
+                const float tdz = cz - pad.z;
+                const float tClear = radius * 1.26f + 24.0f;
+                if (tdx * tdx + tdz * tdz < tClear * tClear) return false;
+            }
             for (const CraterSpec& other : layout.craters) {
                 const float dx = cx - other.position.x;
                 const float dz = cz - other.position.z;
@@ -2105,9 +2112,11 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         const auto tryAddWastelandRuin = [&](float x, float z, uint32_t s, bool railRow) {
             if (x < eastOuterEdge + 22.0f || x > eastCityEdge - 20.0f) return false;
             if (z < -560.0f || z > 560.0f) return false;
-            const float tdx = x - titanCenter.x;
-            const float tdz = z - titanCenter.z;
-            if (tdx * tdx + tdz * tdz < 36.0f * 36.0f) return false;
+            for (const Vector3& pad : {titanCenter, eastSr3NorthPad, eastSr3SouthPad}) {
+                const float tdx = x - pad.x;
+                const float tdz = z - pad.z;
+                if (tdx * tdx + tdz * tdz < 34.0f * 34.0f) return false;
+            }
             BuildingSpec spec;
             spec.position = Vector3{x, 0.0f, z};
             int variant = 0;
@@ -2183,9 +2192,11 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
                 const float r = c.radius * 1.18f + rad;
                 if (dx * dx + dz * dz < r * r) return true;
             }
-            const float tdx = px - titanCenter.x;
-            const float tdz = pz - titanCenter.z;
-            if (tdx * tdx + tdz * tdz < 28.0f * 28.0f) return true;
+            for (const Vector3& pad : {titanCenter, eastSr3NorthPad, eastSr3SouthPad}) {
+                const float tdx = px - pad.x;
+                const float tdz = pz - pad.z;
+                if (tdx * tdx + tdz * tdz < 26.0f * 26.0f) return true;
+            }
             if (std::fabs(pz - railZ) < 12.0f) return true;  // keep railway pier strip clean
             for (const BuildingSpec& b : layout.buildings) {
                 if (b.position.x > eastCityEdge + 20.0f) continue;
@@ -2244,8 +2255,342 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         }
     }
 
+    // 9d1. West Cratered Wasteland Extension (600u past the West edge, x in [+600, +1200],
+    //      z in [-600, +600]):
+    //      - Mirrors the blasted East Wasteland: small, medium, and Titan-deep (22.2u) craters
+    //      - Strictly NO craters underneath any extended railway support pier (z = -265)
+    //      - Flanking roadways + half-destroyed lightless buildings along BOTH sides of the
+    //        extended railway (x in [+600, +1198]) and in flat pockets between craters
+    //      - Dense battlefield debris + 2 Large patrol sectors (North & South of the West Wasteland)
+    if (layout.westExtension > 1.0f) {
+        const float westCityEdge = layout.arenaSize * 0.5f;              // +600
+        const float westOuterEdge = westCityEdge + layout.westExtension; // +1200
+        const float railZ = layout.railway.z;                            // -265
+        const Vector3 northPatrolPad{westCityEdge + layout.westExtension * 0.5f, 0.0f, 295.0f};
+        const Vector3 southPatrolPad{westCityEdge + layout.westExtension * 0.5f, 0.0f, -430.0f};
+        const Vector3 westSr3Pad{westCityEdge + layout.westExtension * 0.5f - 5.0f, 0.0f, -45.0f};
+        layout.survivalLargeWestWastelandNorthSpawn = northPatrolPad;
+        layout.survivalLargeWestWastelandSouthSpawn = southPatrolPad;
+        layout.survivalSR3WestSpawn = westSr3Pad;
+
+        constexpr float kTitanDepth = 22.2f;
+        const auto westCraterAllowed = [&](float cx, float cz, float radius, float minOverlapScale) {
+            if (cx - radius * 1.26f < westCityEdge + 10.0f ||
+                cx + radius * 1.26f > westOuterEdge - 12.0f) {
+                return false;
+            }
+            if (cz - radius * 1.26f < -572.0f || cz + radius * 1.26f > 572.0f) {
+                return false;
+            }
+            // Keep the extended railway corridor & flanking roads + piers completely flat & solid.
+            if (std::fabs(cz - railZ) < radius * 1.28f + 40.0f) return false;
+            // Keep NW & SW diagonal highway spurs clear of craters so piers stand on solid ground.
+            for (const HighwaySpurSpec& spur : layout.highway.spurs) {
+                const float vx = spur.end.x - spur.start.x;
+                const float vz = spur.end.z - spur.start.z;
+                const float lenSq = vx * vx + vz * vz;
+                if (lenSq < 1e-4f) continue;
+                const float t = std::clamp(
+                    ((cx - spur.start.x) * vx + (cz - spur.start.z) * vz) / lenSq,
+                    0.0f, 1.0f);
+                const float dx = cx - (spur.start.x + vx * t);
+                const float dz = cz - (spur.start.z + vz * t);
+                const float sc = radius * 1.24f + spur.width * 0.5f + 12.0f;
+                if (dx * dx + dz * dz < sc * sc) return false;
+            }
+            // Keep West Wasteland Large & SR3 patrol spawn pads level and unobstructed.
+            for (const Vector3& pad : {northPatrolPad, southPatrolPad, westSr3Pad}) {
+                const float pdx = cx - pad.x;
+                const float pdz = cz - pad.z;
+                const float pClear = radius * 1.26f + 24.0f;
+                if (pdx * pdx + pdz * pdz < pClear * pClear) return false;
+            }
+            for (const CraterSpec& other : layout.craters) {
+                const float dx = cx - other.position.x;
+                const float dz = cz - other.position.z;
+                const float minD = (radius + other.radius) * minOverlapScale;
+                if (dx * dx + dz * dz < minD * minD) return false;
+            }
+            return true;
+        };
+
+        // 7 hand-anchored Titan-depth Large Craters across the West Cratered Wasteland.
+        struct WestLargeAnchor { float x, z, r; };
+        const WestLargeAnchor westLargeAnchors[] = {
+            { 895.0f,   88.0f, 64.0f},
+            { 748.0f,  238.0f, 66.0f},
+            {1056.0f,  220.0f, 68.0f},
+            { 902.0f,  462.0f, 64.0f},
+            { 748.0f,  -92.0f, 62.0f},  // north of railway corridor with wide flat clearance
+            {1054.0f,  -88.0f, 64.0f},
+            { 758.0f, -462.0f, 66.0f},  // south of railway corridor
+        };
+        for (const WestLargeAnchor& a : westLargeAnchors) {
+            if (westCraterAllowed(a.x, a.z, a.r, 1.02f)) {
+                layout.craters.push_back(
+                    CraterSpec{Vector3{a.x, 0.0f, a.z}, a.r, kTitanDepth, 2.4f});
+            }
+        }
+
+        // 13 Medium Craters (depth 9.5..13.5u, radius 30..36u) scattered between large basins.
+        int medPlaced = 0;
+        for (int attempt = 0; attempt < 260 && medPlaced < 13; ++attempt) {
+            const uint32_t s = hash32(0xF47A100u + static_cast<uint32_t>(attempt) * 7919u);
+            const float cx = randFromSeed(s ^ 0x11u, westCityEdge + 52.0f, westOuterEdge - 58.0f);
+            const float cz = randFromSeed(s ^ 0x22u, -530.0f, 530.0f);
+            const float r = randFromSeed(s ^ 0x33u, 30.0f, 36.0f);
+            const float d = randFromSeed(s ^ 0x44u, 9.5f, 13.5f);
+            if (!westCraterAllowed(cx, cz, r, 1.05f)) continue;
+            layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 1.55f});
+            ++medPlaced;
+        }
+
+        // 24 Small Craters (depth 4.0..6.5u, radius 14..20u) peppering open gaps.
+        int smallPlaced = 0;
+        for (int attempt = 0; attempt < 420 && smallPlaced < 24; ++attempt) {
+            const uint32_t s = hash32(0xF47B200u + static_cast<uint32_t>(attempt) * 6151u);
+            const float cx = randFromSeed(s ^ 0x11u, westCityEdge + 32.0f, westOuterEdge - 36.0f);
+            const float cz = randFromSeed(s ^ 0x22u, -552.0f, 552.0f);
+            const float r = randFromSeed(s ^ 0x33u, 14.0f, 20.0f);
+            const float d = randFromSeed(s ^ 0x44u, 4.0f, 6.5f);
+            if (!westCraterAllowed(cx, cz, r, 1.06f)) continue;
+            layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 0.95f});
+            ++smallPlaced;
+        }
+
+        const auto pointInAnyWestCrater = [&](float x, float z, float pad) {
+            for (const CraterSpec& c : layout.craters) {
+                if (c.position.x < westCityEdge - 90.0f) continue;
+                const float r = c.radius * 1.24f + pad;
+                const float dx = x - c.position.x;
+                const float dz = z - c.position.z;
+                if (dx * dx + dz * dz < r * r) return true;
+            }
+            return false;
+        };
+
+        // 2. Flanking roads running along BOTH sides of the extended railway
+        //    (z = railZ + 22 = -243 and z = railZ - 22 = -287) + destroyed roadways
+        //    winding between craters across the West Wasteland!
+        const auto addWestBrokenRoadX = [&](float zCenter, float halfW, float xStart, float xEnd,
+                                            uint32_t seedBase, bool keepIntactAlongRail) {
+            constexpr float kStep = 14.0f;
+            float runStart = 0.0f;
+            bool inRun = false;
+            int segIdx = 0;
+            for (float x = xStart; x < xEnd; x += kStep, ++segIdx) {
+                const float xm = std::min(xEnd, x + kStep * 0.5f);
+                const uint32_t rs = hash32(seedBase + static_cast<uint32_t>(segIdx) * 97u);
+                const bool craterCut = pointInAnyWestCrater(xm, zCenter, halfW + 4.0f);
+                const bool blastGap = keepIntactAlongRail
+                                          ? (randFromSeed(rs, 0.0f, 1.0f) < 0.08f)
+                                          : (randFromSeed(rs, 0.0f, 1.0f) < 0.30f);
+                const bool ok = !craterCut && !blastGap;
+                if (ok && !inRun) {
+                    runStart = x;
+                    inRun = true;
+                } else if (!ok && inRun) {
+                    const float len = x - runStart;
+                    if (len >= 12.0f) {
+                        addRoad((runStart + x) * 0.5f, zCenter, len * 0.5f, halfW);
+                    }
+                    inRun = false;
+                }
+            }
+            if (inRun && xEnd - runStart >= 12.0f) {
+                addRoad((runStart + xEnd) * 0.5f, zCenter, (xEnd - runStart) * 0.5f, halfW);
+            }
+        };
+
+        const auto addWestBrokenRoadZ = [&](float xCenter, float halfW, float zStart, float zEnd,
+                                            uint32_t seedBase) {
+            constexpr float kStep = 14.0f;
+            float runStart = 0.0f;
+            bool inRun = false;
+            int segIdx = 0;
+            for (float z = zStart; z < zEnd; z += kStep, ++segIdx) {
+                const float zm = std::min(zEnd, z + kStep * 0.5f);
+                const uint32_t rs = hash32(seedBase + static_cast<uint32_t>(segIdx) * 131u);
+                const bool craterCut = pointInAnyWestCrater(xCenter, zm, halfW + 4.0f);
+                const bool blastGap = randFromSeed(rs, 0.0f, 1.0f) < 0.32f;
+                const bool ok = !craterCut && !blastGap;
+                if (ok && !inRun) {
+                    runStart = z;
+                    inRun = true;
+                } else if (!ok && inRun) {
+                    const float len = z - runStart;
+                    if (len >= 12.0f) {
+                        addRoad(xCenter, (runStart + z) * 0.5f, halfW, len * 0.5f);
+                    }
+                    inRun = false;
+                }
+            }
+            if (inRun && zEnd - runStart >= 12.0f) {
+                addRoad(xCenter, (runStart + zEnd) * 0.5f, halfW, (zEnd - runStart) * 0.5f);
+            }
+        };
+
+        addWestBrokenRoadX(railZ + 22.0f, 5.2f, westCityEdge - 4.0f, westOuterEdge - 12.0f, 0xB101u, true);
+        addWestBrokenRoadX(railZ - 22.0f, 5.2f, westCityEdge - 4.0f, westOuterEdge - 12.0f, 0xB102u, true);
+        addWestBrokenRoadX(   0.0f, 6.2f, westCityEdge - 4.0f, westOuterEdge - 14.0f, 0xB103u, false);
+        addWestBrokenRoadX( 295.0f, 5.2f, westCityEdge + 4.0f, westOuterEdge - 18.0f, 0xB104u, false);
+        addWestBrokenRoadX( 490.0f, 5.0f, westCityEdge + 4.0f, westOuterEdge - 18.0f, 0xB105u, false);
+        addWestBrokenRoadX(-155.0f, 5.0f, westCityEdge + 4.0f, westOuterEdge - 18.0f, 0xB106u, false);
+        addWestBrokenRoadX(-365.0f, 5.2f, westCityEdge + 4.0f, westOuterEdge - 18.0f, 0xB107u, false);
+        addWestBrokenRoadX(-520.0f, 5.0f, westCityEdge + 4.0f, westOuterEdge - 18.0f, 0xB108u, false);
+        addWestBrokenRoadZ( 665.0f, 5.2f, -560.0f, 560.0f, 0xB201u);
+        addWestBrokenRoadZ( 825.0f, 5.2f, -560.0f, 560.0f, 0xB202u);
+        addWestBrokenRoadZ( 975.0f, 5.2f, -560.0f, 560.0f, 0xB203u);
+        addWestBrokenRoadZ(1125.0f, 5.2f, -560.0f, 560.0f, 0xB204u);
+
+        // 3. Half-destroyed lightless buildings along BOTH sides of the extended railway
+        //    AND in the flat pockets in-between craters!
+        static constexpr float kWestRuinsYaws[4] = {0.0f, PI * 0.5f, PI, -PI * 0.5f};
+        int ruinIdx = static_cast<int>(layout.buildings.size());
+        const auto tryAddWestRuin = [&](float x, float z, uint32_t s, bool railRow) {
+            if (x < westCityEdge + 20.0f || x > westOuterEdge - 22.0f) return false;
+            if (z < -560.0f || z > 560.0f) return false;
+            for (const Vector3& pad : {northPatrolPad, southPatrolPad, westSr3Pad}) {
+                const float pdx = x - pad.x;
+                const float pdz = z - pad.z;
+                if (pdx * pdx + pdz * pdz < 34.0f * 34.0f) return false;
+            }
+            BuildingSpec spec;
+            spec.position = Vector3{x, 0.0f, z};
+            int variant = 0;
+            spec.shape = shapeForCode(static_cast<int>(s >> 3), variant);
+            spec.variant = variant;
+            spec.yaw = railRow ? ((z > railZ) ? PI : 0.0f) : kWestRuinsYaws[(s >> 7) & 3u];
+            spec.seed = 95000 + ruinIdx * 59;
+            const uint32_t dRoll = hash32(s ^ 0x55u) % 10u;
+            spec.decay = (dRoll < 5u)
+                             ? BuildingDecay::TopHalfLost
+                             : (dRoll < 8u ? BuildingDecay::TopFloorLost
+                                           : BuildingDecay::TotalRuin);
+            spec.style = ((s & 3u) == 0u) ? BuildingStyle::Hybrid : BuildingStyle::Classic;
+            spec.floorsOverride = railRow
+                                      ? (3 + static_cast<int>((s >> 11) % 4u))
+                                      : (3 + static_cast<int>((s >> 11) % 5u));
+            spec.noLights = true;  // Strictly dark ruined wasteland buildings!
+
+            const float bRad = buildingFootprintRadius(spec);
+            if (pointInAnyWestCrater(x, z, bRad + 5.0f)) return false;
+            if (buildingOverlapsHighway(spec, layout.highway, 4.5f)) return false;
+            if (layout.railway.enabled &&
+                std::fabs(z - railZ) < layout.railway.width * 0.5f + bRad + 16.0f) {
+                return false;
+            }
+            if (buildingOverlapsRoads(spec, layout.roads, 2.8f, nullptr)) return false;
+            if (buildingOverlapsOthers(spec, layout.buildings, 5.5f)) return false;
+
+            layout.buildings.push_back(spec);
+            ++ruinIdx;
+            return true;
+        };
+
+        int railRowIdx = 0;
+        for (float rx = westCityEdge + 32.0f; rx <= westOuterEdge - 36.0f; rx += 32.0f, ++railRowIdx) {
+            for (const float side : {-1.0f, 1.0f}) {
+                const uint32_t rs = hash32(0xF8100u + static_cast<uint32_t>(railRowIdx) * 313u +
+                                           (side > 0.0f ? 19u : 73u));
+                const float jx = randFromSeed(rs ^ 0x1u, -5.0f, 5.0f);
+                const float rz = railZ + side * randFromSeed(rs ^ 0x2u, 42.0f, 48.0f);
+                tryAddWestRuin(rx + jx, rz, rs, /*railRow=*/true);
+            }
+        }
+
+        int ruinAdded = 0;
+        for (float gz = -548.0f; gz <= 548.0f && ruinAdded < 72; gz += 34.0f) {
+            for (float gx = westCityEdge + 28.0f; gx <= westOuterEdge - 30.0f && ruinAdded < 72;
+                 gx += 34.0f) {
+                const uint32_t s = hash32(
+                    0xF8200u ^ static_cast<uint32_t>(std::lround(gx + 3000.0f) * 89) ^
+                    static_cast<uint32_t>(std::lround(gz + 3000.0f) * 991));
+                if (randFromSeed(s, 0.0f, 1.0f) > 0.65f) continue;
+                const float x = gx + randFromSeed(s ^ 0x11u, -9.0f, 9.0f);
+                const float z = gz + randFromSeed(s ^ 0x22u, -9.0f, 9.0f);
+                if (tryAddWestRuin(x, z, s, /*railRow=*/false)) {
+                    ++ruinAdded;
+                }
+            }
+        }
+
+        // 4. Dense wasteland debris props covering the ground in-between craters.
+        std::vector<PropSpec> westWasteProps;
+        westWasteProps.reserve(260);
+        const auto westPropBlocked = [&](float px, float pz, float rad) {
+            for (const CraterSpec& c : layout.craters) {
+                if (c.position.x < westCityEdge - 90.0f) continue;
+                const float dx = px - c.position.x;
+                const float dz = pz - c.position.z;
+                const float r = c.radius * 1.18f + rad;
+                if (dx * dx + dz * dz < r * r) return true;
+            }
+            for (const Vector3& pad : {northPatrolPad, southPatrolPad, westSr3Pad}) {
+                const float pdx = px - pad.x;
+                const float pdz = pz - pad.z;
+                if (pdx * pdx + pdz * pdz < 26.0f * 26.0f) return true;
+            }
+            if (std::fabs(pz - railZ) < 12.0f) return true;
+            for (const BuildingSpec& b : layout.buildings) {
+                if (b.position.x < westCityEdge - 20.0f) continue;
+                const float br = buildingFootprintRadius(b) + rad + 1.8f;
+                const float dx = px - b.position.x;
+                const float dz = pz - b.position.z;
+                if (dx * dx + dz * dz < br * br) return true;
+            }
+            return false;
+        };
+
+        for (int attempt = 0; attempt < 900 && westWasteProps.size() < 240; ++attempt) {
+            const uint32_t s = hash32(0xF9300u + static_cast<uint32_t>(attempt) * 104729u);
+            const float px = randFromSeed(s ^ 0x1u, westCityEdge + 14.0f, westOuterEdge - 18.0f);
+            const float pz = randFromSeed(s ^ 0x2u, -572.0f, 572.0f);
+            const uint32_t roll = hash32(s ^ 0x3u) % 100u;
+            PropSpec prop;
+            prop.position = Vector3{px, 0.0f, pz};
+            prop.yaw = randFromSeed(s ^ 0x4u, 0.0f, 2.0f * PI);
+            prop.seed = s;
+            float rad = 2.6f;
+            if (roll < 36u) {
+                prop.kind = PropSpec::Kind::Rock;
+                prop.scale = randFromSeed(s ^ 0x5u, 0.9f, 2.3f);
+                prop.pitch = randFromSeed(s ^ 0x6u, -0.25f, 0.25f);
+                prop.roll = randFromSeed(s ^ 0x7u, -0.25f, 0.25f);
+                rad = 2.4f * prop.scale;
+            } else if (roll < 58u) {
+                prop.kind = PropSpec::Kind::Barrier;
+                prop.scale = randFromSeed(s ^ 0x5u, 0.9f, 1.45f);
+                prop.pitch = randFromSeed(s ^ 0x6u, -0.18f, 0.18f);
+                rad = 2.5f;
+            } else if (roll < 74u) {
+                prop.kind = PropSpec::Kind::CarWreck;
+                prop.scale = randFromSeed(s ^ 0x5u, 0.95f, 1.25f);
+                prop.roll = randFromSeed(s ^ 0x6u, -0.22f, 0.22f);
+                rad = 3.2f;
+            } else if (roll < 86u) {
+                prop.kind = PropSpec::Kind::DeadTree;
+                prop.scale = randFromSeed(s ^ 0x5u, 0.85f, 1.45f);
+                rad = 2.2f;
+            } else if (roll < 94u) {
+                prop.kind = PropSpec::Kind::Container;
+                prop.scale = randFromSeed(s ^ 0x5u, 0.9f, 1.15f);
+                rad = 4.2f;
+            } else {
+                prop.kind = PropSpec::Kind::Crater;
+                prop.scale = randFromSeed(s ^ 0x5u, 1.2f, 2.4f);
+                rad = 3.5f;
+            }
+            if (westPropBlocked(px, pz, rad)) continue;
+            westWasteProps.push_back(prop);
+        }
+        if (!westWasteProps.empty()) {
+            layout.props.push_back(std::move(westWasteProps));
+        }
+    }
+
     // 9d2. South Robot Base East & West Cratered Ruins Flanks
-    //      (z in [-880, -600], East flank x in [-1200, -184] & West flank x in [+184, +600]):
+    //      (z in [-880, -600], East flank x in [-1200, -184] & West flank x in [+184, +1200]):
     //      - Traversable small, medium, and large blast craters on BOTH sides of the South Base
     //      - Half-destroyed unlit buildings framing the solid pockets in-between craters
     //      - Shattered flank road remnants & battlefield debris, keeping the South Base walls,
@@ -2255,7 +2600,7 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         const float southCityEdge = -layout.arenaSize * 0.5f;              // -600
         const float southOuterEdge = southCityEdge - layout.southExtension; // -880
         const float eastOuterEdge = -layout.arenaSize * 0.5f - layout.eastExtension; // -1200
-        const float westOuterEdge = layout.arenaSize * 0.5f;               // +600
+        const float westOuterEdge = layout.arenaSize * 0.5f + layout.westExtension;  // +1200
         const float baseClearHalfX = smb.halfX + 24.0f;                    // 184 (clears rear road +/-178)
 
         const auto nearHighwaySpur = [&](float px, float pz, float pad) {
@@ -2303,9 +2648,12 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         // 1. Hand-anchored Large Blast Craters framing BOTH the East and West sides of South Base.
         struct SouthLargeAnchor { float x, z, r, depth, rim; };
         const SouthLargeAnchor southLargeAnchors[] = {
-            // West flank (+X, directly west of South Base)
+            // West flank (+X, directly west of South Base + continuing into SW wasteland)
             { 312.0f, -752.0f, 48.0f, 19.5f, 2.2f},
             { 488.0f, -714.0f, 46.0f, 18.5f, 2.1f},
+            { 648.0f, -778.0f, 44.0f, 17.5f, 2.0f},
+            { 978.0f, -736.0f, 52.0f, 22.2f, 2.4f},
+            {1108.0f, -718.0f, 44.0f, 17.5f, 2.0f},
             // East flank (-X, directly east of South Base + continuing into SE wasteland)
             {-312.0f, -752.0f, 48.0f, 19.5f, 2.2f},
             {-492.0f, -712.0f, 50.0f, 21.0f, 2.3f},
@@ -2348,8 +2696,8 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
                 ++smallPlaced;
             }
         };
-        // West flank of South Base (+184 .. +592) and East flank (-1192 .. -184).
-        scatterSouthCraters(baseClearHalfX, westOuterEdge - 8.0f, 5, 8, 0x5B100u);
+        // West flank of South Base (+184 .. +1192) and East flank (-1192 .. -184).
+        scatterSouthCraters(baseClearHalfX, westOuterEdge - 8.0f, 9, 14, 0x5B100u);
         scatterSouthCraters(eastOuterEdge + 8.0f, -baseClearHalfX, 9, 14, 0x5B200u);
 
         const auto pointInSouthOrEastCrater = [&](float x, float z, float pad) {
@@ -2454,7 +2802,7 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
             }
         };
         // West flank half-destroyed buildings & East flank half-destroyed buildings.
-        populateSouthFlankRuins(baseClearHalfX + 18.0f, westOuterEdge - 26.0f, 24, 0x5D100u);
+        populateSouthFlankRuins(baseClearHalfX + 18.0f, westOuterEdge - 26.0f, 44, 0x5D100u);
         populateSouthFlankRuins(eastOuterEdge + 26.0f, -baseClearHalfX - 18.0f, 44, 0x5D200u);
 
         // 5. Battlefield debris props (rubble rocks, concrete barriers, wrecked vehicles,
@@ -2525,10 +2873,172 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
                 ++added;
             }
         };
-        scatterSouthProps(baseClearHalfX + 12.0f, westOuterEdge - 14.0f, 65, 0x5E100u);
+        scatterSouthProps(baseClearHalfX + 12.0f, westOuterEdge - 14.0f, 115, 0x5E100u);
         scatterSouthProps(eastOuterEdge + 14.0f, -baseClearHalfX - 12.0f, 115, 0x5E200u);
         if (!southFlankProps.empty()) {
             layout.props.push_back(std::move(southFlankProps));
+        }
+    }
+
+    // 9d3. Blast craters in empty building-free & road-free pockets:
+    //      - North of the South Robot Base (z in [-592, -310], x in [-480, +480])
+    //      - South of the North Robot Base (z in [+145, +350], x in [-480, +480])
+    //      Strictly clear of roads, buildings, both Robot Bases, highway deck/ramps/spurs,
+    //      raised railway piers, Weapons Factory, Central Ring, repair bays, hills, and spawns.
+    {
+        const MilitaryBaseSpec& mb = layout.militaryBase;
+        const MilitaryBaseSpec& smb = layout.southMilitaryBase;
+        const WeaponsFactorySpec& wf = layout.weaponsFactory;
+        const float half = layout.arenaSize * 0.5f;  // 600
+        const size_t baseCraterStart = layout.craters.size();
+
+        const auto baseApproachCraterAllowed = [&](float cx, float cz, float radius) {
+            const float rimSpan = radius * 1.28f;
+            if (cx - rimSpan < -half + 14.0f || cx + rimSpan > half - 14.0f) return false;
+            if (cz - rimSpan < -half + 6.0f || cz + rimSpan > half - 14.0f) return false;
+
+            // Keep clear of North & South Robot Base footprints + perimeter walls.
+            if (cx + rimSpan > mb.center.x - mb.halfX - 6.0f &&
+                cx - rimSpan < mb.center.x + mb.halfX + 6.0f &&
+                cz + rimSpan > mb.center.z - mb.halfZ - 6.0f &&
+                cz - rimSpan < mb.center.z + mb.halfZ + 8.0f) {
+                return false;
+            }
+            if (cx + rimSpan > smb.center.x - smb.halfX - 6.0f &&
+                cx - rimSpan < smb.center.x + smb.halfX + 6.0f &&
+                cz + rimSpan > smb.center.z - smb.halfZ - 8.0f &&
+                cz - rimSpan < smb.center.z + smb.halfZ + 6.0f) {
+                return false;
+            }
+            // Keep Skirmish South & North team rally points clear right outside front gates.
+            if (std::fabs(cx) < 46.0f + rimSpan &&
+                (std::fabs(cz - (-568.0f)) < 16.0f + rimSpan ||
+                 std::fabs(cz - 330.0f) < 16.0f + rimSpan)) {
+                return false;
+            }
+            // Keep East Weapons Factory compound clear.
+            if (wf.enabled &&
+                cx + rimSpan > wf.center.x - wf.halfX - 8.0f &&
+                cx - rimSpan < wf.center.x + wf.halfX + 8.0f &&
+                cz + rimSpan > wf.center.z - wf.halfZ - 8.0f &&
+                cz - rimSpan < wf.center.z + wf.halfZ + 8.0f) {
+                return false;
+            }
+            // Keep Central Ring Road, Central Tower, and underground basement ramp clear.
+            if (cx * cx + cz * cz < (102.0f + rimSpan) * (102.0f + rimSpan)) return false;
+            if (layout.basement.enabled &&
+                std::fabs(cx - layout.basement.rampX) < layout.basement.rampHalfWidth + rimSpan + 10.0f &&
+                cz > layout.basement.rampTopZ - rimSpan - 12.0f &&
+                cz < layout.basement.rampBottomZ + rimSpan + 8.0f) {
+                return false;
+            }
+            // Keep Raised Railway corridor & piers completely flat & solid.
+            if (layout.railway.enabled &&
+                std::fabs(cz - layout.railway.z) < layout.railway.width * 0.5f + rimSpan + 12.0f) {
+                return false;
+            }
+            // Keep Raised Highway oval deck, ramps, cross-branch, and diagonal spurs clear.
+            BuildingSpec probe{};
+            probe.position = Vector3{cx, 0.0f, cz};
+            probe.footprintScaleX = 0.05f;
+            probe.footprintScaleZ = 0.05f;
+            if (buildingOverlapsHighway(probe, layout.highway, rimSpan + 2.0f)) return false;
+
+            // Keep all roads & sidewalks flat and uncratered.
+            for (const CityRoad& road : layout.roads) {
+                const float dx = std::fabs(cx - road.center.x);
+                const float dz = std::fabs(cz - road.center.z);
+                if (dx < road.half.x + rimSpan + 2.0f &&
+                    dz < road.half.z + rimSpan + 2.0f) {
+                    return false;
+                }
+            }
+            // Keep all buildings & their foundations solid.
+            for (const BuildingSpec& b : layout.buildings) {
+                const float clearR = buildingFootprintRadius(b) + rimSpan + 2.5f;
+                const float dx = cx - b.position.x;
+                const float dz = cz - b.position.z;
+                if (dx * dx + dz * dz < clearR * clearR) return false;
+            }
+            // Keep hills, repair bays, and existing craters non-overlapping.
+            for (const HillSpec& h : layout.hills) {
+                const float clearR = h.radius + rimSpan + 3.0f;
+                const float dx = cx - h.position.x;
+                const float dz = cz - h.position.z;
+                if (dx * dx + dz * dz < clearR * clearR) return false;
+            }
+            for (const RepairBaySpec& rb : layout.repairBays) {
+                const float clearR = 18.0f + rimSpan;
+                const float dx = cx - rb.position.x;
+                const float dz = cz - rb.position.z;
+                if (dx * dx + dz * dz < clearR * clearR) return false;
+            }
+            for (const CraterSpec& other : layout.craters) {
+                const float minD = (radius + other.radius) * 1.12f + 2.5f;
+                const float dx = cx - other.position.x;
+                const float dz = cz - other.position.z;
+                if (dx * dx + dz * dz < minD * minD) return false;
+            }
+            return true;
+        };
+
+        const auto scatterBufferCraters = [&](float xMin, float xMax, float zMin, float zMax,
+                                              int targetLargeMed, int targetMedSmall, int targetSmall,
+                                              uint32_t seedBase) {
+            int placed = 0;
+            for (int attempt = 0; attempt < 1600 && placed < targetLargeMed; ++attempt) {
+                const uint32_t s = hash32(seedBase + static_cast<uint32_t>(attempt) * 7919u);
+                const float r = randFromSeed(s ^ 0x33u, 17.0f, 26.0f);
+                const float cx = randFromSeed(s ^ 0x11u, xMin, xMax);
+                const float cz = randFromSeed(s ^ 0x22u, zMin, zMax);
+                if (!baseApproachCraterAllowed(cx, cz, r)) continue;
+                const float d = randFromSeed(s ^ 0x44u, 6.2f, 11.2f);
+                layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 1.30f});
+                ++placed;
+            }
+            placed = 0;
+            for (int attempt = 0; attempt < 2200 && placed < targetMedSmall; ++attempt) {
+                const uint32_t s = hash32((seedBase ^ 0x5A3Cu) + static_cast<uint32_t>(attempt) * 6151u);
+                const float r = randFromSeed(s ^ 0x33u, 11.0f, 16.5f);
+                const float cx = randFromSeed(s ^ 0x11u, xMin, xMax);
+                const float cz = randFromSeed(s ^ 0x22u, zMin, zMax);
+                if (!baseApproachCraterAllowed(cx, cz, r)) continue;
+                const float d = randFromSeed(s ^ 0x44u, 4.0f, 6.8f);
+                layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 0.90f});
+                ++placed;
+            }
+            placed = 0;
+            for (int attempt = 0; attempt < 2600 && placed < targetSmall; ++attempt) {
+                const uint32_t s = hash32((seedBase ^ 0x9E73u) + static_cast<uint32_t>(attempt) * 4999u);
+                const float r = randFromSeed(s ^ 0x33u, 7.0f, 11.0f);
+                const float cx = randFromSeed(s ^ 0x11u, xMin, xMax);
+                const float cz = randFromSeed(s ^ 0x22u, zMin, zMax);
+                if (!baseApproachCraterAllowed(cx, cz, r)) continue;
+                const float d = randFromSeed(s ^ 0x44u, 2.8f, 4.6f);
+                layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 0.65f});
+                ++placed;
+            }
+        };
+
+        // 1. Empty pockets NORTH of the South Robot Base (between z = -594 and railway z = -265).
+        scatterBufferCraters(-580.0f, 580.0f, -592.0f, -295.0f, 10, 14, 14, 0x6A100u);
+        // 2. Empty pockets SOUTH of the North Robot Base (between z = +120 and North Base z = +358).
+        scatterBufferCraters(-580.0f, 580.0f, 120.0f, 352.0f, 10, 14, 14, 0x6B200u);
+
+        // Clear any loose street props that would otherwise float over these new crater bowls.
+        for (size_t ci = baseCraterStart; ci < layout.craters.size(); ++ci) {
+            const CraterSpec& c = layout.craters[ci];
+            const float rClear = c.radius * 1.24f + 2.5f;
+            for (std::vector<PropSpec>& group : layout.props) {
+                group.erase(
+                    std::remove_if(group.begin(), group.end(),
+                                   [&](const PropSpec& p) {
+                                       const float dx = p.position.x - c.position.x;
+                                       const float dz = p.position.z - c.position.z;
+                                       return dx * dx + dz * dz < rClear * rClear;
+                                   }),
+                    group.end());
+            }
         }
     }
 
@@ -2644,9 +3154,11 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         }
         layout.survivalAiSpawns.push_back(sp);
     }
-    // Pin Titan Class (index 0) to the center of the East Cratered Wasteland, and
-    // pin both Large Robots (indices 8 and ringCount / 2) to either side of the
-    // North Robot Base (East flank & West flank).
+    // Pin Titan Class (index 0) to the center of the East Cratered Wasteland,
+    // pin North Base flanking Large Robots (indices 8 and ringCount / 2),
+    // pin the 2 West Cratered Wasteland Large patrol robots,
+    // pin MR1 & MR3 guards outside the South gates of the North Robot Base, and
+    // pin 2 SR3 patrols in the East Wasteland + 1 SR3 patrol in the West Wasteland.
     if (!layout.survivalAiSpawns.empty()) {
         layout.survivalAiSpawns[0] = layout.survivalTitanSpawn;
     }
@@ -2656,6 +3168,16 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     const size_t secondLargeIdx = static_cast<size_t>(ringCount / 2);
     if (layout.survivalAiSpawns.size() > secondLargeIdx) {
         layout.survivalAiSpawns[secondLargeIdx] = layout.survivalLargeWestSpawn;
+    }
+    if (ringCount >= 16 && layout.survivalAiSpawns.size() >= static_cast<size_t>(ringCount)) {
+        const size_t rEnd = static_cast<size_t>(ringCount);
+        layout.survivalAiSpawns[rEnd - 7] = layout.survivalLargeWestWastelandNorthSpawn;
+        layout.survivalAiSpawns[rEnd - 6] = layout.survivalLargeWestWastelandSouthSpawn;
+        layout.survivalAiSpawns[rEnd - 5] = layout.survivalNorthBaseGateMR1Spawn;
+        layout.survivalAiSpawns[rEnd - 4] = layout.survivalNorthBaseGateMR3Spawn;
+        layout.survivalAiSpawns[rEnd - 3] = layout.survivalSR3EastNorthSpawn;
+        layout.survivalAiSpawns[rEnd - 2] = layout.survivalSR3EastSouthSpawn;
+        layout.survivalAiSpawns[rEnd - 1] = layout.survivalSR3WestSpawn;
     }
     // 9 East Weapons Factory patrol spawns (3 per expanded building, > 25u apart):
     const Vector3 factorySpawns[kFactoryPatrolCount] = {

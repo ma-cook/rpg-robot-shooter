@@ -79,7 +79,14 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         if (!game.lighting.shadowSlotNeedsRender(s)) continue;
         const LightingSystem::SpotShadowSlotInfo& slot = game.lighting.shadowSlotInfo(s);
         game.lighting.beginShadowSlot(s);
-        const bool slotUnderground = slot.origin.y < -1.0f;
+        const bool slotInSouthBasement =
+            game.southMilitaryBase.hasBasement() && slot.origin.y < -1.0f &&
+            game.southMilitaryBase.inBasementHorizontalBounds(
+                slot.origin.x, slot.origin.z, 24.0f);
+        const bool slotInCentralBasement =
+            bm.enabled && !slotInSouthBasement && slot.origin.y < -1.0f &&
+            game.arena.inBasementHorizontalBounds(slot.origin.x, slot.origin.z, 14.0f);
+        const bool slotUnderground = slotInSouthBasement || slotInCentralBasement;
         if (!slotUnderground) {
             game.cityChunks.drawShadowOccluders(
                 game.buildings, game.lighting, slot.frustum, slot.origin, slot.radius);
@@ -94,14 +101,14 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
             game.shippingContainers.draw(game.lighting, &slot.frustum, slot.origin, game.lighting.time());
             game.raisedRailway.draw(game.lighting, &slot.frustum, slot.origin, game.lighting.time());
             game.northFrontier.draw(game.lighting, &slot.frustum, slot.origin, game.lighting.time());
-        } else if (game.southMilitaryBase.hasBasement() &&
-                   game.southMilitaryBase.inBasementHorizontalBounds(
-                       slot.origin.x, slot.origin.z, 28.0f)) {
+        } else if (slotInSouthBasement) {
             game.southMilitaryBase.draw(game.lighting, &slot.frustum, slot.origin,
                                         game.lighting.time());
         }
         game.repairBays.draw(game.lighting, &slot.frustum, game.lighting.time(), &slot.origin);
-        game.arena.draw(&game.lighting, &slot.origin, &slot.frustum, /*flushImmediately=*/false);
+        if (!slotInSouthBasement) {
+            game.arena.draw(&game.lighting, &slot.origin, &slot.frustum, /*flushImmediately=*/false);
+        }
         game.lighting.flushShadowSlotMeshes();
     }
     if (shadowSlots > 0) {
@@ -309,6 +316,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
             game.northFrontier.drawEffects(camPos, game.lighting.time());
         }
     }
+    game.drawThrusterEffects();
     game.drawOpeningDoorExplosionFx();
     game.drawBasementWarningLights();
     game.drawVolumetricHeadlightCones(frustum);
@@ -337,6 +345,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     }
 
     // 4. Crisp native-resolution 2D HUD & modal overlays.
+    game.drawFirstPersonMobilityOverlay();
     game.reticle.draw();
     game.hud.draw();
     game.inventory.drawOverlay();

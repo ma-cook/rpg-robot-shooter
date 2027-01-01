@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -33,6 +34,7 @@ struct PreparedTextures {
     CpuTexturePair facadeTrim;
     CpuTexturePair industrialFloor;
     CpuTexturePair industrialWall;
+    CpuRgbaImage emissivePanel;
     std::array<Image, kSurfaceKindCount> bundledDiff{};
     std::array<Image, kSurfaceKindCount> bundledNor{};
     std::array<CpuRgbaImage, kSurfaceKindCount> fallbackDiff{};
@@ -819,6 +821,118 @@ CpuTexturePair buildIndustrialWallCpu() {
 }
 
 /**
+ * Procedural 512x512 industrial armored light-diffuser / louvered LED panel
+ * texture (tileable in U and V). RGB carries the dark gunmetal bezel mullions,
+ * micro-louver grille slats, recessed shadow bevels, frosted lens glass, and
+ * glowing LED emitter cores; Alpha (< 252) encodes the shader incandescent
+ * hot-core mask so emissive fixture strips pop with authentic depth and crisp
+ * dark metallic dividers instead of reading as flat solid shader bars.
+ */
+CpuRgbaImage buildEmissivePanelCpu() {
+    constexpr int N = 512;
+    CpuRgbaImage out;
+    out.width = N;
+    out.height = N;
+    out.pixels.resize(static_cast<size_t>(N) * N);
+    constexpr uint32_t seed = 0x73e4c9a1u;
+
+    for (int y = 0; y < N; ++y) {
+        const float v = static_cast<float>(y) / static_cast<float>(N);
+        for (int x = 0; x < N; ++x) {
+            const float u = static_cast<float>(x) / static_cast<float>(N);
+
+            // 2x2 armored modular light cells per tile (0.625u each at 1.25u tile).
+            const int cx = static_cast<int>(std::floor(u * 2.0f));
+            const int cy = static_cast<int>(std::floor(v * 2.0f));
+            const float lu = std::fmod(u * 2.0f, 1.0f);
+            const float lv = std::fmod(v * 2.0f, 1.0f);
+            const float du = std::min(lu, 1.0f - lu);
+            const float dv = std::min(lv, 1.0f - lv);
+            const float edge = std::min(du, dv);
+
+            // Deterministic per-cell luminance variance so adjacent light modules
+            // feel subtly aged/industrial instead of flat uniform clones.
+            const uint32_t cellSeed = seed ^ (static_cast<uint32_t>(cx * 17 + cy * 31) * 0x9e3779b1u);
+            const float cellGain = 0.88f + 0.16f * hash01(cellSeed);
+
+            // Subtle glass weathering & micro-speckle.
+            const float grime = fbm(u, v, 6, 4, seed ^ 0x3b71a2u);
+            const float fine = periodicNoise(u, v, 96, 96, seed ^ 0x62f19u);
+
+            // Recessed armored steel frame mullions + corner clamp notches.
+            const bool isOuterMullion = (edge < 0.068f);
+            const bool isCornerClamp = (du < 0.135f && dv < 0.135f);
+            const bool isInnerBevel = (edge < 0.115f);
+
+            float lum = 0.0f;
+            float hotCore = 0.0f;
+
+            if (isOuterMullion || isCornerClamp) {
+                // Dark gunmetal frame & riveted clamp brackets (tiny metallic glint).
+                lum = 0.07f + 0.035f * fine;
+                if (isCornerClamp && std::fabs(du - 0.095f) < 0.018f &&
+                    std::fabs(dv - 0.095f) < 0.018f) {
+                    lum = 0.16f;  // subtle bolt head catchlight
+                }
+                hotCore = 0.0f;
+            } else {
+                // Distance from module center for soft recessed vignette.
+                const float dx = (lu - 0.5f) * 2.0f;
+                const float dy = (lv - 0.5f) * 2.0f;
+                const float rEdge = std::max(std::fabs(dx), std::fabs(dy));
+                const float vignette = 1.0f - 0.42f * smoothStep(0.35f, 0.96f, rEdge);
+
+                // Segmented 4-bar LED emitter core array inside each module (symmetric
+                // enough to read crisply on both horizontal and vertical fixtures).
+                const float barY = std::fmod(lv * 4.0f, 1.0f);
+                const float barX = std::fmod(lu * 4.0f, 1.0f);
+                const float slatDistY = std::min(barY, 1.0f - barY);
+                const float slatDistX = std::min(barX, 1.0f - barX);
+
+                // Horizontal armored anti-glare louver slats (strong dark ribs)
+                // + lighter vertical diffuser lens flutes.
+                const float louverMask = smoothStep(0.065f, 0.145f, slatDistY);
+                const float fluteMask = 0.78f + 0.22f * smoothStep(0.04f, 0.18f, slatDistX);
+
+                // Fine diagonal protective wire-mesh screen embedded in the glass.
+                const float diagA = std::fmod((lu + lv) * 10.0f, 1.0f);
+                const float diagB = std::fmod((lu - lv + 2.0f) * 10.0f, 1.0f);
+                const float meshLine = std::min(std::min(diagA, 1.0f - diagA),
+                                                std::min(diagB, 1.0f - diagB));
+                const float wireMask = 0.84f + 0.16f * smoothStep(0.025f, 0.085f, meshLine);
+
+                // Bright diode emitter centers running through each louvered bay.
+                const float diodeCenterY = 1.0f - smoothStep(0.10f, 0.44f, std::fabs(barY - 0.5f));
+                const float diodeCenterX = 1.0f - smoothStep(0.14f, 0.46f, std::fabs(barX - 0.5f));
+                const float diodeSpot = diodeCenterY * (0.58f + 0.42f * diodeCenterX);
+
+                // Combine frosted polycarbonate base + hot diode emitters + louvers.
+                float glassLum = (0.44f + 0.56f * diodeSpot) * vignette * fluteMask * wireMask;
+                // Darken louver ribs cleanly down to ~0.13 so industrial slats are unmistakable.
+                lum = lerp(0.13f, glassLum, louverMask);
+
+                // Recessed shadow right inside the steel frame bezel.
+                if (isInnerBevel) {
+                    const float bevelT = smoothStep(0.068f, 0.115f, edge);
+                    lum *= lerp(0.28f, 1.0f, bevelT);
+                }
+
+                // Weathering & per-module variance.
+                lum *= cellGain * (0.86f + 0.22f * grime + (fine - 0.5f) * 0.05f);
+                hotCore = std::clamp(diodeSpot * louverMask * vignette * (isInnerBevel ? 0.2f : 1.0f),
+                                     0.0f, 1.0f);
+            }
+
+            const unsigned char c = static_cast<unsigned char>(std::clamp(lum, 0.0f, 1.0f) * 255.0f + 0.5f);
+            // Encode hot-core mask into alpha in [0..238] (< 252 triggers shader panel boost).
+            const unsigned char a = static_cast<unsigned char>(std::clamp(hotCore, 0.0f, 1.0f) * 238.0f + 0.5f);
+            out.pixels[static_cast<size_t>(y) * N + x] = Color{c, c, c, a};
+        }
+    }
+    return out;
+}
+
+/**
  * Pure-CPU loader for a bundled CC0 seamless texture (resizing 1K sources to
  * 512x512 on worker threads so GPU upload on the main thread is instant).
  */
@@ -906,9 +1020,15 @@ PreparedTextures prepareAllTexturesParallel() {
         return res;
     });
     auto fIndustrial = std::async(std::launch::async, []() {
-        std::pair<CpuTexturePair, CpuTexturePair> res;
-        res.first = buildIndustrialFloorCpu();
-        res.second = buildIndustrialWallCpu();
+        struct IndOut {
+            CpuTexturePair floorPair;
+            CpuTexturePair wallPair;
+            CpuRgbaImage emissivePanel;
+        };
+        IndOut res;
+        res.floorPair = buildIndustrialFloorCpu();
+        res.wallPair = buildIndustrialWallCpu();
+        res.emissivePanel = buildEmissivePanelCpu();
         return res;
     });
     auto fJpgBatchA = std::async(std::launch::async, []() {
@@ -950,8 +1070,9 @@ PreparedTextures prepareAllTexturesParallel() {
     out.weaponMetal = std::move(wt.first);
     out.facadeTrim = std::move(wt.second);
     auto ind = fIndustrial.get();
-    out.industrialFloor = std::move(ind.first);
-    out.industrialWall = std::move(ind.second);
+    out.industrialFloor = std::move(ind.floorPair);
+    out.industrialWall = std::move(ind.wallPair);
+    out.emissivePanel = std::move(ind.emissivePanel);
     return out;
 }
 }  // namespace
@@ -963,6 +1084,19 @@ void SurfaceTextures::startBackgroundPrewarm() {
     if (gSharedGpu.uploaded || gPrewarmStarted) return;
     gPrewarmStarted = true;
     gPrewarmFuture = std::async(std::launch::async, prepareAllTexturesParallel);
+}
+
+bool SurfaceTextures::isBackgroundPrewarmReady() {
+    if (gSharedGpu.uploaded) return true;
+    std::lock_guard<std::mutex> lock(gPrewarmMutex);
+    if (!gPrewarmStarted || !gPrewarmFuture.valid()) return false;
+    return gPrewarmFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+void SurfaceTextures::finishBackgroundPrewarmUpload() {
+    if (gSharedGpu.uploaded) return;
+    SurfaceTextures uploader;
+    uploader.init();
 }
 
 void SurfaceTextures::releaseProcessCache() {
@@ -1047,6 +1181,8 @@ void SurfaceTextures::init() {
         uploadOverrideOrProc(SurfaceKind::FacadeTrim, prep.facadeTrim);
         uploadOverrideOrProc(SurfaceKind::IndustrialFloor, prep.industrialFloor);
         uploadOverrideOrProc(SurfaceKind::IndustrialWall, prep.industrialWall);
+        gSharedGpu.diffuse[static_cast<int>(SurfaceKind::EmissivePanel)] =
+            uploadCpuRgba(prep.emissivePanel);
         unloadPreparedImages(prep);
 
         gSharedGpu.cc0Loaded = cc0Loaded;
@@ -1061,6 +1197,7 @@ void SurfaceTextures::init() {
             gSharedGpu.diffuse[static_cast<int>(SurfaceKind::FacadeTrim)].id != 0 &&
             gSharedGpu.diffuse[static_cast<int>(SurfaceKind::IndustrialFloor)].id != 0 &&
             gSharedGpu.diffuse[static_cast<int>(SurfaceKind::IndustrialWall)].id != 0 &&
+            gSharedGpu.diffuse[static_cast<int>(SurfaceKind::EmissivePanel)].id != 0 &&
             gSharedGpu.robotMetal.id != 0 && gSharedGpu.weaponMetal.id != 0;
         if (gSharedGpu.uploaded) {
             TraceLog(LOG_INFO,

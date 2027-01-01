@@ -71,7 +71,7 @@ void DebrisSystem::setShader(const Shader& shader) {
 
 void DebrisSystem::onPieceDeath(Damageable& entity) {
     auto* piece = dynamic_cast<BuildingPiece*>(&entity);
-    if (piece) spawnFromPiece(*piece);
+    if (piece && !piece->skipDeathDebris) spawnFromPiece(*piece);
 }
 
 void DebrisSystem::onChunkDeath(Damageable& entity) {

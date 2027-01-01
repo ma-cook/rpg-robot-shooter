@@ -83,6 +83,7 @@ void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& 
     northExtension_ = std::max(0.0f, layout.northExtension);
     southExtension_ = std::max(0.0f, layout.southExtension);
     eastExtension_ = std::max(0.0f, layout.eastExtension);
+    westExtension_ = std::max(0.0f, layout.westExtension);
     roads_ = layout.roads;
     craters_ = layout.craters;
     circularRoad_ = layout.circularRoad;
@@ -121,7 +122,8 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
     if (exploredMask_.empty()) return;
 
     const float half = arenaSize_ * 0.5f;
-    const float totalX = arenaSize_ + eastExtension_;
+    const float xWestMax = half + westExtension_;
+    const float totalX = arenaSize_ + eastExtension_ + westExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float zMax = half + northExtension_;
     const float invX = 1.0f / totalX;
@@ -131,9 +133,9 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
     const float feather = cellWorld * 1.8f;
     const float outerR = kRevealRadius + feather;
 
-    // Map coordinates: u = (half - worldX) / totalX (-X is East/Right),
+    // Map coordinates: u = (xWestMax - worldX) / totalX (-X is East/Right, +X is West/Left),
     //                  v = (zMax - worldZ) / totalZ (+Z is North/Up).
-    const float centerU = (half - worldX) * invX;
+    const float centerU = (xWestMax - worldX) * invX;
     const float centerV = (zMax - worldZ) * invZ;
     const float radiusCellsX = outerR * invX * static_cast<float>(kFogGridSize);
     const float radiusCellsY = outerR * invZ * static_cast<float>(kFogGridSize);
@@ -164,7 +166,7 @@ void WorldMap::stampCircle(float worldX, float worldZ) {
             if (cell == 255) continue;
 
             const float u = (static_cast<float>(px) + 0.5f) / static_cast<float>(kFogGridSize);
-            const float wx = half - u * totalX;
+            const float wx = xWestMax - u * totalX;
             const float dx = wx - worldX;
             const float distSq = dx * dx + dzSq;
             if (distSq >= outerRSq) continue;
@@ -248,10 +250,11 @@ void WorldMap::restoreRevealPoints(const std::vector<Vector2>& points) {
 bool WorldMap::isExplored(float worldX, float worldZ) const {
     if (exploredMask_.empty()) return false;
     const float half = arenaSize_ * 0.5f;
-    const float totalX = arenaSize_ + eastExtension_;
+    const float xWestMax = half + westExtension_;
+    const float totalX = arenaSize_ + eastExtension_ + westExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float zMax = half + northExtension_;
-    const float u = (half - worldX) / totalX;
+    const float u = (xWestMax - worldX) / totalX;
     const float v = (zMax - worldZ) / totalZ;
     const int px = std::clamp(static_cast<int>(u * static_cast<float>(kFogGridSize)),
                               0, kFogGridSize - 1);
@@ -272,10 +275,11 @@ float WorldMap::exploredFraction() const {
 Vector2 WorldMap::worldToMapPixel(float worldX, float worldZ,
                                   const Rectangle& mapRect) const {
     const float half = arenaSize_ * 0.5f;
-    const float totalX = arenaSize_ + eastExtension_;
+    const float xWestMax = half + westExtension_;
+    const float totalX = arenaSize_ + eastExtension_ + westExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float zMax = half + northExtension_;
-    const float u = (half - worldX) / totalX;
+    const float u = (xWestMax - worldX) / totalX;
     const float v = (zMax - worldZ) / totalZ;
     return Vector2{
         mapRect.x + u * mapRect.width,
@@ -360,8 +364,8 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     DrawText(closeHint, static_cast<int>(px + panelW - kPad - static_cast<float>(closeW)),
              static_cast<int>(py + 15.0f), 12, kTitleColor);
 
-    // Map canvas rectangle (preserves exact world aspect ratio with east, north & south extensions).
-    const float totalX = arenaSize_ + eastExtension_;
+    // Map canvas rectangle (preserves exact world aspect ratio with east, west, north & south extensions).
+    const float totalX = arenaSize_ + eastExtension_ + westExtension_;
     const float totalZ = arenaSize_ + northExtension_ + southExtension_;
     const float scale = std::min(mapSide / totalX, mapSide / totalZ);
     const float mapW = totalX * scale;
@@ -377,11 +381,18 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     DrawRectangleRec(mapRect, kGroundSand);
     const float half = arenaSize_ * 0.5f;
     const float xEastMin = -half - eastExtension_;
+    const float xWestMax = half + westExtension_;
     const float zMin = -half - southExtension_;
     const float zMax = half + northExtension_;
     if (eastExtension_ > 1.0f) {
         const Vector2 wTL = worldToMapPixel(-half, half, mapRect);
         const Vector2 wBR = worldToMapPixel(xEastMin, -half, mapRect);
+        DrawRectangleRec(Rectangle{wTL.x, wTL.y, wBR.x - wTL.x, wBR.y - wTL.y},
+                         Color{28, 25, 22, 255});
+    }
+    if (westExtension_ > 1.0f) {
+        const Vector2 wTL = worldToMapPixel(xWestMax, half, mapRect);
+        const Vector2 wBR = worldToMapPixel(half, -half, mapRect);
         DrawRectangleRec(Rectangle{wTL.x, wTL.y, wBR.x - wTL.x, wBR.y - wTL.y},
                          Color{28, 25, 22, 255});
     }
@@ -392,17 +403,17 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         const Vector2 sEastBR = worldToMapPixel(xEastMin, zMin, mapRect);
         DrawRectangleRec(Rectangle{sEastTL.x, sEastTL.y, sEastBR.x - sEastTL.x, sEastBR.y - sEastTL.y},
                          Color{28, 25, 22, 255});
-        const Vector2 sWestTL = worldToMapPixel(half, -half, mapRect);
+        const Vector2 sWestTL = worldToMapPixel(xWestMax, -half, mapRect);
         const Vector2 sWestBR = worldToMapPixel(flankEdge, zMin, mapRect);
         DrawRectangleRec(Rectangle{sWestTL.x, sWestTL.y, sWestBR.x - sWestTL.x, sWestBR.y - sWestTL.y},
                          Color{28, 25, 22, 255});
     }
     for (float coord = std::ceil(zMin / 100.0f) * 100.0f; coord < zMax; coord += 100.0f) {
         const Vector2 h0 = worldToMapPixel(xEastMin, coord, mapRect);
-        const Vector2 h1 = worldToMapPixel(half, coord, mapRect);
+        const Vector2 h1 = worldToMapPixel(xWestMax, coord, mapRect);
         DrawLineEx(h0, h1, 1.0f, kGridLine);
     }
-    for (float coord = std::ceil(xEastMin / 100.0f) * 100.0f; coord < half; coord += 100.0f) {
+    for (float coord = std::ceil(xEastMin / 100.0f) * 100.0f; coord < xWestMax; coord += 100.0f) {
         const Vector2 v0 = worldToMapPixel(coord, zMin, mapRect);
         const Vector2 v1 = worldToMapPixel(coord, zMax, mapRect);
         DrawLineEx(v0, v1, 1.0f, kGridLine);
@@ -421,7 +432,7 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     // 1b. Northern Frontier: Deep E-W Canyon chasm, Mountain Range, Bridge & Blocked Tunnel.
     if (northFrontier_.enabled) {
         // Deep canyon gorge band.
-        const Vector2 cTL = worldToMapPixel(half, northFrontier_.northRimZ, mapRect);
+        const Vector2 cTL = worldToMapPixel(xWestMax, northFrontier_.northRimZ, mapRect);
         const Vector2 cBR = worldToMapPixel(xEastMin, northFrontier_.southRimZ, mapRect);
         DrawRectangleRec(Rectangle{cTL.x, cTL.y, cBR.x - cTL.x, cBR.y - cTL.y},
                          Color{16, 14, 14, 255});
@@ -429,7 +440,7 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         DrawLineEx(Vector2{cTL.x, cBR.y}, Vector2{cBR.x, cBR.y}, 1.5f, Color{148, 114, 78, 220});
 
         // Northern mountain range massif band.
-        const Vector2 mTL = worldToMapPixel(half, northFrontier_.northLimitZ, mapRect);
+        const Vector2 mTL = worldToMapPixel(xWestMax, northFrontier_.northLimitZ, mapRect);
         const Vector2 mBR = worldToMapPixel(xEastMin, northFrontier_.mountainStartZ, mapRect);
         DrawRectangleRec(Rectangle{mTL.x, mTL.y, mBR.x - mTL.x, mBR.y - mTL.y},
                          Color{58, 62, 68, 255});

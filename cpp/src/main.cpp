@@ -6,6 +6,7 @@
 #include "tests/SmokeTests.hpp"
 #include "ui/IntroCutscene.hpp"
 #include "ui/MechSelectMenu.hpp"
+#include "ui/StartupLoadingScreen.hpp"
 
 int main(int argc, char** argv) {
     std::optional<MatchConfig> smokeConfig;
@@ -18,6 +19,7 @@ int main(int argc, char** argv) {
     bool citySmokeArg = false;
     bool survivalSmokeArg = false;
     bool captureIntroArg = false;
+    bool smokeStartupArg = false;
     bool profileArg = false;
     bool profileLoadArg = false;
     float renderScaleSetting = 0.85f;
@@ -50,6 +52,8 @@ int main(int argc, char** argv) {
             survivalSmokeArg = true;
         } else if (std::strcmp(argv[i], "--capture-intro-cutscenes") == 0) {
             captureIntroArg = true;
+        } else if (std::strcmp(argv[i], "--smoke-startup") == 0) {
+            smokeStartupArg = true;
         } else if (std::strcmp(argv[i], "--ai-debug") == 0) {
             aiDebugArg = true;
         } else if (std::strcmp(argv[i], "--profile") == 0) {
@@ -460,6 +464,7 @@ int main(int argc, char** argv) {
     }
 
     enum class Screen {
+        StartupLoading,
         Main,
         MechSelect,
         IntroCutscene,
@@ -467,7 +472,9 @@ int main(int argc, char** argv) {
         Game,
     };
 
-    Screen screen = Screen::Main;
+    Screen screen = Screen::StartupLoading;
+    StartupLoadingScreen startupLoading;
+    startupLoading.start();
     MainMenu menu;
     MechSelectMenu mechSelectMenu;
     IntroCutscene introCutscene;
@@ -531,11 +538,54 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    if (smokeStartupArg) {
+        bool shotTaken = false;
+        int frames = 0;
+        while (!WindowShouldClose() && !startupLoading.isDone() && frames < 600) {
+            const bool done = startupLoading.update(kSmokeDelta);
+            BeginDrawing();
+            ClearBackground(kSkyColor);
+            startupLoading.draw();
+            EndDrawing();
+            ++frames;
+            if (!shotTaken && frames == 22) {
+                TakeScreenshot("smoke-startup-spinner.png");
+                shotTaken = true;
+            }
+            if (done) break;
+        }
+        const bool ok = startupLoading.isDone() && shotTaken &&
+                        SurfaceTextures::isBackgroundPrewarmReady() &&
+                        SoundSystem::isBackgroundPrewarmReady();
+        TraceLog(LOG_INFO, "startup-spinner-smoke: frames=%d progress=%.2f shot=%d ok=%d",
+                 frames, startupLoading.progress(), shotTaken ? 1 : 0, ok ? 1 : 0);
+        SoundSystem::releaseProcessCache();
+        LightingSystem::releaseProcessCache();
+        CloseAudioDevice();
+        CloseWindow();
+        return ok ? 0 : 1;
+    }
+
     while (!WindowShouldClose() && !shouldQuit) {
         if (!smoke && (IsKeyPressed(KEY_F11) ||
                        (IsKeyPressed(KEY_ENTER) &&
                         (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT))))) {
             ToggleFullscreen();
+        }
+        if (screen == Screen::StartupLoading) {
+            const bool ready = startupLoading.update(std::min(GetFrameTime(), kMaxFrameDelta));
+            BeginDrawing();
+            ClearBackground(kSkyColor);
+            if (ready) {
+                menu.draw();
+            } else {
+                startupLoading.draw();
+            }
+            EndDrawing();
+            if (ready) {
+                screen = Screen::Main;
+            }
+            continue;
         }
         if (screen == Screen::Main) {
             InputManager::updateMenuGamepadCursor(GetFrameTime());
@@ -829,7 +879,10 @@ int main(int argc, char** argv) {
                 game->cameraController.firstPerson = false;
                 game->cameraController.yaw = -PI * 0.5f;
                 game->input.setMoveState(true, false, false, false);
-                game->input.setDashState(smokeElapsed == 40 || smokeElapsed == 315);
+                const bool dashEdge = (smokeElapsed == 40 || smokeElapsed == 315);
+                const bool dashHeld = (smokeElapsed >= 40 && smokeElapsed < 82) ||
+                                      (smokeElapsed >= 315 && smokeElapsed < 357);
+                game->input.setDashState(dashEdge, dashHeld);
                 game->input.setJumpState(smokeElapsed == 285 || smokeElapsed == 305,
                                          smokeElapsed >= 285 && smokeElapsed < 390);
                 if (smokeElapsed == 40) dashGroundStartX = game->player.position.x;
@@ -1130,19 +1183,26 @@ int main(int argc, char** argv) {
             }
             int titanCount = 0;
             int largeCount = 0;
+            int mr1Count = 0;
             int heavyCount = 0;
+            int mr3Count = 0;
+            int sr3Count = 0;
             int sr2Count = 0;
             int sr1Count = 0;
             for (const auto& bot : game->aiRobots) {
                 switch (bot->build().robotClass) {
-                    case RobotClass::Titan: ++titanCount; break;
-                    case RobotClass::Large: ++largeCount; break;
-                    case RobotClass::Heavy: ++heavyCount; break;
-                    case RobotClass::Standard: ++sr2Count; break;
-                    case RobotClass::ScoutSR1: ++sr1Count; break;
+                    case RobotClass::Titan:     ++titanCount; break;
+                    case RobotClass::Large:     ++largeCount; break;
+                    case RobotClass::MediumMR1: ++mr1Count; break;
+                    case RobotClass::Heavy:     ++heavyCount; break;
+                    case RobotClass::MediumMR3: ++mr3Count; break;
+                    case RobotClass::SmallSR3:  ++sr3Count; break;
+                    case RobotClass::Standard:  ++sr2Count; break;
+                    case RobotClass::ScoutSR1:  ++sr1Count; break;
                 }
             }
-            const bool classMixOk = titanCount == 1 && largeCount == 2 &&
+            const bool classMixOk = titanCount == 1 && largeCount == 4 &&
+                                    mr1Count == 1 && mr3Count == 1 && sr3Count == 3 &&
                                     sr1Count == 5 && heavyCount > 0 && sr2Count > 0;
             const bool propsPlaced =
                 game->propsBuildings.size() >= 4 && propPieces > 400 &&

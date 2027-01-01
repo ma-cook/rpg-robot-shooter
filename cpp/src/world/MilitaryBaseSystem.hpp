@@ -453,6 +453,13 @@ private:
                                   float y0, float y1, bool alongX, float outSign,
                                   Color panelCol, Color trimCol, Color glowCol,
                                   float skipCenter = -9999.0f, float skipHalf = 0.0f);
+    void addArmoredLightStrip(const Vector3& center, const Vector3& size,
+                              Color glowCol, float emissiveScale,
+                              int axis, int segments,
+                              bool addHood = false, bool isBasement = false);
+    void addReactorCoreColumn(const Vector3& center, float width, float height,
+                              float depth, float faceSignX,
+                              Color glowCol, float emissiveScale);
     void bakeZoneCache(int zoneIdx) const;
     void drawBlastGate(const BlastGate& gate, const LightingSystem& lighting,
                        const geom::Frustum* frustum, const Vector3& cameraPos) const;

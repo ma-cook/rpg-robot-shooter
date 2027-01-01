@@ -290,6 +290,22 @@ void MechLoadout::resetToStock(RobotClass chassis) {
         leftShoulder_ = ItemId::ShoulderRocketPod;
         rightShoulder_ = ItemId::ShoulderMissilePod;
         dashUnit_ = ItemId::PartDashSR1;
+    } else if (chassis == RobotClass::SmallSR3) {
+        // SR3 Heavy Small starts with armored SR2-class frame parts, dual pistols,
+        // shoulder-mounted 3-cell homing missile pods on BOTH shoulders, and heavy dash drive.
+        headPart_ = ItemId::PartHead;
+        torsoPart_ = ItemId::PartTorso;
+        leftArmPart_ = ItemId::PartArm;
+        rightArmPart_ = ItemId::PartArm;
+        leftLegPart_ = ItemId::PartLeg;
+        rightLegPart_ = ItemId::PartLeg;
+        reactorPart_ = ItemId::PartReactor;
+        jumpJetsPart_ = ItemId::PartJumpJets;
+        leftHand_ = ItemId::LaserPistol;
+        rightHand_ = ItemId::LaserPistol;
+        leftShoulder_ = ItemId::ShoulderMissilePod;
+        rightShoulder_ = ItemId::ShoulderMissilePod;
+        dashUnit_ = ItemId::PartDashSR2;
     } else {
         // SR2 Standard starts with SR2 chassis parts, dual pistols, a right-shoulder
         // rocket pod, a left-shoulder 3-cell homing missile pod, and the SR2 Dash Drive.
@@ -504,7 +520,13 @@ void MechLoadout::syncToRobot(PlayerRobot& player) const {
                                   isRocketPodItem(leftShoulder_));
     player.rig.setShoulderMissiles(isMissilePodItem(rightShoulder_),
                                    isMissilePodItem(leftShoulder_));
-    player.setDashPart(dashPartSpecForItem(dashUnit_));
+    DashPartSpec dashSpec = dashPartSpecForItem(dashUnit_);
+    if (player.rig.build().robotClass == RobotClass::SmallSR3 && dashSpec.enabled) {
+        // SR3 heavy armor plating reduces dash speed & distance by 30% relative to SR2.
+        dashSpec.speedUnitsPerSec *= 0.70f;
+        dashSpec.maxDistanceUnits *= 0.70f;
+    }
+    player.setDashPart(dashSpec);
     player.setJumpJetsInstalled(isJumpJetsPartItem(jumpJetsPart_));
 
     // Apply Tier 1 / Tier 2 (+20% all stats) bonuses from installed chassis & internal parts.
@@ -1261,13 +1283,16 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
     DrawRectangleLinesEx(area, 1.5f, Color{58, 108, 168, 185});
 
     const bool isScout = player.rig.build().robotClass == RobotClass::ScoutSR1;
+    const bool isSr3 = player.rig.build().robotClass == RobotClass::SmallSR3;
     const bool rifle = hasTwoHandedRifle();
     const float cx = area.x + area.width * 0.5f;
 
     ensurePortraitTextures();
-    const Texture2D& portrait = isScout
-        ? (rifle && sr1RiflePortrait_.id != 0 ? sr1RiflePortrait_ : sr1Portrait_)
-        : (rifle && sr2RiflePortrait_.id != 0 ? sr2RiflePortrait_ : sr2Portrait_);
+    const Texture2D& portrait = isSr3
+        ? Texture2D{}
+        : (isScout
+            ? (rifle && sr1RiflePortrait_.id != 0 ? sr1RiflePortrait_ : sr1Portrait_)
+            : (rifle && sr2RiflePortrait_.id != 0 ? sr2RiflePortrait_ : sr2Portrait_));
 
     if (portrait.id != 0) {
         const float padX = 8.0f;
@@ -1535,10 +1560,13 @@ void MechLoadout::drawMechSchematic(const Rectangle& area, const PlayerRobot& pl
     // Bottom caption inside schematic viewport.
     const char* classCaption = isScout
         ? (rifle ? "CLASS: SR1 RECON [2H RIFLE]" : "CLASS: SR1 RECON")
-        : (rifle ? "CLASS: SR2 STANDARD [2H RIFLE]" : "CLASS: SR2 STANDARD");
+        : (isSr3
+               ? (rifle ? "CLASS: SR3 HEAVY [2H RIFLE]" : "CLASS: SR3 HEAVY")
+               : (rifle ? "CLASS: SR2 STANDARD [2H RIFLE]" : "CLASS: SR2 STANDARD"));
     const int tw = MeasureText(classCaption, 13);
     DrawText(classCaption, static_cast<int>(cx - tw * 0.5f),
-             static_cast<int>(area.y + area.height - 22.0f), 13, Color{140, 188, 235, 225});
+             static_cast<int>(area.y + area.height - 22.0f), 13,
+             isSr3 ? Color{246, 132, 92, 235} : Color{140, 188, 235, 225});
 }
 
 void MechLoadout::drawSlotCard(const Rectangle& r, Slot slot, const PlayerRobot& player,

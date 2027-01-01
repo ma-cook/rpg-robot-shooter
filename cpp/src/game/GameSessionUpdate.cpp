@@ -437,8 +437,54 @@ void Game::updateHud() {
     hud.setShieldInvulnerable(spectating_ ? 0.0f : player.shieldInvulnerableTimer);
     {
         HudCommsDialogue dlg{};
-        Xr3VoiceLine activeVoice = Xr3VoiceLine::None;
-        if (xr3MidwayDialogueActive_ && !gameOver) {
+        if (xr3SouthBasementDialogueActive_ && !gameOver) {
+            dlg.active = true;
+            dlg.speaker = "XR3";
+            const float t = xr3SouthBasementDialogueElapsed_;
+            if (t < 0.25f) {
+                dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+            } else if (t > kXr3SouthBasementFadeStart) {
+                dlg.alpha = std::clamp(
+                    (kXr3SouthBasementTotalDuration - t) /
+                        std::max(0.01f, kXr3SouthBasementTotalDuration - kXr3SouthBasementFadeStart),
+                    0.0f, 1.0f);
+            } else {
+                dlg.alpha = 1.0f;
+            }
+            dlg.robotText =
+                "I know this robot, it must have been down here for maintenance when the update occured";
+        } else if (xr3SouthRampDialogueActive_ && !gameOver) {
+            dlg.active = true;
+            dlg.speaker = "XR3";
+            const float t = xr3SouthRampDialogueElapsed_;
+            if (t < 0.25f) {
+                dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+            } else if (t > kXr3SouthRampFadeStart) {
+                dlg.alpha = std::clamp(
+                    (kXr3SouthRampTotalDuration - t) /
+                        std::max(0.01f, kXr3SouthRampTotalDuration - kXr3SouthRampFadeStart),
+                    0.0f, 1.0f);
+            } else {
+                dlg.alpha = 1.0f;
+            }
+            dlg.robotText = "It's blocked, blast away the debris";
+        } else if (xr3SouthBaseArrivalActive_ && !gameOver) {
+            dlg.active = true;
+            dlg.speaker = "XR3";
+            const float t = xr3SouthBaseArrivalElapsed_;
+            if (t < 0.25f) {
+                dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+            } else if (t > kXr3SouthArrivalFadeStart) {
+                dlg.alpha = std::clamp(
+                    (kXr3SouthArrivalTotalDuration - t) /
+                        std::max(0.01f, kXr3SouthArrivalTotalDuration - kXr3SouthArrivalFadeStart),
+                    0.0f, 1.0f);
+            } else {
+                dlg.alpha = 1.0f;
+            }
+            dlg.robotText =
+                "It's destroyed. Search around for a basement, there may still be some facilities undamaged";
+        } else if (xr3MidwayDialogueActive_ && !gameOver) {
             const float t = xr3MidwayDialogueElapsed_;
             if (t < kXr3MidwayLine1End) {
                 dlg.active = true;
@@ -452,7 +498,6 @@ void Game::updateHud() {
                 }
                 dlg.robotText =
                     "Context discrepancy...the city has changed....time inactive....54.373209 years....updating context....thinking";
-                activeVoice = Xr3VoiceLine::ContextDiscrepancy;
             } else if (t >= kXr3MidwayLine2Start) {
                 dlg.active = true;
                 dlg.speaker = "XR3";
@@ -469,16 +514,13 @@ void Game::updateHud() {
                 if (t < kXr3MidwayPlayerReplyStart) {
                     dlg.robotText =
                         "Previous diagnosis states emergency shutdown due to attempted system update outside of parameters";
-                    activeVoice = Xr3VoiceLine::Diagnosis;
                 } else if (t < kXr3MidwayLine3Start) {
                     dlg.robotText =
                         "Previous diagnosis states emergency shutdown due to attempted system update outside of parameters";
                     dlg.playerText = "Is that why these....robots, are attacking us?";
-                    activeVoice = Xr3VoiceLine::Diagnosis;
                 } else {
                     dlg.robotText =
                         "Highly Likely. More information might be found at our destination, or at least, equipment and supplies";
-                    activeVoice = Xr3VoiceLine::HighlyLikely;
                 }
             }
         } else if (xr3RampDialogueActive_ && !gameOver) {
@@ -496,7 +538,22 @@ void Game::updateHud() {
                 dlg.alpha = 1.0f;
             }
             dlg.robotText = "Go south, there may be adequate refuge, I have marked a way point";
-            activeVoice = Xr3VoiceLine::GoSouth;
+        } else if (xr3FleeDialogueActive_ && !gameOver) {
+            dlg.active = true;
+            dlg.speaker = "XR3";
+            const float t = xr3FleeDialogueElapsed_;
+            if (t < 0.25f) {
+                dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+            } else if (t > kXr3FleeDialogueFadeStart) {
+                dlg.alpha = std::clamp(
+                    (kXr3FleeDialogueTotalDuration - t) /
+                        std::max(0.01f, kXr3FleeDialogueTotalDuration - kXr3FleeDialogueFadeStart),
+                    0.0f, 1.0f);
+            } else {
+                dlg.alpha = 1.0f;
+            }
+            dlg.robotText = "More are on the way, we must flee human.";
+            dlg.corruptedAccent = true;
         } else if (xr3DialogueActive_ && !gameOver) {
             dlg.active = true;
             dlg.speaker = "XR3";
@@ -513,37 +570,22 @@ void Game::updateHud() {
             }
             if (t < kXr3BeatPlayerReply1Start) {
                 dlg.robotText = "Interesting.......are you human";
-                activeVoice = Xr3VoiceLine::Human;
             } else if (t < kXr3BeatRobotLine2Start) {
                 dlg.robotText = "Interesting.......are you human";
                 dlg.playerText = ".....I, I think so";
-                activeVoice = Xr3VoiceLine::Human;
             } else if (t < kXr3BeatPlayerReply2Start) {
                 dlg.robotText = "I am XR3, what is your designation? Why are you in my neural circuits?";
-                activeVoice = Xr3VoiceLine::Designation;
             } else if (t < kXr3BeatRobotLine3Start) {
                 dlg.robotText = "I am XR3, what is your designation? Why are you in my neural circuits?";
                 dlg.playerText = "I don't know, I'm not sure where I am";
-                activeVoice = Xr3VoiceLine::Designation;
-            } else if (t < kXr3BeatFleeWarningStart) {
+            } else if (t < kXr3BeatRepairBayStart) {
                 dlg.robotText =
                     "I have detected additional memory modules - corrupted - attempting restore......missing MBR";
                 dlg.corruptedAccent = true;
-                activeVoice = Xr3VoiceLine::MissingMbr;
             } else {
-                dlg.robotText = "More are on the way, we must flee human.";
-                dlg.corruptedAccent = true;
-                activeVoice = Xr3VoiceLine::Flee;
+                dlg.robotText =
+                    "No time for analysis, you should gather what you can and use the repair bay";
             }
-        }
-        if (gameOver) {
-            soundSystem.stopXr3Voice();
-            xr3LastSpokenLine_ = Xr3VoiceLine::None;
-        } else if (activeVoice != Xr3VoiceLine::None && activeVoice != xr3LastSpokenLine_) {
-            xr3LastSpokenLine_ = activeVoice;
-            soundSystem.playXr3Voice(activeVoice);
-        } else if (!xr3DialogueActive_ && !xr3RampDialogueActive_ && !xr3MidwayDialogueActive_) {
-            xr3LastSpokenLine_ = Xr3VoiceLine::None;
         }
         hud.setCommsDialogue(dlg);
     }
@@ -1272,7 +1314,8 @@ void Game::frame(float dt) {
                          input.isGamepadConnected() || inventory.isOpen());
     updateHud();
     updateAutoRenderScale(GetFrameTime());
-    jetFlamePhase_ += player.jumpjetActive() ? dt : 0.0f;
+    jetFlamePhase_ += (player.jumpjetActive() || player.dashing()) ? dt : dt * 0.25f;
+    updateThrusterVfx(dt);
     updateRobotMobilityAudio();
     lighting.update(dt);
     // Activation order = fill priority: the reserved player lights and

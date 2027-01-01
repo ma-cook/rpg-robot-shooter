@@ -23,6 +23,9 @@
  *   - dash.ogg                     -> Dash (continuous while robot is dashing)
  *   - building_collapse.ogg        -> BuildingDestroyed (building / multi-floor collapse)
  *   - building_piece_destroyed.ogg -> BuildingPieceDestroyed (single piece destroyed)
+ *   - enemy_power_source.wav       -> BreacherPowerSource (opening right breacher robot)
+ *   - enemy_legacy_system.wav      -> BreacherLegacySystem (opening left breacher robot)
+ *   - enemy_destroy_target.wav     -> BreacherDestroyTarget (opening right breacher robot)
  *
  * Uses Sound aliases (LoadSoundAlias) for overlapping polyphony, 3D distance
  * attenuation + stereo panning relative to the camera listener, and rate
@@ -58,27 +61,15 @@ enum class WeaponSound : int {
     Dash,
     BuildingDestroyed,
     BuildingPieceDestroyed,
-    Count
-};
-
-/** Synthesized robotic neural-link voice lines spoken by XR3. */
-enum class Xr3VoiceLine : int {
-    None = -1,
-    Human = 0,              // "Interesting.......are you human"
-    Designation,            // "I am XR3, what is your designation? Why are you in my neural circuits?"
-    MissingMbr,             // "I have detected additional memory modules - corrupted - attempting restore......missing MBR"
-    Flee,                   // "More are on the way, we must flee human."
-    GoSouth,                // "Go south, there may be adequate refuge, I have marked a way point"
-    ContextDiscrepancy,     // "Context discrepancy...the city has changed....time inactive....54.373209 years....updating context....thinking"
-    Diagnosis,              // "Previous diagnosis states emergency shutdown due to attempted system update outside of parameters"
-    HighlyLikely,           // "Highly Likely. More information might be found at our destination, or at least, equipment and supplies"
+    BreacherPowerSource,
+    BreacherLegacySystem,
+    BreacherDestroyTarget,
     Count
 };
 
 class SoundSystem {
 public:
     static constexpr int kSoundKindCount = static_cast<int>(WeaponSound::Count);
-    static constexpr int kXr3VoiceCount = static_cast<int>(Xr3VoiceLine::Count);
     static constexpr int kVoicesPerSound = 12;
     /** Minimum interval between gatling audio triggers (keeps 100/s crisp, no clipping). */
     static constexpr double kGatlingMinInterval = 0.045;
@@ -98,6 +89,10 @@ public:
 
     /** Begin decoding .ogg sound files across worker threads (pure CPU). */
     static void startBackgroundPrewarm();
+    /** Non-blocking check: true once CPU audio decoding is ready to upload to raudio. */
+    [[nodiscard]] static bool isBackgroundPrewarmReady();
+    /** Upload prewarmed audio banks into the process-wide raudio cache. */
+    static void finishBackgroundPrewarmUpload();
     /** Unload process-wide cached sound banks once before CloseAudioDevice(). */
     static void releaseProcessCache();
 
@@ -134,21 +129,6 @@ public:
     void stopAllThrusters();
     [[nodiscard]] bool isThrusterSoundActive(WeaponSound kind, uintptr_t ownerKey) const;
 
-    /** Play one synthesized XR3 neural-link voice line (stops any previous XR3 line first). */
-    void playXr3Voice(Xr3VoiceLine line);
-    /** Immediately stop any active XR3 voice line. */
-    void stopXr3Voice();
-    [[nodiscard]] bool allXr3VoicesLoaded() const;
-    [[nodiscard]] unsigned int xr3VoiceFrameCount(Xr3VoiceLine line) const {
-        const int idx = static_cast<int>(line);
-        return (idx >= 0 && idx < kXr3VoiceCount) ? xr3FrameCounts_[idx] : 0u;
-    }
-    [[nodiscard]] uint64_t xr3VoicePlayCount(Xr3VoiceLine line) const {
-        const int idx = static_cast<int>(line);
-        return (idx >= 0 && idx < kXr3VoiceCount) ? xr3PlayCounts_[idx] : 0u;
-    }
-    [[nodiscard]] Xr3VoiceLine lastXr3VoiceLine() const { return lastXr3VoiceLine_; }
-
     /**
      * Trigger a 3D spatialized robot footstep at `sourcePos`.
      * Nearby AI robots play clearly with stereo panning and class-scaled range/weight,
@@ -176,8 +156,6 @@ public:
     [[nodiscard]] float lastFootstepPan() const { return lastFootstepPan_; }
     void resetPlayCounts() {
         playCounts_.fill(0u);
-        xr3PlayCounts_.fill(0u);
-        lastXr3VoiceLine_ = Xr3VoiceLine::None;
         lastAiFootstepTime_ = -10.0;
         lastAiFootstepVol_ = 0.0f;
         audibleFootstepCount_ = 0u;
@@ -206,10 +184,6 @@ private:
     std::array<uint64_t, kSoundKindCount> playCounts_{};
     std::array<double, kSoundKindCount> lastPlayTime_{};
     std::array<ActiveThrusterVoice, kVoicesPerSound * 2> activeThrusters_{};
-    std::array<Sound, kXr3VoiceCount> xr3Voices_{};
-    std::array<unsigned int, kXr3VoiceCount> xr3FrameCounts_{};
-    std::array<uint64_t, kXr3VoiceCount> xr3PlayCounts_{};
-    Xr3VoiceLine lastXr3VoiceLine_ = Xr3VoiceLine::None;
     double lastAiFootstepTime_ = -10.0;
     float lastAiFootstepVol_ = 0.0f;
     uint64_t audibleFootstepCount_ = 0u;

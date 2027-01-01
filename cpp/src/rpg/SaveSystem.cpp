@@ -496,10 +496,13 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
         } else if (optTag == "PLAYER_MECH") {
             int mechId = 0;
             if (!(in >> mechId)) break;
-            loaded.config.starterMech =
-                (mechId == static_cast<int>(StarterMech::SR1))
-                    ? StarterMech::SR1
-                    : StarterMech::SR2;
+            if (mechId == static_cast<int>(StarterMech::SR1)) {
+                loaded.config.starterMech = StarterMech::SR1;
+            } else if (mechId == static_cast<int>(StarterMech::SR3)) {
+                loaded.config.starterMech = StarterMech::SR3;
+            } else {
+                loaded.config.starterMech = StarterMech::SR2;
+            }
         } else if (optTag == "CONTAINERS") {
             size_t cCount = 0;
             if (!(in >> cCount)) break;

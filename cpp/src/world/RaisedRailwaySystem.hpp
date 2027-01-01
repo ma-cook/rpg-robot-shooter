@@ -89,7 +89,7 @@ private:
         std::unique_ptr<StaticCubeMeshCache> cache;
     };
 
-    static constexpr int kSectionCount = 9;
+    static constexpr int kSectionCount = 12;
 
     void buildGeometry();
     void ensureStaticCache() const;

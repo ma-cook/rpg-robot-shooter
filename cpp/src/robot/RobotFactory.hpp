@@ -115,7 +115,65 @@ constexpr float kJumpjetRegenRate = 0.25f;
 constexpr float kJumpjetThrust = 34.0f;
 constexpr float kJumpjetMaxRise = 8.0f;    // max rise speed while jetting
 constexpr float kCrouchSpeedScale = 0.25f; // walk multiplier while crouched
+constexpr float kBackwardWalkSpeedScale = 0.50f;  // reverse walking is half forward speed
+constexpr float kPelvisTurn180Seconds = 1.50f;    // 1.5 s for legs to turn 180 deg (right <-> left)
+constexpr float kPelvisTurnSpeed = PI / kPelvisTurn180Seconds;  // ~2.094 rad/s (120 deg/s)
+constexpr float kLegTurnaroundTriggerRad = 2.18f; // ~125 deg: only near-opposite reversals (e.g. L <-> R) hold-and-pivot
+constexpr float kLegWalkAlignStopRad = 0.56f;     // ~32 deg: hold walk during an active 180-deg turnaround
+constexpr float kLegWalkAlignFullRad = 0.22f;     // ~12.6 deg: ramp smoothly into full stride
 constexpr float kMaxStepUp = 0.5f;         // climbable height without a jump
+
+/** Shortest absolute angular distance between two yaw angles (in [0, PI]). */
+inline float absYawDiff(float a, float b) {
+    return std::fabs(std::atan2(std::sin(a - b), std::cos(a - b)));
+}
+
+/** Advance pelvis/leg yaw toward `targetYaw` at constant kPelvisTurnSpeed (180 deg in 1.5 s). */
+inline float stepPelvisYaw(float currentYaw, float targetYaw, float dt,
+                           float* deltaAppliedOut = nullptr) {
+    float dyaw = std::atan2(std::sin(targetYaw - currentYaw),
+                            std::cos(targetYaw - currentYaw));
+    if (std::fabs(std::fabs(dyaw) - PI) < 1e-3f) {
+        dyaw = PI;
+    }
+    const float maxStep = kPelvisTurnSpeed * std::max(0.0f, dt);
+    const float step = std::clamp(dyaw, -maxStep, maxStep);
+    if (deltaAppliedOut != nullptr) *deltaAppliedOut = step;
+    const float next = currentYaw + step;
+    return std::atan2(std::sin(next), std::cos(next));
+}
+
+/**
+ * Walk translation scale based on how closely the legs (`pelvisYaw`) have turned
+ * to match `targetPelvisYaw`: 0 while turning around (> ~32 deg), ramping smoothly
+ * to 1 once aligned so the robot pivots its legs before walking off.
+ */
+inline float legWalkAlignmentScale(float pelvisYaw, float targetPelvisYaw) {
+    const float err = absYawDiff(targetPelvisYaw, pelvisYaw);
+    if (err >= kLegWalkAlignStopRad) return 0.0f;
+    if (err <= kLegWalkAlignFullRad) return 1.0f;
+    return (kLegWalkAlignStopRad - err) / (kLegWalkAlignStopRad - kLegWalkAlignFullRad);
+}
+
+/**
+ * Update the reversal-pivot latch and return the grounded walk speed multiplier.
+ * Orthogonal/diagonal transitions (W/S <-> A/D, <= ~90 deg) keep moving smoothly
+ * at full speed while the legs curve into the new heading. Near-opposite reversals
+ * (e.g. Left <-> Right, >= ~125 deg) latch `turningAround` so the robot pivots its
+ * legs in place until aligned before striding off in the opposite direction.
+ */
+inline float updateTurnaroundWalkScale(bool& turningAround, float prevPelvisYaw,
+                                       float nextPelvisYaw, float targetPelvisYaw) {
+    const float prevErr = absYawDiff(targetPelvisYaw, prevPelvisYaw);
+    const float nextErr = absYawDiff(targetPelvisYaw, nextPelvisYaw);
+    if (prevErr >= kLegTurnaroundTriggerRad) {
+        turningAround = true;
+    }
+    if (turningAround && nextErr <= kLegWalkAlignFullRad) {
+        turningAround = false;
+    }
+    return turningAround ? legWalkAlignmentScale(nextPelvisYaw, targetPelvisYaw) : 1.0f;
+}
 }  // namespace robotMove
 
 /**
@@ -140,23 +198,29 @@ constexpr float kArmHealth = 100.0f;   // 2x (was 50)
 constexpr float kLegHealth = 125.0f;   // 2x (was 62.5)
 }  // namespace robotVitals
 
-/** Robot classes: SR2 small standard mech, medium heavy bird mech, large siege mech, colossal Titan boss, and SR1 agile recon small mech. */
+/** Robot classes: SR1/SR2/SR3 small mechs, MR1/MR2/MR3 medium mechs, Large siege mech, and Titan boss. */
 enum class RobotClass {
-    Standard,  // SR2 — original small mech (dual handguns)
-    Heavy,     // Medium mech (two-handed rifle + right shoulder rocket)
-    Large,     // Large siege mech (dual rifles + quad lasers + dual rockets)
-    Titan,     // Titan boss mech (dual 100/s gatlings + artillery + shoulder turret)
-    ScoutSR1,  // SR1 — thinner, faster recon small mech (single two-handed handgun)
+    Standard,   // SR2 — baseline small mech (dual handguns)
+    Heavy,      // MR2 — baseline medium mech (two-handed laser rifle + right shoulder rocket)
+    Large,      // Large siege mech (dual rifles + quad lasers + dual rockets)
+    Titan,      // Titan boss mech (dual 100/s gatlings + artillery + shoulder turret)
+    ScoutSR1,   // SR1 — agile recon small mech (-30% HP/shield, +30% speed/dash/jumpjet)
+    SmallSR3,   // SR3 — heavy armored small mech (+30% HP/shield, -30% speed/dash, dual shoulder missiles)
+    MediumMR1,  // MR1 — scout medium mech (+30% speed/dash, -30% HP/shield, rifle + left-shoulder rifle)
+    MediumMR3,  // MR3 — heavy medium mech (-30% speed/dash, +30% HP/shield, rifle + shoulder rifle + rocket)
 };
 
 /** Short class designation for UI, loadouts, and telemetry. */
 [[nodiscard]] inline const char* robotClassDesignation(RobotClass cls) {
     switch (cls) {
-        case RobotClass::ScoutSR1: return "SR1";
-        case RobotClass::Standard: return "SR2";
-        case RobotClass::Heavy:    return "MEDIUM";
-        case RobotClass::Large:    return "LARGE";
-        case RobotClass::Titan:    return "TITAN";
+        case RobotClass::ScoutSR1:  return "SR1";
+        case RobotClass::Standard:  return "SR2";
+        case RobotClass::SmallSR3:  return "SR3";
+        case RobotClass::MediumMR1: return "MR1";
+        case RobotClass::Heavy:     return "MR2";
+        case RobotClass::MediumMR3: return "MR3";
+        case RobotClass::Large:     return "LARGE";
+        case RobotClass::Titan:     return "TITAN";
     }
     return "SR2";
 }
@@ -277,6 +341,78 @@ struct DashPartSpec {
     };
 }
 
+/** Scout MR1 Medium Dash (+30% dash speed & +30% max distance over MR2/SR2). */
+[[nodiscard]] inline DashPartSpec dashPartSpecMR1() {
+    return DashPartSpec{
+        "MR1-D1 Recon Dash",
+        "MR1 DASH",
+        robotMove::kSr2DashSpeed * 1.30f,
+        robotMove::kSr2DashDistance * 1.30f,
+        robotMove::kDashFuelCost,
+        true,
+    };
+}
+
+/** Tier 2 MR1 Medium Scout Dash. */
+[[nodiscard]] inline DashPartSpec dashPartSpecMR1T2() {
+    return DashPartSpec{
+        "MR1-D1 Recon Dash T2",
+        "MR1 DASH T2",
+        robotMove::kSr2DashSpeed * 1.30f * 1.30f,
+        robotMove::kSr2DashDistance * 1.30f * 1.30f,
+        robotMove::kDashFuelCost * 0.70f,
+        true,
+    };
+}
+
+/** Heavy MR3 Medium Dash (-30% dash speed & -30% max distance vs MR2). */
+[[nodiscard]] inline DashPartSpec dashPartSpecMR3() {
+    return DashPartSpec{
+        "MR3-D3 Heavy Dash",
+        "MR3 DASH",
+        robotMove::kSr2DashSpeed * 0.70f,
+        robotMove::kSr2DashDistance * 0.70f,
+        robotMove::kDashFuelCost,
+        true,
+    };
+}
+
+/** Tier 2 MR3 Medium Heavy Dash. */
+[[nodiscard]] inline DashPartSpec dashPartSpecMR3T2() {
+    return DashPartSpec{
+        "MR3-D3 Heavy Dash T2",
+        "MR3 DASH T2",
+        robotMove::kSr2DashSpeed * 0.70f * 1.30f,
+        robotMove::kSr2DashDistance * 0.70f * 1.30f,
+        robotMove::kDashFuelCost * 0.70f,
+        true,
+    };
+}
+
+/** Heavy SR3 Small Dash (-30% dash speed & -30% max distance vs SR2). */
+[[nodiscard]] inline DashPartSpec dashPartSpecSR3() {
+    return DashPartSpec{
+        "SR3-D3 Armored Dash",
+        "SR3 DASH",
+        robotMove::kSr2DashSpeed * 0.70f,
+        robotMove::kSr2DashDistance * 0.70f,
+        robotMove::kDashFuelCost,
+        true,
+    };
+}
+
+/** Tier 2 SR3 Small Heavy Dash. */
+[[nodiscard]] inline DashPartSpec dashPartSpecSR3T2() {
+    return DashPartSpec{
+        "SR3-D3 Armored Dash T2",
+        "SR3 DASH T2",
+        robotMove::kSr2DashSpeed * 0.70f * 1.30f,
+        robotMove::kSr2DashDistance * 0.70f * 1.30f,
+        robotMove::kDashFuelCost * 0.70f,
+        true,
+    };
+}
+
 /**
  * Per-slot equipment tier levels:
  *   - Tier 2 Weapons: +20% better stats / -20% energy & cooldown (kTier2StatMult / kTier2CostMult)
@@ -350,6 +486,7 @@ struct RobotBuild {
     float weaponRange = 200.0f;       // 200u pistol, 350u rifle
     float weaponDamage = 5.0f;        // 5 pistol, 8 (+3) rifle
     bool shoulderLasers = false;      // true on 4-laser Large robots
+    bool shoulderLaserLeft = false;   // left-shoulder mounted laser rifle (MR1 & MR3)
     bool shoulderRocketRight = false; // visible shoulder-mounted rocket on right shoulder
     bool shoulderRocketLeft = false;  // visible shoulder-mounted rocket on left shoulder
     bool shoulderMissileRight = false; // visible 3-cell homing missile pod on right shoulder
@@ -406,8 +543,20 @@ struct RobotBuild {
  *  same energy pool, single handgun held with both hands, distinct aero head & visor). */
 [[nodiscard]] RobotBuild scoutSR1Build();
 
-/** Heavy squat bird skeleton + stats (1.3x bulk, squashed, -30% speed). */
+/** Heavy armored SR3 small robot (+30% HP/shield, -30% speed/dash energy/dash distance,
+ *  dual pistols + shoulder-mounted homing missiles on BOTH shoulders). */
+[[nodiscard]] RobotBuild smallSR3Build();
+
+/** Baseline MR2 medium robot (two-handed laser rifle + right shoulder rocket). */
 [[nodiscard]] RobotBuild heavyBuild();
+
+/** Scout MR1 medium robot (+30% speed/dash energy/dash distance, -30% HP/shield vs MR2,
+ *  laser rifle + left-shoulder mounted laser rifle). */
+[[nodiscard]] RobotBuild mediumMR1Build();
+
+/** Heavy MR3 medium robot (-30% speed/dash energy/dash distance, +30% HP/shield vs MR2,
+ *  laser rifle + left-shoulder mounted laser rifle + right-shoulder rocket pod). */
+[[nodiscard]] RobotBuild mediumMR3Build();
 
 /** Colossal quad-laser Siege Large robot (2x standard height, 0.5x speed, 2x HP/shield/energy, 4 lasers). */
 [[nodiscard]] RobotBuild largeBuild();
@@ -419,11 +568,14 @@ struct RobotBuild {
 /** Build profile for a robot class. */
 [[nodiscard]] inline RobotBuild buildForClass(RobotClass robotClass) {
     switch (robotClass) {
-        case RobotClass::ScoutSR1: return scoutSR1Build();
-        case RobotClass::Heavy: return heavyBuild();
-        case RobotClass::Large: return largeBuild();
-        case RobotClass::Titan: return titanBuild();
-        case RobotClass::Standard: break;
+        case RobotClass::ScoutSR1:  return scoutSR1Build();
+        case RobotClass::SmallSR3:  return smallSR3Build();
+        case RobotClass::MediumMR1: return mediumMR1Build();
+        case RobotClass::Heavy:     return heavyBuild();
+        case RobotClass::MediumMR3: return mediumMR3Build();
+        case RobotClass::Large:     return largeBuild();
+        case RobotClass::Titan:     return titanBuild();
+        case RobotClass::Standard:  break;
     }
     return standardBuild();
 }
@@ -731,6 +883,9 @@ public:
     /** World-space muzzle tip for `left` (true) or right dorsal shoulder laser cannon (Large class). */
     [[nodiscard]] Vector3 muzzleShoulderWorld(bool left) const;
 
+    /** World-space muzzle tip of the left-shoulder-mounted laser rifle (MR1 & MR3). */
+    [[nodiscard]] Vector3 shoulderLaserLeftMuzzleWorld() const;
+
     /** World-space head center, tracking swagger and crouch/jump/dash offsets. */
     [[nodiscard]] Vector3 headCenterWorld() const;
 
@@ -792,6 +947,9 @@ public:
 
     /** World-space thruster nozzle above the sole of `left`/right foot. */
     [[nodiscard]] Vector3 footWorld(bool left) const;
+
+    /** World-space exit bell of the left/right rear backpack thruster nozzle. */
+    [[nodiscard]] Vector3 backThrusterWorld(bool left) const;
     /** World-space aim center for a specific body part (Head/Torso/Arms/Legs). */
     [[nodiscard]] Vector3 partAimWorld(RobotPart part) const;
 

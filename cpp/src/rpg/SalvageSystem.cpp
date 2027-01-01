@@ -400,7 +400,8 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
                                         : ((pt.head >= 2) ? ItemId::PartHeadT2 : ItemId::PartHead);
             addEntry(headId, 2);
         }
-        if (pt.handWeapon >= 2 && (cls == RobotClass::Standard || cls == RobotClass::ScoutSR1)) {
+        if (pt.handWeapon >= 2 && (cls == RobotClass::Standard || cls == RobotClass::ScoutSR1 ||
+                                   cls == RobotClass::SmallSR3)) {
             addEntry(ItemId::LaserPistolT2, 2);
         }
         if (pt.shoulderRocket >= 2 && (robot.build().shoulderRocketRight || robot.build().shoulderRocketLeft)) {
@@ -527,9 +528,10 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
         hasUnsettledPieces_ = true;
     }
 
-    // 3. Medium (Heavy), Large, and Titan mechs fling a Laser Rifle outward
+    // 3. Medium (MR1/MR2/MR3), Large, and Titan mechs fling a Laser Rifle outward
     //    when their torso explodes so the player can pick it up with [E].
-    if (b.robotClass == RobotClass::Heavy || b.robotClass == RobotClass::Large ||
+    if (b.robotClass == RobotClass::Heavy || b.robotClass == RobotClass::MediumMR1 ||
+        b.robotClass == RobotClass::MediumMR3 || b.robotClass == RobotClass::Large ||
         b.robotClass == RobotClass::Titan) {
         const ItemId droppedRifleId =
             (robot.partTiers().handWeapon >= 2) ? ItemId::LaserRifleT2 : ItemId::LaserRifle;

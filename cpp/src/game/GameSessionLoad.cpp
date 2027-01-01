@@ -315,7 +315,8 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 raisedRailway.configure(cityLayout.railway, &lighting);
                 arena.setRaisedRailway(&raisedRailway);
                 northFrontier.configure(cityLayout.northFrontier, cityLayout.arenaSize,
-                                        &lighting, cityLayout.eastExtension);
+                                        &lighting, cityLayout.eastExtension,
+                                        cityLayout.westExtension);
                 arena.setNorthFrontier(&northFrontier);
                 ++loadCursor_;
                 if (!withinBudget()) return false;
@@ -402,11 +403,21 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 } else if (config.isTeamMode() || config.isFfa()) {
                     robotClass = toRobotClass(config.aiRobotType(i));
                 } else if (config.isSurvival()) {
+                    const int ringEnd = static_cast<int>(loadFactoryPatrolStart_);
+                    const bool hasSpecialVariants = (ringEnd >= 16);
                     if (i == 0) {
                         robotClass = RobotClass::Titan;
-                    } else if (i == 8 || i == static_cast<int>(loadFactoryPatrolStart_) / 2) {
+                    } else if (i == 8 || i == ringEnd / 2 ||
+                               (hasSpecialVariants && (i == ringEnd - 7 || i == ringEnd - 6))) {
                         robotClass = RobotClass::Large;
-                    } else if (i == 3 || i == 10 || i == 19 || i == 26 || i == 32) {
+                    } else if (hasSpecialVariants && i == ringEnd - 5) {
+                        robotClass = RobotClass::MediumMR1;
+                    } else if (hasSpecialVariants && i == ringEnd - 4) {
+                        robotClass = RobotClass::MediumMR3;
+                    } else if (hasSpecialVariants &&
+                               (i == ringEnd - 3 || i == ringEnd - 2 || i == ringEnd - 1)) {
+                        robotClass = RobotClass::SmallSR3;
+                    } else if (i == 3 || i == 10 || i == 18 || i == 26 || i == 32) {
                         robotClass = RobotClass::ScoutSR1;
                     } else if (i % 4 == 1) {
                         robotClass = RobotClass::Heavy;
@@ -417,11 +428,34 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                     isFactoryPatrol
                         ? weaponsFactory.patrolAssignments()[static_cast<size_t>(i) - loadFactoryPatrolStart_].spawnPosition
                         : aiSpawns[static_cast<size_t>(i)];
+                bool isNorthGateGuard = false;
                 if (config.isSurvival() && robotClass == RobotClass::Titan) {
                     spawn = cityLayout.survivalTitanSpawn;
                 } else if (config.isSurvival() && robotClass == RobotClass::Large) {
-                    spawn = (loadLargeIndex_ == 0) ? cityLayout.survivalLargeEastSpawn
-                                                   : cityLayout.survivalLargeWestSpawn;
+                    if (loadLargeIndex_ == 0) {
+                        spawn = cityLayout.survivalLargeEastSpawn;
+                    } else if (loadLargeIndex_ == 1) {
+                        spawn = cityLayout.survivalLargeWestSpawn;
+                    } else if (loadLargeIndex_ == 2) {
+                        spawn = cityLayout.survivalLargeWestWastelandNorthSpawn;
+                    } else {
+                        spawn = cityLayout.survivalLargeWestWastelandSouthSpawn;
+                    }
+                } else if (config.isSurvival() && robotClass == RobotClass::MediumMR1) {
+                    spawn = cityLayout.survivalNorthBaseGateMR1Spawn;
+                    isNorthGateGuard = true;
+                } else if (config.isSurvival() && robotClass == RobotClass::MediumMR3) {
+                    spawn = cityLayout.survivalNorthBaseGateMR3Spawn;
+                    isNorthGateGuard = true;
+                } else if (config.isSurvival() && robotClass == RobotClass::SmallSR3) {
+                    const int ringEnd = static_cast<int>(loadFactoryPatrolStart_);
+                    if (i == ringEnd - 3) {
+                        spawn = cityLayout.survivalSR3EastNorthSpawn;
+                    } else if (i == ringEnd - 2) {
+                        spawn = cityLayout.survivalSR3EastSouthSpawn;
+                    } else {
+                        spawn = cityLayout.survivalSR3WestSpawn;
+                    }
                 }
                 if (!arena.inBasementHorizontalBounds(spawn.x, spawn.z, 2.0f) ||
                     spawn.y >= -0.45f) {
@@ -431,8 +465,9 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 robot->position = spawn;
                 if (config.isSurvival() && robotClass == RobotClass::Titan) {
                     robot->yaw = PI * 0.5f;  // face West (+X) toward the Weapons Factory & city
-                } else if (config.isSurvival() && robotClass == RobotClass::Large) {
-                    robot->yaw = PI;  // face South guarding either flank of the North Robot Base
+                } else if (config.isSurvival() &&
+                           (robotClass == RobotClass::Large || isNorthGateGuard)) {
+                    robot->yaw = PI;  // face South guarding the North Robot Base gates & flanks
                 }
                 robot->rig.position = spawn;
                 robot->rig.yaw = robot->yaw;
@@ -458,6 +493,15 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 } else if (robotClass == RobotClass::ScoutSR1) {
                     robot->rig.setColors(isTeamAlly ? 0x1a2a3cu : 0x1b222cu,
                                          isTeamAlly ? 0x58d4ffu : 0xf0a830u);
+                } else if (robotClass == RobotClass::SmallSR3) {
+                    robot->rig.setColors(isTeamAlly ? 0x1a2e3cu : 0x262c22u,
+                                         isTeamAlly ? 0x52c8ffu : 0xe8642cu);
+                } else if (robotClass == RobotClass::MediumMR1) {
+                    robot->rig.setColors(isTeamAlly ? 0x182c3eu : 0x1a2a36u,
+                                         isTeamAlly ? 0x58e4ffu : 0x42e2ffu);
+                } else if (robotClass == RobotClass::MediumMR3) {
+                    robot->rig.setColors(isTeamAlly ? 0x1b2638u : 0x2c2220u,
+                                         isTeamAlly ? 0x48beffu : 0xf24e2cu);
                 } else {
                     robot->rig.setColors(
                         kAiBodyPalette[static_cast<size_t>(i) % 8u],
@@ -493,6 +537,12 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 if (isFactoryPatrol) {
                     const size_t pIdx = static_cast<size_t>(i) - loadFactoryPatrolStart_;
                     robot->setPatrolWaypoints(weaponsFactory.patrolAssignments()[pIdx].waypoints);
+                } else if (isNorthGateGuard) {
+                    // Station MR1 & MR3 right outside the North Robot Base South Gate facing South.
+                    robot->setStationaryGuard(true);
+                    robot->yaw = PI;
+                    robot->rig.yaw = PI;
+                    robot->rig.pelvisYaw = PI;
                 }
                 robot->setThinkPhase(static_cast<float>(i) /
                                      static_cast<float>(std::max<size_t>(1, aiRobots.capacity())));
@@ -575,9 +625,20 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                         robot->setSearchCenter(cityLayout.survivalTitanSpawn);
                         robot->setSearchRadius(240.0f);
                     } else if (robot->build().robotClass == RobotClass::Large) {
-                        // Patrol around each Large robot's North Base flank sector.
+                        // Patrol around each Large robot's sector (North Base flanks +
+                        // West Cratered Wasteland north & south patrol sectors).
                         robot->setSearchCenter(robot->position);
-                        robot->setSearchRadius(260.0f);
+                        const bool inWestWasteland =
+                            robot->position.x > cityLayout.arenaSize * 0.5f;
+                        robot->setSearchRadius(inWestWasteland ? 220.0f : 260.0f);
+                    } else if (robot->build().robotClass == RobotClass::SmallSR3) {
+                        // Patrol around each SR3's East or West Cratered Wasteland sector.
+                        robot->setSearchCenter(robot->position);
+                        robot->setSearchRadius(215.0f);
+                    } else if (robot->build().robotClass == RobotClass::MediumMR1 ||
+                               robot->build().robotClass == RobotClass::MediumMR3) {
+                        robot->setSearchCenter(robot->position);
+                        robot->setSearchRadius(120.0f);
                     } else {
                         robot->setSearchRadius(kSurvivalSearchRadius);
                     }
@@ -730,7 +791,8 @@ Game::Game(MatchConfig matchConfig, CityLayout prebuiltLayout, bool deferredLoad
     : config(matchConfig.normalized()),
       cityLayout(std::move(prebuiltLayout)),
       arena(cityLayout.arenaSize, cityLayout.northExtension,
-            cityLayout.southExtension, cityLayout.eastExtension) {
+            cityLayout.southExtension, cityLayout.eastExtension,
+            cityLayout.westExtension) {
     if (!deferredLoad) {
         while (!stepDeferredLoad(1.0e6)) {}
     }
@@ -967,17 +1029,23 @@ void Game::dockCompanionAllyToFactory() {
 }
 
 void Game::equipAiShoulderMissiles(AIRobot& robot) {
+    const RobotClass cls = robot.build().robotClass;
+    // SR3 heavy small robot ALWAYS carries shoulder-mounted homing missiles on BOTH shoulders.
+    if (cls == RobotClass::SmallSR3) {
+        robot.rig.setShoulderMissiles(/*rightSide=*/true, /*leftSide=*/true);
+        return;
+    }
     if (!config.isSurvival()) {
         // Skirmish matches: all robots carry shoulder-mounted homing missiles.
-        const RobotClass cls = robot.build().robotClass;
-        if (cls == RobotClass::ScoutSR1) {
+        if (cls == RobotClass::ScoutSR1 || cls == RobotClass::MediumMR1 ||
+            cls == RobotClass::MediumMR3) {
             robot.rig.setShoulderMissiles(/*rightSide=*/true, /*leftSide=*/false);
         } else {
             robot.rig.setShoulderMissiles(/*rightSide=*/false, /*leftSide=*/true);
         }
         return;
     }
-    // New Game (Survival): enemy AI robots are not equipped with shoulder missiles.
+    // New Game (Survival): other enemy AI robots are not equipped with shoulder missiles.
     if (robot.teamId != kPlayerTeam) {
         robot.rig.setShoulderMissiles(/*rightSide=*/false, /*leftSide=*/false);
     }
@@ -987,7 +1055,8 @@ void Game::applyNewGameTieredEquipment(AIRobot& robot) {
     if (!config.isSurvival()) return;
     const RobotClass cls = robot.build().robotClass;
     if (cls != RobotClass::Standard && cls != RobotClass::ScoutSR1 &&
-        cls != RobotClass::Heavy) {
+        cls != RobotClass::SmallSR3 && cls != RobotClass::Heavy &&
+        cls != RobotClass::MediumMR1 && cls != RobotClass::MediumMR3) {
         return;
     }
     ++loadTier2CandidateCounter_;

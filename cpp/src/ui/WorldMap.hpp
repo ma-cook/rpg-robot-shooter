@@ -103,6 +103,13 @@ public:
         waypoints_.push_back(std::move(wp));
     }
     void clearWaypoint() { waypoints_.clear(); }
+    void removeWaypointByLabel(const char* label) {
+        if (label == nullptr) return;
+        waypoints_.erase(
+            std::remove_if(waypoints_.begin(), waypoints_.end(),
+                           [&](const Waypoint& wp) { return wp.label == label; }),
+            waypoints_.end());
+    }
     void clearWaypoints() { waypoints_.clear(); }
     [[nodiscard]] bool hasWaypoint() const { return !waypoints_.empty(); }
     [[nodiscard]] Vector3 waypointPosition() const {
@@ -130,6 +137,7 @@ private:
     float northExtension_ = 0.0f;
     float southExtension_ = 0.0f;
     float eastExtension_ = 0.0f;
+    float westExtension_ = 0.0f;
     std::vector<CityRoad> roads_;
     std::vector<CraterSpec> craters_;
     CircularRoadSpec circularRoad_{};

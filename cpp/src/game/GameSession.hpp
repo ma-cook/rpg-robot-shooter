@@ -257,7 +257,9 @@ struct Game {
     PlayerRobot player{damageSystem, &arena, &debrisSystem,
                        config.starterMech == StarterMech::SR1
                            ? RobotClass::ScoutSR1
-                           : RobotClass::Standard};
+                           : (config.starterMech == StarterMech::SR3
+                                  ? RobotClass::SmallSR3
+                                  : RobotClass::Standard)};
     std::vector<std::unique_ptr<AIRobot>> aiRobots;
     std::vector<AIRobot*> aiTargets;
     /** Stable robot refs for collapse interaction (built once in the ctor). */
@@ -344,6 +346,22 @@ struct Game {
     bool smokeSpectatorEntered_ = false;
     bool smokeAiAllyBlocked_ = false;
     float jetFlamePhase_ = 0.0f;
+    struct ThrusterParticle {
+        Vector3 pos{};
+        Vector3 vel{};
+        float age = 0.0f;
+        float life = 0.0f;
+        float startRadius = 0.12f;
+        float endRadius = 0.45f;
+        Color color{255, 160, 48, 255};
+        bool additive = true;  // true = hot ember/plasma spark, false = smoke/dust puff
+    };
+    static constexpr size_t kMaxThrusterParticles = 280;
+    std::array<ThrusterParticle, kMaxThrusterParticles> thrusterParticles_{};
+    size_t thrusterParticleCursor_ = 0;
+    float thrusterEmitAccum_ = 0.0f;
+    uint32_t thrusterVfxRng_ = 0x5A3C9E1Du;
+    int playerThrusterLightId_ = -1;
     /** Robots drawn as stand-in cubes last frame (render-LOD diagnostics). */
     int lastFrameRigBoxes_ = 0;
 
@@ -723,6 +741,16 @@ struct Game {
      */
     void drawDashTrails() const;
 
+    /** Simulate thruster exhaust sparks, plasma embers, smoke puffs, and thruster light. */
+    void updateThrusterVfx(float dt);
+
+    /** Draw detailed additive volumetric jumpjet/dash plumes, Mach diamonds, kinetic rings,
+     *  slipstream streaks, ground downwash rings, and exhaust particles (Pass 3). */
+    void drawThrusterEffects() const;
+
+    /** Draw subtle first-person peripheral dash speed-lines & jumpjet thermal updraft streaks. */
+    void drawFirstPersonMobilityOverlay() const;
+
     /** Capture a complete persistent snapshot of the current match for SaveSystem. */
     [[nodiscard]] GameSaveData captureSaveData() const;
 
@@ -743,13 +771,24 @@ struct Game {
     static constexpr float kOpeningShieldInvulnDuration = 30.0f;
     static constexpr float kOpeningDoorBlastDelay = 0.65f;
     static constexpr float kOpeningDoorBlastFxDuration = 1.65f;
+    // Breacher robot voice callout timing once both SR2 attackers finish fanning out:
+    //   t = 0.00s : Right robot -> "Power source detected" (1.53s)
+    //   t = 2.55s : (+1.0s pause) Left robot -> "Legacy system detected" (1.57s)
+    //   t = 5.15s : (+1.0s pause) Right robot -> "Destroy target" (1.23s) & both attack!
+    static constexpr float kBreachVoiceLine2Delay = 2.55f;
+    static constexpr float kBreachVoiceLine3Delay = 5.15f;
+    static constexpr float kBreachFanOutFailsafe = 11.5f;
 
     bool openingBreachActive_ = false;
     bool openingDoorsExploded_ = false;
     float openingSurgeElapsed_ = 0.0f;
     float openingDoorBlastFxTimer_ = 0.0f;
+    float openingPostBlastElapsed_ = 0.0f;
     Vector3 openingDoorBlastPos_{};
     std::array<AIRobot*, 2> openingBreachRobots_{nullptr, nullptr};
+    int breachVoiceStage_ = 0;       // 0=waiting fan-out, 1=Right power source, 2=Left legacy, 3=Right destroy & attack
+    float breachVoiceTimer_ = 0.0f;
+    bool breachAttackReleased_ = false;
 
     /** Start the automatic opening power surge & basement door breach sequence. */
     void beginOpeningBreachSequence();
@@ -764,15 +803,20 @@ struct Game {
     [[nodiscard]] const std::array<AIRobot*, 2>& openingBreachRobots() const {
         return openingBreachRobots_;
     }
+    [[nodiscard]] int breachVoiceStage() const { return breachVoiceStage_; }
+    [[nodiscard]] bool breachAttackReleased() const { return breachAttackReleased_; }
 
     // --- Post-Breach XR3 Neural-Link Dialogue & Basement Alarm Sequence ------
     static constexpr float kXr3BeatPlayerReply1Start = 1.0f;   // 1s after XR3 opens
     static constexpr float kXr3BeatRobotLine2Start   = 4.5f;   // "I am XR3..."
     static constexpr float kXr3BeatPlayerReply2Start = 9.5f;   // "I don't know..."
     static constexpr float kXr3BeatRobotLine3Start   = 13.5f;  // "I have detected...missing MBR"
-    static constexpr float kXr3BeatFleeWarningStart  = 18.5f;  // Warning lights restart + "More are on the way..."
-    static constexpr float kXr3DialogueFadeStart     = 23.5f;
-    static constexpr float kXr3DialogueTotalDuration = 24.5f;
+    static constexpr float kXr3BeatRepairBayStart    = 18.5f;  // "No time for analysis...use the repair bay" + waypoint
+    static constexpr float kXr3DialogueFadeStart     = 24.0f;
+    static constexpr float kXr3DialogueTotalDuration = 25.0f;
+
+    static constexpr float kXr3FleeDialogueFadeStart     = 5.5f;
+    static constexpr float kXr3FleeDialogueTotalDuration = 6.5f;
 
     static constexpr float kXr3RampDialogueFadeStart     = 6.5f;
     static constexpr float kXr3RampDialogueTotalDuration = 7.5f;
@@ -790,10 +834,21 @@ struct Game {
     static constexpr float kXr3MidwayFadeStart         = 17.5f;
     static constexpr float kXr3MidwayTotalDuration     = 18.5f;
 
+    static constexpr float kXr3SouthArrivalFadeStart     = 6.5f;
+    static constexpr float kXr3SouthArrivalTotalDuration = 7.5f;
+    static constexpr float kXr3SouthRampFadeStart        = 5.0f;
+    static constexpr float kXr3SouthRampTotalDuration    = 6.0f;
+    static constexpr float kXr3SouthBasementFadeStart    = 6.5f;
+    static constexpr float kXr3SouthBasementTotalDuration = 7.5f;
+
     bool xr3DialogueTriggered_ = false;
     bool xr3DialogueActive_ = false;
     float xr3DialogueElapsed_ = 0.0f;
+    bool xr3RepairBayWaypointSet_ = false;
+    bool xr3RepairBayWaypointCleared_ = false;
     bool xr3AlarmRestarted_ = false;
+    bool xr3FleeDialogueActive_ = false;
+    float xr3FleeDialogueElapsed_ = 0.0f;
 
     bool xr3RampDialogueTriggered_ = false;
     bool xr3RampDialogueActive_ = false;
@@ -804,7 +859,16 @@ struct Game {
     float xr3MidwayDialogueElapsed_ = 0.0f;
     Vector3 xr3FirstWaypointTarget_{};
     float xr3FirstWaypointStartDist_ = 0.0f;
-    Xr3VoiceLine xr3LastSpokenLine_ = Xr3VoiceLine::None;
+    bool xr3SouthWaypointReached_ = false;
+    bool xr3SouthBaseArrivalTriggered_ = false;
+    bool xr3SouthBaseArrivalActive_ = false;
+    float xr3SouthBaseArrivalElapsed_ = 0.0f;
+    bool xr3SouthRampDialogueTriggered_ = false;
+    bool xr3SouthRampDialogueActive_ = false;
+    float xr3SouthRampDialogueElapsed_ = 0.0f;
+    bool xr3SouthBasementDialogueTriggered_ = false;
+    bool xr3SouthBasementDialogueActive_ = false;
+    float xr3SouthBasementDialogueElapsed_ = 0.0f;
 
     // 4 industrial rotating/strobing red warning beacons mounted in the 4
     // corners of the main basement hall (ON on door blast, OFF when the 2
@@ -835,6 +899,13 @@ struct Game {
     [[nodiscard]] bool xr3RampDialogueTriggered() const { return xr3RampDialogueTriggered_; }
     [[nodiscard]] bool xr3MidwayDialogueActive() const { return xr3MidwayDialogueActive_; }
     [[nodiscard]] bool xr3MidwayDialogueTriggered() const { return xr3MidwayDialogueTriggered_; }
+    [[nodiscard]] bool xr3SouthWaypointReached() const { return xr3SouthWaypointReached_; }
+    [[nodiscard]] bool xr3SouthBaseArrivalActive() const { return xr3SouthBaseArrivalActive_; }
+    [[nodiscard]] bool xr3SouthBaseArrivalTriggered() const { return xr3SouthBaseArrivalTriggered_; }
+    [[nodiscard]] bool xr3SouthRampDialogueActive() const { return xr3SouthRampDialogueActive_; }
+    [[nodiscard]] bool xr3SouthRampDialogueTriggered() const { return xr3SouthRampDialogueTriggered_; }
+    [[nodiscard]] bool xr3SouthBasementDialogueActive() const { return xr3SouthBasementDialogueActive_; }
+    [[nodiscard]] bool xr3SouthBasementDialogueTriggered() const { return xr3SouthBasementDialogueTriggered_; }
     [[nodiscard]] float xr3MidwayDialogueElapsed() const { return xr3MidwayDialogueElapsed_; }
     [[nodiscard]] bool basementWarningLightsActive() const { return basementWarningLightsActive_; }
     [[nodiscard]] bool rampGuardsMobilized() const { return rampGuardsMobilized_; }

@@ -4,11 +4,14 @@
 
 int ExperienceSystem::expForRobotClass(RobotClass robotClass) {
     switch (robotClass) {
-        case RobotClass::ScoutSR1: return kSmallRobotExp;
-        case RobotClass::Standard: return kSmallRobotExp;
-        case RobotClass::Heavy:    return kMediumRobotExp;
-        case RobotClass::Large:    return kLargeRobotExp;
-        case RobotClass::Titan:    return kTitanRobotExp;
+        case RobotClass::ScoutSR1:  return kSmallRobotExp;
+        case RobotClass::Standard:  return kSmallRobotExp;
+        case RobotClass::SmallSR3:  return kSmallRobotExp + 5;
+        case RobotClass::MediumMR1: return kMediumRobotExp;
+        case RobotClass::Heavy:     return kMediumRobotExp;
+        case RobotClass::MediumMR3: return kMediumRobotExp + 10;
+        case RobotClass::Large:     return kLargeRobotExp;
+        case RobotClass::Titan:     return kTitanRobotExp;
     }
     return kSmallRobotExp;
 }

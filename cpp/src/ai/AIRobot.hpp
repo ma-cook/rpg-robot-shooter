@@ -110,6 +110,12 @@ public:
     /** Steer this AI robot to walk over and crouch above a nearby fallen glowing reactor. */
     void setReactorSeekTarget(std::optional<Vector3> target);
     [[nodiscard]] bool isSeekingReactor() const { return reactorSeekActive_; }
+    /** Enable/disable seeking or crouching over fallen glowing reactors. */
+    void setAllowReactorCharge(bool allow) {
+        allowReactorCharge_ = allow;
+        if (!allow) reactorSeekActive_ = false;
+    }
+    [[nodiscard]] bool allowReactorCharge() const { return allowReactorCharge_; }
 
     /** Register a callback invoked whenever the AI fires a laser volley. */
     void onFire(std::function<void(const LaserShot&)> callback);
@@ -259,6 +265,7 @@ public:
         }
     }
     [[nodiscard]] bool isScriptedBreachHold() const { return scriptedBreachHold_; }
+    [[nodiscard]] bool hasFinishedMarch() const { return marchIndex_ >= marchWaypoints_.size(); }
 
     /**
      * Stationary guard post: this robot stays rooted at its assigned position
@@ -441,6 +448,7 @@ private:
 
     /** Held crouch stance this frame (suppressed while dashing/airborne). */
     bool crouching_ = false;
+    bool turningAround_ = false;
     RobotDeathCause deathCause_ = RobotDeathCause::None;
 
     // Player-assembled companion AI state (Basement Ally Factory SR2).
@@ -457,6 +465,7 @@ private:
     bool jumpJetsInstalled_ = true;
 
     // Nearby glowing head-kill reactor target for AI crouch-charging.
+    bool allowReactorCharge_ = true;
     bool reactorSeekActive_ = false;
     Vector3 reactorSeekPos_{};
 

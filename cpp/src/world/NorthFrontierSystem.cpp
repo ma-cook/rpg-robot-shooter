@@ -77,11 +77,13 @@ void NorthFrontierSystem::shutdown(LightingSystem* lighting) {
 }
 
 void NorthFrontierSystem::configure(const NorthFrontierSpec& spec, float arenaSize,
-                                    LightingSystem* lighting, float eastExtension) {
+                                    LightingSystem* lighting, float eastExtension,
+                                    float westExtension) {
     shutdown(lighting);
     spec_ = spec;
     arenaSize_ = arenaSize;
     eastExtension_ = std::max(0.0f, eastExtension);
+    westExtension_ = std::max(0.0f, westExtension);
     if (!spec_.enabled) return;
     buildGeometry(lighting);
 }
@@ -101,7 +103,7 @@ bool NorthFrontierSystem::onBridgeDeck(float x, float z, float margin) const {
 
 void NorthFrontierSystem::buildGeometry(LightingSystem* lighting) {
     const float minX = -arenaSize_ * 0.5f - eastExtension_;
-    const float maxX = arenaSize_ * 0.5f;
+    const float maxX = arenaSize_ * 0.5f + westExtension_;
     compoundBounds_ = BoundingBox{
         Vector3{minX - 4.0f, spec_.canyonFloorY - 4.0f, spec_.southRimZ - 14.0f},
         Vector3{maxX + 4.0f, 185.0f, spec_.northLimitZ + 6.0f}};
@@ -112,7 +114,7 @@ void NorthFrontierSystem::buildGeometry(LightingSystem* lighting) {
 
 void NorthFrontierSystem::buildCanyon(LightingSystem* lighting) {
     const float minX = -arenaSize_ * 0.5f - eastExtension_;
-    const float maxX = arenaSize_ * 0.5f;
+    const float maxX = arenaSize_ * 0.5f + westExtension_;
     const float zSouth = spec_.southRimZ;      // 632
     const float zNorth = spec_.northRimZ;      // 768
     const float floorY = spec_.canyonFloorY;   // -42
@@ -460,12 +462,13 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     // 1. Towering Jagged Multi-Peak Mountain Range blocking the entire north edge!
     // Three overlapping geological ridge bands (foothills, main crags, colossal skyline peaks).
     const float minX = -halfX - eastExtension_;
-    const float spanX = halfX - minX;
+    const float maxX = halfX + westExtension_;
+    const float spanX = maxX - minX;
     // Band A: Rocky foothill spurs (z ~ 830..865, h = 42..76u), leaving tunnel forecourt clear.
     const int bandACount = std::max(24, static_cast<int>(std::ceil(spanX / 50.0f)));
     for (int i = 0; i < bandACount; ++i) {
         const float px = minX + 25.0f + static_cast<float>(i) * 50.0f;
-        if (px > halfX - 12.0f) break;
+        if (px > maxX - 12.0f) break;
         if (std::fabs(px) < tHalfW + 24.0f) continue;  // tunnel massif handled cleanly below
         const uint32_t s = 0xA100u + static_cast<uint32_t>(i) * 313u;
         const float h = randRange(s ^ 1u, 44.0f, 78.0f);
@@ -481,7 +484,7 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     const int bandBCount = std::max(18, static_cast<int>(std::ceil(spanX / 66.5f)));
     for (int i = 0; i < bandBCount; ++i) {
         const float px = minX + 34.0f + static_cast<float>(i) * 66.5f;
-        if (px > halfX - 14.0f) break;
+        if (px > maxX - 14.0f) break;
         const uint32_t s = 0xB200u + static_cast<uint32_t>(i) * 419u;
         const float h = randRange(s ^ 1u, 82.0f, 128.0f);
         const float w = randRange(s ^ 2u, 88.0f, 124.0f);
@@ -500,7 +503,7 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     const int bandCCount = std::max(12, static_cast<int>(std::ceil(spanX / 100.0f)));
     for (int i = 0; i < bandCCount; ++i) {
         const float px = minX + 50.0f + static_cast<float>(i) * 100.0f;
-        if (px > halfX - 18.0f) break;
+        if (px > maxX - 18.0f) break;
         const uint32_t s = 0xC300u + static_cast<uint32_t>(i) * 571u;
         const float h = randRange(s ^ 1u, 124.0f, 168.0f);
         const float w = randRange(s ^ 2u, 125.0f, 165.0f);
@@ -534,7 +537,7 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
         /*blocksNav=*/true, /*walkableTop=*/false, /*ceilingBlock=*/false});
     solids_.push_back(SolidBox{
         Vector3{tHalfW + 5.0f, 0.0f, mStartZ - 2.0f},
-        Vector3{halfX, 90.0f, mLimitZ},
+        Vector3{maxX, 90.0f, mLimitZ},
         /*blocksNav=*/true, /*walkableTop=*/false, /*ceilingBlock=*/false});
 
     // 2. Monumental Reinforced Concrete & Armored Steel Tunnel Portal (x = 0, z = 828).
@@ -667,7 +670,7 @@ void NorthFrontierSystem::ensureStaticCache() const {
     };
     std::vector<SectionAccum> secAcc(kSectionCount);
     const float minX = -arenaSize_ * 0.5f - eastExtension_;
-    const float spanX = std::max(1.0f, arenaSize_ + eastExtension_);
+    const float spanX = std::max(1.0f, arenaSize_ + eastExtension_ + westExtension_);
 
     Vector3 p[LightingSystem::kCubeVertexCount];
     Vector3 n[LightingSystem::kCubeVertexCount];

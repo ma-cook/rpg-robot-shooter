@@ -541,12 +541,13 @@ bool RepairBaySystem::startRobotRepair(int bayIndex, float sliderFrac, PlayerRob
     if (frac <= 1e-4f) return false;
 
     const RepairBreakdown br = evaluateRepair(player);
-    if (!br.needsRepair) {
+    const bool allowDiagnostic = (!br.needsRepair && bay.position.y < -1.0f);
+    if (!br.needsRepair && !allowDiagnostic) {
         pendingToast_ = "ROBOT ALREADY AT FULL INTEGRITY";
         return false;
     }
 
-    const float cost = br.fullCostTons * frac;
+    const float cost = br.needsRepair ? (br.fullCostTons * frac) : 0.0f;
     const float carried = inventory.effectiveScrapValueTons();
     if (carried + 1e-3f < cost) {
         pendingToast_ = "INSUFFICIENT SCRAP / STEEL";
@@ -904,13 +905,19 @@ void RepairBaySystem::drawRepairModal(const PlayerRobot& player,
     const Rectangle exitBtn{px + kPanelW - 28.0f - 212.0f, py + kPanelH - 64.0f,
                             212.0f, 44.0f};
 
+    const bool allowDiagnostic =
+        (!br.needsRepair && activeBayIndex_ >= 0 &&
+         static_cast<size_t>(activeBayIndex_) < bays_.size() &&
+         bays_[static_cast<size_t>(activeBayIndex_)].position.y < -1.0f);
+    const bool canAccept = canAfford || allowDiagnostic;
     const bool accHov = isHovered(acceptBtn);
-    DrawRectangleRec(acceptBtn, canAfford ? (accHov ? kBtnRepairHover : kBtnRepairBg)
+    DrawRectangleRec(acceptBtn, canAccept ? (accHov ? kBtnRepairHover : kBtnRepairBg)
                                           : kBtnDisabledBg);
     DrawRectangleLinesEx(acceptBtn, 1.5f,
-                         canAfford ? kBtnRepairBorder : kBtnDisabledBorder);
-    drawCenteredText(br.needsRepair ? "ACCEPT REPAIR" : "NO DAMAGE",
-                     acceptBtn, 16, canAfford ? kBodyText : kMutedText);
+                         canAccept ? kBtnRepairBorder : kBtnDisabledBorder);
+    drawCenteredText(br.needsRepair ? "ACCEPT REPAIR"
+                                    : (allowDiagnostic ? "RUN DIAGNOSTIC" : "NO DAMAGE"),
+                     acceptBtn, 16, canAccept ? kBodyText : kMutedText);
 
     const bool exHov = isHovered(exitBtn);
     DrawRectangleRec(exitBtn, exHov ? kBtnExitHoverBg : kBtnBg);

@@ -193,6 +193,12 @@ void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
         dashPart_ = dashPartSpecNone();
     } else if (base.robotClass == RobotClass::ScoutSR1) {
         dashPart_ = (tiers.dash >= 2) ? dashPartSpecSR1T2() : dashPartSpecSR1();
+    } else if (base.robotClass == RobotClass::MediumMR1) {
+        dashPart_ = (tiers.dash >= 2) ? dashPartSpecMR1T2() : dashPartSpecMR1();
+    } else if (base.robotClass == RobotClass::MediumMR3) {
+        dashPart_ = (tiers.dash >= 2) ? dashPartSpecMR3T2() : dashPartSpecMR3();
+    } else if (base.robotClass == RobotClass::SmallSR3) {
+        dashPart_ = (tiers.dash >= 2) ? dashPartSpecSR3T2() : dashPartSpecSR3();
     } else {
         dashPart_ = (tiers.dash >= 2) ? dashPartSpecSR2T2() : dashPartSpecSR2();
     }
@@ -214,7 +220,7 @@ void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
 }
 
 void AIRobot::setReactorSeekTarget(std::optional<Vector3> target) {
-    if (target.has_value()) {
+    if (allowReactorCharge_ && target.has_value()) {
         reactorSeekActive_ = true;
         reactorSeekPos_ = *target;
         activeTimer_ = std::max(activeTimer_, 1.5f);
@@ -600,7 +606,8 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         hasThinkIntent_ = true;
         // Nearby fallen glowing reactor: walk directly over the cracked torso and
     // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
-    if (reactorSeekActive_ && health > 0.0f && !isPanicking() && !stationaryGuard_) {
+    if (allowReactorCharge_ && reactorSeekActive_ && health > 0.0f &&
+        !isPanicking() && !stationaryGuard_) {
         const float dx = reactorSeekPos_.x - position.x;
         const float dz = reactorSeekPos_.z - position.z;
         const float distXz = std::sqrt(dx * dx + dz * dz);
@@ -709,7 +716,10 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         }
     } else if (scriptedBreachHold_) {
         cachedIntent_.moveDir = Vector3{};
-        cachedIntent_.armRaise = 0.55f;
+        cachedIntent_.aimPoint = Vector3{
+            marchSearchCenter_.x, marchSearchCenter_.y + build().shoulderY,
+            marchSearchCenter_.z};
+        cachedIntent_.armRaise = 0.85f;
     } else if (!patrolWaypoints_.empty() &&
                (!hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
         // Looping multi-floor interior patrol (East Weapons Factory buildings):
@@ -737,7 +747,8 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
 
     // Nearby fallen glowing reactor: walk directly over the cracked torso and
     // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
-    if (reactorSeekActive_ && health > 0.0f && !isPanicking() && !stationaryGuard_) {
+    if (allowReactorCharge_ && reactorSeekActive_ && health > 0.0f &&
+        !isPanicking() && !stationaryGuard_) {
         const float dx = reactorSeekPos_.x - position.x;
         const float dz = reactorSeekPos_.z - position.z;
         const float distXz = std::sqrt(dx * dx + dz * dz);
@@ -959,12 +970,17 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         jumpjetActive_ = false;
     }
 
-    // 3. Horizontal movement: an active dash overrides walking (crouch
-    //    slows the walk; the dash bypasses it like the player's does).
+    // 3. Horizontal movement & realistic leg turning:
+    //    - Active dash overrides walking and snaps pelvis quickly into dashDir.
+    //    - Walking backwards relative to torso facing uses half forward speed
+    //      with legs facing forward (reverse stride).
+    //    - Walking forward/left/right rotates the legs at 180 deg / 1.5 s and
+    //      holds translation until the legs have turned toward the travel heading.
     const Vector3 previous = position;
     const float prevX = position.x;
     const float prevZ = position.z;
     float intendedSpeed = 0.0f;
+    float pelvisTurnStep = 0.0f;
     if (dashing_ && canDash()) {
         const float effDashSpeed = dashPart_.speedUnitsPerSec * dashSpeedScale();
         const float effMaxDist = dashPart_.maxDistanceUnits * dashSpeedScale();
@@ -974,12 +990,34 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         position.x += dashDir_.x * stepDist;
         position.z += dashDir_.z * stepDist;
         dashDistTraveled_ += stepDist;
+        const float pelvisTarget = std::atan2(dashDir_.x, dashDir_.z);
+        pelvisYaw_ += wrapAngle(pelvisTarget - pelvisYaw_) * (1.0f - std::exp(-kPelvisTurnRate * dt));
+        pelvisYaw_ = wrapAngle(pelvisYaw_);
+        turningAround_ = false;
     } else if (speedScale() > 0.0f && Vector3LengthSqr(move) > 1e-6f) {
+        const float moveYaw = std::atan2(move.x, move.z);
+        const float moveDotFwd = move.x * std::sin(yaw) + move.z * std::cos(yaw);
+        const bool walkingBackward = (moveDotFwd < -0.35f);
+        const float pelvisTarget = walkingBackward ? wrapAngle(moveYaw + PI) : moveYaw;
+
+        const float prevPelvisYaw = pelvisYaw_;
+        pelvisYaw_ = robotMove::stepPelvisYaw(pelvisYaw_, pelvisTarget, dt, &pelvisTurnStep);
+
         float speed = build().speed * legTierSpeedScale_ * speedScale();
+        if (walkingBackward) speed *= robotMove::kBackwardWalkSpeedScale;
         if (crouching_) speed *= robotMove::kCrouchSpeedScale;
+        if (grounded_) {
+            speed *= robotMove::updateTurnaroundWalkScale(
+                turningAround_, prevPelvisYaw, pelvisYaw_, pelvisTarget);
+        } else {
+            turningAround_ = false;
+        }
         intendedSpeed = speed;
         position.x += move.x * intendedSpeed * dt;
         position.z += move.z * intendedSpeed * dt;
+    } else {
+        turningAround_ = false;
+        pelvisYaw_ = robotMove::stepPelvisYaw(pelvisYaw_, yaw, dt, &pelvisTurnStep);
     }
 
     // 4. Ground-height gate: ramp sides and deck rails wall off moves that
@@ -1034,24 +1072,18 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
         // target independently ahead of the torso within realistic shoulder ROM!
         float torsoTurnRate = 5.5f;
         switch (build().robotClass) {
-            case RobotClass::ScoutSR1: torsoTurnRate = 6.8f; break;
-            case RobotClass::Standard: torsoTurnRate = 5.5f; break;
-            case RobotClass::Heavy:    torsoTurnRate = 4.0f; break;
+            case RobotClass::ScoutSR1:  torsoTurnRate = 6.8f; break;
+            case RobotClass::Standard:  torsoTurnRate = 5.5f; break;
+            case RobotClass::SmallSR3:  torsoTurnRate = 4.5f; break;
+            case RobotClass::MediumMR1: torsoTurnRate = 5.2f; break;
+            case RobotClass::Heavy:     torsoTurnRate = 4.0f; break;
+            case RobotClass::MediumMR3: torsoTurnRate = 3.3f; break;
             case RobotClass::Large:    torsoTurnRate = 2.6f; break;
             case RobotClass::Titan:    torsoTurnRate = 1.9f; break;
         }
         yaw += wrapAngle(desiredYaw - yaw) * (1.0f - std::exp(-torsoTurnRate * dt));
         yaw = wrapAngle(yaw);
     }
-
-    float pelvisTarget = yaw;
-    if (dashing_) {
-        pelvisTarget = std::atan2(dashDir_.x, dashDir_.z);
-    } else if (Vector3LengthSqr(move) > 1e-6f) {
-        pelvisTarget = std::atan2(move.x, move.z);
-    }
-    pelvisYaw_ += wrapAngle(pelvisTarget - pelvisYaw_) * (1.0f - std::exp(-kPelvisTurnRate * dt));
-    pelvisYaw_ = wrapAngle(pelvisYaw_);
 
     // 5. Fuel + vertical physics + horizontal collision. Walking into a
     //    standing building piece grinds it; dashing obliterates it.
@@ -1171,6 +1203,23 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
             }
             rig.poseWalk(walkPhase_, dt, raiseBlend_, forwardWeight, strafeWeight,
                          strideScale);
+        } else if (!dashing_ && grounded_ && std::fabs(pelvisTurnStep) > 1e-4f) {
+            const float prevPhase = walkPhase_;
+            walkPhase_ += std::fabs(pelvisTurnStep) * 3.0f;
+            const int prevStep = static_cast<int>(std::floor((prevPhase + PI * 0.5f) / PI));
+            const int currStep = static_cast<int>(std::floor((walkPhase_ + PI * 0.5f) / PI));
+            if (currStep > prevStep && !footstepCallbacks_.empty()) {
+                const Vector3 footPos = rig.footWorld((currStep & 1) != 0);
+                for (auto& cb : footstepCallbacks_) cb(footPos);
+            }
+            if (walkPhase_ > 2.0f * PI * 1000.0f) {
+                walkPhase_ = std::fmod(walkPhase_, 2.0f * PI);
+            }
+            rig.poseWalk(walkPhase_, dt, raiseBlend_, 0.35f,
+                         pelvisTurnStep >= 0.0f ? 0.90f : -0.90f, 0.92f);
+            rig.swaggerRoll *= 1.45f;
+            rig.swaggerSway *= 1.45f;
+            rig.swaggerBob *= 1.45f;
         } else {
             rig.settleWalk(dt);
         }
@@ -1645,50 +1694,54 @@ void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapsho
 
     if (missileLock_.isLocked() && missileCooldownTimer_ <= 0.0f &&
         lockedSnap != nullptr && !missileCallbacks_.empty()) {
-        const bool useRight = rig.hasShoulderMissile(true);
-        MissileLaunchEvent ev{};
-        for (int t = 0; t < 3; ++t) {
-            ev.origins[t] = rig.missileMuzzleWorld(useRight, t);
-        }
         const Vector3 targetChest = Vector3Add(
             lockedSnap->position, Vector3{0.0f, lockedSnap->torsoHeight, 0.0f});
-        ev.target = lockedSnap->entity;
-        ev.targetPos = targetChest;
-        ev.targetAimHeight = lockedSnap->torsoHeight;
-
-        const Vector3 podCenter = ev.origins[1];
-        const bool directClear =
-            (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(podCenter, targetChest));
-        if (directClear) {
-            Vector3 d = Vector3Subtract(targetChest, podCenter);
-            ev.launchDirection = (Vector3LengthSqr(d) > 1e-6f)
-                                     ? Vector3Normalize(d)
-                                     : Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
-        } else {
-            // Building blocks direct line of sight: loft the 3-missile salvo upward
-            // at ~48 deg so it arcs cleanly over the building and homes onto the target!
-            Vector3 horiz{targetChest.x - podCenter.x, 0.0f, targetChest.z - podCenter.z};
-            const float hLen = Vector3Length(horiz);
-            if (hLen > 1e-4f) {
-                horiz = Vector3Scale(horiz, 1.0f / hLen);
-            } else {
-                horiz = Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
-            }
-            constexpr float kLoftPitch = 0.84f;  // ~48 deg upward arc over buildings
-            ev.launchDirection = Vector3Normalize(Vector3{
-                horiz.x * std::cos(kLoftPitch),
-                std::sin(kLoftPitch),
-                horiz.z * std::cos(kLoftPitch),
-            });
-        }
-
+        const bool mounts[2] = {rig.hasShoulderMissile(true), rig.hasShoulderMissile(false)};
         missileCooldownTimer_ =
             (partTiers_.shoulderMissile >= 2) ? RocketSystem::kMissileT2Cooldown
                                               : RocketSystem::kMissileCooldown;
         rig.shoulderMissileLoaded = false;
         missileLock_.reset();
-        for (const auto& cb : missileCallbacks_) {
-            cb(ev);
+
+        for (int sIdx = 0; sIdx < 2; ++sIdx) {
+            if (!mounts[sIdx]) continue;
+            const bool useRight = (sIdx == 0);
+            MissileLaunchEvent ev{};
+            for (int t = 0; t < 3; ++t) {
+                ev.origins[t] = rig.missileMuzzleWorld(useRight, t);
+            }
+            ev.target = lockedSnap->entity;
+            ev.targetPos = targetChest;
+            ev.targetAimHeight = lockedSnap->torsoHeight;
+
+            const Vector3 podCenter = ev.origins[1];
+            const bool directClear =
+                (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(podCenter, targetChest));
+            if (directClear) {
+                Vector3 d = Vector3Subtract(targetChest, podCenter);
+                ev.launchDirection = (Vector3LengthSqr(d) > 1e-6f)
+                                         ? Vector3Normalize(d)
+                                         : Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+            } else {
+                // Building blocks direct line of sight: loft the 3-missile salvo upward
+                // at ~48 deg so it arcs cleanly over the building and homes onto the target!
+                Vector3 horiz{targetChest.x - podCenter.x, 0.0f, targetChest.z - podCenter.z};
+                const float hLen = Vector3Length(horiz);
+                if (hLen > 1e-4f) {
+                    horiz = Vector3Scale(horiz, 1.0f / hLen);
+                } else {
+                    horiz = Vector3{std::sin(yaw), 0.0f, std::cos(yaw)};
+                }
+                constexpr float kLoftPitch = 0.84f;  // ~48 deg upward arc over buildings
+                ev.launchDirection = Vector3Normalize(Vector3{
+                    horiz.x * std::cos(kLoftPitch),
+                    std::sin(kLoftPitch),
+                    horiz.z * std::cos(kLoftPitch),
+                });
+            }
+            for (const auto& cb : missileCallbacks_) {
+                cb(ev);
+            }
         }
     }
 }
@@ -2022,12 +2075,15 @@ void AIRobot::fire() {
     const bool leftAlive = !parts[static_cast<int>(RobotPart::ArmL)].destroyed;
     const bool rightAlive = !parts[static_cast<int>(RobotPart::ArmR)].destroyed;
     const bool hasShoulderLasers = b.shoulderLasers && health > 0.0f;
+    const bool hasShoulderLaserLeft = b.shoulderLaserLeft && health > 0.0f;
+    const bool fireShoulderL = hasShoulderLasers || hasShoulderLaserLeft;
+    const bool fireShoulderR = hasShoulderLasers;
     const bool fireLeftSlot =
         singleTwoHanded ? false : (leftAlive && rig.handWeaponVisible[0]);
     const bool fireRightSlot =
         singleTwoHanded ? (rightAlive || leftAlive)
                         : (rightAlive && rig.handWeaponVisible[1]);
-    if (!fireLeftSlot && !fireRightSlot && !hasShoulderLasers) return;
+    if (!fireLeftSlot && !fireRightSlot && !fireShoulderL && !fireShoulderR) return;
 
     const float laserMult = powerCharge.damageMultiplierFor(ReactorChargeType::Laser);
     const int laserTier = powerCharge.tierFor(ReactorChargeType::Laser);
@@ -2040,8 +2096,14 @@ void AIRobot::fire() {
     }
     const Vector3 leftMuzzle = rig.muzzleWorld(true);
     const Vector3 rightMuzzle = rig.muzzleWorld(false);
+    const Vector3 shoulderLeftMuzzle =
+        hasShoulderLasers ? rig.muzzleShoulderWorld(true)
+                          : (hasShoulderLaserLeft ? rig.shoulderLaserLeftMuzzleWorld() : Vector3{});
     const Vector3 refMuzzle =
-        fireRightSlot ? rightMuzzle : (fireLeftSlot ? leftMuzzle : rig.muzzleShoulderWorld(false));
+        fireRightSlot ? rightMuzzle
+                      : (fireLeftSlot ? leftMuzzle
+                                      : (fireShoulderL ? shoulderLeftMuzzle
+                                                       : rig.muzzleShoulderWorld(false)));
     const Vector3 scatteredAim = scatterAimPoint(refMuzzle, aimTarget_, spreadScale);
     const LaserShot shot{
         leftMuzzle,
@@ -2050,10 +2112,10 @@ void AIRobot::fire() {
         this,
         fireLeftSlot,
         fireRightSlot,
-        hasShoulderLasers ? rig.muzzleShoulderWorld(true) : Vector3{},
+        shoulderLeftMuzzle,
         hasShoulderLasers ? rig.muzzleShoulderWorld(false) : Vector3{},
-        hasShoulderLasers,
-        hasShoulderLasers,
+        fireShoulderL,
+        fireShoulderR,
         b.weaponRange,
         b.weaponDamage * laserMult,
         handWeaponEnergyCost_,

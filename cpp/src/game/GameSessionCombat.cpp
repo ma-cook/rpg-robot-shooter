@@ -70,7 +70,16 @@ void Game::refreshFixtureLights(const Vector3& cameraPos) {
         const float bRadiusSq = bRadius * bRadius;
         const float bHystSq = (bRadius * LightingSystem::kLightHysteresis) *
                               (bRadius * LightingSystem::kLightHysteresis);
-        const bool underground = cameraPos.y < 1.5f;
+        // Only activate Central Basement interior lights when actually inside or
+        // beside the Central Basement — NEVER when standing at the bottom of a
+        // deep surface crater or inside the distant South Robot Base basement!
+        const bool inSouthBasement =
+            southMilitaryBase.hasBasement() &&
+            southMilitaryBase.inBasementHorizontalBounds(cameraPos.x, cameraPos.z, 18.0f);
+        const bool inCentralBasement =
+            !inSouthBasement &&
+            arena.inBasementHorizontalBounds(cameraPos.x, cameraPos.z, 18.0f);
+        const bool underground = inCentralBasement && cameraPos.y < 1.5f;
         const bool nearRamp = cameraPos.z <= -40.0f && cameraPos.z >= -146.0f &&
                               std::fabs(cameraPos.x - cityLayout.basement.rampX) <= 32.0f;
         for (size_t i = 0; i < cityLayout.basement.lights.size(); ++i) {
@@ -97,9 +106,11 @@ void Game::refreshFixtureLights(const Vector3& cameraPos) {
                                                 : Vector3{1.0f, 0.88f, 0.66f};
                 const float intensity = isEntrance ? 2.6f : 3.8f;
                 const float radius = isEntrance ? 18.0f : 36.0f;
+                // Keep reserved=false so ceiling lamps never evict or outrank
+                // robot headlights in the light pool or 12-slot screen tiles.
                 id = lighting.registerPointLight(
                     lp, tint, intensity, radius, /*flickers=*/false, 0,
-                    /*managed=*/true, /*lifetime=*/0.0f, /*reserved=*/underground);
+                    /*managed=*/true, /*lifetime=*/0.0f, /*reserved=*/false);
             }
         }
     }
@@ -827,11 +838,14 @@ void Game::onRobotDeath(Damageable& entity) {
     } else if (deadAi != nullptr) {
         WeaponSound destroySfx = WeaponSound::SmallRobotDestroyed;
         switch (deadAi->build().robotClass) {
-            case RobotClass::ScoutSR1: destroySfx = WeaponSound::SmallRobotDestroyed; break;
-            case RobotClass::Standard: destroySfx = WeaponSound::SmallRobotDestroyed; break;
-            case RobotClass::Heavy:    destroySfx = WeaponSound::MediumRobotDestroyed; break;
-            case RobotClass::Large:    destroySfx = WeaponSound::LargeRobotDestroyed; break;
-            case RobotClass::Titan:    destroySfx = WeaponSound::TitanRobotDestroyed; break;
+            case RobotClass::ScoutSR1:  destroySfx = WeaponSound::SmallRobotDestroyed; break;
+            case RobotClass::Standard:  destroySfx = WeaponSound::SmallRobotDestroyed; break;
+            case RobotClass::SmallSR3:  destroySfx = WeaponSound::SmallRobotDestroyed; break;
+            case RobotClass::MediumMR1: destroySfx = WeaponSound::MediumRobotDestroyed; break;
+            case RobotClass::Heavy:     destroySfx = WeaponSound::MediumRobotDestroyed; break;
+            case RobotClass::MediumMR3: destroySfx = WeaponSound::MediumRobotDestroyed; break;
+            case RobotClass::Large:     destroySfx = WeaponSound::LargeRobotDestroyed; break;
+            case RobotClass::Titan:     destroySfx = WeaponSound::TitanRobotDestroyed; break;
         }
         soundSystem.playWeapon(destroySfx, deadAi->position, false);
     }
@@ -932,8 +946,14 @@ void Game::handleFootstep(const Vector3& footPos, RobotClass cls, bool isPlayer)
             pitch = 1.06f; volumeScale = 0.90f; maxRange = 145.0f; break;
         case RobotClass::Standard:
             pitch = 1.00f; volumeScale = 1.00f; maxRange = 160.0f; break;
+        case RobotClass::SmallSR3:
+            pitch = 0.95f; volumeScale = 1.05f; maxRange = 175.0f; break;
+        case RobotClass::MediumMR1:
+            pitch = 0.94f; volumeScale = 1.04f; maxRange = 185.0f; break;
         case RobotClass::Heavy:
             pitch = 0.90f; volumeScale = 1.08f; maxRange = 195.0f; break;
+        case RobotClass::MediumMR3:
+            pitch = 0.85f; volumeScale = 1.12f; maxRange = 210.0f; break;
         case RobotClass::Large:
             pitch = 0.78f; volumeScale = 1.15f; maxRange = 250.0f; break;
         case RobotClass::Titan:
@@ -950,11 +970,14 @@ void Game::updateRobotMobilityAudio() {
 
     const auto thrusterPitchFor = [](RobotClass cls) -> float {
         switch (cls) {
-            case RobotClass::ScoutSR1: return 1.06f;
-            case RobotClass::Standard: return 1.00f;
-            case RobotClass::Heavy:    return 0.92f;
-            case RobotClass::Large:    return 0.84f;
-            case RobotClass::Titan:    return 0.76f;
+            case RobotClass::ScoutSR1:  return 1.06f;
+            case RobotClass::Standard:  return 1.00f;
+            case RobotClass::SmallSR3:  return 0.96f;
+            case RobotClass::MediumMR1: return 0.96f;
+            case RobotClass::Heavy:     return 0.92f;
+            case RobotClass::MediumMR3: return 0.88f;
+            case RobotClass::Large:     return 0.84f;
+            case RobotClass::Titan:     return 0.76f;
         }
         return 1.0f;
     };
@@ -1310,10 +1333,12 @@ bool Game::firePlayerMissiles() {
     if (!playerMissileLock_.isLocked() || playerMissileTargetAi_ == nullptr) return false;
     if (!damageSystem.isAlive(*playerMissileTargetAi_)) return false;
 
-    const bool useRight = mechLoadout.hasShoulderMissile(true);
+    const bool hasRight = mechLoadout.hasShoulderMissile(true);
+    const bool hasLeft = mechLoadout.hasShoulderMissile(false);
+    const bool primaryRight = hasRight;
     Vector3 origins[3]{};
     for (int t = 0; t < 3; ++t) {
-        origins[t] = player.rig.missileMuzzleWorld(useRight, t);
+        origins[t] = player.rig.missileMuzzleWorld(primaryRight, t);
     }
 
     // Launch along the player's current aim angle (horizontal when aiming flat,
@@ -1339,6 +1364,17 @@ bool Game::firePlayerMissiles() {
                                        /*isPlayer=*/true, missilePowerMult,
                                        missilePowerTier, mslT2)) {
         return false;
+    }
+    // Dual shoulder missile mounts (e.g. SR3) simultaneously fire the second shoulder pod!
+    if (hasRight && hasLeft) {
+        Vector3 leftOrigins[3]{};
+        for (int t = 0; t < 3; ++t) {
+            leftOrigins[t] = player.rig.missileMuzzleWorld(false, t);
+        }
+        rocketSystem.fireMissileSalvo(leftOrigins, launchDir, &player,
+                                      playerMissileTargetAi_, targetPos, targetH,
+                                      /*isPlayer=*/false, missilePowerMult,
+                                      missilePowerTier, mslT2);
     }
 
     player.rig.shoulderMissileLoaded = false;
@@ -1412,55 +1448,535 @@ void Game::fireRocket() {
 }
 
 void Game::drawPlayerJumpjet() const {
-    if (!player.jumpjetActive() || player.rig.jumpjetBlend <= 0.01f) return;
-
-    const float strength = player.rig.jumpjetBlend;
-    for (const bool left : {true, false}) {
-        const Vector3 nozzle = player.rig.footWorld(left);
-        const float flicker =
-            0.82f + 0.12f * std::sin(jetFlamePhase_ * 37.0f + (left ? 0.0f : 1.9f)) +
-            0.06f * std::sin(jetFlamePhase_ * 61.0f + (left ? 2.4f : 0.7f));
-        const float length = (0.55f + 0.45f * flicker) * (0.55f + 0.45f * strength);
-        const float width = 0.22f * (0.75f + 0.25f * strength);
-
-        lighting.drawCube(
-            Vector3{nozzle.x, nozzle.y - length * 0.5f + 0.10f, nozzle.z},
-            Vector3{width, length, width}, ColorHex(0xff6a12), 0.0f, true, 1.35f);
-        lighting.drawCube(
-            Vector3{nozzle.x, nozzle.y - length * 0.72f + 0.10f, nozzle.z},
-            Vector3{width * 0.56f, length * 0.52f, width * 0.56f}, ColorHex(0xffe08a),
-            0.0f, true, 1.8f);
+    // Emissive nozzle-bell interior ignition cores in the lit world pass; the
+    // full multi-layered volumetric plasma cones, Mach shock diamonds, ground
+    // downwash rings, and exhaust particles render in drawThrusterEffects().
+    const auto emitNozzleCores = [&](const RobotRig& rig) {
+        const float strength = rig.jumpjetBlend;
+        if (strength <= 0.02f) return;
+        const float s = std::max(0.75f, rig.build().legHeight / 2.98f);
+        const float rFoot = 0.16f * s * (0.75f + 0.25f * strength);
+        const float rPack = 0.20f * s * (0.75f + 0.25f * strength);
+        for (const bool left : {true, false}) {
+            if (!rig.legDestroyed[left ? 0 : 1]) {
+                const Vector3 foot = rig.footWorld(left);
+                lighting.drawCube(Vector3{foot.x, foot.y - 0.08f * s, foot.z},
+                                  Vector3{rFoot, rFoot * 0.85f, rFoot},
+                                  ColorHex(0xfff4c8), 0.0f, true, 1.95f);
+            }
+            const Vector3 pack = rig.backThrusterWorld(left);
+            lighting.drawCube(pack, Vector3{rPack, rPack, rPack},
+                              ColorHex(0xfff2be), rig.yaw, true, 2.0f);
+        }
+    };
+    if (player.jumpjetActive() || player.rig.jumpjetBlend > 0.02f) {
+        emitNozzleCores(player.rig);
+    }
+    for (const VisibleRobotRef& vr : visibleRobotsScratch_) {
+        if (vr.robot != nullptr &&
+            (vr.robot->jumpjetActive() || vr.robot->rig.jumpjetBlend > 0.02f)) {
+            emitNozzleCores(vr.robot->rig);
+        }
     }
 }
 
 void Game::drawDashTrails() const {
-    const float time = lighting.time();
-    const auto trail = [&](const RobotRig& rig, const Vector3& dashDir) {
+    // Emissive nozzle ignition cores for dashing robots; the full afterburner
+    // plumes, Mach shock diamonds, kinetic shockwave rings, aerodynamic
+    // slipstream ribbons, and trailing spark/smoke wake render in drawThrusterEffects().
+    const auto emitDashCores = [&](const RobotRig& rig) {
         const float strength = rig.dashBlend;
-        if (strength <= 0.05f || Vector3LengthSqr(dashDir) < 1e-6f) return;
-        const Vector3 back = Vector3Normalize(Vector3{-dashDir.x, 0.0f, -dashDir.z});
-        const float yaw = std::atan2(back.x, back.z);
+        if (strength <= 0.05f) return;
+        const float s = std::max(0.75f, rig.build().legHeight / 2.98f);
+        const bool scoutTint = (rig.build().robotClass == RobotClass::ScoutSR1 ||
+                                rig.build().robotClass == RobotClass::MediumMR1);
+        const Color coreCol = scoutTint ? ColorHex(0xc8f6ff) : ColorHex(0xffeec4);
+        const float rPack = 0.22f * s * (0.75f + 0.25f * strength);
         for (const bool left : {true, false}) {
-            const Vector3 nozzle = rig.footWorld(left);
-            const float flicker =
-                0.85f + 0.14f * std::sin(time * 43.0f + (left ? 0.0f : 1.7f)) +
-                0.07f * std::sin(time * 71.0f + (left ? 2.6f : 0.9f));
-            const float length = (1.1f + 0.7f * flicker) * strength;
-            const float width = 0.20f + 0.06f * strength;
-            const Vector3 center = Vector3Add(
-                nozzle, Vector3Scale(back, length * 0.5f + 0.25f));
-            // Outer plume + hot core, laid horizontally behind the foot.
-            lighting.drawCube(Vector3{center.x, center.y - 0.06f, center.z},
-                              Vector3{width, width, length}, ColorHex(0xff6a12),
-                              yaw, true, 1.3f);
-            lighting.drawCube(Vector3{center.x, center.y - 0.06f, center.z},
-                              Vector3{width * 0.55f, width * 0.55f, length * 0.72f},
-                              ColorHex(0xffe08a), yaw, true, 1.75f);
+            lighting.drawCube(rig.backThrusterWorld(left),
+                              Vector3{rPack, rPack, rPack}, coreCol, rig.yaw, true, 2.1f);
         }
     };
-    if (player.dashing()) trail(player.rig, player.dashDirection());
-    for (const auto& robot : aiRobots) {
-        if (robot->dashing()) trail(robot->rig, robot->dashDirection());
+    if (player.dashing() || player.rig.dashBlend > 0.05f) emitDashCores(player.rig);
+    for (const VisibleRobotRef& vr : visibleRobotsScratch_) {
+        if (vr.robot != nullptr &&
+            (vr.robot->dashing() || vr.robot->rig.dashBlend > 0.05f)) {
+            emitDashCores(vr.robot->rig);
+        }
+    }
+}
+
+void Game::updateThrusterVfx(float dt) {
+    if (dt <= 0.0f) return;
+
+    auto nextRand = [&]() -> float {
+        thrusterVfxRng_ ^= thrusterVfxRng_ << 13;
+        thrusterVfxRng_ ^= thrusterVfxRng_ >> 17;
+        thrusterVfxRng_ ^= thrusterVfxRng_ << 5;
+        return static_cast<float>(thrusterVfxRng_ & 0xFFFFu) / 65535.0f;
+    };
+    auto randRange = [&](float lo, float hi) -> float {
+        return lo + (hi - lo) * nextRand();
+    };
+    auto spawnParticle = [&](const Vector3& pos, const Vector3& vel, float life,
+                             float startR, float endR, Color col, bool additive) {
+        ThrusterParticle& p = thrusterParticles_[thrusterParticleCursor_];
+        thrusterParticleCursor_ = (thrusterParticleCursor_ + 1u) % kMaxThrusterParticles;
+        p.pos = pos;
+        p.vel = vel;
+        p.age = 0.0f;
+        p.life = life;
+        p.startRadius = startR;
+        p.endRadius = endR;
+        p.color = col;
+        p.additive = additive;
+    };
+
+    // 1. Advance active thruster sparks, plasma embers, and smoke/dust puffs.
+    for (ThrusterParticle& p : thrusterParticles_) {
+        if (p.life <= 0.0f || p.age >= p.life) continue;
+        p.age += dt;
+        const float drag = p.additive ? std::exp(-2.8f * dt) : std::exp(-4.2f * dt);
+        p.vel = Vector3Scale(p.vel, drag);
+        if (!p.additive) {
+            p.vel.y += 1.6f * dt;  // warm exhaust vapor rises gently
+        } else {
+            p.vel.y -= 5.5f * dt;  // hot metallic sparks arc slightly under gravity
+        }
+        p.pos = Vector3Add(p.pos, Vector3Scale(p.vel, dt));
+    }
+
+    // 2. Dynamic flickering thruster point light on the player robot when jetting/dashing.
+    const bool pJet = playerAlive() && player.jumpjetActive();
+    const bool pDash = playerAlive() && player.dashing();
+    if (pJet || pDash) {
+        const Vector3 backCenter = Vector3Scale(
+            Vector3Add(player.rig.backThrusterWorld(true),
+                       player.rig.backThrusterWorld(false)),
+            0.5f);
+        const float flick = 0.86f + 0.14f * std::sin(jetFlamePhase_ * 49.0f) +
+                            0.08f * std::cos(jetFlamePhase_ * 83.0f);
+        const bool scoutTint = (player.rig.build().robotClass == RobotClass::ScoutSR1);
+        const Vector3 col = pDash
+            ? (scoutTint ? Vector3{0.42f, 0.88f, 1.0f} : Vector3{1.0f, 0.62f, 0.24f})
+            : Vector3{1.0f, 0.56f, 0.18f};
+        const float intensity = (pDash ? 4.8f : 4.0f) * flick;
+        const float radius = pDash ? 18.0f : 15.0f;
+        if (playerThrusterLightId_ >= 0) {
+            lighting.unregisterPointLight(playerThrusterLightId_);
+            playerThrusterLightId_ = -1;
+        }
+        playerThrusterLightId_ = lighting.registerPointLight(
+            backCenter, col, intensity, radius, /*flicker=*/false, 0,
+            /*managed=*/true, /*reserved=*/false);
+    } else if (playerThrusterLightId_ >= 0) {
+        lighting.unregisterPointLight(playerThrusterLightId_);
+        playerThrusterLightId_ = -1;
+    }
+
+    // 3. Emit fresh sparks, embers, exhaust vapor, and ground downwash dust at ~60 Hz.
+    thrusterEmitAccum_ += dt;
+    constexpr float kEmitStep = 1.0f / 60.0f;
+    int emitTicks = 0;
+    while (thrusterEmitAccum_ >= kEmitStep && emitTicks < 3) {
+        thrusterEmitAccum_ -= kEmitStep;
+        ++emitTicks;
+
+        auto emitForRobot = [&](const RobotRig& rig, bool jetting, bool dashing,
+                                const Vector3& dashDir, const Vector3& pos) {
+            const float s = std::max(0.75f, rig.build().legHeight / 2.98f);
+            const bool scoutTint = (rig.build().robotClass == RobotClass::ScoutSR1 ||
+                                    rig.build().robotClass == RobotClass::MediumMR1);
+            const float sinY = std::sin(rig.yaw);
+            const float cosY = std::cos(rig.yaw);
+
+            if (jetting) {
+                for (const bool left : {true, false}) {
+                    // Backpack downward-aft plasma sparks + exhaust smoke puffs.
+                    const Vector3 pack = rig.backThrusterWorld(left);
+                    const Vector3 jetDir = Vector3Normalize(
+                        Vector3{-sinY * 0.34f, -0.94f, -cosY * 0.34f});
+                    const Vector3 jitter{randRange(-1.8f, 1.8f), randRange(-1.2f, 0.5f),
+                                         randRange(-1.8f, 1.8f)};
+                    spawnParticle(
+                        pack,
+                        Vector3Add(Vector3Scale(jetDir, randRange(13.0f, 20.0f) * s), jitter),
+                        randRange(0.22f, 0.42f), 0.11f * s, 0.02f * s,
+                        (nextRand() < 0.35f) ? Color{255, 240, 175, 255}
+                                             : Color{255, 134, 34, 255},
+                        true);
+                    if (nextRand() < 0.55f) {
+                        spawnParticle(
+                            Vector3Add(pack, Vector3Scale(jetDir, 0.7f * s)),
+                            Vector3Add(Vector3Scale(jetDir, randRange(5.5f, 9.0f) * s),
+                                       Vector3{randRange(-1.4f, 1.4f), 0.0f, randRange(-1.4f, 1.4f)}),
+                            randRange(0.38f, 0.65f), 0.18f * s, 0.72f * s,
+                            Color{130, 126, 122, 105}, false);
+                    }
+                    // Foot thruster sparks.
+                    if (!rig.legDestroyed[left ? 0 : 1] && nextRand() < 0.65f) {
+                        const Vector3 foot = rig.footWorld(left);
+                        spawnParticle(
+                            foot,
+                            Vector3{randRange(-2.4f, 2.4f), randRange(-15.0f, -9.5f) * s,
+                                    randRange(-2.4f, 2.4f)},
+                            randRange(0.18f, 0.34f), 0.09f * s, 0.02f * s,
+                            Color{255, 175, 64, 255}, true);
+                    }
+                }
+                // Ground downwash dust ring puffs when hovering within 14u of the surface.
+                const float groundY = arena.inBasementHorizontalBounds(pos.x, pos.z, 2.0f) && pos.y < -0.45f
+                    ? arena.basementGroundHeight(pos, pos.y, 0.5f, nullptr)
+                    : arena.terrainGroundHeight(pos);
+                const float hAbove = pos.y - groundY;
+                if (hAbove >= -0.3f && hAbove < 14.0f * s) {
+                    const float a = randRange(0.0f, 2.0f * PI);
+                    const float ringR = (0.7f + 0.16f * std::max(0.0f, hAbove)) * s;
+                    const float outSpeed = randRange(6.5f, 12.5f) * s;
+                    spawnParticle(
+                        Vector3{pos.x + std::cos(a) * ringR, groundY + 0.18f,
+                                pos.z + std::sin(a) * ringR},
+                        Vector3{std::cos(a) * outSpeed, randRange(0.6f, 2.2f),
+                                std::sin(a) * outSpeed},
+                        randRange(0.35f, 0.62f), 0.24f * s, 0.92f * s,
+                        Color{156, 140, 118, 92}, false);
+                }
+            }
+
+            if (dashing && Vector3LengthSqr(dashDir) > 1e-6f) {
+                const Vector3 back = Vector3Normalize(Vector3{-dashDir.x, 0.0f, -dashDir.z});
+                const Color hotCol = scoutTint ? Color{110, 232, 255, 255}
+                                               : Color{255, 162, 52, 255};
+                const Color coreSpark = scoutTint ? Color{225, 252, 255, 255}
+                                                  : Color{255, 242, 185, 255};
+                for (const bool left : {true, false}) {
+                    const Vector3 pack = rig.backThrusterWorld(left);
+                    const Vector3 spread{randRange(-2.2f, 2.2f), randRange(-1.4f, 1.8f),
+                                         randRange(-2.2f, 2.2f)};
+                    spawnParticle(
+                        pack,
+                        Vector3Add(Vector3Scale(back, randRange(16.0f, 26.0f) * s), spread),
+                        randRange(0.20f, 0.42f), 0.12f * s, 0.02f * s,
+                        (nextRand() < 0.42f) ? coreSpark : hotCol, true);
+                    if (nextRand() < 0.60f) {
+                        spawnParticle(
+                            Vector3Add(pack, Vector3Scale(back, 0.9f * s)),
+                            Vector3Add(Vector3Scale(back, randRange(5.0f, 10.0f) * s),
+                                       Vector3{randRange(-1.5f, 1.5f), randRange(0.2f, 1.6f),
+                                               randRange(-1.5f, 1.5f)}),
+                            randRange(0.32f, 0.56f), 0.20f * s, 0.78f * s,
+                            scoutTint ? Color{110, 152, 176, 86} : Color{134, 128, 120, 96},
+                            false);
+                    }
+                    if (!rig.legDestroyed[left ? 0 : 1] && nextRand() < 0.70f) {
+                        const Vector3 foot = rig.footWorld(left);
+                        spawnParticle(
+                            foot,
+                            Vector3Add(Vector3Scale(back, randRange(12.0f, 21.0f) * s),
+                                       Vector3{randRange(-1.6f, 1.6f), randRange(0.0f, 1.5f),
+                                               randRange(-1.6f, 1.6f)}),
+                            randRange(0.18f, 0.36f), 0.10f * s, 0.02f * s,
+                            hotCol, true);
+                    }
+                }
+            }
+        };
+
+        if (playerAlive() && (player.jumpjetActive() || player.dashing())) {
+            emitForRobot(player.rig, player.jumpjetActive(), player.dashing(),
+                         player.dashDirection(), player.position);
+        }
+        const float maxDistSq = 180.0f * 180.0f;
+        for (const auto& robot : aiRobots) {
+            if (!robot || !robot->rig.visible) continue;
+            if (!robot->jumpjetActive() && !robot->dashing()) continue;
+            if (Vector3DistanceSqr(camera.position, robot->position) > maxDistSq) continue;
+            emitForRobot(robot->rig, robot->jumpjetActive(), robot->dashing(),
+                         robot->dashDirection(), robot->position);
+        }
+    }
+}
+
+void Game::drawThrusterEffects() const {
+    const float time = lighting.time();
+
+    // Helper: draw one multi-layered aerodynamic rocket-plume (nozzle throat ->
+    // expansion bulge -> razor-sharp tapered plasma cone + Mach shock diamonds).
+    const auto drawPlasmaPlume = [&](const Vector3& origin, const Vector3& dirUnit,
+                                     float length, float baseRadius,
+                                     Color outerCol, Color midCol, Color coreCol,
+                                     float phaseSeed) {
+        if (length <= 0.05f || baseRadius <= 0.01f) return;
+        const float flick =
+            0.86f + 0.10f * std::sin(time * 47.0f + phaseSeed) +
+            0.06f * std::sin(time * 83.0f + phaseSeed * 1.7f);
+        const float effLen = length * flick;
+        const Vector3 bulgePt = Vector3Add(origin, Vector3Scale(dirUnit, effLen * 0.16f));
+        const Vector3 tipOuter = Vector3Add(origin, Vector3Scale(dirUnit, effLen));
+        const Vector3 tipMid = Vector3Add(origin, Vector3Scale(dirUnit, effLen * 0.78f));
+        const Vector3 tipCore = Vector3Add(origin, Vector3Scale(dirUnit, effLen * 0.46f));
+
+        // 1. Sleek nozzle expansion bell -> sharp tapered outer heat envelope.
+        DrawCylinderEx(origin, bulgePt, baseRadius * 0.58f, baseRadius * 1.02f, 14, outerCol);
+        DrawCylinderEx(bulgePt, tipOuter, baseRadius * 1.02f, baseRadius * 0.04f, 14, outerCol);
+        // 2. Luminous mid plasma cone.
+        DrawCylinderEx(origin, bulgePt, baseRadius * 0.42f, baseRadius * 0.66f, 12, midCol);
+        DrawCylinderEx(bulgePt, tipMid, baseRadius * 0.66f, baseRadius * 0.02f, 12, midCol);
+        // 3. Superheated white-cyan inner throat lance + nozzle core flare.
+        DrawCylinderEx(origin, tipCore, baseRadius * 0.34f, baseRadius * 0.01f, 10, coreCol);
+        DrawSphereEx(origin, baseRadius * 0.48f, 8, 8, coreCol);
+
+        // 4. Supersonic Mach shock diamonds pulsing down the exhaust jet.
+        const float pulseShift = 0.03f * std::sin(time * 65.0f + phaseSeed);
+        for (int d = 0; d < 3; ++d) {
+            const float t = 0.22f + static_cast<float>(d) * 0.22f + pulseShift;
+            const float scaleD = 1.0f - static_cast<float>(d) * 0.24f;
+            const Vector3 dPos = Vector3Add(origin, Vector3Scale(dirUnit, effLen * t));
+            DrawSphereEx(dPos, baseRadius * 0.34f * scaleD, 8, 8, coreCol);
+        }
+    };
+
+    // Helper: draw a glowing hollow kinetic shockwave ring perpendicular to `axisUnit`.
+    const auto drawShockRing = [&](const Vector3& center, const Vector3& axisUnit,
+                                   float radius, float tubeThickness, Color col) {
+        const Vector3 upRef = (std::fabs(axisUnit.y) < 0.92f)
+                                  ? Vector3{0.0f, 1.0f, 0.0f}
+                                  : Vector3{1.0f, 0.0f, 0.0f};
+        const Vector3 u = Vector3Normalize(Vector3CrossProduct(axisUnit, upRef));
+        const Vector3 v = Vector3Normalize(Vector3CrossProduct(axisUnit, u));
+        constexpr int kSegs = 24;
+        for (int i = 0; i < kSegs; ++i) {
+            const float a0 = (2.0f * PI * static_cast<float>(i)) / static_cast<float>(kSegs);
+            const float a1 = (2.0f * PI * static_cast<float>(i + 1)) / static_cast<float>(kSegs);
+            const Vector3 p0 = Vector3Add(
+                center, Vector3Add(Vector3Scale(u, std::cos(a0) * radius),
+                                   Vector3Scale(v, std::sin(a0) * radius)));
+            const Vector3 p1 = Vector3Add(
+                center, Vector3Add(Vector3Scale(u, std::cos(a1) * radius),
+                                   Vector3Scale(v, std::sin(a1) * radius)));
+            DrawCylinderEx(p0, p1, tubeThickness, tubeThickness, 5, col);
+        }
+    };
+
+    // Pass A: Translucent exhaust smoke & ground downwash dust puffs (BLEND_ALPHA).
+    BeginBlendMode(BLEND_ALPHA);
+    rlDisableDepthMask();
+    for (const ThrusterParticle& p : thrusterParticles_) {
+        if (p.additive || p.life <= 0.0f || p.age >= p.life) continue;
+        const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
+        const float rad = p.startRadius + (p.endRadius - p.startRadius) * t;
+        const float alpha = (1.0f - t) * (1.0f - t);
+        Color col = p.color;
+        col.a = static_cast<unsigned char>(std::clamp(col.a * alpha, 0.0f, 255.0f));
+        if (col.a > 2) {
+            DrawSphereEx(p.pos, rad, 6, 6, col);
+        }
+    }
+    rlEnableDepthMask();
+    EndBlendMode();
+
+    // Pass B: Additive volumetric plasma plumes, Mach diamonds, kinetic dash
+    // shockwave rings, slipstream streaks, ground wash rings, and hot sparks.
+    BeginBlendMode(BLEND_ADDITIVE);
+    rlDisableDepthMask();
+
+    const auto renderRobotThrusters = [&](const RobotRig& rig, const Vector3& pos,
+                                          bool jetActive, bool dashActive,
+                                          const Vector3& dashDir) {
+        const float s = std::max(0.75f, rig.build().legHeight / 2.98f);
+        const bool scoutTint = (rig.build().robotClass == RobotClass::ScoutSR1 ||
+                                rig.build().robotClass == RobotClass::MediumMR1);
+        const float sinY = std::sin(rig.yaw);
+        const float cosY = std::cos(rig.yaw);
+
+        // --- 1. Detailed Jump Jet Plumes (twin backpack + twin foot thrusters + ground wash) ---
+        if (jetActive || rig.jumpjetBlend > 0.02f) {
+            const float str = std::max(jetActive ? 0.45f : 0.0f, rig.jumpjetBlend);
+            const Color outerJet{255, 86, 18, static_cast<unsigned char>(115 * str)};
+            const Color midJet{255, 174, 48, static_cast<unsigned char>(185 * str)};
+            const Color coreJet{210, 246, 255, static_cast<unsigned char>(235 * str)};
+            const Vector3 packDir = Vector3Normalize(
+                Vector3{-sinY * 0.34f, -0.94f, -cosY * 0.34f});
+
+            for (const bool left : {true, false}) {
+                const float seed = left ? 0.0f : 2.15f;
+                drawPlasmaPlume(rig.backThrusterWorld(left), packDir,
+                                (1.85f + 0.95f * str) * s, 0.25f * s * (0.75f + 0.25f * str),
+                                outerJet, midJet, coreJet, seed);
+                if (!rig.legDestroyed[left ? 0 : 1]) {
+                    drawPlasmaPlume(rig.footWorld(left), Vector3{0.0f, -1.0f, 0.0f},
+                                    (1.25f + 0.70f * str) * s, 0.19f * s * (0.75f + 0.25f * str),
+                                    outerJet, midJet, coreJet, seed + 1.1f);
+                }
+            }
+
+            // Ground downwash thermal blast rings when hovering close to the floor.
+            const float groundY =
+                (arena.inBasementHorizontalBounds(pos.x, pos.z, 2.0f) && pos.y < -0.45f)
+                    ? arena.basementGroundHeight(pos, pos.y, 0.5f, nullptr)
+                    : arena.terrainGroundHeight(pos);
+            const float hAbove = pos.y - groundY;
+            if (hAbove >= -0.25f && hAbove < 14.0f * s) {
+                const float proximity = 1.0f - std::clamp(hAbove / (14.0f * s), 0.0f, 1.0f);
+                const float wave = std::fmod(time * 2.8f, 1.0f);
+                const Vector3 washCenter{pos.x, groundY + 0.10f, pos.z};
+                drawShockRing(washCenter, Vector3{0.0f, 1.0f, 0.0f},
+                              (0.95f + wave * 2.4f) * s, 0.09f * s * proximity,
+                              Color{255, 146, 44,
+                                    static_cast<unsigned char>(125 * proximity * (1.0f - wave) * str)});
+                drawShockRing(washCenter, Vector3{0.0f, 1.0f, 0.0f},
+                              (0.65f + std::fmod(wave + 0.5f, 1.0f) * 2.1f) * s,
+                              0.07f * s * proximity,
+                              Color{255, 212, 110,
+                                    static_cast<unsigned char>(95 * proximity * str)});
+            }
+        }
+
+        // --- 2. Detailed Dash Afterburners, Kinetic Shockwave Rings & Slipstream Ribbons ---
+        if ((dashActive || rig.dashBlend > 0.05f) && Vector3LengthSqr(dashDir) > 1e-6f) {
+            const float str = rig.dashBlend;
+            const Vector3 back = Vector3Normalize(Vector3{-dashDir.x, 0.0f, -dashDir.z});
+            const Vector3 rightVec{-back.z, 0.0f, back.x};
+            const Color outerDash = scoutTint
+                ? Color{38, 168, 255, static_cast<unsigned char>(125 * str)}
+                : Color{255, 92, 22, static_cast<unsigned char>(125 * str)};
+            const Color midDash = scoutTint
+                ? Color{112, 232, 255, static_cast<unsigned char>(195 * str)}
+                : Color{255, 182, 58, static_cast<unsigned char>(195 * str)};
+            const Color coreDash = scoutTint
+                ? Color{236, 254, 255, static_cast<unsigned char>(245 * str)}
+                : Color{225, 248, 255, static_cast<unsigned char>(240 * str)};
+
+            for (const bool left : {true, false}) {
+                const float seed = left ? 0.4f : 2.9f;
+                drawPlasmaPlume(rig.backThrusterWorld(left), back,
+                                (2.65f + 1.45f * str) * s, 0.28f * s * (0.75f + 0.25f * str),
+                                outerDash, midDash, coreDash, seed);
+                if (!rig.legDestroyed[left ? 0 : 1]) {
+                    drawPlasmaPlume(rig.footWorld(left), back,
+                                    (1.85f + 1.15f * str) * s, 0.21f * s * (0.75f + 0.25f * str),
+                                    outerDash, midDash, coreDash, seed + 1.3f);
+                }
+            }
+
+            // 3 concentric expanding kinetic shockwave rings trailing aft of the torso.
+            const Vector3 torsoCenter = Vector3Add(
+                pos, Vector3{0.0f, rig.build().torsoTopY * 0.88f, 0.0f});
+            const float ringCycle = std::fmod(time * 5.2f, 1.0f);
+            for (int rIdx = 0; rIdx < 3; ++rIdx) {
+                const float frac = std::fmod(ringCycle + static_cast<float>(rIdx) / 3.0f, 1.0f);
+                const Vector3 rPos = Vector3Add(
+                    torsoCenter, Vector3Scale(back, (0.9f + frac * 4.4f) * s));
+                const float ringRad = (0.75f + frac * 1.65f) * s;
+                const float ringAlpha = (1.0f - frac) * str;
+                const Color rCol = scoutTint
+                    ? Color{102, 234, 255, static_cast<unsigned char>(150 * ringAlpha)}
+                    : Color{255, 194, 96, static_cast<unsigned char>(140 * ringAlpha)};
+                drawShockRing(rPos, back, ringRad, 0.065f * s * (1.0f - 0.5f * frac), rCol);
+            }
+
+            // 4 aerodynamic glowing slipstream ribbons streaming off shoulders & hips.
+            const float heights[2] = {rig.build().shoulderY, rig.build().legHeight * 0.92f};
+            const float latOff = rig.build().shoulderX * 1.05f;
+            const Color ribbonCol = scoutTint
+                ? Color{150, 242, 255, static_cast<unsigned char>(135 * str)}
+                : Color{190, 236, 255, static_cast<unsigned char>(120 * str)};
+            for (int h = 0; h < 2; ++h) {
+                for (const float side : {-1.0f, 1.0f}) {
+                    const Vector3 p0 = Vector3Add(
+                        Vector3{pos.x, pos.y + heights[h], pos.z},
+                        Vector3Add(Vector3Scale(rightVec, side * latOff),
+                                   Vector3Scale(back, 0.35f * s)));
+                    const Vector3 p1 = Vector3Add(
+                        p0, Vector3Scale(back, (3.2f + 1.8f * str) * s));
+                    DrawCylinderEx(p0, p1, 0.048f * s, 0.008f * s, 5, ribbonCol);
+                }
+            }
+        }
+    };
+
+    if (playerAlive() && (player.jumpjetActive() || player.rig.jumpjetBlend > 0.02f ||
+                          player.dashing() || player.rig.dashBlend > 0.05f)) {
+        renderRobotThrusters(player.rig, player.position,
+                             player.jumpjetActive(), player.dashing(),
+                             player.dashDirection());
+    }
+    for (const VisibleRobotRef& vr : visibleRobotsScratch_) {
+        if (vr.robot == nullptr) continue;
+        const AIRobot& bot = *vr.robot;
+        if (bot.jumpjetActive() || bot.rig.jumpjetBlend > 0.02f ||
+            bot.dashing() || bot.rig.dashBlend > 0.05f) {
+            renderRobotThrusters(bot.rig, bot.position,
+                                 bot.jumpjetActive(), bot.dashing(),
+                                 bot.dashDirection());
+        }
+    }
+
+    // Additive glowing sparks & plasma embers from the thruster particle pool.
+    for (const ThrusterParticle& p : thrusterParticles_) {
+        if (!p.additive || p.life <= 0.0f || p.age >= p.life) continue;
+        const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
+        const float rad = p.startRadius + (p.endRadius - p.startRadius) * t;
+        const float alpha = 1.0f - t;
+        Color col = p.color;
+        col.a = static_cast<unsigned char>(std::clamp(col.a * alpha, 0.0f, 255.0f));
+        if (col.a <= 2) continue;
+        // Elongated velocity-aligned spark streak!
+        const Vector3 tail = Vector3Subtract(p.pos, Vector3Scale(p.vel, 0.022f));
+        DrawCylinderEx(p.pos, tail, rad, rad * 0.25f, 5, col);
+    }
+
+    rlEnableDepthMask();
+    EndBlendMode();
+}
+
+void Game::drawFirstPersonMobilityOverlay() const {
+    if (!cameraController.firstPerson || spectating_ || !playerAlive() || gameOver) return;
+    const float sw = static_cast<float>(GetScreenWidth());
+    const float sh = static_cast<float>(GetScreenHeight());
+    const Vector2 center{sw * 0.5f, sh * 0.5f};
+    const float time = lighting.time();
+
+    // 1. First-person kinetic radial speed lines while dashing.
+    const float dashStr = player.rig.dashBlend;
+    if (player.dashing() && dashStr > 0.08f) {
+        const bool scoutTint = (player.rig.build().robotClass == RobotClass::ScoutSR1);
+        const Color streakBase = scoutTint ? Color{110, 236, 255, 255}
+                                           : Color{180, 232, 255, 255};
+        const float maxR = std::hypot(center.x, center.y);
+        constexpr int kLineCount = 26;
+        for (int i = 0; i < kLineCount; ++i) {
+            const float fi = static_cast<float>(i);
+            const float angle = (2.0f * PI * fi) / static_cast<float>(kLineCount) +
+                                0.04f * std::sin(time * 24.0f + fi * 1.7f);
+            const float pulse = std::fmod(time * 6.5f + fi * 0.37f, 1.0f);
+            const float r0 = maxR * (0.64f + 0.16f * pulse);
+            const float r1 = maxR * (0.86f + 0.18f * pulse);
+            const Vector2 p0{center.x + std::cos(angle) * r0,
+                             center.y + std::sin(angle) * r0};
+            const Vector2 p1{center.x + std::cos(angle) * r1,
+                             center.y + std::sin(angle) * r1};
+            const float a = dashStr * (0.28f + 0.42f * (1.0f - pulse));
+            DrawLineEx(p0, p1, 1.8f + 1.4f * (1.0f - pulse), Fade(streakBase, a));
+        }
+    }
+
+    // 2. Subtle warm rising thermal updraft streaks along far screen edges during jumpjets.
+    const float jetStr = player.rig.jumpjetBlend;
+    if (player.jumpjetActive() && jetStr > 0.08f) {
+        constexpr int kUpdraftCount = 12;
+        for (int i = 0; i < kUpdraftCount; ++i) {
+            const float fi = static_cast<float>(i);
+            const bool leftEdge = (i % 2 == 0);
+            const float edgeX = leftEdge ? (16.0f + std::fmod(fi * 23.0f, 68.0f))
+                                         : (sw - 16.0f - std::fmod(fi * 23.0f, 68.0f));
+            const float flow = std::fmod(time * 2.4f + fi * 0.29f, 1.0f);
+            const float y0 = sh * (1.0f - flow);
+            const float y1 = y0 + 48.0f + 36.0f * jetStr;
+            const float a = jetStr * 0.34f * std::sin(PI * flow);
+            DrawLineEx(Vector2{edgeX, y0}, Vector2{edgeX, y1}, 2.0f,
+                       Fade(Color{255, 174, 72, 255}, a));
+        }
     }
 }
 
@@ -1530,7 +2046,7 @@ void Game::updateReactorPowerCharges(float dt) {
     for (const auto& botPtr : aiRobots) {
         AIRobot& bot = *botPtr;
         bot.powerCharge.update(dt);
-        if (!damageSystem.isAlive(bot) || !anyReactors) {
+        if (!damageSystem.isAlive(bot) || !anyReactors || !bot.allowReactorCharge()) {
             bot.powerCharge.clearChannel();
             bot.setReactorSeekTarget(std::nullopt);
             continue;
@@ -1597,11 +2113,19 @@ void Game::beginOpeningBreachSequence() {
     openingDoorsExploded_ = false;
     openingSurgeElapsed_ = 0.0f;
     openingDoorBlastFxTimer_ = 0.0f;
+    openingPostBlastElapsed_ = 0.0f;
     openingBreachRobots_ = {nullptr, nullptr};
+    breachVoiceStage_ = 0;
+    breachVoiceTimer_ = 0.0f;
+    breachAttackReleased_ = false;
     xr3DialogueTriggered_ = false;
     xr3DialogueActive_ = false;
     xr3DialogueElapsed_ = 0.0f;
+    xr3RepairBayWaypointSet_ = false;
+    xr3RepairBayWaypointCleared_ = false;
     xr3AlarmRestarted_ = false;
+    xr3FleeDialogueActive_ = false;
+    xr3FleeDialogueElapsed_ = 0.0f;
     xr3RampDialogueTriggered_ = false;
     xr3RampDialogueActive_ = false;
     xr3RampDialogueElapsed_ = 0.0f;
@@ -1610,8 +2134,16 @@ void Game::beginOpeningBreachSequence() {
     xr3MidwayDialogueElapsed_ = 0.0f;
     xr3FirstWaypointTarget_ = Vector3{};
     xr3FirstWaypointStartDist_ = 0.0f;
-    xr3LastSpokenLine_ = Xr3VoiceLine::None;
-    soundSystem.stopXr3Voice();
+    xr3SouthWaypointReached_ = false;
+    xr3SouthBaseArrivalTriggered_ = false;
+    xr3SouthBaseArrivalActive_ = false;
+    xr3SouthBaseArrivalElapsed_ = 0.0f;
+    xr3SouthRampDialogueTriggered_ = false;
+    xr3SouthRampDialogueActive_ = false;
+    xr3SouthRampDialogueElapsed_ = 0.0f;
+    xr3SouthBasementDialogueTriggered_ = false;
+    xr3SouthBasementDialogueActive_ = false;
+    xr3SouthBasementDialogueElapsed_ = 0.0f;
     rampGuardsSpawned_ = false;
     rampGuardsMobilized_ = false;
     rampTopGuards_ = {nullptr, nullptr};
@@ -1659,15 +2191,47 @@ void Game::updateOpeningBreachSequence(float dt) {
     }
     if (xr3DialogueActive_) {
         xr3DialogueElapsed_ += dt;
-        // Right after XR3's "missing MBR" line, restart the basement corner
-        // warning lights and deploy the 2 stationary Medium guards at ramp top!
-        if (!xr3AlarmRestarted_ && xr3DialogueElapsed_ >= kXr3BeatFleeWarningStart) {
-            xr3AlarmRestarted_ = true;
-            setBasementWarningLights(true);
-            spawnRampTopMediumGuards();
+        // Right after XR3's "missing MBR" line, XR3 tells the player to gather
+        // what they can and use the basement repair bay, marking a waypoint on it.
+        // (The second alarm + "More are on the way" wait until halfway through repairing!)
+        if (!xr3RepairBayWaypointSet_ && xr3DialogueElapsed_ >= kXr3BeatRepairBayStart) {
+            xr3RepairBayWaypointSet_ = true;
+            for (const auto& bay : repairBays.bays()) {
+                if (bay.position.y < -1.0f) {
+                    worldMap.setWaypoint(bay.position, "REPAIR BAY");
+                    break;
+                }
+            }
         }
         if (xr3DialogueElapsed_ >= kXr3DialogueTotalDuration) {
             xr3DialogueActive_ = false;
+        }
+    }
+
+    // Clear the basement repair bay waypoint the moment the player begins repairing,
+    // and halfway through the repair cycle restart the basement alarm + deploy the
+    // ramp-top guards + have XR3 warn "More are on the way, we must flee human."!
+    if (xr3RepairBayWaypointSet_ && !xr3RepairBayWaypointCleared_ &&
+        repairBays.cycleState() == RepairBaySystem::CycleState::Repairing) {
+        xr3RepairBayWaypointCleared_ = true;
+        if (!xr3RampDialogueTriggered_) {
+            worldMap.clearWaypoint();
+        }
+    }
+    if (xr3DialogueTriggered_ && !xr3AlarmRestarted_ &&
+        repairBays.cycleState() == RepairBaySystem::CycleState::Repairing &&
+        repairBays.cycleProgress() >= 0.5f) {
+        xr3AlarmRestarted_ = true;
+        xr3DialogueActive_ = false;
+        xr3FleeDialogueActive_ = true;
+        xr3FleeDialogueElapsed_ = 0.0f;
+        setBasementWarningLights(true);
+        spawnRampTopMediumGuards();
+    }
+    if (xr3FleeDialogueActive_) {
+        xr3FleeDialogueElapsed_ += dt;
+        if (xr3FleeDialogueElapsed_ >= kXr3FleeDialogueTotalDuration) {
+            xr3FleeDialogueActive_ = false;
         }
     }
 
@@ -1708,6 +2272,7 @@ void Game::updateOpeningBreachSequence(float dt) {
             xr3RampDialogueActive_ = true;
             xr3RampDialogueElapsed_ = 0.0f;
             xr3DialogueActive_ = false;
+            xr3FleeDialogueActive_ = false;
             spawnRampTopMediumGuards();
             if (!rampGuardsMobilized_) {
                 rampGuardsMobilized_ = true;
@@ -1752,10 +2317,153 @@ void Game::updateOpeningBreachSequence(float dt) {
             xr3DialogueActive_ = false;
         }
     }
+    // Disappear the South Base waypoint once the player arrives at the South Base gate
+    // and have XR3 report that the base is destroyed and suggest searching for a basement.
+    if (config.isSurvival() && !xr3SouthWaypointReached_ &&
+        playerAlive() && !gameOver) {
+        const MilitaryBaseSpec& smb = cityLayout.southMilitaryBase;
+        const Vector3 southGateTarget =
+            xr3RampDialogueTriggered_
+                ? xr3FirstWaypointTarget_
+                : Vector3{smb.center.x, 0.0f, smb.center.z + smb.halfZ};
+        const float distToGate = distanceXz(player.position, southGateTarget);
+        const bool enteredSouthBase =
+            smb.enabled &&
+            std::fabs(player.position.x - smb.center.x) <= smb.halfX + 12.0f &&
+            player.position.z <= smb.center.z + smb.halfZ + 12.0f &&
+            player.position.z >= smb.center.z - smb.halfZ - 12.0f;
+        if (smb.enabled && (distToGate <= 42.0f || enteredSouthBase)) {
+            xr3SouthWaypointReached_ = true;
+            worldMap.removeWaypointByLabel("SOUTH BASE GATE");
+            if (!xr3SouthBaseArrivalTriggered_) {
+                xr3SouthBaseArrivalTriggered_ = true;
+                xr3SouthBaseArrivalActive_ = true;
+                xr3SouthBaseArrivalElapsed_ = 0.0f;
+                xr3MidwayDialogueActive_ = false;
+                xr3RampDialogueActive_ = false;
+                xr3FleeDialogueActive_ = false;
+                xr3DialogueActive_ = false;
+            }
+        }
+    }
     if (xr3MidwayDialogueActive_) {
         xr3MidwayDialogueElapsed_ += dt;
         if (xr3MidwayDialogueElapsed_ >= kXr3MidwayTotalDuration) {
             xr3MidwayDialogueActive_ = false;
+        }
+    }
+    if (xr3SouthBaseArrivalActive_) {
+        xr3SouthBaseArrivalElapsed_ += dt;
+        if (xr3SouthBaseArrivalElapsed_ >= kXr3SouthArrivalTotalDuration) {
+            xr3SouthBaseArrivalActive_ = false;
+        }
+    }
+
+    // South Base basement ramp top trigger: when the player reaches the top of
+    // the ramp leading down into the South Base basement while debris blocks it,
+    // XR3 warns: "It's blocked, blast away the debris".
+    if (config.isSurvival() && southMilitaryBase.hasBasement() &&
+        !xr3SouthRampDialogueTriggered_ && playerAlive() && !gameOver) {
+        const auto& sb = southMilitaryBase.basement();
+        const Vector3 rampTopPos{sb.rampX, 0.0f, sb.rampTopZ};
+        const float distToRampTop = distanceXz(player.position, rampTopPos);
+        const bool nearTopOfRamp =
+            player.position.y >= -4.5f &&
+            (distToRampTop <= 16.0f ||
+             (std::fabs(player.position.x - sb.rampX) <= sb.rampHalfWidth + 6.0f &&
+              player.position.z >= sb.rampTopZ - 14.0f &&
+              player.position.z <= sb.rampTopZ + 12.0f));
+        if (nearTopOfRamp && southMilitaryBase.aliveBasementRampDebrisCount() > 0) {
+            xr3SouthRampDialogueTriggered_ = true;
+            xr3SouthRampDialogueActive_ = true;
+            xr3SouthRampDialogueElapsed_ = 0.0f;
+            xr3SouthBaseArrivalActive_ = false;
+            xr3MidwayDialogueActive_ = false;
+            xr3RampDialogueActive_ = false;
+        }
+    }
+    if (xr3SouthRampDialogueActive_) {
+        xr3SouthRampDialogueElapsed_ += dt;
+        if (xr3SouthRampDialogueElapsed_ >= kXr3SouthRampTotalDuration) {
+            xr3SouthRampDialogueActive_ = false;
+        }
+    }
+
+    // South Base basement entry trigger: after passing into the underground
+    // chamber with the inactive SR1 robot, XR3 says:
+    // "I know this robot, it must have been down here for maintenance when the update occured"
+    if (config.isSurvival() && southMilitaryBase.hasBasement() &&
+        !xr3SouthBasementDialogueTriggered_ && playerAlive() && !gameOver) {
+        const auto& sb = southMilitaryBase.basement();
+        const bool insideChamber =
+            player.position.y <= sb.ceilingY - 1.5f &&
+            player.position.x >= sb.roomMinX && player.position.x <= sb.roomMaxX &&
+            player.position.z >= sb.roomMinZ && player.position.z <= sb.roomMaxZ - 1.5f;
+        if (insideChamber) {
+            xr3SouthBasementDialogueTriggered_ = true;
+            xr3SouthBasementDialogueActive_ = true;
+            xr3SouthBasementDialogueElapsed_ = 0.0f;
+            xr3SouthRampDialogueActive_ = false;
+            xr3SouthBaseArrivalActive_ = false;
+            xr3MidwayDialogueActive_ = false;
+            xr3RampDialogueActive_ = false;
+        }
+    }
+    if (xr3SouthBasementDialogueActive_) {
+        xr3SouthBasementDialogueElapsed_ += dt;
+        if (xr3SouthBasementDialogueElapsed_ >= kXr3SouthBasementTotalDuration) {
+            xr3SouthBasementDialogueActive_ = false;
+        }
+    }
+
+    // Advance the opening breacher robots' fan-out & 3-line robotic voice callout
+    // even after the player's power surge unlocks movement:
+    //   Right robot (+X, [1]) -> "Power source detected"
+    //   +1s after -> Left robot (-X, [0]) -> "Legacy system detected"
+    //   +1s after -> Right robot (+X, [1]) -> "Destroy target" & both attack!
+    if (openingDoorsExploded_ && !breachAttackReleased_ && !gameOver) {
+        openingPostBlastElapsed_ += dt;
+        AIRobot* leftBot = openingBreachRobots_[0];
+        AIRobot* rightBot = openingBreachRobots_[1];
+        const bool leftAlive = (leftBot != nullptr && damageSystem.isAlive(*leftBot));
+        const bool rightAlive = (rightBot != nullptr && damageSystem.isAlive(*rightBot));
+
+        const auto releaseBothToAttack = [&]() {
+            breachAttackReleased_ = true;
+            for (AIRobot* bot : openingBreachRobots_) {
+                if (bot == nullptr || !damageSystem.isAlive(*bot)) continue;
+                bot->setScriptedBreachHold(false);
+                bot->setSearchAnchor(player.position);
+                bot->setSearchCenter(player.position);
+                bot->notifyAttackedBy(&player, player.position);
+            }
+        };
+
+        if (!leftAlive || !rightAlive) {
+            // If the player already destroyed one attacker early, release the survivor immediately.
+            releaseBothToAttack();
+        } else {
+            const bool bothFannedOut =
+                (leftBot->hasFinishedMarch() && rightBot->hasFinishedMarch()) ||
+                (openingPostBlastElapsed_ >= kBreachFanOutFailsafe);
+            if (breachVoiceStage_ == 0 && bothFannedOut) {
+                breachVoiceStage_ = 1;
+                breachVoiceTimer_ = 0.0f;
+                soundSystem.playWeapon(WeaponSound::BreacherPowerSource,
+                                       rightBot->position, /*isPlayer=*/false, 1.0f);
+            } else if (breachVoiceStage_ >= 1) {
+                breachVoiceTimer_ += dt;
+                if (breachVoiceStage_ == 1 && breachVoiceTimer_ >= kBreachVoiceLine2Delay) {
+                    breachVoiceStage_ = 2;
+                    soundSystem.playWeapon(WeaponSound::BreacherLegacySystem,
+                                           leftBot->position, /*isPlayer=*/false, 1.0f);
+                } else if (breachVoiceStage_ == 2 && breachVoiceTimer_ >= kBreachVoiceLine3Delay) {
+                    breachVoiceStage_ = 3;
+                    soundSystem.playWeapon(WeaponSound::BreacherDestroyTarget,
+                                           rightBot->position, /*isPlayer=*/false, 1.0f);
+                    releaseBothToAttack();
+                }
+            }
         }
     }
 
@@ -1796,10 +2504,9 @@ void Game::updateOpeningBreachSequence(float dt) {
 
         // Spawn 2 hostile SR2 AI robots in single file on the South ramp,
         // marching down into the basement through the blown doorway and
-        // fanning out to the West (-X) and East (+X) sides of the hall.
-        const float startZs[2] = {b.rampBottomZ - 10.0f, b.rampBottomZ - 22.0f};
-        const float fanXs[2] = {-38.0f, 38.0f};
-        const float deepXs[2] = {-32.0f, 32.0f};
+        // fanning out to the player's Left (-X, [0]) and Right (+X, [1]).
+        const float startZs[2] = {b.rampBottomZ - 6.0f, b.rampBottomZ - 16.0f};
+        const float fanXs[2] = {-26.0f, 26.0f};
         const unsigned int bodyCols[2] = {0x3c1f1au, 0x1e2530u};
 
         for (int s = 0; s < 2; ++s) {
@@ -1824,12 +2531,13 @@ void Game::updateOpeningBreachSequence(float dt) {
             robot->setCollapseSystem(&collapseSystem);
             robot->setPanicEnabled(config.isSurvival());
             robot->setSearchRadius(kSurvivalSearchRadius);
+            // Opening basement attackers never break off to crouch over a reactor power charge.
+            robot->setAllowReactorCharge(false);
 
             std::vector<Vector3> breachPath{
-                Vector3{b.rampX, b.floorY, b.rampBottomZ + 8.0f},   // single-file through doorway
-                Vector3{b.rampX, b.floorY, b.rampBottomZ + 24.0f},  // single-file into hall
-                Vector3{fanXs[s], b.floorY, b.rampBottomZ + 72.0f}, // fan out West / East
-                Vector3{deepXs[s], b.floorY, b.rampBottomZ + 114.0f},
+                Vector3{b.rampX, b.floorY, b.rampBottomZ + 6.0f},   // single-file through doorway
+                Vector3{b.rampX, b.floorY, b.rampBottomZ + 16.0f},  // single-file into hall
+                Vector3{fanXs[s], b.floorY, b.rampBottomZ + 48.0f}, // fan out Left (-X) / Right (+X)
             };
             robot->setMarchWaypoints(std::move(breachPath), player.position);
             robot->setScriptedBreachHold(true);
@@ -1864,22 +2572,15 @@ void Game::updateOpeningBreachSequence(float dt) {
         }
     }
 
-    // 2. Power surge completes: unlock player movement, lock in the full 30s
-    //    weapon-fire shield invulnerability, and let the 2 breaching SR2
-    //    robots immediately detect and attack the player!
+    // 2. Power surge completes: unlock player movement and lock in the full 30s
+    //    weapon-fire shield invulnerability (the 2 breaching SR2 robots finish
+    //    fanning out, deliver their 3-line voice callout, then attack).
     if (openingSurgeElapsed_ >= kOpeningPowerSurgeDuration) {
         openingBreachActive_ = false;
         player.shield = player.maxShield;
         player.shieldInvulnerableTimer = kOpeningShieldInvulnDuration;
         salvageToast_ = "POWER SURGE COMPLETE  |  SHIELDS INVULNERABLE (30s)";
         salvageToastTimer_ = 3.2f;
-        for (AIRobot* bot : openingBreachRobots_) {
-            if (bot == nullptr || !damageSystem.isAlive(*bot)) continue;
-            bot->setScriptedBreachHold(false);
-            bot->setSearchAnchor(player.position);
-            bot->setSearchCenter(player.position);
-            bot->notifyAttackedBy(&player, player.position);
-        }
     }
 }
 

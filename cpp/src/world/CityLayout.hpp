@@ -335,6 +335,7 @@ struct CityLayout {
     static constexpr float kSurvivalNorthExtension = 360.0f;
     static constexpr float kSurvivalSouthExtension = 280.0f;
     static constexpr float kSurvivalEastExtension = 600.0f;
+    static constexpr float kSurvivalWestExtension = 600.0f;
 
     float arenaSize = kDefaultArenaSize;
     /** Asymmetric north (+Z) extension beyond +arenaSize/2 (360u in Survival/Skirmish). */
@@ -343,6 +344,8 @@ struct CityLayout {
     float southExtension = 0.0f;
     /** Asymmetric east (-X) extension beyond -arenaSize/2 (600u cratered wasteland past Weapons Factory). */
     float eastExtension = 0.0f;
+    /** Asymmetric west (+X) extension beyond +arenaSize/2 (600u cratered wasteland with extended railway). */
+    float westExtension = 0.0f;
 
     std::vector<BuildingSpec> buildings;
     std::vector<CityRoad> roads;
@@ -398,6 +401,16 @@ struct CityLayout {
     /** Dedicated New Game Large Robot spawns flanking East & West of the North Robot Base. */
     Vector3 survivalLargeEastSpawn{-212.0f, 0.0f, 468.0f};
     Vector3 survivalLargeWestSpawn{212.0f, 0.0f, 468.0f};
+    /** Dedicated New Game Large Robot patrol spawns in the North & South sectors of the West Cratered Wasteland. */
+    Vector3 survivalLargeWestWastelandNorthSpawn{900.0f, 0.0f, 295.0f};
+    Vector3 survivalLargeWestWastelandSouthSpawn{900.0f, 0.0f, -430.0f};
+    /** Stationed MR1 (scout) & MR3 (heavy) Medium guards outside the South gates of the North Robot Base. */
+    Vector3 survivalNorthBaseGateMR1Spawn{-24.0f, 0.0f, 344.0f};
+    Vector3 survivalNorthBaseGateMR3Spawn{ 24.0f, 0.0f, 344.0f};
+    /** Dedicated SR3 heavy-small patrols in the East (2) & West (1) Cratered Wastelands. */
+    Vector3 survivalSR3EastNorthSpawn{-845.0f, 0.0f,  285.0f};
+    Vector3 survivalSR3EastSouthSpawn{-845.0f, 0.0f, -410.0f};
+    Vector3 survivalSR3WestSpawn{ 895.0f, 0.0f,  -45.0f};
 };
 
 /** Destroyed segment indices: four cardinal clusters totaling ~20% of the ring. */

@@ -37,15 +37,17 @@ public:
     static constexpr float kWallThickness = 1.5f;
 
     explicit Arena(float arenaSize = kArenaSize, float northExtension = 0.0f,
-                   float southExtension = 0.0f, float eastExtension = 0.0f);
+                   float southExtension = 0.0f, float eastExtension = 0.0f,
+                   float westExtension = 0.0f);
     ~Arena();
 
     [[nodiscard]] float size() const { return arenaSize_; }
     [[nodiscard]] float northExtension() const { return northExtension_; }
     [[nodiscard]] float southExtension() const { return southExtension_; }
     [[nodiscard]] float eastExtension() const { return eastExtension_; }
+    [[nodiscard]] float westExtension() const { return westExtension_; }
     [[nodiscard]] float minX() const { return -arenaSize_ * 0.5f - eastExtension_; }
-    [[nodiscard]] float maxX() const { return arenaSize_ * 0.5f; }
+    [[nodiscard]] float maxX() const { return arenaSize_ * 0.5f + westExtension_; }
     [[nodiscard]] float minZ() const { return -arenaSize_ * 0.5f - southExtension_; }
     [[nodiscard]] float maxZ() const { return arenaSize_ * 0.5f + northExtension_; }
 
@@ -309,6 +311,7 @@ private:
     float northExtension_ = 0.0f;
     float southExtension_ = 0.0f;
     float eastExtension_ = 0.0f;
+    float westExtension_ = 0.0f;
     int gridCols_ = 25;
     int gridRows_ = 25;
     float gridOriginX_ = -300.0f;
@@ -363,8 +366,17 @@ private:
 
     /** Traversable terrain hills (from the city layout). */
     std::vector<HillSpec> hills_;
-    /** Traversable blasted impact craters in the East Wasteland extension. */
+    /** Traversable blasted impact craters in the East, West, and South Wasteland zones. */
     std::vector<CraterSpec> craters_;
+    /** Uniform 64u XZ spatial acceleration grid for O(1) craterGroundDelta queries. */
+    static constexpr float kCraterCellSize = 64.0f;
+    int craterGridCols_ = 0;
+    int craterGridRows_ = 0;
+    float craterOriginX_ = 0.0f;
+    float craterOriginZ_ = 0.0f;
+    bool hasCityInteriorCraters_ = false;
+    std::vector<std::vector<uint16_t>> craterGrid_;
+    void rebuildCraterSpatialGrid();
     /** Central underground basement with ramp, fortified gate, and side room. */
     BasementSpec basement_;
     float basementGateOpenFrac_ = 0.0f;

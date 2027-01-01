@@ -191,6 +191,8 @@ struct BuildingPiece : Damageable {
     bool emissiveStrip = false;
     /** Break apart immediately into debris when any robot walks/jumps through it (e.g. overhead highway signs). */
     bool fragileWalkThrough = false;
+    /** Skip spawning lingering physical debris remnants when destroyed (vanishes immediately). */
+    bool skipDeathDebris = false;
     /** LightFixture render shape: 0 = round orb, 1 = oval lens. */
     int fixtureShape = 0;
     /**

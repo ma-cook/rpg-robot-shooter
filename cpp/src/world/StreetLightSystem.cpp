@@ -84,10 +84,11 @@ void StreetLightSystem::generateLights(const std::vector<Arena::RoadSegment>& ro
 
     for (size_t roadIndex = 0; roadIndex < roads.size(); ++roadIndex) {
         const Arena::RoadSegment& road = roads[roadIndex];
-        // Keep the East Cratered Wasteland & South Base cratered flanks completely unlit.
+        // Keep the East & West Cratered Wastelands and South Base cratered flanks completely unlit.
         if (arena != nullptr) {
             const float half = arena->size() * 0.5f;
             if (road.center.x + road.half.x < -half + 4.0f) continue;
+            if (road.center.x - road.half.x > half - 4.0f) continue;
             if (road.center.z + road.half.z < -half + 4.0f &&
                 std::fabs(road.center.x) > 182.0f) {
                 continue;

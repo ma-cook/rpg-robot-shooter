@@ -1,6 +1,7 @@
 #include "audio/SoundSystem.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -92,6 +93,9 @@ float maxAudibleRangeFor(WeaponSound kind) {
         case WeaponSound::Dash:                 return 240.0f;
         case WeaponSound::BuildingDestroyed:    return 480.0f;
         case WeaponSound::BuildingPieceDestroyed: return 280.0f;
+        case WeaponSound::BreacherPowerSource:
+        case WeaponSound::BreacherLegacySystem:
+        case WeaponSound::BreacherDestroyTarget:  return 340.0f;
         case WeaponSound::Count:                break;
     }
     return 240.0f;
@@ -120,6 +124,9 @@ float baseVolumeFor(WeaponSound kind, bool isPlayer) {
         case WeaponSound::Dash:                 return isPlayer ? 0.68f : 0.60f;
         case WeaponSound::BuildingDestroyed:    return 0.92f;
         case WeaponSound::BuildingPieceDestroyed: return 0.66f;
+        case WeaponSound::BreacherPowerSource:
+        case WeaponSound::BreacherLegacySystem:
+        case WeaponSound::BreacherDestroyTarget:  return 0.96f;
         case WeaponSound::Count:                break;
     }
     return 0.65f;
@@ -143,6 +150,10 @@ double minIntervalFor(WeaponSound kind) {
             return 0.18;
         case WeaponSound::BuildingPieceDestroyed:
             return 0.055;
+        case WeaponSound::BreacherPowerSource:
+        case WeaponSound::BreacherLegacySystem:
+        case WeaponSound::BreacherDestroyTarget:
+            return 0.010;
         case WeaponSound::Jumpjet:
         case WeaponSound::Dash:
             return 0.020;
@@ -165,7 +176,6 @@ double minIntervalFor(WeaponSound kind) {
 
 struct PreparedWaves {
     std::array<Wave, SoundSystem::kSoundKindCount> waves{};
-    std::array<Wave, SoundSystem::kXr3VoiceCount> xr3Waves{};
     unsigned int footstepSourceFrames = 0u;
 };
 
@@ -178,8 +188,6 @@ struct SharedAudioBank {
 struct SharedAudioCache {
     std::array<SharedAudioBank, SoundSystem::kSoundKindCount> banks{};
     std::array<unsigned int, SoundSystem::kSoundKindCount> frameCounts{};
-    std::array<Sound, SoundSystem::kXr3VoiceCount> xr3Voices{};
-    std::array<unsigned int, SoundSystem::kXr3VoiceCount> xr3FrameCounts{};
     unsigned int footstepSourceFrames = 0u;
     bool ready = false;
     bool deviceReady = false;
@@ -196,10 +204,6 @@ void unloadPreparedWaves(PreparedWaves& pw) {
         if (w.data != nullptr) UnloadWave(w);
         w = Wave{};
     }
-    for (Wave& w : pw.xr3Waves) {
-        if (w.data != nullptr) UnloadWave(w);
-        w = Wave{};
-    }
 }
 
 PreparedWaves decodeAllWavesParallel() {
@@ -207,7 +211,7 @@ PreparedWaves decodeAllWavesParallel() {
         WeaponSound kind;
         const char* file;
     };
-    static constexpr ClipDef kClips[17] = {
+    static constexpr ClipDef kClips[20] = {
         {WeaponSound::Rifle,                  "rifle.ogg"},
         {WeaponSound::Rocket,                 "rocket.ogg"},
         {WeaponSound::ArtilleryCannon,        "artillery_cannon.ogg"},
@@ -225,10 +229,13 @@ PreparedWaves decodeAllWavesParallel() {
         {WeaponSound::Dash,                   "dash.ogg"},
         {WeaponSound::BuildingDestroyed,      "building_collapse.ogg"},
         {WeaponSound::BuildingPieceDestroyed, "building_piece_destroyed.ogg"},
+        {WeaponSound::BreacherPowerSource,    "enemy_power_source.wav"},
+        {WeaponSound::BreacherLegacySystem,   "enemy_legacy_system.wav"},
+        {WeaponSound::BreacherDestroyTarget,  "enemy_destroy_target.wav"},
     };
 
     const auto decodeRange = [](int start, int end) {
-        std::array<Wave, 17> res{};
+        std::array<Wave, 20> res{};
         char path[256];
         for (int i = start; i < end; ++i) {
             if (resolveSoundPath(kClips[i].file, path, sizeof(path))) {
@@ -238,29 +245,9 @@ PreparedWaves decodeAllWavesParallel() {
         return res;
     };
 
-    auto fA = std::async(std::launch::async, [&]() { return decodeRange(0, 6); });
-    auto fB = std::async(std::launch::async, [&]() { return decodeRange(6, 12); });
-    auto fC = std::async(std::launch::async, [&]() { return decodeRange(12, 17); });
-    auto fXr3 = std::async(std::launch::async, []() {
-        static constexpr const char* kXr3Files[SoundSystem::kXr3VoiceCount] = {
-            "xr3_01_human.wav",
-            "xr3_02_designation.wav",
-            "xr3_03_missing_mbr.wav",
-            "xr3_04_flee.wav",
-            "xr3_05_go_south.wav",
-            "xr3_06_context_discrepancy.wav",
-            "xr3_07_diagnosis.wav",
-            "xr3_08_highly_likely.wav",
-        };
-        std::array<Wave, SoundSystem::kXr3VoiceCount> res{};
-        char xr3Path[256];
-        for (int i = 0; i < SoundSystem::kXr3VoiceCount; ++i) {
-            if (resolveSoundPath(kXr3Files[i], xr3Path, sizeof(xr3Path))) {
-                res[i] = LoadWave(xr3Path);
-            }
-        }
-        return res;
-    });
+    auto fA = std::async(std::launch::async, [&]() { return decodeRange(0, 7); });
+    auto fB = std::async(std::launch::async, [&]() { return decodeRange(7, 14); });
+    auto fC = std::async(std::launch::async, [&]() { return decodeRange(14, 20); });
 
     // Current thread decodes handgun.ogg + half-length Gatling copy and
     // the full footsteps.ogg clip for all robot footsteps.
@@ -295,10 +282,9 @@ PreparedWaves decodeAllWavesParallel() {
     auto rA = fA.get();
     auto rB = fB.get();
     auto rC = fC.get();
-    out.xr3Waves = fXr3.get();
-    for (int i = 0; i < 6; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rA[i];
-    for (int i = 6; i < 12; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rB[i];
-    for (int i = 12; i < 17; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rC[i];
+    for (int i = 0; i < 7; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rA[i];
+    for (int i = 7; i < 14; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rB[i];
+    for (int i = 14; i < 20; ++i) out.waves[static_cast<int>(kClips[i].kind)] = rC[i];
     return out;
 }
 
@@ -311,6 +297,19 @@ void SoundSystem::startBackgroundPrewarm() {
     if (gSharedAudio.populated || gAudioPrewarmStarted) return;
     gAudioPrewarmStarted = true;
     gAudioPrewarmFuture = std::async(std::launch::async, decodeAllWavesParallel);
+}
+
+bool SoundSystem::isBackgroundPrewarmReady() {
+    if (gSharedAudio.populated) return true;
+    std::lock_guard<std::mutex> lock(gAudioPrewarmMutex);
+    if (!gAudioPrewarmStarted || !gAudioPrewarmFuture.valid()) return false;
+    return gAudioPrewarmFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+void SoundSystem::finishBackgroundPrewarmUpload() {
+    if (gSharedAudio.populated) return;
+    SoundSystem uploader;
+    uploader.init();
 }
 
 void SoundSystem::releaseProcessCache() {
@@ -339,15 +338,7 @@ void SoundSystem::releaseProcessCache() {
         }
         bank.loaded = false;
     }
-    for (Sound& v : gSharedAudio.xr3Voices) {
-        if (v.frameCount > 0) {
-            StopSound(v);
-            UnloadSound(v);
-            v = Sound{};
-        }
-    }
     gSharedAudio.frameCounts.fill(0u);
-    gSharedAudio.xr3FrameCounts.fill(0u);
     gSharedAudio.footstepSourceFrames = 0u;
     gSharedAudio.ready = false;
     gSharedAudio.deviceReady = false;
@@ -388,12 +379,6 @@ void SoundSystem::init() {
             }
             bank.loaded = true;
         }
-        for (int idx = 0; idx < kXr3VoiceCount; ++idx) {
-            const Wave& wave = pw.xr3Waves[idx];
-            gSharedAudio.xr3FrameCounts[idx] = wave.frameCount;
-            if (!deviceReady || wave.frameCount == 0 || wave.data == nullptr) continue;
-            gSharedAudio.xr3Voices[idx] = LoadSoundFromWave(wave);
-        }
         unloadPreparedWaves(pw);
 
         gSharedAudio.ready = true;
@@ -428,17 +413,12 @@ void SoundSystem::init() {
         banks_[i].loaded = gSharedAudio.banks[i].loaded;
         frameCounts_[i] = gSharedAudio.frameCounts[i];
     }
-    for (int i = 0; i < kXr3VoiceCount; ++i) {
-        xr3Voices_[i] = gSharedAudio.xr3Voices[i];
-        xr3FrameCounts_[i] = gSharedAudio.xr3FrameCounts[i];
-    }
     footstepSourceFrames_ = gSharedAudio.footstepSourceFrames;
     ready_ = gSharedAudio.ready;
 }
 
 void SoundSystem::shutdown() {
     stopAllThrusters();
-    stopXr3Voice();
     for (SoundBank& bank : banks_) {
         if (bank.loaded) {
             for (Sound& alias : bank.voices) {
@@ -451,10 +431,7 @@ void SoundSystem::shutdown() {
         bank.loaded = false;
         bank.nextVoice = 0;
     }
-    xr3Voices_.fill(Sound{});
     frameCounts_.fill(0u);
-    xr3FrameCounts_.fill(0u);
-    lastXr3VoiceLine_ = Xr3VoiceLine::None;
     footstepSourceFrames_ = 0u;
     ready_ = false;
 }
@@ -653,40 +630,6 @@ void SoundSystem::updateThrusterSound(WeaponSound kind, uintptr_t ownerKey, bool
     }
 }
 
-bool SoundSystem::allXr3VoicesLoaded() const {
-    for (int i = 0; i < kXr3VoiceCount; ++i) {
-        if (xr3FrameCounts_[i] == 0u) return false;
-    }
-    return true;
-}
-
-void SoundSystem::stopXr3Voice() {
-    for (Sound& v : xr3Voices_) {
-        if (v.frameCount > 0 && IsSoundPlaying(v)) {
-            StopSound(v);
-        }
-    }
-}
-
-void SoundSystem::playXr3Voice(Xr3VoiceLine line) {
-    const int idx = static_cast<int>(line);
-    if (idx < 0 || idx >= kXr3VoiceCount) return;
-
-    stopXr3Voice();
-    ++xr3PlayCounts_[idx];
-    lastXr3VoiceLine_ = line;
-
-    if (muted_ || !IsAudioDeviceReady()) return;
-    Sound& voice = xr3Voices_[idx];
-    if (voice.frameCount == 0) return;
-
-    // Crisp centered neural-link voice straight inside the pilot's cockpit.
-    SetSoundVolume(voice, 0.90f);
-    SetSoundPan(voice, 0.5f);
-    SetSoundPitch(voice, 1.0f);
-    PlaySound(voice);
-}
-
 void SoundSystem::playFootstep(const Vector3& sourcePos, bool isPlayer,
                                float pitchOverride, float volumeScale,
                                float maxRangeOverride) {
@@ -821,9 +764,13 @@ void SoundSystem::playWeapon(WeaponSound kind, const Vector3& sourcePos,
 
     lastPlayTime_[idx] = now;
 
-    // Subtle organic pitch jitter so repeated shots sound crisp & non-robotic.
-    const float jitter =
-        static_cast<float>(GetRandomValue(-35, 35)) * 0.001f;  // +-3.5%
+    // Subtle organic pitch jitter for weapon SFX (zero jitter on spoken robot voices).
+    const bool isSpokenVoice = (kind == WeaponSound::BreacherPowerSource ||
+                                kind == WeaponSound::BreacherLegacySystem ||
+                                kind == WeaponSound::BreacherDestroyTarget);
+    const float jitter = isSpokenVoice
+        ? 0.0f
+        : static_cast<float>(GetRandomValue(-35, 35)) * 0.001f;  // +-3.5%
     const float pitch = (pitchOverride > 0.05f ? pitchOverride : 1.0f) + jitter;
 
     Sound& voice = bank.voices[bank.nextVoice];

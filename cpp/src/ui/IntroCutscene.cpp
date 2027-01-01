@@ -23,9 +23,13 @@ void IntroCutscene::unload() {
 }
 
 Texture2D IntroCutscene::loadArtworkTexture(StarterMech mech) {
-    const char* filenames[2] = {
-        (mech == StarterMech::SR1) ? "intro_sr1.png" : "intro_sr2.png",
-        (mech == StarterMech::SR1) ? "intro_sr1.jpg" : "intro_sr2.jpg",
+    const char* filenames[4] = {
+        (mech == StarterMech::SR1) ? "intro_sr1.png"
+                                   : ((mech == StarterMech::SR3) ? "intro_sr3.png" : "intro_sr2.png"),
+        (mech == StarterMech::SR1) ? "intro_sr1.jpg"
+                                   : ((mech == StarterMech::SR3) ? "intro_sr3.jpg" : "intro_sr2.jpg"),
+        "intro_sr2.png",
+        "intro_sr2.jpg",
     };
     const char* prefixes[] = {
         "assets/cutscenes/",
@@ -276,7 +280,9 @@ void IntroCutscene::draw() const {
     const int pct = std::clamp(static_cast<int>(std::lround(p * 100.0f)), 0, 100);
     const int mpPct = std::clamp(static_cast<int>(std::lround(mp * 100.0f)), 0, 100);
     const std::string timeStr = formattedTimeTaken();
-    const char* unitCode = (mech_ == StarterMech::SR1) ? "SR1-RECON" : "SR2-COMBAT";
+    const char* unitCode =
+        (mech_ == StarterMech::SR1) ? "SR1-RECON"
+                                    : ((mech_ == StarterMech::SR3) ? "SR3-HEAVY" : "SR2-COMBAT");
 
     const int panelW = std::min(780, sw - 120);
     const int panelX = (sw - panelW) / 2;

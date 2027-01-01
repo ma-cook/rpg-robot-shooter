@@ -42,7 +42,8 @@ public:
     NorthFrontierSystem& operator=(const NorthFrontierSystem&) = delete;
 
     void configure(const NorthFrontierSpec& spec, float arenaSize,
-                   LightingSystem* lighting = nullptr, float eastExtension = 0.0f);
+                   LightingSystem* lighting = nullptr, float eastExtension = 0.0f,
+                   float westExtension = 0.0f);
     void shutdown(LightingSystem* lighting = nullptr);
 
     [[nodiscard]] bool enabled() const { return spec_.enabled; }
@@ -93,7 +94,7 @@ private:
         std::unique_ptr<StaticCubeMeshCache> cache;
     };
 
-    static constexpr int kSectionCount = 9;
+    static constexpr int kSectionCount = 12;
 
     void buildGeometry(LightingSystem* lighting);
     void buildCanyon(LightingSystem* lighting);
@@ -104,6 +105,7 @@ private:
     NorthFrontierSpec spec_{};
     float arenaSize_ = 1200.0f;
     float eastExtension_ = 0.0f;
+    float westExtension_ = 0.0f;
     BoundingBox compoundBounds_{};
     std::vector<SolidBox> solids_;
     std::vector<VisualBox> staticVisuals_;

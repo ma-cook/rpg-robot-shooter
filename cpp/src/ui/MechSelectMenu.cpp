@@ -39,9 +39,23 @@ constexpr Color kTextMain{232, 240, 248, 255};
 constexpr Color kTextMuted{164, 182, 204, 215};
 constexpr Color kSr1Accent{244, 178, 64, 255};
 constexpr Color kSr2Accent{84, 188, 255, 255};
+constexpr Color kSr3Accent{242, 108, 72, 255};
 constexpr Color kPositive{98, 236, 152, 255};
 constexpr Color kTradeoff{242, 134, 98, 255};
 constexpr Color kNeutral{152, 206, 248, 255};
+
+constexpr StarterMech kStarterOrder[3] = {
+    StarterMech::SR1,
+    StarterMech::SR2,
+    StarterMech::SR3,
+};
+
+int starterOrderIndex(StarterMech m) {
+    for (int i = 0; i < 3; ++i) {
+        if (kStarterOrder[i] == m) return i;
+    }
+    return 1;
+}
 
 void drawStatBar(float x, float y, float w, const char* label,
                  const char* valueText, float fillFrac, Color barCol,
@@ -69,9 +83,11 @@ void MechSelectMenu::unloadPortraits() {
     if (IsWindowReady()) {
         if (sr1Portrait_.id != 0) UnloadTexture(sr1Portrait_);
         if (sr2Portrait_.id != 0) UnloadTexture(sr2Portrait_);
+        if (sr3Portrait_.id != 0) UnloadTexture(sr3Portrait_);
     }
     sr1Portrait_ = Texture2D{};
     sr2Portrait_ = Texture2D{};
+    sr3Portrait_ = Texture2D{};
     portraitsAttempted_ = false;
 }
 
@@ -80,6 +96,7 @@ void MechSelectMenu::ensurePortraitTextures() const {
     portraitsAttempted_ = true;
     sr1Portrait_ = loadUiPortrait("mech_sr1.png");
     sr2Portrait_ = loadUiPortrait("mech_sr2.png");
+    sr3Portrait_ = loadUiPortrait("mech_sr3.png");
 }
 
 void MechSelectMenu::open(StarterMech defaultChoice) {
@@ -93,20 +110,22 @@ MechSelectMenu::Layout MechSelectMenu::computeLayout() const {
     const float sh = static_cast<float>(GetScreenHeight());
     const float cx = sw * 0.5f;
 
-    const float cardW = std::min(530.0f, (sw - 140.0f) * 0.5f);
-    const float cardH = std::min(660.0f, sh - 235.0f);
-    const float gap = 42.0f;
-    const float totalW = cardW * 2.0f + gap;
-    const float cardsTop = std::max(106.0f, (sh - cardH) * 0.5f - 8.0f);
+    const float gap = std::clamp(sw * 0.016f, 16.0f, 28.0f);
+    const float cardW = std::min(430.0f, (sw - 80.0f - gap * 2.0f) / 3.0f);
+    const float cardH = std::min(620.0f, sh - 210.0f);
+    const float totalW = cardW * 3.0f + gap * 2.0f;
+    const float cardsTop = std::max(98.0f, (sh - cardH) * 0.5f - 6.0f);
 
     Layout lay{};
-    lay.titleY = std::max(26.0f, cardsTop - 78.0f);
-    lay.subtitleY = lay.titleY + 42.0f;
-    lay.sr1Card = Rectangle{cx - totalW * 0.5f, cardsTop, cardW, cardH};
-    lay.sr2Card = Rectangle{cx - totalW * 0.5f + cardW + gap, cardsTop, cardW, cardH};
+    lay.titleY = std::max(22.0f, cardsTop - 74.0f);
+    lay.subtitleY = lay.titleY + 38.0f;
+    const float leftX = cx - totalW * 0.5f;
+    lay.sr1Card = Rectangle{leftX, cardsTop, cardW, cardH};
+    lay.sr2Card = Rectangle{leftX + cardW + gap, cardsTop, cardW, cardH};
+    lay.sr3Card = Rectangle{leftX + (cardW + gap) * 2.0f, cardsTop, cardW, cardH};
 
-    const float btnY = cardsTop + cardH + 24.0f;
-    const float btnH = 48.0f;
+    const float btnY = cardsTop + cardH + 20.0f;
+    const float btnH = 46.0f;
     const float startW = 260.0f;
     const float backW = 160.0f;
     const float btnGap = 22.0f;
@@ -141,10 +160,18 @@ MechSelectAction MechSelectMenu::update() {
     const int pad = InputManager::activeGamepad();
     const bool padLeft = pad >= 0 && IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
     const bool padRight = pad >= 0 && IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
-    if (IsKeyPressed(KEY_ONE) || IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || padLeft) {
+    if (IsKeyPressed(KEY_ONE)) {
         selected_ = StarterMech::SR1;
-    } else if (IsKeyPressed(KEY_TWO) || IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D) || padRight) {
+    } else if (IsKeyPressed(KEY_TWO)) {
         selected_ = StarterMech::SR2;
+    } else if (IsKeyPressed(KEY_THREE)) {
+        selected_ = StarterMech::SR3;
+    } else if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || padLeft) {
+        const int idx = starterOrderIndex(selected_);
+        selected_ = kStarterOrder[(idx + 2) % 3];
+    } else if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D) || padRight) {
+        const int idx = starterOrderIndex(selected_);
+        selected_ = kStarterOrder[(idx + 1) % 3];
     }
     if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
         return MechSelectAction::Start;
@@ -161,6 +188,9 @@ MechSelectAction MechSelectMenu::update() {
         } else if (hit(lay.sr2Card, mouse)) {
             if (selected_ == StarterMech::SR2) return MechSelectAction::Start;
             selected_ = StarterMech::SR2;
+        } else if (hit(lay.sr3Card, mouse)) {
+            if (selected_ == StarterMech::SR3) return MechSelectAction::Start;
+            selected_ = StarterMech::SR3;
         }
     }
     return MechSelectAction::None;
@@ -184,18 +214,21 @@ void MechSelectMenu::drawSchematicPreview(const Rectangle& box, StarterMech mech
     }
 
     const bool isSr1 = mech == StarterMech::SR1;
+    const bool isSr3 = mech == StarterMech::SR3;
     const float cx = box.x + box.width * 0.5f;
-    const float top = box.y + 16.0f;
-    const float s = (box.height - 32.0f) / 240.0f;
+    const float top = box.y + 14.0f;
+    const float s = std::min((box.width - 20.0f) / 172.0f, (box.height - 28.0f) / 240.0f);
 
-    const Color armorLight = isSr1 ? Color{124, 146, 172, 255} : Color{148, 170, 196, 255};
-    const Color armorMid   = isSr1 ? Color{76, 94, 118, 255}  : Color{92, 112, 138, 255};
+    const Color armorLight = isSr1 ? Color{124, 146, 172, 255}
+                                   : (isSr3 ? Color{126, 138, 118, 255} : Color{148, 170, 196, 255});
+    const Color armorMid   = isSr1 ? Color{76, 94, 118, 255}
+                                   : (isSr3 ? Color{76, 86, 70, 255} : Color{92, 112, 138, 255});
     const Color armorDark  = Color{40, 52, 68, 255};
-    const Color outline    = Color{176, 206, 236, 185};
-    const Color visorGlow  = Color{96, 224, 255, 255};
-    const float wScale = isSr1 ? 0.74f : 1.0f;
+    const Color outline    = isSr3 ? Color{218, 152, 124, 195} : Color{176, 206, 236, 185};
+    const Color visorGlow  = isSr3 ? Color{255, 132, 68, 255} : Color{96, 224, 255, 255};
+    const float wScale = isSr1 ? 0.74f : (isSr3 ? 1.18f : 1.0f);
 
-    // Dorsal booster wings / jumpjet pack & shoulder rocket pods behind torso
+    // Dorsal booster wings / jumpjet pack & shoulder weapon pods behind torso
     if (isSr1) {
         // Swept-back oversized SR1 aero wing boosters (CCW winding for both sides)
         DrawTriangle(
@@ -215,6 +248,21 @@ void MechSelectMenu::drawSchematicPreview(const Rectangle& box, StarterMech mech
                              1.2f, accent);
         DrawCircle(static_cast<int>(cx + 40.0f * s), static_cast<int>(top + 42.0f * s),
                    5.0f * s, Color{255, 134, 72, 255});
+    } else if (isSr3) {
+        // SR3 dual 3-cell homing missile launchers mounted on BOTH shoulders!
+        for (const float dir : {-1.0f, 1.0f}) {
+            const float px = cx + dir * 56.0f * s - 16.0f * s;
+            const Rectangle pod{px, top + 22.0f * s, 32.0f * s, 34.0f * s};
+            DrawRectangleRounded(pod, 0.14f, 4, armorDark);
+            DrawRectangleLinesEx(pod, 1.4f, accent);
+            for (int t = 0; t < 3; ++t) {
+                const float tx = pod.x + (6.5f + static_cast<float>(t) * 9.5f) * s;
+                DrawCircle(static_cast<int>(tx), static_cast<int>(pod.y + 12.0f * s),
+                           3.1f * s, Color{255, 108, 62, 255});
+                DrawCircle(static_cast<int>(tx), static_cast<int>(pod.y + 23.0f * s),
+                           3.1f * s, Color{255, 178, 84, 255});
+            }
+        }
     } else {
         // SR2 right-shoulder mounted rocket pod
         DrawRectangleRounded(Rectangle{cx - 64.0f * s, top + 28.0f * s, 26.0f * s, 30.0f * s},
@@ -225,9 +273,9 @@ void MechSelectMenu::drawSchematicPreview(const Rectangle& box, StarterMech mech
                    5.5f * s, Color{255, 134, 72, 255});
     }
 
-    // Legs (thinner + closer athletic stance on SR1)
-    const float legOff = (isSr1 ? 19.0f : 26.0f) * s;
-    const float legW = (isSr1 ? 18.0f : 24.0f) * s;
+    // Legs (thinner on SR1, wide heavy armored greaves on SR3)
+    const float legOff = (isSr1 ? 19.0f : (isSr3 ? 30.0f : 26.0f)) * s;
+    const float legW = (isSr1 ? 18.0f : (isSr3 ? 29.0f : 24.0f)) * s;
     for (const float dir : {-1.0f, 1.0f}) {
         const float lx = cx + dir * legOff;
         DrawRectangleRounded(Rectangle{lx - legW * 0.5f, top + 132.0f * s, legW, 44.0f * s},
@@ -327,15 +375,22 @@ void MechSelectMenu::drawSchematicPreview(const Rectangle& box, StarterMech mech
         DrawRectangle(static_cast<int>(cx - 4.0f * s), static_cast<int>(top + 78.0f * s),
                       static_cast<int>(8.0f * s), static_cast<int>(6.0f * s), visorGlow);
     } else {
-        // SR2 heavy pauldrons + both arms holding dual handguns
+        // SR2 / SR3 heavy pauldrons + both arms holding dual handguns
+        const float armOut = (isSr3 ? 55.0f : 49.0f) * s;
+        const float pauldronW = (isSr3 ? 34.0f : 28.0f) * s;
+        const float armW = (isSr3 ? 20.0f : 16.0f) * s;
         for (const float dir : {-1.0f, 1.0f}) {
-            const float ax = cx + dir * 49.0f * s;
-            DrawRectangleRounded(Rectangle{ax - 14.0f * s, top + 52.0f * s, 28.0f * s, 20.0f * s},
+            const float ax = cx + dir * armOut;
+            DrawRectangleRounded(Rectangle{ax - pauldronW * 0.5f, top + 50.0f * s, pauldronW, 24.0f * s},
                                  0.2f, 4, armorMid);
-            DrawRectangleRounded(Rectangle{ax - 8.0f * s, top + 72.0f * s, 16.0f * s, 32.0f * s},
+            if (isSr3) {
+                DrawRectangleLinesEx(Rectangle{ax - pauldronW * 0.5f, top + 50.0f * s, pauldronW, 24.0f * s},
+                                     1.3f, accent);
+            }
+            DrawRectangleRounded(Rectangle{ax - armW * 0.5f, top + 72.0f * s, armW, 32.0f * s},
                                  0.15f, 4, armorLight);
             DrawCircle(static_cast<int>(ax), static_cast<int>(top + 106.0f * s), 6.0f * s, accent);
-            DrawRectangleRounded(Rectangle{ax - 7.5f * s, top + 112.0f * s, 15.0f * s, 28.0f * s},
+            DrawRectangleRounded(Rectangle{ax - armW * 0.46f, top + 112.0f * s, armW * 0.92f, 28.0f * s},
                                  0.15f, 4, armorMid);
             // Handgun in each hand
             DrawRectangleRounded(Rectangle{ax - 6.0f * s, top + 140.0f * s, 12.0f * s, 18.0f * s},
@@ -349,8 +404,9 @@ void MechSelectMenu::drawSchematicPreview(const Rectangle& box, StarterMech mech
 void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
                                   bool selected, bool hovered) const {
     const bool isSr1 = mech == StarterMech::SR1;
-    const RobotBuild b = isSr1 ? scoutSR1Build() : standardBuild();
-    const Color accent = isSr1 ? kSr1Accent : kSr2Accent;
+    const bool isSr3 = mech == StarterMech::SR3;
+    const RobotBuild b = isSr1 ? scoutSR1Build() : (isSr3 ? smallSR3Build() : standardBuild());
+    const Color accent = isSr1 ? kSr1Accent : (isSr3 ? kSr3Accent : kSr2Accent);
 
     const Color bg = selected ? kCardSelBg : (hovered ? kCardHoverBg : kCardBg);
     const Color border = selected ? accent : (hovered ? Fade(accent, 0.72f) : kCardBorder);
@@ -360,37 +416,39 @@ void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
     DrawRectangleRec(Rectangle{card.x + 2.0f, card.y + 2.0f, card.width - 4.0f, 5.0f},
                      selected ? accent : Fade(accent, 0.55f));
 
-    const float pad = 20.0f;
+    const float pad = 16.0f;
     const float ix = card.x + pad;
     const float iw = card.width - pad * 2.0f;
-    float y = card.y + 18.0f;
+    float y = card.y + 16.0f;
 
     // Header: Designation + Role + Selected Pill
-    const char* title = isSr1 ? "SR1  |  RECON SCOUT" : "SR2  |  STANDARD ASSAULT";
-    DrawText(title, static_cast<int>(ix), static_cast<int>(y), 22, accent);
+    const char* title = isSr1 ? "SR1 | RECON SCOUT"
+                              : (isSr3 ? "SR3 | HEAVY SIEGE" : "SR2 | STANDARD");
+    DrawText(title, static_cast<int>(ix), static_cast<int>(y), 19, accent);
     if (selected) {
         const char* pill = "SELECTED";
-        const int pw = MeasureText(pill, 12) + 18;
+        const int pw = MeasureText(pill, 11) + 14;
         const Rectangle pillR{card.x + card.width - pad - static_cast<float>(pw),
-                              y + 2.0f, static_cast<float>(pw), 22.0f};
+                              y + 1.0f, static_cast<float>(pw), 20.0f};
         DrawRectangleRec(pillR, Fade(accent, 0.24f));
         DrawRectangleLinesEx(pillR, 1.2f, accent);
-        DrawText(pill, static_cast<int>(pillR.x) + 9, static_cast<int>(pillR.y) + 5, 12,
+        DrawText(pill, static_cast<int>(pillR.x) + 7, static_cast<int>(pillR.y) + 4, 11,
                  kTextMain);
     }
-    y += 28.0f;
+    y += 24.0f;
     const char* tagline =
-        isSr1 ? "Slim high-mobility interceptor: +30% speed, dash & jets, lighter armor."
-              : "Balanced frontline combat mech: heavier armor, dual pistols & rocket pod.";
-    DrawText(tagline, static_cast<int>(ix), static_cast<int>(y), 12, kTextMuted);
-    y += 22.0f;
+        isSr1 ? "Agile interceptor: +30% speed, dash & jets, lighter armor."
+              : (isSr3 ? "Heavy armored brawler: +30% HP & shield, dual missile pods."
+                       : "Balanced frontline mech: dual pistols & rocket/missile pods.");
+    DrawText(tagline, static_cast<int>(ix), static_cast<int>(y), 11, kTextMuted);
+    y += 20.0f;
 
     // Visual preview box on the left, stat bars on the right
-    const float previewW = std::min(196.0f, iw * 0.40f);
-    const float previewH = 278.0f;
+    const float previewW = std::min(156.0f, iw * 0.40f);
+    const float previewH = std::min(258.0f, card.height * 0.43f);
     const Rectangle previewBox{ix, y, previewW, previewH};
     ensurePortraitTextures();
-    const Texture2D& portrait = isSr1 ? sr1Portrait_ : sr2Portrait_;
+    const Texture2D& portrait = isSr1 ? sr1Portrait_ : (isSr3 ? sr3Portrait_ : sr2Portrait_);
     if (portrait.id != 0) {
         DrawRectangleRec(previewBox, Color{11, 16, 25, 245});
         const float texAspect =
@@ -414,36 +472,45 @@ void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
         drawSchematicPreview(previewBox, mech, accent);
     }
 
-    const float statX = ix + previewW + 18.0f;
-    const float statW = iw - previewW - 18.0f;
-    float sy = y + 4.0f;
-    const float rowStep = 45.0f;
+    const float statX = ix + previewW + 14.0f;
+    const float statW = iw - previewW - 14.0f;
+    float sy = y + 2.0f;
+    const float rowStep = std::max(36.0f, (previewH - 18.0f) / 6.0f);
+    const float maxHpBar = kRobotTorsoHealth * 1.30f;
+    const float maxShieldBar = kRobotShield * 1.30f;
 
     drawStatBar(statX, sy, statW, "TORSO ARMOR",
-                isSr1 ? TextFormat("%.0f HP (-30%%)", b.torsoHealth)
-                      : TextFormat("%.0f HP", b.torsoHealth),
-                b.torsoHealth / kRobotTorsoHealth, isSr1 ? kTradeoff : accent,
-                isSr1 ? kTradeoff : kTextMain);
+                isSr1 ? TextFormat("%.0f (-30%%)", b.torsoHealth)
+                      : (isSr3 ? TextFormat("%.0f (+30%%)", b.torsoHealth)
+                               : TextFormat("%.0f HP", b.torsoHealth)),
+                b.torsoHealth / maxHpBar,
+                isSr1 ? kTradeoff : (isSr3 ? kPositive : accent),
+                isSr1 ? kTradeoff : (isSr3 ? kPositive : kTextMain));
     sy += rowStep;
 
     drawStatBar(statX, sy, statW, "ENERGY SHIELD",
                 isSr1 ? TextFormat("%.0f (-30%%)", b.shield)
-                      : TextFormat("%.0f", b.shield),
-                b.shield / kRobotShield, isSr1 ? kTradeoff : accent,
-                isSr1 ? kTradeoff : kTextMain);
+                      : (isSr3 ? TextFormat("%.0f (+30%%)", b.shield)
+                               : TextFormat("%.0f", b.shield)),
+                b.shield / maxShieldBar,
+                isSr1 ? kTradeoff : (isSr3 ? kPositive : accent),
+                isSr1 ? kTradeoff : (isSr3 ? kPositive : kTextMain));
     sy += rowStep;
 
     drawStatBar(statX, sy, statW, "MOVE SPEED",
-                isSr1 ? TextFormat("%.1f u/s (+30%%)", b.speed)
-                      : TextFormat("%.1f u/s", b.speed),
-                b.speed / 16.0f, isSr1 ? kPositive : accent,
-                isSr1 ? kPositive : kTextMain);
+                isSr1 ? TextFormat("%.1f (+30%%)", b.speed)
+                      : (isSr3 ? TextFormat("%.1f (-30%%)", b.speed)
+                               : TextFormat("%.1f u/s", b.speed)),
+                b.speed / (kRobotBaseSpeed * 1.30f),
+                isSr1 ? kPositive : (isSr3 ? kTradeoff : accent),
+                isSr1 ? kPositive : (isSr3 ? kTradeoff : kTextMain));
     sy += rowStep;
 
     drawStatBar(statX, sy, statW, "DASH ENERGY",
-                isSr1 ? "130% (+30%)" : "100%",
-                b.maxDashFuel / 1.30f, isSr1 ? kPositive : accent,
-                isSr1 ? kPositive : kTextMain);
+                isSr1 ? "130% (+30%)" : (isSr3 ? "70% (-30%)" : "100%"),
+                b.maxDashFuel / 1.30f,
+                isSr1 ? kPositive : (isSr3 ? kTradeoff : accent),
+                isSr1 ? kPositive : (isSr3 ? kTradeoff : kTextMain));
     sy += rowStep;
 
     drawStatBar(statX, sy, statW, "JUMPJET FUEL",
@@ -454,51 +521,52 @@ void MechSelectMenu::drawMechCard(const Rectangle& card, StarterMech mech,
     sy += rowStep;
 
     drawStatBar(statX, sy, statW, "MAIN ENERGY",
-                TextFormat("%.0f  (SAME CORE)", b.maxEnergy),
+                TextFormat("%.0f CORE", b.maxEnergy),
                 1.0f, kNeutral, kNeutral);
 
-    y += previewH + 18.0f;
+    y += previewH + 14.0f;
 
     // Armament box
-    const Rectangle armBox{ix, y, iw, 52.0f};
+    const Rectangle armBox{ix, y, iw, 50.0f};
     DrawRectangleRec(armBox, Color{13, 19, 30, 232});
     DrawRectangleLinesEx(armBox, 1.0f, Fade(accent, 0.45f));
-    DrawText("STARTING ARMAMENT", static_cast<int>(armBox.x) + 12,
-             static_cast<int>(armBox.y) + 8, 11, accent);
+    DrawText("STARTING ARMAMENT", static_cast<int>(armBox.x) + 10,
+             static_cast<int>(armBox.y) + 7, 11, accent);
     const char* armText =
-        isSr1 ? "1x Laser Pistol (Two-Handed, 200u)  +  L. Shoulder Rocket Pod"
-              : "2x Dual Laser Pistols (200u, 5 DMG)  +  R. Shoulder Rocket Pod";
-    DrawText(armText, static_cast<int>(armBox.x) + 12,
-             static_cast<int>(armBox.y) + 26, 13, kTextMain);
-    y += 64.0f;
+        isSr1 ? "1x 2H Pistol (200u) + L.Rocket / R.Missile"
+              : (isSr3 ? "2x Dual Pistols (200u) + Dual Shoulder Missiles"
+                       : "2x Dual Pistols (200u) + R.Rocket / L.Missile");
+    DrawText(armText, static_cast<int>(armBox.x) + 10,
+             static_cast<int>(armBox.y) + 25, 12, kTextMain);
+    y += 60.0f;
 
-    // Chassis Parts box (highlighting distinct SR1 vs SR2 parts & shared MK-I Fusion Core)
-    const float partsH = std::max(120.0f, card.y + card.height - y - 16.0f);
+    // Chassis Parts box
+    const float partsH = std::max(112.0f, card.y + card.height - y - 14.0f);
     const Rectangle partsBox{ix, y, iw, partsH};
     DrawRectangleRec(partsBox, Color{12, 17, 27, 232});
     DrawRectangleLinesEx(partsBox, 1.0f, Color{52, 70, 96, 170});
-    DrawText("CHASSIS & PROPULSION PARTS", static_cast<int>(partsBox.x) + 12,
-             static_cast<int>(partsBox.y) + 9, 11, accent);
+    DrawText("CHASSIS & PROPULSION PARTS", static_cast<int>(partsBox.x) + 10,
+             static_cast<int>(partsBox.y) + 8, 11, accent);
 
     const ChassisPartNames& p = b.partNames;
-    const float col1X = partsBox.x + 12.0f;
-    const float col2X = partsBox.x + iw * 0.52f;
-    const float py = partsBox.y + 30.0f;
-    const float pStep = 24.0f;
+    const float col1X = partsBox.x + 10.0f;
+    const float col2X = partsBox.x + iw * 0.51f;
+    const float py = partsBox.y + 28.0f;
+    const float pStep = 22.0f;
 
-    DrawText(TextFormat("HEAD:   %s", p.head), static_cast<int>(col1X),
-             static_cast<int>(py), 12, kTextMain);
-    DrawText(TextFormat("TORSO:  %s", p.torso), static_cast<int>(col1X),
-             static_cast<int>(py + pStep), 12, kTextMain);
-    DrawText(TextFormat("ARMS:   %s", p.leftArm), static_cast<int>(col1X),
-             static_cast<int>(py + pStep * 2.0f), 12, kTextMain);
+    DrawText(TextFormat("HEAD: %s", p.head), static_cast<int>(col1X),
+             static_cast<int>(py), 11, kTextMain);
+    DrawText(TextFormat("TORSO: %s", p.torso), static_cast<int>(col1X),
+             static_cast<int>(py + pStep), 11, kTextMain);
+    DrawText(TextFormat("ARMS: %s", p.leftArm), static_cast<int>(col1X),
+             static_cast<int>(py + pStep * 2.0f), 11, kTextMain);
 
-    DrawText(TextFormat("LEGS:   %s", p.leftLeg), static_cast<int>(col2X),
-             static_cast<int>(py), 12, kTextMain);
-    DrawText(TextFormat("JETS:   %s", p.jumpJets), static_cast<int>(col2X),
-             static_cast<int>(py + pStep), 12, kTextMain);
-    DrawText(TextFormat("ENGINE: %s", p.reactor), static_cast<int>(col2X),
-             static_cast<int>(py + pStep * 2.0f), 12, kNeutral);
+    DrawText(TextFormat("LEGS: %s", p.leftLeg), static_cast<int>(col2X),
+             static_cast<int>(py), 11, kTextMain);
+    DrawText(TextFormat("JETS: %s", p.jumpJets), static_cast<int>(col2X),
+             static_cast<int>(py + pStep), 11, kTextMain);
+    DrawText(TextFormat("CORE: %s", p.reactor), static_cast<int>(col2X),
+             static_cast<int>(py + pStep * 2.0f), 11, kNeutral);
 }
 
 void MechSelectMenu::draw() const {
@@ -515,7 +583,7 @@ void MechSelectMenu::draw() const {
              static_cast<int>(lay.titleY), 34, kTitleCol);
 
     const char* sub =
-        "NEW GAME  |  CHOOSE BETWEEN SR1 RECON SCOUT & SR2 STANDARD ASSAULT  (CLICK OR 1/2 + ENTER)";
+        "NEW GAME  |  CHOOSE SR1 RECON, SR2 STANDARD, OR SR3 HEAVY SIEGE  (CLICK OR 1/2/3 + ENTER)";
     const int subW = MeasureText(sub, 13);
     DrawText(sub, static_cast<int>((sw - static_cast<float>(subW)) * 0.5f),
              static_cast<int>(lay.subtitleY), 13, kSubCol);
@@ -524,6 +592,8 @@ void MechSelectMenu::draw() const {
                  hit(lay.sr1Card, mouse));
     drawMechCard(lay.sr2Card, StarterMech::SR2, selected_ == StarterMech::SR2,
                  hit(lay.sr2Card, mouse));
+    drawMechCard(lay.sr3Card, StarterMech::SR3, selected_ == StarterMech::SR3,
+                 hit(lay.sr3Card, mouse));
 
     // Back button
     const bool backHot = hit(lay.backBtn, mouse);
@@ -538,13 +608,16 @@ void MechSelectMenu::draw() const {
              15, kTextMain);
 
     // Deploy button
-    const Color deployAccent = selected_ == StarterMech::SR1 ? kSr1Accent : kSr2Accent;
+    const Color deployAccent = selected_ == StarterMech::SR1
+        ? kSr1Accent
+        : (selected_ == StarterMech::SR3 ? kSr3Accent : kSr2Accent);
     const bool startHot = hit(lay.startBtn, mouse);
     DrawRectangleRec(lay.startBtn,
                      startHot ? Fade(deployAccent, 0.34f) : Fade(deployAccent, 0.20f));
     DrawRectangleLinesEx(lay.startBtn, 2.0f, deployAccent);
-    const char* startTxt =
-        selected_ == StarterMech::SR1 ? "DEPLOY  SR1  [ENTER]" : "DEPLOY  SR2  [ENTER]";
+    const char* startTxt = selected_ == StarterMech::SR1
+        ? "DEPLOY  SR1  [ENTER]"
+        : (selected_ == StarterMech::SR3 ? "DEPLOY  SR3  [ENTER]" : "DEPLOY  SR2  [ENTER]");
     const int stw = MeasureText(startTxt, 16);
     DrawText(startTxt,
              static_cast<int>(lay.startBtn.x + (lay.startBtn.width - static_cast<float>(stw)) * 0.5f),

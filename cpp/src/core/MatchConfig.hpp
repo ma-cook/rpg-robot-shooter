@@ -14,6 +14,7 @@ enum class MatchMode {
 enum class StarterMech {
     SR2 = 0,  // Original balanced small mech (dual pistols + shoulder rocket)
     SR1 = 1,  // Thinner agile recon scout (-30% HP/shield, +30% speed/dash/jumpjet, 2H pistol)
+    SR3 = 2,  // Heavy armored siege mech (+30% HP/shield, -30% speed/dash, dual shoulder missiles)
 };
 
 /** Selectable AI robot classes in Skirmish (Team & FFA) slots. */
@@ -31,7 +32,7 @@ inline constexpr int kSkirmishRobotClassCount = 5;
     switch (cls) {
         case SkirmishRobotClass::SR1:    return "SR1";
         case SkirmishRobotClass::SR2:    return "SR2";
-        case SkirmishRobotClass::Medium: return "MED";
+        case SkirmishRobotClass::Medium: return "MR2";
         case SkirmishRobotClass::Large:  return "LARGE";
         case SkirmishRobotClass::Titan:  return "TITAN";
     }
@@ -45,7 +46,7 @@ inline constexpr int kNeutralTeam = -1;
 inline constexpr int kMaxAiRobots = 7;
 inline constexpr int kMaxTeamAlliedAi = 6;
 inline constexpr int kMaxTeamEnemyAi = 7;
-inline constexpr int kMaxSurvivalAiRobots = 45;  // 40 baseline + 5 extra SR1 recon scouts
+inline constexpr int kMaxSurvivalAiRobots = 52;  // 47 + MR1/MR3 North Base guards + 3 wasteland SR3 patrols
 
 struct MatchConfig {
     MatchMode mode = MatchMode::Duel;

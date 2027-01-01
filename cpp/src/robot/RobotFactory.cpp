@@ -453,6 +453,7 @@ struct RobotRig::SharedMeshes {
     Mesh gatlingBarrels{};
     Mesh twoHandRifle{};
     Mesh shoulderCannon{};
+    Mesh shoulderLaserRifle{};
     Mesh shoulderRocketEmpty{}, shoulderRocketLoaded{};
     Mesh shoulderMissileEmpty{}, shoulderMissileLoaded{};
     Mesh artillery{};
@@ -463,7 +464,8 @@ struct RobotRig::SharedMeshes {
     explicit SharedMeshes(const RobotBuild& b) {
         const bool isLarge = b.robotClass == RobotClass::Large ||
                              b.robotClass == RobotClass::Titan;
-        const bool isStandard = b.robotClass == RobotClass::Standard;
+        const bool isStandard = b.robotClass == RobotClass::Standard ||
+                                b.robotClass == RobotClass::SmallSR3;
         const bool isScout = b.robotClass == RobotClass::ScoutSR1;
         const Color cBody = ColorHex(b.colors.body);
         const Color cAccent = ColorHex(b.colors.accent);
@@ -1709,6 +1711,45 @@ struct RobotRig::SharedMeshes {
             });
         }
 
+        // --- Left-Shoulder Mounted Laser Rifle (MR1 Scout & MR3 Heavy Medium) ---
+        if (b.shoulderLaserLeft) {
+            MeshBuilder body, accent, detail;
+            const float r = b.lowerArmWidth * 0.40f;
+            const float len = b.barrelLength * 3.85f;
+            // Cantilevered shoulder mounting pylon & recoil saddle bolted to left pauldron.
+            detail.addArmorWedge(Vector3{0.0f, -r * 1.02f, -len * 0.06f},
+                                 r * 0.86f, len * 0.24f, r * 0.56f, len * 0.16f,
+                                 r * 1.08f, 0.0f, len * 0.03f, -0.16f, 0.0f, 0.0f);
+            detail.addBevelBox(Vector3{0.0f, -r * 1.48f, -len * 0.06f},
+                               Vector3{r * 1.08f, r * 0.22f, len * 0.28f}, 0.08f);
+            // Long sleek laser rifle receiver + rear energy capacitor block.
+            body.addChamferedHull({
+                {-len * 0.34f, r * 0.82f, r * 0.78f, 0.0f, 0.0f, 0.12f},
+                { len * 0.26f, r * 0.90f, r * 0.84f, 0.0f, 0.0f, 0.12f},
+                { len * 0.56f, r * 0.60f, r * 0.56f, 0.0f, 0.0f, 0.14f},
+            }, Vector3{0.0f, 0.0f, 0.0f}, PI * 0.5f, 0.0f, 0.0f);
+            // Dorsal optical rail & target-acquisition scope hood.
+            accent.addArmorWedge(Vector3{0.0f, r * 0.98f, len * 0.08f},
+                                 r * 0.64f, r * 0.30f, r * 0.32f, r * 0.14f,
+                                 len * 0.56f, 0.0f, 0.0f, PI * 0.5f, 0.0f, 0.0f);
+            // Parallel accelerator focus rails flanking the long fluted laser barrel.
+            for (const float vSide : {-1.0f, 1.0f}) {
+                accent.addBevelBox(
+                    Vector3{0.0f, vSide * r * 0.40f, len * 0.62f},
+                    Vector3{r * 0.42f, r * 0.22f, len * 0.78f}, 0.08f);
+            }
+            // Fluted precision hexagonal laser rifle barrel + sharp muzzle emitter shroud.
+            detail.addHexDrum(Vector3{0.0f, 0.0f, len * 0.58f},
+                              r * 0.36f, r * 0.30f, len * 0.96f, 6,
+                              PI * 0.5f, 0.0f, 0.0f);
+            detail.addBevelBox(Vector3{0.0f, 0.0f, len * 1.02f},
+                               Vector3{r * 0.78f, r * 0.92f, len * 0.14f}, 0.08f);
+
+            shoulderLaserRifle = MeshBuilder::uploadMerged({
+                {&body, cWeaponBody, {}}, {&accent, cWeaponAccent, {}}, {&detail, cWeaponBarrel, {}},
+            });
+        }
+
         // --- Visible Shoulder-Mounted Rocket Launcher (Player, SR1, Medium & Large) ---
         {
             MeshBuilder body, accent, detail, warhead;
@@ -1958,6 +1999,7 @@ struct RobotRig::SharedMeshes {
         freeMesh(gatlingBarrels);
         freeMesh(twoHandRifle);
         freeMesh(shoulderCannon);
+        freeMesh(shoulderLaserRifle);
         freeMesh(shoulderRocketEmpty);
         freeMesh(shoulderRocketLoaded);
         freeMesh(shoulderMissileEmpty);
@@ -2047,6 +2089,53 @@ RobotBuild scoutSR1Build() {
     return build;
 }
 
+RobotBuild smallSR3Build() {
+    RobotBuild build{};
+    build.robotClass = RobotClass::SmallSR3;
+    build.weaponLoadout = WeaponLoadout::DualPistols;
+    build.partNames = chassisPartNamesFor(RobotClass::Standard);
+    build.partNames.designation = "SR3";
+    build.dashPart = dashPartSpecSR3();
+    build.colors.body = 0x262c22;    // heavy dark olive-titanium plating
+    build.colors.accent = 0xe8642cu; // siege amber-crimson trim
+
+    // SR3 Heavy Small stats vs SR2: +30% HP & shields, -30% speed, dash energy & dash distance.
+    build.torsoHealth = kRobotTorsoHealth * 1.30f;
+    build.headHealth = robotVitals::kHeadHealth * 1.30f;
+    build.armHealth = robotVitals::kArmHealth * 1.30f;
+    build.legHealth = robotVitals::kLegHealth * 1.30f;
+    build.shield = kRobotShield * 1.30f;
+    build.speed = kRobotBaseSpeed * 0.70f;
+    build.maxDashFuel = robotMove::kDashFuelMax * 0.70f;
+    build.maxJumpjetFuel = robotMove::kJumpjetFuelMax;
+    build.weaponRange = 200.0f;
+    build.weaponDamage = 5.0f;
+    // Dual forward-pointing shoulder-mounted homing missile launchers on BOTH shoulders!
+    build.shoulderRocketRight = false;
+    build.shoulderRocketLeft = false;
+    build.shoulderMissileRight = true;
+    build.shoulderMissileLeft = true;
+
+    // Heavier, wider armored silhouette at the small-robot height class.
+    build.legOffsetX = 0.44f;
+    build.thighWidth = 0.45f;
+    build.shinWidth = 0.36f;
+    build.footWidth = 0.40f;
+    build.torsoWidth = 1.06f;
+    build.torsoDepth = 0.64f;
+    build.torsoTopWidth = 1.20f;
+    build.torsoTopDepth = 0.68f;
+    build.shoulderX = 0.74f;
+    build.upperArmWidth = 0.34f;
+    build.lowerArmWidth = 0.30f;
+    build.headWidth = 0.42f;
+    build.headDepth = 0.56f;
+    build.radius = kRobotRadius * 1.12f;
+
+    scaleSkeleton(build, 2.13f);
+    return build;
+}
+
 RobotBuild heavyBuild() {
     RobotBuild build;
     build.robotClass = RobotClass::Heavy;
@@ -2107,6 +2196,78 @@ RobotBuild heavyBuild() {
     build.eyeHeight = build.headY;
     const float unscaledTop = build.headY + build.headHeight * 0.5f + 0.30f;
     scaleSkeleton(build, 10.55f / unscaledTop);
+    return build;
+}
+
+RobotBuild mediumMR1Build() {
+    // MR1 Medium Scout: +30% speed, dash energy & dash distance, -30% HP & shield vs MR2,
+    // equipped with a laser rifle + left-shoulder mounted laser rifle!
+    RobotBuild build = heavyBuild();
+    const RobotBuild mr2 = heavyBuild();
+    build.robotClass = RobotClass::MediumMR1;
+    build.weaponLoadout = WeaponLoadout::TwoHandedRifle;
+    build.dashPart = dashPartSpecMR1();
+    build.colors.body = 0x1a2a36;    // sleek dark slate-teal recon alloy
+    build.colors.accent = 0x42e2ffu; // crisp cyan recon trim
+
+    build.speed = mr2.speed * 1.30f;
+    build.maxDashFuel = mr2.maxDashFuel * 1.30f;
+    build.torsoHealth = mr2.torsoHealth * 0.70f;
+    build.headHealth = mr2.headHealth * 0.70f;
+    build.armHealth = mr2.armHealth * 0.70f;
+    build.legHealth = mr2.legHealth * 0.70f;
+    build.shield = mr2.shield * 0.70f;
+    build.shoulderRocketRight = false;
+    build.shoulderRocketLeft = false;
+    build.shoulderLaserLeft = true;
+
+    // Leaner, sleeker recon medium frame at the same medium height class.
+    build.torsoWidth *= 0.84f;
+    build.torsoDepth *= 0.86f;
+    build.torsoTopWidth *= 0.86f;
+    build.torsoTopDepth *= 0.86f;
+    build.shoulderX *= 0.88f;
+    build.thighWidth *= 0.84f;
+    build.shinWidth *= 0.84f;
+    build.upperArmWidth *= 0.86f;
+    build.lowerArmWidth *= 0.86f;
+    build.radius *= 0.90f;
+    return build;
+}
+
+RobotBuild mediumMR3Build() {
+    // MR3 Medium Heavy: -30% speed, dash energy & dash distance, +30% HP & shield vs MR2,
+    // equipped with a laser rifle + left-shoulder mounted laser rifle + right-shoulder rocket!
+    RobotBuild build = heavyBuild();
+    const RobotBuild mr2 = heavyBuild();
+    build.robotClass = RobotClass::MediumMR3;
+    build.weaponLoadout = WeaponLoadout::TwoHandedRifle;
+    build.dashPart = dashPartSpecMR3();
+    build.colors.body = 0x2c2220;    // heavy dark gunmetal-iron siege armor
+    build.colors.accent = 0xf24e2cu; // crimson-amber heavy assault trim
+
+    build.speed = mr2.speed * 0.70f;
+    build.maxDashFuel = mr2.maxDashFuel * 0.70f;
+    build.torsoHealth = mr2.torsoHealth * 1.30f;
+    build.headHealth = mr2.headHealth * 1.30f;
+    build.armHealth = mr2.armHealth * 1.30f;
+    build.legHealth = mr2.legHealth * 1.30f;
+    build.shield = mr2.shield * 1.30f;
+    build.shoulderRocketRight = true;
+    build.shoulderRocketLeft = false;
+    build.shoulderLaserLeft = true;
+
+    // Broader, heavier armored medium assault silhouette.
+    build.torsoWidth *= 1.16f;
+    build.torsoDepth *= 1.14f;
+    build.torsoTopWidth *= 1.16f;
+    build.torsoTopDepth *= 1.14f;
+    build.shoulderX *= 1.12f;
+    build.thighWidth *= 1.16f;
+    build.shinWidth *= 1.14f;
+    build.upperArmWidth *= 1.14f;
+    build.lowerArmWidth *= 1.12f;
+    build.radius *= 1.10f;
     return build;
 }
 
@@ -3002,7 +3163,8 @@ void RobotRig::poseWalk(float phase, float dt, float aimBlend,
     const float swaggerScale = hipBlend * swingScale;
     const float heightScale = build_.legHeight / 2.982f;
     const bool isSmallRobot = (build_.robotClass == RobotClass::ScoutSR1 ||
-                               build_.robotClass == RobotClass::Standard);
+                               build_.robotClass == RobotClass::Standard ||
+                               build_.robotClass == RobotClass::SmallSR3);
     const float bodySwayScale = isSmallRobot ? kSmallRobotBodySwaggerScale : 1.0f;
     swaggerRoll = std::sin(phase) * kSwaggerRoll * swaggerScale * bodySwayScale;
     swaggerSway = std::sin(phase) * kSwaggerSway * swaggerScale * heightScale * bodySwayScale;
@@ -3310,6 +3472,12 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                                 mountY, mountZ};
             emitPart(m.shoulderCannon, weaponMat, part(pivot, -armAimPitch), body);
         }
+    }
+
+    // --- Left-shoulder mounted laser rifle (MR1 Scout & MR3 Heavy Medium) ----
+    if (build_.shoulderLaserLeft && m.shoulderLaserRifle.vertexCount > 0) {
+        const Vector3 pivot = shoulderRocketPivot(/*rightSide=*/false);
+        emitPart(m.shoulderLaserRifle, weaponMat, part(pivot, -armAimPitch), body);
     }
 
     // --- Visible shoulder-mounted rocket launcher(s) (1 DrawMesh each) -------
@@ -3627,6 +3795,13 @@ Vector3 RobotRig::muzzleShoulderWorld(bool left) const {
     return localToWorld(Vector3Add(pivot, Vector3Scale(aimDir, len)));
 }
 
+Vector3 RobotRig::shoulderLaserLeftMuzzleWorld() const {
+    const Vector3 pivot = shoulderRocketPivot(/*rightSide=*/false);
+    const float len = build_.barrelLength * 3.85f * 1.06f;
+    const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+    return localToWorld(Vector3Add(pivot, Vector3Scale(aimDir, len)));
+}
+
 Vector3 RobotRig::shoulderRocketPivot(bool rightSide) const {
     // Right-handed +Z forward: -X is the robot's right side (right edge of FP
     // view and right shoulder in TP view); +X is the left shoulder.
@@ -3834,6 +4009,17 @@ Vector3 RobotRig::footWorld(bool left) const {
         Vector3{leg.footCenter.x, leg.footCenter.y + build_.footHeight * 0.5f, leg.footCenter.z});
 }
 
+Vector3 RobotRig::backThrusterWorld(bool left) const {
+    const float side = left ? 1.0f : -1.0f;
+    const float hw = build_.torsoTopWidth * 0.5f;
+    const float hd = build_.torsoTopDepth * 0.5f;
+    return localToWorld(Vector3{
+        side * hw * 0.42f,
+        build_.torsoTopY - build_.torsoTopHeight * 0.40f,
+        -hd * 1.44f,
+    });
+}
+
 Vector3 RobotRig::armBurstPoint(bool left) const {
     const ArmPose arm = armPose(left);
     return localToWorld(Vector3Scale(Vector3Add(arm.elbow, arm.wrist), 0.5f));
@@ -3949,6 +4135,18 @@ float RobotRig::rayHit(const Ray& ray, float maxDist, RobotPart* partOut) const 
                             len * 0.62f},
                     -armAimPitch, RobotPart::Torso, false, swaggerRoll);
         }
+    }
+
+    // Left-shoulder mounted laser rifle on MR1 & MR3 (routed to Torso).
+    if (build_.shoulderLaserLeft) {
+        const float len = build_.barrelLength * 3.85f;
+        const Vector3 aimDir{0.0f, std::sin(armAimPitch), std::cos(armAimPitch)};
+        const Vector3 pivot = shoulderRocketPivot(/*rightSide=*/false);
+        const Vector3 center = Vector3Add(pivot, Vector3Scale(aimDir, len * 0.35f));
+        testObb(center,
+                Vector3{build_.lowerArmWidth * 0.44f, build_.lowerArmWidth * 0.44f,
+                        len * 0.62f},
+                -armAimPitch, RobotPart::Torso, false, swaggerRoll);
     }
 
     // Shoulder-mounted rocket launcher pods (Player right shoulder, Large both shoulders).
