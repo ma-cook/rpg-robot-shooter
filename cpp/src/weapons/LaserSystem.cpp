@@ -361,7 +361,10 @@ LaserSystem::BeamTrace LaserSystem::traceBeam(const Vector3& muzzle,
             }
         }
         float basementT = 0.0f;
-        if (arena_->rayHitBasement(ray, bestT, basementT) && basementT < bestT) {
+        // Avoid floating-point tie-breaks overwriting a destructible BuildingPiece
+        // hit on CentralTower / WeaponsFactory / MilitaryBase with nullptr.
+        const float baseEps = (trace.entity != nullptr) ? 0.08f : 0.0f;
+        if (arena_->rayHitBasement(ray, bestT, basementT) && basementT < bestT - baseEps) {
             bestT = basementT;
             trace.entity = nullptr;
             trace.part = RobotPart::None;
@@ -477,7 +480,7 @@ void LaserSystem::update(float dt) {
       for (size_t i = bolts_.size(); i-- > 0;) {
           Bolt& bolt = bolts_[i];
           const float prevTraveled = bolt.traveled;
-          const float step = kBoltSpeed * dt;
+          const float step = boltSpeedFor(bolt.weaponKind) * dt;
           const float nextTraveled = std::min(bolt.distance, prevTraveled + step);
 
           if (bolt.projectile && step > 1e-5f) {

@@ -1613,8 +1613,10 @@ void Highway::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                     ++aliveNow;
                 }
             }
-            const double cooldown = (aliveNow != sc.aliveCount) ? 0.05 : 1.50;
-            if (now - sc.lastBakeTime >= cooldown) {
+            const bool structuralChange = (aliveNow != sc.aliveCount);
+            const double cooldown = structuralChange ? 0.05 : 1.50;
+            if (now - sc.lastBakeTime >= cooldown &&
+                tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange)) {
                 bakeSector(s);
             }
         }

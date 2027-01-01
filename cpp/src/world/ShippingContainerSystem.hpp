@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common.hpp"
@@ -31,10 +32,25 @@ struct SavedContainerState {
     bool opened = false;
     float steelRemainingTons = 1.0f;
     bool weaponTaken = false;
+    ItemId weaponItem = ItemId::None;
+    std::vector<std::pair<ItemId, bool>> extraLoot;
 };
 
 class ShippingContainerSystem {
 public:
+    enum class LootZone {
+        None = 0,
+        WeaponsFactory,
+        SouthBase,
+        CentralTower,
+        NorthBase,
+    };
+
+    struct LootEntry {
+        ItemId id = ItemId::None;
+        bool taken = false;
+    };
+
     static constexpr float kHalfWidth = 2.7f;    // 5.4u wide
     static constexpr float kHalfLength = 6.8f;   // 13.6u long
     static constexpr float kHeight = 5.2f;       // 5.2u tall
@@ -48,13 +64,15 @@ public:
         Color accentColor{};
         bool inWeaponsFactory = false;
         bool isLootable = false;
-        bool opened = true;          // false for the 3 unopened factory loot crates
+        LootZone lootZone = LootZone::None;
+        bool opened = true;          // false for unopened loot crates
         float doorOpenFrac = 1.0f;   // 0 = sealed closed, 1 = doors swung wide open
-        int factoryBuildingIdx = -1; // 0 = Handgun, 1 = Rifle, 2 = Rocket, -1 = yard/city
+        int factoryBuildingIdx = -1; // 0 = Handgun, 1 = Rifle, 2 = Rocket, -1 = other
         std::string label;
         float steelRemainingTons = 0.0f;
         ItemId weaponItem = ItemId::None;
         bool weaponTaken = true;
+        std::vector<LootEntry> extraLoot;  // 1-2 Tier 2 robot parts in base/tower crates
         int lightId = -1;
     };
 
@@ -118,6 +136,8 @@ public:
     [[nodiscard]] int openCityCount() const { return openCityCount_; }
     [[nodiscard]] int openFactoryYardCount() const { return openFactoryYardCount_; }
     [[nodiscard]] int lootableCount() const { return lootableCount_; }
+    [[nodiscard]] int factoryLootableCount() const { return factoryLootableCount_; }
+    [[nodiscard]] int zoneLootableCount(LootZone zone) const;
 
 private:
     void ensureStaticCache(const LightingSystem& lighting) const;
@@ -126,6 +146,7 @@ private:
     int openCityCount_ = 0;
     int openFactoryYardCount_ = 0;
     int lootableCount_ = 0;
+    int factoryLootableCount_ = 0;
 
     mutable std::unique_ptr<StaticCubeMeshCache> openStaticCache_;
     mutable bool openCacheBuilt_ = false;

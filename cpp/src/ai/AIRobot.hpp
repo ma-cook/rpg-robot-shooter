@@ -260,6 +260,54 @@ public:
     }
     [[nodiscard]] bool isScriptedBreachHold() const { return scriptedBreachHold_; }
 
+    /**
+     * Stationary guard post: this robot stays rooted at its assigned position
+     * (never walks, dashes, jumps, or follows targets) while freely aiming and
+     * firing weapons at hostiles within range and line of sight.
+     */
+    void setStationaryGuard(bool guard) {
+        stationaryGuard_ = guard;
+        if (guard) {
+            marchWaypoints_.clear();
+            marchIndex_ = 0;
+            marchNavPath_.clear();
+            marchNavIdx_ = 0;
+            patrolWaypoints_.clear();
+            reactorSeekActive_ = false;
+            stationaryGuardMovingToPost_ = false;
+            lod_ = AiLod::Active;
+            activeTimer_ = std::max(activeTimer_, 8.0f);
+        } else {
+            stationaryGuardMovingToPost_ = false;
+        }
+    }
+    [[nodiscard]] bool isStationaryGuard() const { return stationaryGuard_; }
+
+    /**
+     * Command a stationary guard to march along surface navigation to `postPos`,
+     * then stop permanently at `postPos` facing `facePos` while firing at any
+     * hostile target in weapon range (never chasing/following the player).
+     */
+    void moveToStationaryGuardPost(const Vector3& postPos, const Vector3& facePos) {
+        stationaryGuard_ = true;
+        stationaryGuardMovingToPost_ = true;
+        stationaryGuardPostPos_ = postPos;
+        stationaryGuardFacePos_ = facePos;
+        stationaryGuardHasFacePos_ = true;
+        marchWaypoints_.clear();
+        marchIndex_ = 0;
+        marchNavPath_.clear();
+        marchNavIdx_ = 0;
+        marchRepathTimer_ = 0.0f;
+        patrolWaypoints_.clear();
+        reactorSeekActive_ = false;
+        lod_ = AiLod::Active;
+        activeTimer_ = std::max(activeTimer_, 30.0f);
+    }
+    [[nodiscard]] bool isMovingToStationaryPost() const {
+        return stationaryGuard_ && stationaryGuardMovingToPost_;
+    }
+
     /** Aggregate remaining sectional health (HUD targeting bookkeeping). */
     [[nodiscard]] float totalPartsHealth() const;
 
@@ -414,6 +462,13 @@ private:
 
     // Scripted opening breach hold (march single-file & fan out without firing).
     bool scriptedBreachHold_ = false;
+    // Stationary guard post (aims & fires at hostiles in range, never moves/follows;
+    // optionally marches once to `stationaryGuardPostPos_` before locking in place).
+    bool stationaryGuard_ = false;
+    bool stationaryGuardMovingToPost_ = false;
+    bool stationaryGuardHasFacePos_ = false;
+    Vector3 stationaryGuardPostPos_{};
+    Vector3 stationaryGuardFacePos_{};
     // Per-shot firing dispersion PRNG (scatters AI shots across target chassis).
     uint32_t fireSpreadRng_ = 0x5f3759dfu;
 };

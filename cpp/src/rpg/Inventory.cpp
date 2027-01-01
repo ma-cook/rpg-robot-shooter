@@ -40,29 +40,45 @@ const ItemDef& Inventory::itemDef(ItemId id) {
     static const ItemDef kRocketMk2Def{"Mk-II Siege Rocket", "ROCKET II", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 40.0f, 105.0f, Color{255, 168, 54, 255}, 2};
     // Tier 1 Basic Mech Parts: Arm = 4t (4 slots), Leg = 5t (5 slots), Reactor = 4t (4 slots),
     // Torso = 5t (5 slots), Small internal parts (Head / Jump Jets / Dash) = 1t each (1 slot).
-    static const ItemDef kPartHeadDef{"SR2 Head Unit", "HEAD", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 97.5f, 0.0f, Color{110, 232, 185, 255}, 1};
-    static const ItemDef kPartTorsoDef{"SR2 Torso Core", "TORSO", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 250.0f, 0.0f, Color{110, 232, 185, 255}, 1};
-    static const ItemDef kPartArmDef{"SR2 Servo Arm", "ARM", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 100.0f, 0.0f, Color{110, 232, 185, 255}, 1};
-    static const ItemDef kPartLegDef{"SR2 Stride Leg", "LEG", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 125.0f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartHeadDef{"SR2 Head Unit", "SR2 HEAD", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 97.5f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartTorsoDef{"SR2 Torso Core", "SR2 TORSO", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 250.0f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartArmDef{"SR2 Servo Arm", "SR2 ARM", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 100.0f, 0.0f, Color{110, 232, 185, 255}, 1};
+    static const ItemDef kPartLegDef{"SR2 Stride Leg", "SR2 LEG", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 125.0f, 0.0f, Color{110, 232, 185, 255}, 1};
     static const ItemDef kPartReactorDef{"Mk-I Fusion Reactor", "REACTOR", 4.0f, 4.0f, 4, false, true, false, false, 50.0f, 7.0f, 0.0f, Color{116, 218, 255, 255}, 1};
-    static const ItemDef kPartJumpJetsDef{"SR2 Jump Jets", "JUMP JETS", 1.0f, 1.0f, 1, false, true, false, false, 5.0f, 34.0f, 0.0f, Color{255, 188, 76, 255}, 1};
+    static const ItemDef kPartJumpJetsDef{"SR2 Jump Jets", "SR2 JETS", 1.0f, 1.0f, 1, false, true, false, false, 5.0f, 34.0f, 0.0f, Color{255, 188, 76, 255}, 1};
     // Dash thruster modules (small internal parts: 1.0t / 1 slot; weaponEnergyUse=cost, weaponDamage=speed, weaponRange=maxDist).
     static const ItemDef kPartDashSR2Def{"SR2-D2 Dash Drive", "SR2 DASH", 1.0f, 1.0f, 1, false, true, false, false, 0.30f, 30.0f, 21.0f, Color{88, 224, 255, 255}, 1};
     static const ItemDef kPartDashSR1Def{"SR1-D1 Vector Dash", "SR1 DASH", 1.0f, 1.0f, 1, false, true, false, false, 0.30f, 39.0f, 27.3f, Color{255, 198, 74, 255}, 1};
 
-    // Tier 2 Weapons & Mech Parts (+20% better in ALL stats than Tier 1 Basic).
+    // Tier 1 SR1 Recon Mech Parts (lighter recon armor, higher jumpjet fuel & speed).
+    static const ItemDef kPartHeadSR1Def{"SR1 Recon Head", "SR1 HEAD", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 68.25f, 0.0f, Color{240, 184, 96, 255}, 1};
+    static const ItemDef kPartTorsoSR1Def{"SR1 Aero Torso", "SR1 TORSO", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 175.0f, 0.0f, Color{240, 184, 96, 255}, 1};
+    static const ItemDef kPartArmSR1Def{"SR1 Light Arm", "SR1 ARM", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 70.0f, 0.0f, Color{240, 184, 96, 255}, 1};
+    static const ItemDef kPartLegSR1Def{"SR1 Sprint Leg", "SR1 LEG", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 87.5f, 0.0f, Color{240, 184, 96, 255}, 1};
+    static const ItemDef kPartJumpJetsSR1Def{"SR1 Vector Jets", "SR1 JETS", 1.0f, 1.0f, 1, false, true, false, false, 6.5f, 34.0f, 0.0f, Color{255, 188, 76, 255}, 1};
+
+    // Tier 2 Weapons (+20% better in ALL stats than Tier 1 Basic).
     static const ItemDef kPistolT2Def{"Laser Pistol T2", "PISTOL T2", 0.4f, 0.4f, 1, true, false, false, false, 1.6f, 6.0f, 240.0f, Color{92, 248, 228, 255}, 2};
     static const ItemDef kRifleT2Def{"Laser Rifle T2", "RIFLE T2", 0.8f, 0.8f, 1, true, false, true, false, 1.6f, 9.6f, 420.0f, Color{255, 212, 82, 255}, 2};
     static const ItemDef kRocketT2Def{"Rocket Pod T2", "ROCKET T2", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 36.0f, 90.0f, Color{255, 174, 62, 255}, 2};
     static const ItemDef kMissileT2Def{"Missile Pod T2", "MISSILE T2", 1.0f, 1.0f, 1, true, false, false, true, 0.0f, 21.6f, 600.0f, Color{255, 128, 168, 255}, 2};
-    static const ItemDef kPartHeadT2Def{"SR2 Head Unit T2", "HEAD T2", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 117.0f, 0.0f, Color{255, 214, 96, 255}, 2};
-    static const ItemDef kPartTorsoT2Def{"SR2 Torso Core T2", "TORSO T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 300.0f, 0.0f, Color{255, 214, 96, 255}, 2};
-    static const ItemDef kPartArmT2Def{"SR2 Servo Arm T2", "ARM T2", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 120.0f, 0.0f, Color{255, 214, 96, 255}, 2};
-    static const ItemDef kPartLegT2Def{"SR2 Stride Leg T2", "LEG T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 150.0f, 0.0f, Color{255, 214, 96, 255}, 2};
-    static const ItemDef kPartReactorT2Def{"Mk-II Fusion Reactor", "REACTOR T2", 4.0f, 4.0f, 4, false, true, false, false, 60.0f, 8.4f, 0.0f, Color{132, 245, 255, 255}, 2};
-    static const ItemDef kPartJumpJetsT2Def{"SR2 Jump Jets T2", "JETS T2", 1.0f, 1.0f, 1, false, true, false, false, 6.0f, 40.8f, 0.0f, Color{255, 218, 92, 255}, 2};
-    static const ItemDef kPartDashSR2T2Def{"SR2-D2 Dash Drive T2", "SR2 DASH T2", 1.0f, 1.0f, 1, false, true, false, false, 0.24f, 36.0f, 25.2f, Color{124, 244, 255, 255}, 2};
-    static const ItemDef kPartDashSR1T2Def{"SR1-D1 Vector Dash T2", "SR1 DASH T2", 1.0f, 1.0f, 1, false, true, false, false, 0.24f, 46.8f, 32.76f, Color{255, 224, 96, 255}, 2};
+
+    // Tier 2 SR2 Chassis & Internal Parts (+30% better than Tier 1 equivalents).
+    static const ItemDef kPartHeadT2Def{"SR2 Head Unit T2", "SR2 HD T2", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 126.75f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartTorsoT2Def{"SR2 Torso Core T2", "SR2 TR T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 325.0f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartArmT2Def{"SR2 Servo Arm T2", "SR2 ARM T2", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 130.0f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartLegT2Def{"SR2 Stride Leg T2", "SR2 LEG T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 162.5f, 0.0f, Color{255, 214, 96, 255}, 2};
+    static const ItemDef kPartReactorT2Def{"Mk-II Fusion Reactor", "REACTOR T2", 4.0f, 4.0f, 4, false, true, false, false, 65.0f, 9.1f, 0.0f, Color{132, 245, 255, 255}, 2};
+    static const ItemDef kPartJumpJetsT2Def{"SR2 Jump Jets T2", "SR2 JET T2", 1.0f, 1.0f, 1, false, true, false, false, 6.5f, 44.2f, 0.0f, Color{255, 218, 92, 255}, 2};
+    static const ItemDef kPartDashSR2T2Def{"SR2-D2 Dash Drive T2", "SR2 DSH T2", 1.0f, 1.0f, 1, false, true, false, false, 0.21f, 39.0f, 27.3f, Color{124, 244, 255, 255}, 2};
+    static const ItemDef kPartDashSR1T2Def{"SR1-D1 Vector Dash T2", "SR1 DSH T2", 1.0f, 1.0f, 1, false, true, false, false, 0.21f, 50.7f, 35.49f, Color{255, 224, 96, 255}, 2};
+
+    // Tier 2 SR1 Recon Chassis & Internal Parts (+30% better than SR1 Tier 1 equivalents).
+    static const ItemDef kPartHeadSR1T2Def{"SR1 Recon Head T2", "SR1 HD T2", 1.0f, 1.0f, 1, false, true, false, false, 0.0f, 88.725f, 0.0f, Color{255, 206, 84, 255}, 2};
+    static const ItemDef kPartTorsoSR1T2Def{"SR1 Aero Torso T2", "SR1 TR T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 227.5f, 0.0f, Color{255, 206, 84, 255}, 2};
+    static const ItemDef kPartArmSR1T2Def{"SR1 Light Arm T2", "SR1 ARM T2", 4.0f, 4.0f, 4, false, true, false, false, 0.0f, 91.0f, 0.0f, Color{255, 206, 84, 255}, 2};
+    static const ItemDef kPartLegSR1T2Def{"SR1 Sprint Leg T2", "SR1 LEG T2", 5.0f, 5.0f, 5, false, true, false, false, 0.0f, 113.75f, 0.0f, Color{255, 206, 84, 255}, 2};
+    static const ItemDef kPartJumpJetsSR1T2Def{"SR1 Vector Jets T2", "SR1 JET T2", 1.0f, 1.0f, 1, false, true, false, false, 8.45f, 44.2f, 0.0f, Color{255, 218, 92, 255}, 2};
     switch (id) {
         case ItemId::ScrapMetal:           return kScrapDef;
         case ItemId::LaserPistol:          return kPistolDef;
@@ -93,6 +109,16 @@ const ItemDef& Inventory::itemDef(ItemId id) {
         case ItemId::PartJumpJetsT2:       return kPartJumpJetsT2Def;
         case ItemId::PartDashSR2T2:        return kPartDashSR2T2Def;
         case ItemId::PartDashSR1T2:        return kPartDashSR1T2Def;
+        case ItemId::PartHeadSR1:          return kPartHeadSR1Def;
+        case ItemId::PartTorsoSR1:         return kPartTorsoSR1Def;
+        case ItemId::PartArmSR1:           return kPartArmSR1Def;
+        case ItemId::PartLegSR1:           return kPartLegSR1Def;
+        case ItemId::PartJumpJetsSR1:      return kPartJumpJetsSR1Def;
+        case ItemId::PartHeadSR1T2:        return kPartHeadSR1T2Def;
+        case ItemId::PartTorsoSR1T2:       return kPartTorsoSR1T2Def;
+        case ItemId::PartArmSR1T2:         return kPartArmSR1T2Def;
+        case ItemId::PartLegSR1T2:         return kPartLegSR1T2Def;
+        case ItemId::PartJumpJetsSR1T2:    return kPartJumpJetsSR1T2Def;
         case ItemId::None: break;
     }
     return kEmptyDef;
@@ -112,6 +138,11 @@ ItemId Inventory::tier2Counterpart(ItemId id) {
         case ItemId::PartJumpJets:       return ItemId::PartJumpJetsT2;
         case ItemId::PartDashSR2:        return ItemId::PartDashSR2T2;
         case ItemId::PartDashSR1:        return ItemId::PartDashSR1T2;
+        case ItemId::PartHeadSR1:        return ItemId::PartHeadSR1T2;
+        case ItemId::PartTorsoSR1:       return ItemId::PartTorsoSR1T2;
+        case ItemId::PartArmSR1:         return ItemId::PartArmSR1T2;
+        case ItemId::PartLegSR1:         return ItemId::PartLegSR1T2;
+        case ItemId::PartJumpJetsSR1:    return ItemId::PartJumpJetsSR1T2;
         default:                         return id;
     }
 }
@@ -431,8 +462,23 @@ Inventory::ContextAction Inventory::handleContextMenuInput(int* outSlotIndex) {
 
     const Vector2 mouse = GetMousePosition();
 
-    // Right-click (or Xbox X) on any weapon or part slot opens the dropdown.
+    // Right-click (or Xbox X): if context menu is already open and hovering Equip/Scrap,
+    // trigger that action directly; otherwise open dropdown on any actionable inventory slot.
     if (InputManager::uiSecondaryPressed()) {
+        if (contextOpen_) {
+            const ContextMenuLayout lay = computeContextMenuLayout();
+            const int targetSlot = contextSlot_;
+            if (CheckCollisionPointRec(mouse, lay.equipBtn)) {
+                closeContextMenu();
+                if (outSlotIndex != nullptr) *outSlotIndex = targetSlot;
+                return ContextAction::Equip;
+            }
+            if (CheckCollisionPointRec(mouse, lay.scrapBtn)) {
+                closeContextMenu();
+                if (outSlotIndex != nullptr) *outSlotIndex = targetSlot;
+                return ContextAction::Scrap;
+            }
+        }
         const int hit = hitTestSlot(mouse);
         if (hit >= 0) {
             const InventorySlot& slot = slots_[static_cast<size_t>(hit)];
@@ -700,17 +746,22 @@ void Inventory::drawOverlay() const {
                            slot.id == ItemId::ShoulderMissilePodT2) {
                     ui::drawMissilePodIcon(sx + 22.0f, sy + 8.0f, 28.0f,
                                            def.tier >= 2 ? def.accent : Color{255, 88, 96, 255});
-                } else if (slot.id == ItemId::PartHead || slot.id == ItemId::PartHeadT2) {
+                } else if (slot.id == ItemId::PartHead || slot.id == ItemId::PartHeadT2 ||
+                           slot.id == ItemId::PartHeadSR1 || slot.id == ItemId::PartHeadSR1T2) {
                     ui::drawMechPartIcon(0, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartTorso || slot.id == ItemId::PartTorsoT2) {
+                } else if (slot.id == ItemId::PartTorso || slot.id == ItemId::PartTorsoT2 ||
+                           slot.id == ItemId::PartTorsoSR1 || slot.id == ItemId::PartTorsoSR1T2) {
                     ui::drawMechPartIcon(1, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartArm || slot.id == ItemId::PartArmT2) {
+                } else if (slot.id == ItemId::PartArm || slot.id == ItemId::PartArmT2 ||
+                           slot.id == ItemId::PartArmSR1 || slot.id == ItemId::PartArmSR1T2) {
                     ui::drawMechPartIcon(2, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartLeg || slot.id == ItemId::PartLegT2) {
+                } else if (slot.id == ItemId::PartLeg || slot.id == ItemId::PartLegT2 ||
+                           slot.id == ItemId::PartLegSR1 || slot.id == ItemId::PartLegSR1T2) {
                     ui::drawMechPartIcon(3, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
                 } else if (slot.id == ItemId::PartReactor || slot.id == ItemId::PartReactorT2) {
                     ui::drawMechPartIcon(4, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
-                } else if (slot.id == ItemId::PartJumpJets || slot.id == ItemId::PartJumpJetsT2) {
+                } else if (slot.id == ItemId::PartJumpJets || slot.id == ItemId::PartJumpJetsT2 ||
+                           slot.id == ItemId::PartJumpJetsSR1 || slot.id == ItemId::PartJumpJetsSR1T2) {
                     ui::drawMechPartIcon(5, sx + 22.0f, sy + 8.0f, 28.0f, def.accent);
                 } else if (slot.id == ItemId::PartDashSR2 || slot.id == ItemId::PartDashSR1 ||
                            slot.id == ItemId::PartDashSR2T2 || slot.id == ItemId::PartDashSR1T2) {

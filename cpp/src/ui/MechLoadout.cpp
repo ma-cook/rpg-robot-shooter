@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "player/PlayerRobot.hpp"
 #include "ui/ScrapIcon.hpp"
@@ -130,18 +131,26 @@ void drawWeaponIcon(ItemId id, Rectangle r, Color accent) {
             break;
         case ItemId::PartHead:
         case ItemId::PartHeadT2:
+        case ItemId::PartHeadSR1:
+        case ItemId::PartHeadSR1T2:
             ui::drawMechPartIcon(0, ix, iy, sz, accent);
             break;
         case ItemId::PartTorso:
         case ItemId::PartTorsoT2:
+        case ItemId::PartTorsoSR1:
+        case ItemId::PartTorsoSR1T2:
             ui::drawMechPartIcon(1, ix, iy, sz, accent);
             break;
         case ItemId::PartArm:
         case ItemId::PartArmT2:
+        case ItemId::PartArmSR1:
+        case ItemId::PartArmSR1T2:
             ui::drawMechPartIcon(2, ix, iy, sz, accent);
             break;
         case ItemId::PartLeg:
         case ItemId::PartLegT2:
+        case ItemId::PartLegSR1:
+        case ItemId::PartLegSR1T2:
             ui::drawMechPartIcon(3, ix, iy, sz, accent);
             break;
         case ItemId::PartReactor:
@@ -150,6 +159,8 @@ void drawWeaponIcon(ItemId id, Rectangle r, Color accent) {
             break;
         case ItemId::PartJumpJets:
         case ItemId::PartJumpJetsT2:
+        case ItemId::PartJumpJetsSR1:
+        case ItemId::PartJumpJetsSR1T2:
             ui::drawMechPartIcon(5, ix, iy, sz, accent);
             break;
         case ItemId::PartDashSR2:
@@ -263,25 +274,33 @@ void MechLoadout::ensurePortraitTextures() const {
 }
 
 void MechLoadout::resetToStock(RobotClass chassis) {
-    headPart_ = ItemId::PartHead;
-    torsoPart_ = ItemId::PartTorso;
-    leftArmPart_ = ItemId::PartArm;
-    rightArmPart_ = ItemId::PartArm;
-    leftLegPart_ = ItemId::PartLeg;
-    rightLegPart_ = ItemId::PartLeg;
-    reactorPart_ = ItemId::PartReactor;
-    jumpJetsPart_ = ItemId::PartJumpJets;
     if (chassis == RobotClass::ScoutSR1) {
-        // SR1 Recon starts with a single handgun gripped with both hands,
-        // a left-shoulder mounted rocket pod, and a right-shoulder 3-cell missile pod.
+        // SR1 Recon starts with dedicated SR1 chassis & internal parts, a single
+        // handgun gripped with both hands, left-shoulder rocket, & right-shoulder missile.
+        headPart_ = ItemId::PartHeadSR1;
+        torsoPart_ = ItemId::PartTorsoSR1;
+        leftArmPart_ = ItemId::PartArmSR1;
+        rightArmPart_ = ItemId::PartArmSR1;
+        leftLegPart_ = ItemId::PartLegSR1;
+        rightLegPart_ = ItemId::PartLegSR1;
+        reactorPart_ = ItemId::PartReactor;
+        jumpJetsPart_ = ItemId::PartJumpJetsSR1;
         leftHand_ = ItemId::None;
         rightHand_ = ItemId::LaserPistol;
         leftShoulder_ = ItemId::ShoulderRocketPod;
         rightShoulder_ = ItemId::ShoulderMissilePod;
         dashUnit_ = ItemId::PartDashSR1;
     } else {
-        // SR2 Standard starts with dual pistols, a right-shoulder rocket pod,
-        // a left-shoulder 3-cell homing missile pod, and the SR2 Dash Drive.
+        // SR2 Standard starts with SR2 chassis parts, dual pistols, a right-shoulder
+        // rocket pod, a left-shoulder 3-cell homing missile pod, and the SR2 Dash Drive.
+        headPart_ = ItemId::PartHead;
+        torsoPart_ = ItemId::PartTorso;
+        leftArmPart_ = ItemId::PartArm;
+        rightArmPart_ = ItemId::PartArm;
+        leftLegPart_ = ItemId::PartLeg;
+        rightLegPart_ = ItemId::PartLeg;
+        reactorPart_ = ItemId::PartReactor;
+        jumpJetsPart_ = ItemId::PartJumpJets;
         leftHand_ = ItemId::LaserPistol;
         rightHand_ = ItemId::LaserPistol;
         leftShoulder_ = ItemId::ShoulderMissilePod;
@@ -629,6 +648,19 @@ MechLoadout::Slot MechLoadout::bestEquipSlotFor(ItemId item) const {
     if (def.shoulderWeapon) {
         if (rightShoulder_ == ItemId::None) return Slot::RightShoulder;
         if (leftShoulder_ == ItemId::None) return Slot::LeftShoulder;
+        // Prefer upgrading an existing weapon of the same weapon family (e.g. Missile T2
+        // replacing Missile T1 on Left Shoulder rather than overwriting a Rocket Pod),
+        // while equipping an identical second pod onto the other shoulder instead of a no-op swap.
+        const bool upgradeRight =
+            rightShoulder_ != item &&
+            ((isMissilePodItem(item) && isMissilePodItem(rightShoulder_)) ||
+             (isRocketPodItem(item) && isRocketPodItem(rightShoulder_)));
+        const bool upgradeLeft =
+            leftShoulder_ != item &&
+            ((isMissilePodItem(item) && isMissilePodItem(leftShoulder_)) ||
+             (isRocketPodItem(item) && isRocketPodItem(leftShoulder_)));
+        if (upgradeRight && !upgradeLeft) return Slot::RightShoulder;
+        if (upgradeLeft && !upgradeRight) return Slot::LeftShoulder;
         if (rightShoulder_ == item && leftShoulder_ != item) return Slot::LeftShoulder;
         if (leftShoulder_ == item && rightShoulder_ != item) return Slot::RightShoulder;
         return Slot::RightShoulder;
@@ -636,9 +668,15 @@ MechLoadout::Slot MechLoadout::bestEquipSlotFor(ItemId item) const {
     if (def.twoHanded) {
         return Slot::LeftHand;  // occupies both LeftHand and RightHand
     }
-    // One-handed weapon: prefer an empty hand slot, otherwise replace Right Hand.
+    // One-handed weapon: prefer an empty hand, then replace a lower-tier/different pistol
+    // so equipping a second upgraded pistol fills the off-hand instead of swapping with itself!
     if (rightHand_ == ItemId::None) return Slot::RightHand;
     if (leftHand_ == ItemId::None) return Slot::LeftHand;
+    if (rightHand_ == item && leftHand_ != item) return Slot::LeftHand;
+    if (leftHand_ == item && rightHand_ != item) return Slot::RightHand;
+    if (Inventory::itemDef(leftHand_).tier < Inventory::itemDef(rightHand_).tier) {
+        return Slot::LeftHand;
+    }
     return Slot::RightHand;
 }
 
@@ -1127,17 +1165,25 @@ bool MechLoadout::updateUi(PlayerRobot& player, Inventory& inventory,
 
     bool changed = false;
 
-    // Right-click an installed slot inside the Small Robot Factory terminal to
-    // remove that part/weapon directly to Inventory (matching Ally Factory UX).
-    if (factoryTerminalMode_ && InputManager::uiSecondaryPressed()) {
+    // Right-click an installed slot to remove it directly to Inventory:
+    //  - Weapons (hands & shoulders) can always be swapped/unequipped in field [U] Loadout.
+    //  - Robot body parts & internal parts require a Small Robot Factory terminal [E].
+    if (InputManager::uiSecondaryPressed()) {
         const int slotHit = hitTestLoadoutSlot(layout, mouse);
         if (slotHit >= 0) {
-            changed = unequipToInventory(static_cast<Slot>(slotHit), inventory,
-                                         messageOut, true, &player);
-            if (changed) {
-                syncToRobot(player);
+            const Slot slot = static_cast<Slot>(slotHit);
+            if (canEditSlotNow(slot, false)) {
+                changed = unequipToInventory(slot, inventory, messageOut,
+                                             factoryTerminalMode_, &player);
+                if (changed) {
+                    syncToRobot(player);
+                }
+                return changed;
             }
-            return changed;
+            if (isFactoryOnlySlot(slot) && messageOut != nullptr) {
+                *messageOut = "VISIT A SMALL ROBOT FACTORY [E] TO CHANGE PARTS";
+            }
+            return false;
         }
     }
 
@@ -1749,7 +1795,7 @@ void MechLoadout::drawSkillsView(const Layout& layout, const SkillSystem* skills
 void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& inventory,
                               const SkillSystem* skills, const Layout& layout,
                               Vector2 mouse) const {
-    if (dragSource_ != DragSource::None) return;
+    if (dragSource_ != DragSource::None || inventory.isContextMenuOpen()) return;
 
     int hoverLoadout = hitTestLoadoutSlot(layout, mouse);
     if (hoverLoadout < 0 && forcedHoverSlot_ >= 0 &&
@@ -1764,8 +1810,12 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
 
     const char* title = "";
     const char* subtitle = "";
-    std::string lines[4];
-    int lineCount = 0;
+    // Dynamic vector prevents any out-of-bounds stack overflow (e.g. 5-line Missile Pod tooltips).
+    std::vector<std::string> lines;
+    lines.reserve(8);
+    const auto addLine = [&](const char* text) {
+        if (text != nullptr && text[0] != '\0') lines.emplace_back(text);
+    };
     Color accent{112, 212, 255, 255};
 
     const auto fillWeaponTooltip = [&](ItemId item) {
@@ -1788,9 +1838,9 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
             const float cd =
                 (mk2 ? 2.5f : (t2 ? 2.4f : 3.0f)) *
                 (skills ? skills->kineticReloadMultiplier() : 1.0f);
-            lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
-            lines[lineCount++] = TextFormat("DAMAGE: %.1f DIRECT (+%.1f SPLASH)", dmg, splash);
-            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+            addLine(TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd));
+            addLine(TextFormat("DAMAGE: %.1f DIRECT (+%.1f SPLASH)", dmg, splash));
+            addLine(TextFormat("RANGE: %.0f UNITS", def.weaponRange));
         } else if (isMissilePodItem(item)) {
             const bool t2 = (item == ItemId::ShoulderMissilePodT2);
             const float dmg =
@@ -1799,10 +1849,10 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                 (t2 ? 9.6f : 8.0f) * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float cd =
                 (t2 ? 4.8f : 6.0f) * (skills ? skills->kineticReloadMultiplier() : 1.0f);
-            lines[lineCount++] = TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd);
-            lines[lineCount++] = TextFormat("DAMAGE: %.1f x 3 SALVO (+%.1f SPLASH)", dmg, splash);
-            lines[lineCount++] = TextFormat("RANGE: %.0f UNITS  (1.0s LOCK-ON)", def.weaponRange);
-            lines[lineCount++] = "FIRE: MIDDLE MOUSE CLICK (LOCKED)";
+            addLine(TextFormat("ENERGY USE: 0.0 (%.2fs RELOAD)", cd));
+            addLine(TextFormat("DAMAGE: %.1f x 3 SALVO (+%.1f SPLASH)", dmg, splash));
+            addLine(TextFormat("RANGE: %.0f UNITS  (0.5s LOCK-ON)", def.weaponRange));
+            addLine("FIRE: MIDDLE MOUSE CLICK (LOCKED)");
         } else {
             const float cost =
                 def.weaponEnergyUse * (skills ? skills->laserEnergyCostMultiplier() : 1.0f);
@@ -1810,16 +1860,15 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                 def.weaponDamage * (skills ? skills->weaponDamageMultiplier() : 1.0f);
             const float aimRng =
                 def.weaponRange * (skills ? skills->aimedRangeMultiplier() : 1.0f);
-            lines[lineCount++] = TextFormat("ENERGY USE: %.2f / SHOT", cost);
-            lines[lineCount++] = TextFormat("DAMAGE: %.1f", dmg);
+            addLine(TextFormat("ENERGY USE: %.2f / SHOT", cost));
+            addLine(TextFormat("DAMAGE: %.1f", dmg));
             if (skills && skills->points(SkillId::ArmCircuits) > 0) {
-                lines[lineCount++] =
-                    TextFormat("RANGE: %.0fu (%.0fu AIMED)", def.weaponRange, aimRng);
+                addLine(TextFormat("RANGE: %.0fu (%.0fu AIMED)", def.weaponRange, aimRng));
             } else {
-                lines[lineCount++] = TextFormat("RANGE: %.0f UNITS", def.weaponRange);
+                addLine(TextFormat("RANGE: %.0f UNITS", def.weaponRange));
             }
         }
-        lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS", def.unitWeightTons);
+        addLine(TextFormat("WEIGHT: %.1f TONS", def.unitWeightTons));
     };
 
     if (hoverInv >= 0) {
@@ -1832,51 +1881,55 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
             title = def.name;
             subtitle = "REFINED ALLOY (2X SCRAP VALUE)";
             accent = def.accent;
-            lines[lineCount++] = TextFormat("STACK WEIGHT: %.2f / %.1f TONS",
-                                            s.weightTons, def.maxStackTons);
-            lines[lineCount++] = TextFormat("REPAIR VALUE: %.2f SCRAP TONS (2X)",
-                                            s.weightTons * Inventory::kSteelScrapMultiplier);
-            lines[lineCount++] = "COUNTS DOUBLE AT REPAIR BAYS";
+            addLine(TextFormat("STACK WEIGHT: %.2f / %.1f TONS",
+                               s.weightTons, def.maxStackTons));
+            addLine(TextFormat("REPAIR VALUE: %.2f SCRAP TONS (2X)",
+                               s.weightTons * Inventory::kSteelScrapMultiplier));
+            addLine("COUNTS DOUBLE AT REPAIR BAYS");
         } else if (isDashPartItem(s.id)) {
             const DashPartSpec spec = dashPartSpecForItem(s.id);
             title = def.name;
-            subtitle = "DASH THRUSTER MODULE";
+            subtitle = (def.tier >= 2) ? "TIER 2 DASH THRUSTER (+30% STATS)"
+                                       : "DASH THRUSTER MODULE";
             accent = def.accent;
-            lines[lineCount++] = TextFormat("DASH SPEED: %.1f u/s", spec.speedUnitsPerSec);
-            lines[lineCount++] = TextFormat("MAX DISTANCE: %.1f UNITS", spec.maxDistanceUnits);
-            lines[lineCount++] = TextFormat("ENERGY COST: %.0f%% DASH BAR", spec.energyCost * 100.0f);
-            lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS (1 SLOT)", def.unitWeightTons);
+            addLine(TextFormat("DASH SPEED: %.1f u/s", spec.speedUnitsPerSec));
+            addLine(TextFormat("MAX DISTANCE: %.1f UNITS", spec.maxDistanceUnits));
+            addLine(TextFormat("ENERGY COST: %.0f%% DASH BAR", spec.energyCost * 100.0f));
+            addLine(TextFormat("WEIGHT: %.1f TONS (1 SLOT)", def.unitWeightTons));
         } else if (def.isMechPart) {
             title = def.name;
-            subtitle = (def.tier >= 2) ? "TIER 2 MECH PART (+20% ALL STATS)"
+            subtitle = (def.tier >= 2) ? "TIER 2 MECH PART (+30% ALL STATS)"
                                        : "SMALL ROBOT FACTORY MECH PART";
             accent = def.accent;
             if (isReactorPartItem(s.id)) {
-                lines[lineCount++] = TextFormat("MAX ENERGY: %.0f | REGEN: %.1f/s",
-                                                def.weaponEnergyUse, def.weaponDamage);
+                addLine(TextFormat("MAX ENERGY: %.0f | REGEN: %.1f/s",
+                                   def.weaponEnergyUse, def.weaponDamage));
             } else if (isJumpJetsPartItem(s.id)) {
-                lines[lineCount++] = TextFormat("JUMP FUEL: %.1fs | THRUST: %.1f u/s^2",
-                                                def.weaponEnergyUse, def.weaponDamage);
+                addLine(TextFormat("JUMP FUEL: %.1fs | THRUST: %.1f u/s^2",
+                                   def.weaponEnergyUse, def.weaponDamage));
             } else if (isTorsoPartItem(s.id)) {
-                lines[lineCount++] = TextFormat("HIT POINTS: %.0f HP | SHIELD: %.0f",
-                                                def.weaponDamage, def.weaponDamage);
+                const float shieldVal = (s.id == ItemId::PartTorsoSR1) ? 140.0f
+                                      : (s.id == ItemId::PartTorsoSR1T2) ? 182.0f
+                                      : (def.tier >= 2 ? 260.0f : 200.0f);
+                addLine(TextFormat("HIT POINTS: %.1f HP | SHIELD: %.0f",
+                                   def.weaponDamage, shieldVal));
             } else if (isLegPartItem(s.id) && def.tier >= 2) {
-                lines[lineCount++] = TextFormat("HIT POINTS: %.1f HP | +10%% SPEED",
-                                                def.weaponDamage);
+                addLine(TextFormat("HIT POINTS: %.1f HP | +15%% SPEED",
+                                   def.weaponDamage));
             } else {
-                lines[lineCount++] = TextFormat("HIT POINTS: %.1f HP", def.weaponDamage);
+                addLine(TextFormat("HIT POINTS: %.1f HP", def.weaponDamage));
             }
-            lines[lineCount++] = TextFormat("WEIGHT: %.1f TONS (%d SLOT%s)",
-                                            def.unitWeightTons, def.slotCost,
-                                            def.slotCost == 1 ? "" : "S");
-            lines[lineCount++] = "INSTALL AT ANY SMALL ROBOT FACTORY [E]";
+            addLine(TextFormat("WEIGHT: %.1f TONS (%d SLOT%s)",
+                               def.unitWeightTons, def.slotCost,
+                               def.slotCost == 1 ? "" : "S"));
+            addLine("INSTALL AT ANY SMALL ROBOT FACTORY [E]");
         } else {
             title = def.name;
             subtitle = "SALVAGE MATERIAL";
             accent = def.accent;
-            lines[lineCount++] = TextFormat("STACK WEIGHT: %.1f / %.1f TONS",
-                                            s.weightTons, def.maxStackTons);
-            lines[lineCount++] = "USED AT REPAIR BAYS";
+            addLine(TextFormat("STACK WEIGHT: %.1f / %.1f TONS",
+                               s.weightTons, def.maxStackTons));
+            addLine("USED AT REPAIR BAYS");
         }
     } else {
         const Slot slot = static_cast<Slot>(hoverLoadout);
@@ -1884,10 +1937,10 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
             if (dashUnit_ == ItemId::None) {
                 title = "DASH UNIT";
                 subtitle = "EMPTY THRUSTER SLOT";
-                lines[lineCount++] = "DASH DISABLED (NO UNIT EQUIPPED)";
-                lines[lineCount++] = factoryTerminalMode_
-                                         ? "DRAG SR1 OR SR2 DASH PART FROM CARGO"
-                                         : "VISIT SMALL ROBOT FACTORY [E] TO INSTALL";
+                addLine("DASH DISABLED (NO UNIT EQUIPPED)");
+                addLine(factoryTerminalMode_
+                            ? "DRAG SR1 OR SR2 DASH PART FROM CARGO"
+                            : "VISIT SMALL ROBOT FACTORY [E] TO INSTALL");
             } else {
                 const ItemDef& def = Inventory::itemDef(dashUnit_);
                 const DashPartSpec spec = dashPartSpecForItem(dashUnit_);
@@ -1896,25 +1949,25 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                                ? "DASH UNIT  ([RMB] OR DRAG TO REMOVE)"
                                : "DASH UNIT  (CHANGE AT FACTORY [E])";
                 accent = def.accent;
-                lines[lineCount++] = TextFormat("DASH SPEED: %.1f u/s",
-                                                spec.speedUnitsPerSec * player.moveSpeedMultiplier());
-                lines[lineCount++] = TextFormat("MAX DISTANCE: %.1f UNITS",
-                                                spec.maxDistanceUnits * player.moveSpeedMultiplier());
-                lines[lineCount++] = TextFormat("ENERGY COST: %.0f%% MAX  (PROPORTIONAL)",
-                                                spec.energyCost * 100.0f);
-                lines[lineCount++] = TextFormat("FUEL: %.0f%% / %.0f%%  |  WEIGHT: %.1ft",
-                                                player.dashFuel() * 100.0f,
-                                                player.maxDashFuel() * 100.0f,
-                                                def.unitWeightTons);
+                addLine(TextFormat("DASH SPEED: %.1f u/s",
+                                   spec.speedUnitsPerSec * player.moveSpeedMultiplier()));
+                addLine(TextFormat("MAX DISTANCE: %.1f UNITS",
+                                   spec.maxDistanceUnits * player.moveSpeedMultiplier()));
+                addLine(TextFormat("ENERGY COST: %.0f%% MAX  (PROPORTIONAL)",
+                                   spec.energyCost * 100.0f));
+                addLine(TextFormat("FUEL: %.0f%% / %.0f%%  |  WEIGHT: %.1ft",
+                                   player.dashFuel() * 100.0f,
+                                   player.maxDashFuel() * 100.0f,
+                                   def.unitWeightTons));
             }
         } else if (isWeaponSlot(slot)) {
             const ItemId item = weaponInSlot(slot);
             if (item == ItemId::None) {
                 title = slotTitle(slot);
                 subtitle = "EMPTY WEAPON HARDPOINT";
-                lines[lineCount++] = isShoulderWeaponSlot(slot)
-                                         ? "DRAG SHOULDER WEAPON FROM CARGO"
-                                         : "DRAG PISTOL OR RIFLE FROM CARGO";
+                addLine(isShoulderWeaponSlot(slot)
+                            ? "DRAG SHOULDER WEAPON FROM CARGO"
+                            : "DRAG PISTOL OR RIFLE FROM CARGO");
             } else {
                 fillWeaponTooltip(item);
             }
@@ -1929,21 +1982,21 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                            : "LOCKED IN FIELD  (CHANGE AT SMALL ROBOT FACTORY [E])";
             if (installed == ItemId::None) {
                 accent = kTermMissingBorder;
-                lines[lineCount++] = "STATUS: NOT INSTALLED";
-                lines[lineCount++] = factoryTerminalMode_
-                                         ? "DRAG COMPATIBLE PART FROM INVENTORY"
-                                         : "VISIT SMALL ROBOT FACTORY [E] TO INSTALL";
+                addLine("STATUS: NOT INSTALLED");
+                addLine(factoryTerminalMode_
+                            ? "DRAG COMPATIBLE PART FROM INVENTORY"
+                            : "VISIT SMALL ROBOT FACTORY [E] TO INSTALL");
             } else {
                 const auto fillLimb = [&](RobotPart part) {
                     const PartVitals& pv = player.parts[static_cast<int>(part)];
                     accent = partHealthColor(pv);
-                    lines[lineCount++] = TextFormat("HIT POINTS: %.0f / %.0f HP", pv.health, pv.max);
-                    lines[lineCount++] = pv.destroyed
-                                             ? "STATUS: DESTROYED (REPLACE AT FACTORY / REPAIR BAY)"
-                                             : (pv.health < pv.max ? "STATUS: DAMAGED" : "STATUS: OPERATIONAL");
-                    lines[lineCount++] = factoryTerminalMode_
-                                             ? "[RMB] REMOVE OR DRAG REPLACEMENT PART"
-                                             : "VISIT SMALL ROBOT FACTORY [E] TO CHANGE";
+                    addLine(TextFormat("HIT POINTS: %.0f / %.0f HP", pv.health, pv.max));
+                    addLine(pv.destroyed
+                                ? "STATUS: DESTROYED (REPLACE AT FACTORY / REPAIR BAY)"
+                                : (pv.health < pv.max ? "STATUS: DAMAGED" : "STATUS: OPERATIONAL"));
+                    addLine(factoryTerminalMode_
+                                ? "[RMB] REMOVE OR DRAG REPLACEMENT PART"
+                                : "VISIT SMALL ROBOT FACTORY [E] TO CHANGE");
                 };
                 switch (slot) {
                     case Slot::Head:     fillLimb(RobotPart::Head); break;
@@ -1954,27 +2007,27 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
                     case Slot::RightLeg: fillLimb(RobotPart::LegR); break;
                     case Slot::Reactor:
                         accent = Color{98, 225, 255, 255};
-                        lines[lineCount++] = TextFormat("MAX ENERGY: %.0f", player.maxEnergy);
-                        lines[lineCount++] = TextFormat("ENERGY REGEN SPEED: %.1f / SEC",
-                                                        player.energyRegenRate);
-                        lines[lineCount++] = TextFormat("CURRENT CHARGE: %.0f / %.0f",
-                                                        player.energy, player.maxEnergy);
-                        lines[lineCount++] = factoryTerminalMode_
-                                                 ? "REQUIRED CORE PART  ([RMB] TO REMOVE)"
-                                                 : "CHANGE AT SMALL ROBOT FACTORY [E]";
+                        addLine(TextFormat("MAX ENERGY: %.0f", player.maxEnergy));
+                        addLine(TextFormat("ENERGY REGEN SPEED: %.1f / SEC",
+                                           player.energyRegenRate));
+                        addLine(TextFormat("CURRENT CHARGE: %.0f / %.0f",
+                                           player.energy, player.maxEnergy));
+                        addLine(factoryTerminalMode_
+                                    ? "REQUIRED CORE PART  ([RMB] TO REMOVE)"
+                                    : "CHANGE AT SMALL ROBOT FACTORY [E]");
                         break;
                     case Slot::JumpJets:
                         accent = Color{245, 184, 82, 255};
-                        lines[lineCount++] = TextFormat("JUMP FUEL AMOUNT: %.1f SEC",
-                                                        player.maxJumpjetFuel());
-                        lines[lineCount++] = TextFormat("PROPULSION POWER: %.1f u/s^2",
-                                                        PlayerRobot::kJumpjetThrust);
-                        lines[lineCount++] = TextFormat("CURRENT FUEL: %.1f / %.1f SEC",
-                                                        player.jumpjetFuel(),
-                                                        player.maxJumpjetFuel());
-                        lines[lineCount++] = factoryTerminalMode_
-                                                 ? "[RMB] REMOVE OR DRAG REPLACEMENT PART"
-                                                 : "CHANGE AT SMALL ROBOT FACTORY [E]";
+                        addLine(TextFormat("JUMP FUEL AMOUNT: %.1f SEC",
+                                           player.maxJumpjetFuel()));
+                        addLine(TextFormat("PROPULSION POWER: %.1f u/s^2",
+                                           PlayerRobot::kJumpjetThrust));
+                        addLine(TextFormat("CURRENT FUEL: %.1f / %.1f SEC",
+                                           player.jumpjetFuel(),
+                                           player.maxJumpjetFuel()));
+                        addLine(factoryTerminalMode_
+                                    ? "[RMB] REMOVE OR DRAG REPLACEMENT PART"
+                                    : "CHANGE AT SMALL ROBOT FACTORY [E]");
                         break;
                     default:
                         break;
@@ -1983,8 +2036,8 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
         }
     }
 
-    const float tipW = 266.0f;
-    const float tipH = 54.0f + static_cast<float>(lineCount) * 20.0f;
+    const float tipW = 282.0f;
+    const float tipH = 54.0f + static_cast<float>(lines.size()) * 20.0f;
     float tx = mouse.x + 18.0f;
     float ty = mouse.y + 14.0f;
     if (tx + tipW > static_cast<float>(GetScreenWidth()) - 10.0f) {
@@ -2005,7 +2058,7 @@ void MechLoadout::drawTooltip(const PlayerRobot& player, const Inventory& invent
              static_cast<int>(tx + tipW - 10.0f), static_cast<int>(ty + 43.0f),
              Color{64, 88, 122, 170});
 
-    for (int i = 0; i < lineCount; ++i) {
+    for (size_t i = 0; i < lines.size(); ++i) {
         DrawText(lines[i].c_str(), static_cast<int>(tx + 10.0f),
                  static_cast<int>(ty + 50.0f + static_cast<float>(i) * 20.0f),
                  12, Color{220, 232, 248, 255});

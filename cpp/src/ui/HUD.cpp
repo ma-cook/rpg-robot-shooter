@@ -1,6 +1,9 @@
 #include "ui/HUD.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 namespace {
 constexpr Color kLabelText{230, 237, 243, 230};
@@ -221,6 +224,205 @@ void HUD::updateMinimap(const Vector3& focusPos, float focusYaw,
     minimapBlips_ = blips;
 }
 
+float HUD::worldBearingDeg(float dx, float dz) {
+    // World axes matching minimap & camera forward (sin yaw, cos yaw):
+    // +Z = North (0 deg), -X = East (90 deg), -Z = South (180 deg), +X = West (270 deg).
+    float deg = std::atan2(-dx, dz) * RAD2DEG;
+    deg = std::fmod(deg, 360.0f);
+    if (deg < 0.0f) deg += 360.0f;
+    return deg;
+}
+
+float HUD::yawToHeadingDeg(float yaw) {
+    return worldBearingDeg(std::sin(yaw), std::cos(yaw));
+}
+
+float HUD::relativeCompassDeg(float targetBearingDeg, float headingDeg) {
+    float diff = std::fmod(targetBearingDeg - headingDeg + 540.0f, 360.0f) - 180.0f;
+    if (diff < -180.0f) diff += 360.0f;
+    return diff;
+}
+
+void HUD::updateCompass(float focusYaw, const std::vector<CompassBlip>& enemies) {
+    compassHeadingDeg_ = yawToHeadingDeg(focusYaw);
+    compassEnemies_ = enemies;
+}
+
+void HUD::drawCompass() const {
+    if (gameOver_) return;
+    const int sw = GetScreenWidth();
+    if (sw <= 0) return;
+
+    const float barW = std::clamp(static_cast<float>(sw) * 0.28f, 260.0f, 440.0f);
+    const float barH = 34.0f;
+    const float barX = (static_cast<float>(sw) - barW) * 0.5f;
+    const float barY = 10.0f;
+    const float centerX = barX + barW * 0.5f;
+    constexpr float kHalfSpanDeg = 90.0f;  // 180-degree visible compass window
+    const float pxPerDeg = barW / (kHalfSpanDeg * 2.0f);
+
+    // Backing bar & crisp border.
+    const Rectangle barRect{barX, barY, barW, barH};
+    DrawRectangleRec(barRect, Color{8, 16, 22, 198});
+    DrawRectangleLinesEx(barRect, 1.2f, Color{72, 190, 225, 165});
+    // Subtle corner accent ticks.
+    const Color accent{104, 226, 255, 220};
+    DrawRectangle(static_cast<int>(barX), static_cast<int>(barY), 10, 2, accent);
+    DrawRectangle(static_cast<int>(barX + barW - 10.0f), static_cast<int>(barY), 10, 2, accent);
+    DrawRectangle(static_cast<int>(barX), static_cast<int>(barY + barH - 2.0f), 10, 2, accent);
+    DrawRectangle(static_cast<int>(barX + barW - 10.0f), static_cast<int>(barY + barH - 2.0f), 10, 2, accent);
+
+    // Scissor-clipped scrolling tick marks, cardinal labels, and detected enemy red dots.
+    BeginScissorMode(static_cast<int>(barX + 2.0f), static_cast<int>(barY + 1.0f),
+                     static_cast<int>(barW - 4.0f), static_cast<int>(barH - 2.0f));
+
+    const float startDeg = std::floor((compassHeadingDeg_ - kHalfSpanDeg - 15.0f) / 5.0f) * 5.0f;
+    const float endDeg = compassHeadingDeg_ + kHalfSpanDeg + 15.0f;
+    for (float rawDeg = startDeg; rawDeg <= endDeg; rawDeg += 5.0f) {
+        const float rel = rawDeg - compassHeadingDeg_;
+        if (std::fabs(rel) > kHalfSpanDeg + 6.0f) continue;
+        const float x = centerX + rel * pxPerDeg;
+        const float edgeFade =
+            1.0f - std::clamp((std::fabs(rel) - (kHalfSpanDeg - 18.0f)) / 18.0f, 0.0f, 1.0f);
+        if (edgeFade <= 0.02f) continue;
+
+        int normDeg = static_cast<int>(std::lround(rawDeg)) % 360;
+        if (normDeg < 0) normDeg += 360;
+
+        const bool isCardinal = (normDeg % 90) == 0;
+        const bool isIntercardinal = (normDeg % 45) == 0 && !isCardinal;
+        const bool isMajor = (normDeg % 15) == 0;
+
+        const float tickH = isCardinal ? 9.0f : (isIntercardinal ? 7.0f : (isMajor ? 6.0f : 3.5f));
+        const Color tickCol = isCardinal
+                                  ? Color{130, 232, 255, static_cast<unsigned char>(235.0f * edgeFade)}
+                                  : Color{130, 172, 196, static_cast<unsigned char>((isMajor ? 185.0f : 115.0f) * edgeFade)};
+        DrawLineEx(Vector2{x, barY + 1.0f}, Vector2{x, barY + 1.0f + tickH},
+                   isCardinal ? 1.6f : 1.0f, tickCol);
+
+        const char* label = nullptr;
+        int fontSize = 11;
+        Color textCol{175, 208, 226, static_cast<unsigned char>(215.0f * edgeFade)};
+        if (normDeg == 0) {
+            label = "N";
+            fontSize = 14;
+            textCol = Color{112, 240, 255, static_cast<unsigned char>(255.0f * edgeFade)};
+        } else if (normDeg == 45) {
+            label = "NE";
+            fontSize = 11;
+        } else if (normDeg == 90) {
+            label = "E";
+            fontSize = 13;
+            textCol = Color{226, 242, 252, static_cast<unsigned char>(245.0f * edgeFade)};
+        } else if (normDeg == 135) {
+            label = "SE";
+            fontSize = 11;
+        } else if (normDeg == 180) {
+            label = "S";
+            fontSize = 13;
+            textCol = Color{226, 242, 252, static_cast<unsigned char>(245.0f * edgeFade)};
+        } else if (normDeg == 225) {
+            label = "SW";
+            fontSize = 11;
+        } else if (normDeg == 270) {
+            label = "W";
+            fontSize = 13;
+            textCol = Color{226, 242, 252, static_cast<unsigned char>(245.0f * edgeFade)};
+        } else if (normDeg == 315) {
+            label = "NW";
+            fontSize = 11;
+        } else if ((normDeg % 30) == 0) {
+            label = TextFormat("%03d", normDeg);
+            fontSize = 10;
+            textCol = Color{134, 168, 192, static_cast<unsigned char>(185.0f * edgeFade)};
+        }
+
+        if (label != nullptr) {
+            const int tw = MeasureText(label, fontSize);
+            DrawText(label, static_cast<int>(x - static_cast<float>(tw) * 0.5f),
+                     static_cast<int>(barY + 11.0f), fontSize, textCol);
+        }
+    }
+
+    // Detected enemy red dots in the direction of each detected hostile robot.
+    for (const CompassBlip& enemy : compassEnemies_) {
+        const float rel = relativeCompassDeg(enemy.bearingDeg, compassHeadingDeg_);
+        const bool edgePinned = std::fabs(rel) > (kHalfSpanDeg - 3.0f);
+        const float clampedRel = std::clamp(rel, -(kHalfSpanDeg - 3.0f), kHalfSpanDeg - 3.0f);
+        const float dotX = centerX + clampedRel * pxPerDeg;
+        const float dotY = barY + barH - 7.0f;
+        const float prox = 1.0f - std::clamp(enemy.distance / kMinimapRange, 0.0f, 1.0f);
+        const float coreR = edgePinned ? 3.8f : (4.0f + prox * 1.4f);
+        DrawCircleV(Vector2{dotX, dotY}, coreR + 2.8f,
+                    Color{255, 42, 42, static_cast<unsigned char>(edgePinned ? 75 : 115)});
+        DrawCircleV(Vector2{dotX, dotY}, coreR + 0.8f, Color{24, 6, 8, 220});
+        DrawCircleV(Vector2{dotX, dotY}, coreR,
+                    edgePinned ? Color{255, 84, 76, 225} : Color{255, 48, 48, 255});
+    }
+
+    // Active waypoints rendered as bright yellow diamond beacons along the compass tape.
+    const float wpPulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) * 5.2f);
+    constexpr Color kWpDark{28, 22, 6, 235};
+    for (const HudWaypoint& wp : waypoints_) {
+        const float rel = relativeCompassDeg(wp.bearingDeg, compassHeadingDeg_);
+        const bool edgePinned = std::fabs(rel) > (kHalfSpanDeg - 6.0f);
+        const float clampedRel = std::clamp(rel, -(kHalfSpanDeg - 6.0f), kHalfSpanDeg - 6.0f);
+        const float wx = centerX + clampedRel * pxPerDeg;
+        const float wy = barY + barH - 8.5f;
+        const float r = edgePinned ? 5.2f : 6.0f;
+
+        // Soft pulsing halo + crisp rotated yellow diamond.
+        DrawCircleV(Vector2{wx, wy}, r + 2.8f + wpPulse * 1.4f,
+                    Fade(wp.color, edgePinned ? 0.24f : (0.30f + 0.16f * wpPulse)));
+        const Vector2 top{wx, wy - r};
+        const Vector2 right{wx + r, wy};
+        const Vector2 bot{wx, wy + r};
+        const Vector2 left{wx - r, wy};
+        DrawTriangle(top, left, bot, wp.color);
+        DrawTriangle(top, bot, right, wp.color);
+        DrawLineEx(top, right, 1.3f, kWpDark);
+        DrawLineEx(right, bot, 1.3f, kWpDark);
+        DrawLineEx(bot, left, 1.3f, kWpDark);
+        DrawLineEx(left, top, 1.3f, kWpDark);
+        DrawCircleV(Vector2{wx, wy}, 1.8f, kWpDark);
+
+        // Edge-pinned turn indicator chevron when the waypoint is behind/off-tape.
+        if (edgePinned) {
+            const float dir = (rel > 0.0f) ? 1.0f : -1.0f;
+            const float cx = wx + dir * (r + 3.5f);
+            if (dir > 0.0f) {
+                DrawTriangle(Vector2{cx + 4.5f, wy}, Vector2{cx, wy - 4.0f},
+                             Vector2{cx, wy + 4.0f}, wp.color);
+            } else {
+                DrawTriangle(Vector2{cx - 4.5f, wy}, Vector2{cx, wy + 4.0f},
+                             Vector2{cx, wy - 4.0f}, wp.color);
+            }
+        }
+    }
+
+    EndScissorMode();
+
+    // Compact distance readout tucked directly below on-tape compass waypoints.
+    for (const HudWaypoint& wp : waypoints_) {
+        const float rel = relativeCompassDeg(wp.bearingDeg, compassHeadingDeg_);
+        if (std::fabs(rel) > (kHalfSpanDeg - 8.0f)) continue;
+        const float wx = centerX + rel * pxPerDeg;
+        const char* distTxt = TextFormat("%.0fm", wp.distance);
+        const int dw = MeasureText(distTxt, 10);
+        const float dx = std::clamp(wx - static_cast<float>(dw) * 0.5f,
+                                    barX + 2.0f, barX + barW - static_cast<float>(dw) - 2.0f);
+        const float dy = barY + barH + 2.0f;
+        DrawRectangle(static_cast<int>(dx - 3.0f), static_cast<int>(dy - 1.0f),
+                      dw + 6, 12, Color{14, 16, 12, 195});
+        DrawText(distTxt, static_cast<int>(dx), static_cast<int>(dy), 10, wp.color);
+    }
+
+    // Center heading pointer caret above the compass tape.
+    DrawTriangle(Vector2{centerX, barY + 4.0f},
+                 Vector2{centerX + 5.0f, barY - 3.0f},
+                 Vector2{centerX - 5.0f, barY - 3.0f}, accent);
+}
+
 Vector2 HUD::mapWorldToMinimap(const Vector2& world, const Vector2& focus, float yaw) {
     // Player-relative rotating mapping: the focus yaw points up on the map.
     // right = forward x up (right-handed camera basis, matching the FPS view):
@@ -261,6 +463,166 @@ void HUD::unloadMinimapResources() {
         if (hitGlowShader_.id != 0) UnloadShader(hitGlowShader_);
         hitGlowShader_ = Shader{};
         hitGlowLoaded_ = false;
+    }
+    if (xr3PortraitTex_.id != 0) {
+        UnloadTexture(xr3PortraitTex_);
+        xr3PortraitTex_ = Texture2D{};
+    }
+    xr3PortraitAttempted_ = false;
+}
+
+void HUD::ensureXr3PortraitLoaded() const {
+    if (xr3PortraitAttempted_) return;
+    xr3PortraitAttempted_ = true;
+    const char* filenames[2] = {"xr3_portrait.png", "xr3_portrait.jpg"};
+    const char* prefixes[3] = {"assets/ui/", "../assets/ui/", "cpp/assets/ui/"};
+    char path[256];
+    for (const char* file : filenames) {
+        for (const char* prefix : prefixes) {
+            std::snprintf(path, sizeof(path), "%s%s", prefix, file);
+            if (!FileExists(path)) continue;
+            Texture2D tex = LoadTexture(path);
+            if (tex.id != 0) {
+                SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+                xr3PortraitTex_ = tex;
+                return;
+            }
+        }
+    }
+}
+
+void HUD::drawCommsDialogue() const {
+    if (!commsDialogue_.active || gameOver_ || commsDialogue_.alpha <= 0.01f) return;
+    ensureXr3PortraitLoaded();
+
+    const float sw = static_cast<float>(GetScreenWidth());
+    const float sh = static_cast<float>(GetScreenHeight());
+    const float a = std::clamp(commsDialogue_.alpha, 0.0f, 1.0f);
+    const float now = static_cast<float>(GetTime());
+    const float pulse = 0.65f + 0.35f * std::sin(now * 6.5f);
+
+    // 1. Left-side cyberpunk XR3 portrait + dialogue card directly below the minimap.
+    const float cardX = kMinimapMargin;
+    const float cardY = kMinimapMargin + kMinimapSize + 14.0f;
+    constexpr float kHeaderH = 22.0f;
+    constexpr float kPortraitSize = 114.0f;
+    constexpr float kPad = 10.0f;
+    constexpr float kTextColW = 286.0f;
+    constexpr float kCardW = kPad + kPortraitSize + 12.0f + kTextColW + kPad;
+    constexpr int kTextFontSize = 14;
+    constexpr int kLineStep = kTextFontSize + 6;
+
+    // Pre-wrap XR3 dialogue text so the card height expands cleanly for longer lines.
+    std::vector<std::string> wrappedLines;
+    if (commsDialogue_.robotText != nullptr && commsDialogue_.robotText[0] != '\0') {
+        const int maxLineW = static_cast<int>(kTextColW - 6.0f);
+        std::string cur;
+        const char* p = commsDialogue_.robotText;
+        while (*p != '\0') {
+            while (*p == ' ') ++p;
+            if (*p == '\0') break;
+            const char* start = p;
+            while (*p != '\0' && *p != ' ') ++p;
+            std::string word(start, static_cast<size_t>(p - start));
+            std::string cand = cur.empty() ? word : (cur + " " + word);
+            if (!cur.empty() && MeasureText(cand.c_str(), kTextFontSize) > maxLineW) {
+                wrappedLines.push_back(cur);
+                cur = std::move(word);
+            } else {
+                cur = std::move(cand);
+            }
+        }
+        if (!cur.empty()) wrappedLines.push_back(std::move(cur));
+    }
+    const float textBlockH = wrappedLines.empty()
+        ? 0.0f
+        : (4.0f + static_cast<float>(wrappedLines.size()) * static_cast<float>(kLineStep));
+    const float bodyH = std::max(kPortraitSize, textBlockH);
+    const float kCardH = kHeaderH + kPad + bodyH + kPad;
+
+    const Color accent = commsDialogue_.corruptedAccent
+                             ? Color{255, 118, 62, 255}
+                             : Color{86, 232, 255, 255};
+    const Color borderCol = Fade(accent, (0.72f + 0.22f * pulse) * a);
+    const Color cardBg = Fade(Color{7, 12, 20, 232}, a);
+
+    const Rectangle cardRect{cardX, cardY, kCardW, kCardH};
+    DrawRectangleRec(cardRect, cardBg);
+    DrawRectangleRec(Rectangle{cardX, cardY, kCardW, kHeaderH},
+                     Fade(commsDialogue_.corruptedAccent ? Color{44, 16, 12, 235}
+                                                         : Color{10, 28, 42, 235},
+                          a));
+    DrawRectangleLinesEx(cardRect, 1.5f, borderCol);
+    // Top-left cyan/amber corner bracket flair
+    DrawRectangleRec(Rectangle{cardX, cardY, 4.0f, kCardH}, Fade(accent, 0.90f * a));
+
+    // Header label + live signal pulse dot
+    const float dotX = cardX + 14.0f;
+    const float dotY = cardY + kHeaderH * 0.5f;
+    DrawCircleV(Vector2{dotX, dotY}, 3.5f, Fade(accent, (0.60f + 0.40f * pulse) * a));
+    const char* hdrLabel = commsDialogue_.corruptedAccent
+                               ? "XR3  //  NEURAL LINK  [MEMORY FAULT]"
+                               : "XR3  //  NEURAL LINK";
+    DrawText(hdrLabel, static_cast<int>(cardX + 24.0f), static_cast<int>(cardY + 5.0f),
+             12, Fade(accent, 0.96f * a));
+
+    // Portrait frame on the left inside the card
+    const float px = cardX + kPad;
+    const float py = cardY + kHeaderH + kPad;
+    const Rectangle pRect{px, py, kPortraitSize, kPortraitSize};
+    DrawRectangleRec(pRect, Fade(Color{10, 16, 26, 255}, a));
+    if (xr3PortraitTex_.id != 0) {
+        const Rectangle src{0.0f, 0.0f, static_cast<float>(xr3PortraitTex_.width),
+                            static_cast<float>(xr3PortraitTex_.height)};
+        DrawTexturePro(xr3PortraitTex_, src, pRect, Vector2{0.0f, 0.0f}, 0.0f, Fade(WHITE, a));
+    } else {
+        // Fallback cybernetic silhouette if portrait asset is missing
+        DrawRectangleRec(Rectangle{px + 26.0f, py + 24.0f, 62.0f, 44.0f},
+                         Fade(Color{54, 72, 92, 255}, a));
+        DrawRectangleRec(Rectangle{px + 34.0f, py + 38.0f, 46.0f, 10.0f}, Fade(accent, a));
+        DrawRectangleRec(Rectangle{px + 14.0f, py + 72.0f, 86.0f, 38.0f},
+                         Fade(Color{42, 56, 74, 255}, a));
+    }
+    // Subtle cyberpunk holographic scanlines across the portrait
+    for (int sy = 0; sy < static_cast<int>(kPortraitSize); sy += 4) {
+        DrawLine(static_cast<int>(px), static_cast<int>(py) + sy,
+                 static_cast<int>(px + kPortraitSize), static_cast<int>(py) + sy,
+                 Fade(Color{6, 18, 28, 72}, a));
+    }
+    DrawRectangleLinesEx(pRect, 1.5f, borderCol);
+
+    // Word-wrapped XR3 dialogue text directly beside the portrait
+    if (!wrappedLines.empty()) {
+        const float textX = px + kPortraitSize + 12.0f;
+        const float textY = py + 4.0f;
+        const Color textCol = commsDialogue_.corruptedAccent
+                                  ? Fade(Color{255, 214, 182, 255}, a)
+                                  : Fade(Color{224, 246, 255, 255}, a);
+        for (size_t i = 0; i < wrappedLines.size(); ++i) {
+            DrawText(wrappedLines[i].c_str(), static_cast<int>(textX),
+                     static_cast<int>(textY) + static_cast<int>(i) * kLineStep,
+                     kTextFontSize, textCol);
+        }
+    }
+
+    // 2. Player reply text box: horizontally centered, 1/3 of the way up from bottom of HUD.
+    if (commsDialogue_.playerText != nullptr && commsDialogue_.playerText[0] != '\0') {
+        const int pFont = 17;
+        const int tw = MeasureText(commsDialogue_.playerText, pFont);
+        const float boxW = static_cast<float>(tw) + 42.0f;
+        const float boxH = 42.0f;
+        const float bx = sw * 0.5f - boxW * 0.5f;
+        const float centerY = sh * (2.0f / 3.0f);  // 1/3 up from the bottom of the HUD
+        const float by = centerY - boxH * 0.5f;
+
+        const Rectangle pBox{bx, by, boxW, boxH};
+        DrawRectangleRec(pBox, Fade(Color{8, 13, 21, 232}, a));
+        DrawRectangleLinesEx(pBox, 1.5f, Fade(Color{176, 236, 255, 210}, a));
+        DrawRectangleRec(Rectangle{bx, by, 3.0f, boxH}, Fade(Color{176, 236, 255, 235}, a));
+        DrawText(commsDialogue_.playerText,
+                 static_cast<int>(sw * 0.5f - static_cast<float>(tw) * 0.5f),
+                 static_cast<int>(by + (boxH - static_cast<float>(pFont)) * 0.5f),
+                 pFont, Fade(Color{238, 248, 255, 255}, a));
     }
 }
 
@@ -402,6 +764,66 @@ void HUD::drawMinimap() {
     DrawRing(Vector2Add(origin, disc), kMinimapSize * 0.5f - 1.5f,
              kMinimapSize * 0.5f + 1.5f, 0.0f, 360.0f, 48, kMinimapBorder);
 
+    // Active waypoints rendered crisply on top of the circular minimap:
+    //   - Inside 225u sensor range: pulsing yellow diamond at exact map location.
+    //   - Beyond 225u sensor range: directional yellow arrow/diamond pinned to the
+    //     minimap rim pointing toward the waypoint so objectives are always trackable.
+    if (!waypoints_.empty()) {
+        const float s = std::sin(minimapYaw_);
+        const float c = std::cos(minimapYaw_);
+        const float halfDisc = kMinimapSize * 0.5f;
+        const float rimR = halfDisc - 9.5f;
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) * 5.2f);
+        constexpr Color kWpDark{28, 22, 6, 235};
+
+        for (const HudWaypoint& wp : waypoints_) {
+            const float relX = wp.worldXZ.x - minimapFocus_.x;
+            const float relZ = wp.worldXZ.y - minimapFocus_.z;
+            const float mapX = (-relX * c + relZ * s) * kMinimapScale;
+            const float mapY = (-(relX * s + relZ * c)) * kMinimapScale;
+            const float distPx = std::hypot(mapX, mapY);
+
+            if (distPx <= rimR) {
+                const Vector2 pt{origin.x + halfDisc + mapX, origin.y + halfDisc + mapY};
+                const float r = 5.8f;
+                DrawCircleLines(static_cast<int>(pt.x), static_cast<int>(pt.y),
+                                r + 2.5f + pulse * 3.0f,
+                                Fade(wp.color, 0.40f + 0.35f * (1.0f - pulse)));
+                const Vector2 top{pt.x, pt.y - r};
+                const Vector2 right{pt.x + r, pt.y};
+                const Vector2 bot{pt.x, pt.y + r};
+                const Vector2 left{pt.x - r, pt.y};
+                DrawTriangle(top, left, bot, wp.color);
+                DrawTriangle(top, bot, right, wp.color);
+                DrawLineEx(top, right, 1.3f, kWpDark);
+                DrawLineEx(right, bot, 1.3f, kWpDark);
+                DrawLineEx(bot, left, 1.3f, kWpDark);
+                DrawLineEx(left, top, 1.3f, kWpDark);
+                DrawCircleV(pt, 1.8f, kWpDark);
+            } else if (distPx > 1e-4f) {
+                const float ux = mapX / distPx;
+                const float uy = mapY / distPx;
+                const float px = -uy;
+                const float py = ux;
+                const Vector2 tip{origin.x + halfDisc + ux * (halfDisc - 2.0f),
+                                  origin.y + halfDisc + uy * (halfDisc - 2.0f)};
+                const Vector2 center{origin.x + halfDisc + ux * (rimR - 1.0f),
+                                     origin.y + halfDisc + uy * (rimR - 1.0f)};
+                const Vector2 baseL{center.x - ux * 3.2f + px * 5.6f,
+                                    center.y - uy * 3.2f + py * 5.6f};
+                const Vector2 baseR{center.x - ux * 3.2f - px * 5.6f,
+                                    center.y - uy * 3.2f - py * 5.6f};
+                DrawCircleV(center, 6.5f + pulse * 1.5f, Fade(wp.color, 0.25f));
+                DrawTriangle(tip, baseL, baseR, wp.color);
+                DrawTriangle(tip, baseR, baseL, wp.color);
+                DrawLineEx(tip, baseL, 1.4f, kWpDark);
+                DrawLineEx(baseL, baseR, 1.4f, kWpDark);
+                DrawLineEx(baseR, tip, 1.4f, kWpDark);
+                DrawCircleV(center, 1.7f, kWpDark);
+            }
+        }
+    }
+
     // North tick: world +z direction in map space.
     const float northAngle = std::atan2(-std::cos(minimapYaw_), std::sin(minimapYaw_));
     const Vector2 tick{
@@ -524,6 +946,7 @@ void HUD::draw() {
     }
 
     if (!minimapWorld_.empty()) drawMinimap();
+    drawCompass();
 
     // --- Top-left Following Ally sectional health icon (beside radar) --------
     if (!gameOver_ && followingAlly_.visible) {
@@ -701,13 +1124,13 @@ void HUD::draw() {
             drawCenteredPanelText(
                 TextFormat("YOUR TEAM %d/%d    ENEMY %d/%d", alliesAlive_, alliesTotal_,
                            enemiesAlive_, enemiesTotal_),
-                14, kStatusFontSize);
+                52, kStatusFontSize);
         } else {
-            drawCenteredPanelText(TextFormat("ALIVE %d/%d", ffaAlive_, ffaTotal_), 14,
+            drawCenteredPanelText(TextFormat("ALIVE %d/%d", ffaAlive_, ffaTotal_), 52,
                                   kStatusFontSize);
         }
         if (spectating_) {
-            drawCenteredPanelText(TextFormat("SPECTATING ALLY %d", spectatorNumber_), 48,
+            drawCenteredPanelText(TextFormat("SPECTATING ALLY %d", spectatorNumber_), 84,
                                   kSpectatorFontSize);
         }
     }
@@ -716,9 +1139,10 @@ void HUD::draw() {
     if (!gameOver_ && missileLock_.active && missileLock_.onScreen) {
         const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) *
                                                    (missileLock_.locked ? 11.0f : 6.0f));
-        // Tighten the red tracking square slightly as lock approaches 100%.
-        const float tighten = 1.0f + (1.0f - missileLock_.lockFrac) * 0.22f;
-        const float sz = std::clamp(missileLock_.boxSize * tighten, 38.0f, 190.0f);
+        // Match the exact screen-space lock-on square size from
+        // Game::projectMissileTargetSquare so the visible red targeting box
+        // and the reticle lock-on zone are identical.
+        const float sz = std::clamp(missileLock_.boxSize, 44.0f, 185.0f);
         const float half = sz * 0.5f;
         const float bx = missileLock_.screenCenter.x - half;
         const float by = missileLock_.screenCenter.y - half;
@@ -830,9 +1254,10 @@ void HUD::draw() {
         const int subW = MeasureText(levelUpSubtitle_.c_str(), subFont);
         const float boxW = static_cast<float>(std::max(titleW, subW) + 56);
         const float boxH = levelUpSubtitle_.empty() ? 46.0f : 66.0f;
+        const float bannerY = matchStatusVisible_ ? 88.0f : 56.0f;
         const Rectangle box{
             static_cast<float>(GetScreenWidth()) * 0.5f - boxW * 0.5f,
-            58.0f, boxW, boxH};
+            bannerY, boxW, boxH};
         DrawRectangleRec(box, Fade(Color{14, 19, 28, 238}, levelUpAlpha_));
         DrawRectangleLinesEx(box, 2.0f,
                              Fade(Color{245, 202, 82, 245}, levelUpAlpha_));
@@ -954,6 +1379,25 @@ void HUD::draw() {
             const int subW = MeasureText(sub, 10);
             DrawText(sub, static_cast<int>(sw * 0.5f - static_cast<float>(subW) * 0.5f),
                      static_cast<int>(trackY + 1.0f), 10, Color{245, 250, 255, 245});
+        } else if (powerCharge_.standingOverReactor) {
+            Color promptCol = Color{52, 245, 120, 255};
+            if (powerCharge_.nearbyReactorType == ReactorChargeType::Rocket) {
+                promptCol = Color{255, 146, 36, 255};
+            } else if (powerCharge_.nearbyReactorType == ReactorChargeType::Missile) {
+                promptCol = Color{255, 58, 62, 255};
+            }
+            const char* promptTxt = "PRESS C TO ABSORB POWER CHARGE";
+            const int fontSize = 14;
+            const int tw = MeasureText(promptTxt, fontSize);
+            const float boxW = std::max(304.0f, static_cast<float>(tw) + 34.0f);
+            const float boxH = 34.0f;
+            const float bx = sw * 0.5f - boxW * 0.5f;
+            const float by = sh - 84.0f;
+            DrawRectangleRec(Rectangle{bx, by, boxW, boxH}, Color{10, 14, 20, 224});
+            DrawRectangleLinesEx(Rectangle{bx, by, boxW, boxH}, 1.5f, Fade(promptCol, 0.90f));
+            DrawText(promptTxt, static_cast<int>(sw * 0.5f - static_cast<float>(tw) * 0.5f),
+                     static_cast<int>(by + (boxH - static_cast<float>(fontSize)) * 0.5f),
+                     fontSize, promptCol);
         }
 
         // Active 60s Power Charge badges pinned neatly along the bottom center.
@@ -998,20 +1442,7 @@ void HUD::draw() {
         }
     }
 
-    if (!pointerLocked_ && !gameOver_) {
-        const char* text = "CLICK TO PLAY";
-        const int fontSize = 15;
-        const int textWidth = MeasureText(text, fontSize);
-        const float w = static_cast<float>(textWidth + 44);
-        const float h = 41.0f;
-        const float x = static_cast<float>(GetScreenWidth()) * 0.5f - w * 0.5f;
-        const float y = static_cast<float>(GetScreenHeight()) * 0.6f - h * 0.5f;
-        const Rectangle box{x, y, w, h};
-        DrawRectangleRec(box, kHintBg);
-        DrawRectangleLinesEx(box, 1.0f, kHintBorder);
-        DrawText(text, static_cast<int>(x + (w - textWidth) * 0.5f),
-                 static_cast<int>(y + (h - fontSize) * 0.5f), fontSize, kLabelText);
-    }
+    drawCommsDialogue();
 
     if (gameOver_) {
         const int fontSize = 36;

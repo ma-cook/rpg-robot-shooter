@@ -40,8 +40,10 @@ struct HudMissileLock {
     bool equipped = false;      // player has a shoulder missile pod equipped
 };
 
-/** Bottom-of-HUD reactor crouch-charge loading bar & active 60s weapon buff pills. */
+/** Bottom-of-HUD reactor crouch-charge loading bar, stand-over prompt & active 60s weapon buff pills. */
 struct HudPowerCharge {
+    bool standingOverReactor = false;
+    ReactorChargeType nearbyReactorType = ReactorChargeType::None;
     bool charging = false;
     ReactorChargeType chargingType = ReactorChargeType::None;
     float chargeFrac = 0.0f;  // 0..1 over 3.0s
@@ -51,6 +53,16 @@ struct HudPowerCharge {
     float rocketRemaining = 0.0f;
     int missileTier = 0;
     float missileRemaining = 0.0f;
+};
+
+/** Post-breach cyberpunk neural-comms portrait & dialogue overlay (XR3 <-> Player). */
+struct HudCommsDialogue {
+    bool active = false;
+    float alpha = 1.0f;           // 0..1 fade in/out
+    const char* speaker = "XR3";
+    const char* robotText = "";   // displayed beside XR3 portrait below minimap
+    const char* playerText = "";  // displayed centered 1/3 up from bottom of HUD
+    bool corruptedAccent = false; // amber/red warning accent on final missing-MBR line
 };
 
 /** World-space XZ rectangle shown on the minimap (building, deck strip...). */
@@ -63,6 +75,21 @@ struct MinimapRect {
 struct MinimapBlip {
     Vector2 pos{};
     bool ally = false;
+};
+
+/** One detected hostile bearing shown as a red dot on the top HUD compass bar. */
+struct CompassBlip {
+    float bearingDeg = 0.0f;  // 0 = N (+Z), 90 = E (-X), 180 = S (-Z), 270 = W (+X)
+    float distance = 0.0f;    // world distance in units
+};
+
+/** One active waypoint shown on both the round minimap and top HUD compass bar. */
+struct HudWaypoint {
+    Vector2 worldXZ{};        // world (x, z)
+    float bearingDeg = 0.0f;  // 0 = N (+Z), 90 = E (-X), 180 = S (-Z), 270 = W (+X)
+    float distance = 0.0f;    // horizontal world distance from player (units)
+    Color color{255, 224, 48, 255};
+    std::string label;
 };
 
 enum class HudGameOverAction {
@@ -95,6 +122,10 @@ public:
     /** Reactor power-charge crouch loading bar & active weapon overcharge buffs. */
     void setPowerCharge(const HudPowerCharge& chargeState) { powerCharge_ = chargeState; }
     [[nodiscard]] const HudPowerCharge& powerCharge() const { return powerCharge_; }
+
+    /** Post-breach XR3 cyberpunk portrait & neural-link dialogue overlay. */
+    void setCommsDialogue(const HudCommsDialogue& dlg) { commsDialogue_ = dlg; }
+    [[nodiscard]] const HudCommsDialogue& commsDialogue() const { return commsDialogue_; }
 
     /** Screen-edge translucent hit glow (green = shield hit, red = body hit with shields down). */
     void setHitEdgeGlow(float shieldIntensity, float bodyIntensity) {
@@ -145,6 +176,28 @@ public:
     void updateMinimap(const Vector3& focusPos, float focusYaw,
                        const std::vector<MinimapBlip>& blips);
 
+    /**
+     * Per-frame top compass bar: updates current heading from `focusYaw`
+     * (matching minimap world axes: +Z = North 0 deg, -X = East 90 deg) and
+     * detected enemy bearings rendered as red dots along the compass tape.
+     */
+    void updateCompass(float focusYaw, const std::vector<CompassBlip>& enemies);
+
+    /** Set active world waypoints displayed on both the minimap and top HUD compass. */
+    void setWaypoints(const std::vector<HudWaypoint>& waypoints) { waypoints_ = waypoints; }
+    [[nodiscard]] const std::vector<HudWaypoint>& waypoints() const { return waypoints_; }
+
+    /** World XZ delta -> compass bearing in [0, 360) (0=N:+Z, 90=E:-X, 180=S:-Z, 270=W:+X). */
+    [[nodiscard]] static float worldBearingDeg(float dx, float dz);
+    /** Robot/camera yaw -> compass heading in [0, 360). */
+    [[nodiscard]] static float yawToHeadingDeg(float yaw);
+    /** Signed angular offset from `headingDeg` to `targetBearingDeg` in [-180, +180] (+ = right). */
+    [[nodiscard]] static float relativeCompassDeg(float targetBearingDeg, float headingDeg);
+    [[nodiscard]] float compassHeadingDeg() const { return compassHeadingDeg_; }
+    [[nodiscard]] const std::vector<CompassBlip>& compassEnemies() const {
+        return compassEnemies_;
+    }
+
     void setPointerLocked(bool locked);
     void showGameOver(const char* winnerText, bool allowRespawn = false);
     void clearGameOver() {
@@ -155,6 +208,16 @@ public:
     [[nodiscard]] bool isRespawnAvailable() const { return gameOver_ && allowRespawn_; }
 
     void draw();
+
+    /** Prewarm minimap FBO/shader, hit-edge glow shader, and XR3 portrait during loading. */
+    void prewarmResources() const {
+        ensureMinimapResources();
+        ensureHitGlowResources();
+        ensureXr3PortraitLoaded();
+    }
+    [[nodiscard]] bool resourcesReady() const {
+        return minimapResourcesLoaded_ && hitGlowLoaded_ && xr3PortraitAttempted_;
+    }
 
     [[nodiscard]] HudGameOverAction consumeGameOverAction() {
         const HudGameOverAction action = gameOverAction_;
@@ -176,9 +239,12 @@ public:
 private:
     void drawRobotDiagram(float x, float y, const PartVitals* parts) const;
     void drawMinimap();
+    void drawCompass() const;
     void drawHitEdgeGlow() const;
+    void drawCommsDialogue() const;
     void ensureMinimapResources() const;
     void ensureHitGlowResources() const;
+    void ensureXr3PortraitLoaded() const;
 
     PartVitals playerParts_[static_cast<int>(RobotPart::Count)]{};
     HudTarget target_{};
@@ -196,6 +262,9 @@ private:
     float rocketReady_ = -1.0f;  // < 0 hides the rocket row
     HudMissileLock missileLock_{};
     HudPowerCharge powerCharge_{};
+    HudCommsDialogue commsDialogue_{};
+    mutable Texture2D xr3PortraitTex_{};
+    mutable bool xr3PortraitAttempted_ = false;
     float speedKmh_ = 0.0f;
     bool pointerLocked_ = false;
     bool gameOver_ = false;
@@ -242,6 +311,11 @@ private:
     mutable Vector3 minimapLastFocus_{};
     mutable float minimapLastYaw_ = 0.0f;
     mutable size_t minimapLastBlipCount_ = 0;
+
+    // Top-of-HUD compass tape + detected enemy red-dot bearings + waypoints.
+    float compassHeadingDeg_ = 0.0f;
+    std::vector<CompassBlip> compassEnemies_{};
+    std::vector<HudWaypoint> waypoints_{};
 
     // Translucent screen-edge weapon-hit glow (green = shields hit, red = body hit).
     float hitEdgeGlowShield_ = 0.0f;

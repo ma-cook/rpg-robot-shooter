@@ -536,26 +536,27 @@ void PlayerRobot::respawnAt(const Vector3& spawnPos, float facingYaw,
 void PlayerRobot::setPartTierBonuses(const RobotPartTiers& tiers, bool preserveCurrentHp) {
     partTiers_ = tiers;
     const RobotBuild& profile = rig.build();
-    const auto multFor = [](int tier) {
-        return (tier >= 2) ? RobotPartTiers::kTier2StatMult : 1.0f;
+    const auto partMultFor = [](int tier) {
+        return (tier >= 2) ? RobotPartTiers::kTier2PartStatMult : 1.0f;
     };
 
+    // Legs: +15% movement speed per Tier 2 leg (+30% with both legs Tier 2).
     const int t2Legs = (tiers.legL >= 2 ? 1 : 0) + (tiers.legR >= 2 ? 1 : 0);
-    legTierSpeedScale_ = 1.0f + 0.10f * static_cast<float>(t2Legs);
-    jumpjetThrustScale_ = multFor(tiers.jumpJets);
+    legTierSpeedScale_ = 1.0f + 0.15f * static_cast<float>(t2Legs);
+    jumpjetThrustScale_ = partMultFor(tiers.jumpJets);
 
-    // Reactor: +20% max energy & +20% energy regen.
-    const float nextMaxEnergy = profile.maxEnergy * multFor(tiers.reactor);
+    // Reactor: +30% max energy & +30% energy regen.
+    const float nextMaxEnergy = profile.maxEnergy * partMultFor(tiers.reactor);
     if (!preserveCurrentHp && nextMaxEnergy > maxEnergy) {
         energy = std::min(nextMaxEnergy, energy + (nextMaxEnergy - maxEnergy));
     } else {
         energy = std::min(energy, nextMaxEnergy);
     }
     maxEnergy = nextMaxEnergy;
-    energyRegenRate = profile.energyRegen * multFor(tiers.reactor) * skillEnergyRegenMult_;
+    energyRegenRate = profile.energyRegen * partMultFor(tiers.reactor) * skillEnergyRegenMult_;
 
-    // Torso shield capacity: +20% with Tier 2 Torso.
-    const float nextMaxShield = profile.shield * multFor(tiers.torso);
+    // Torso shield capacity: +30% with Tier 2 Torso.
+    const float nextMaxShield = profile.shield * partMultFor(tiers.torso);
     if (!preserveCurrentHp && nextMaxShield > maxShield) {
         shield = std::min(nextMaxShield, shield + (nextMaxShield - maxShield));
     } else {
@@ -563,10 +564,10 @@ void PlayerRobot::setPartTierBonuses(const RobotPartTiers& tiers, bool preserveC
     }
     maxShield = nextMaxShield;
 
-    // Jump jets: +20% max fuel with Tier 2 Jump Jets.
+    // Jump jets: +30% max fuel with Tier 2 Jump Jets.
     const float nextMaxFuel =
         jumpJetsInstalled_
-            ? (profile.maxJumpjetFuel * multFor(tiers.jumpJets) * skillJumpFuelMult_)
+            ? (profile.maxJumpjetFuel * partMultFor(tiers.jumpJets) * skillJumpFuelMult_)
             : 0.0f;
     if (!preserveCurrentHp && nextMaxFuel > maxJumpjetFuel_) {
         jumpjetFuel_ = std::min(nextMaxFuel, jumpjetFuel_ + (nextMaxFuel - maxJumpjetFuel_));
@@ -576,14 +577,14 @@ void PlayerRobot::setPartTierBonuses(const RobotPartTiers& tiers, bool preserveC
     maxJumpjetFuel_ = nextMaxFuel;
     if (!jumpJetsInstalled_) jumpjetActive_ = false;
 
-    // Sectional part max HP: base * partTierMult * skillHpMult.
+    // Sectional part max HP: base * partTierMult (+30% for T2) * skillHpMult.
     float baseMax[static_cast<int>(RobotPart::Count)]{};
-    baseMax[static_cast<int>(RobotPart::Torso)] = profile.torsoHealth * multFor(tiers.torso);
-    baseMax[static_cast<int>(RobotPart::Head)] = profile.headHealth * multFor(tiers.head);
-    baseMax[static_cast<int>(RobotPart::ArmL)] = profile.armHealth * multFor(tiers.armL);
-    baseMax[static_cast<int>(RobotPart::ArmR)] = profile.armHealth * multFor(tiers.armR);
-    baseMax[static_cast<int>(RobotPart::LegL)] = profile.legHealth * multFor(tiers.legL);
-    baseMax[static_cast<int>(RobotPart::LegR)] = profile.legHealth * multFor(tiers.legR);
+    baseMax[static_cast<int>(RobotPart::Torso)] = profile.torsoHealth * partMultFor(tiers.torso);
+    baseMax[static_cast<int>(RobotPart::Head)] = profile.headHealth * partMultFor(tiers.head);
+    baseMax[static_cast<int>(RobotPart::ArmL)] = profile.armHealth * partMultFor(tiers.armL);
+    baseMax[static_cast<int>(RobotPart::ArmR)] = profile.armHealth * partMultFor(tiers.armR);
+    baseMax[static_cast<int>(RobotPart::LegL)] = profile.legHealth * partMultFor(tiers.legL);
+    baseMax[static_cast<int>(RobotPart::LegR)] = profile.legHealth * partMultFor(tiers.legR);
     for (int i = 0; i < static_cast<int>(RobotPart::Count); ++i) {
         const float newMax = baseMax[i] * skillHpMult_;
         PartVitals& pv = parts[i];

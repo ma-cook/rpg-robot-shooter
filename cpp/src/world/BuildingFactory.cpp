@@ -371,7 +371,7 @@ bool Building::renderCacheStale() const {
         if (!piece || piece->health <= 0.0f) continue;
         ++alive;
         if (piece->state != PieceState::Standing) return true;
-        if (piece->scorch < piece->bakedScorch - 0.22f) return true;
+        if (piece->scorch < piece->bakedScorch - 0.30f) return true;
     }
     return alive != renderCacheAliveCount_;
 }
@@ -1004,6 +1004,7 @@ void Building::bakeRenderCache() const {
     renderCacheAliveCount_ = alive;
     renderCachePieceCount_ = alive;
     renderCache = std::move(cache);
+    lastCacheDirtyTime_ = GetTime();
     if (cacheDirtyFlag_ != nullptr) *cacheDirtyFlag_ = false;
 }
 
@@ -1067,7 +1068,7 @@ void BuildingPiece::takeDamage(float amount, const Vector3& /*hitPoint*/) {
     if (state != PieceState::Standing) health = 0.0f;
     if (ownerCacheDirty != nullptr &&
         (health <= 0.0f || state != PieceState::Standing ||
-         scorch < bakedScorch - 0.22f)) {
+         scorch < bakedScorch - 0.30f)) {
         *ownerCacheDirty = true;
     }
 }
@@ -1328,17 +1329,34 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               };
               cacheDistance = Vector3Distance(*cameraPos, clamped);
           }
-          if (renderCache != nullptr) {
-              const bool stale = renderCacheStale();
-              if (stale) {
+          const double now = GetTime();
+          if (renderCache != nullptr && renderCacheStale()) {
+              int aliveNow = 0;
+              for (const auto& piece : pieces) {
+                  if (piece && piece->health > 0.0f) ++aliveNow;
+              }
+              const bool structuralChange =
+                  (aliveNow != renderCacheAliveCount_) || !renderCacheBakeable();
+              if (structuralChange) {
+                  // Piece died or started collapsing: drop cache immediately so
+                  // gaps and falling pieces render live on this exact frame.
                   renderCache.reset();
-                  lastCacheDirtyTime_ = GetTime();
+                  lastCacheDirtyTime_ = now;
+              } else if (cacheDistance < kCacheBakeDistance &&
+                         g_cacheBakesThisFrame < kMaxCacheBakesPerFrame &&
+                         (now - lastCacheDirtyTime_ >= kCacheRebakeCooldown) &&
+                         tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/false)) {
+                  // Scorch-only update: keep the existing VAO live until
+                  // cooldown + shared frame budget allow a seamless swap.
+                  bakeRenderCache();
+                  ++g_cacheBakesThisFrame;
               }
           }
           if (renderCache == nullptr && cacheDistance < kCacheBakeDistance &&
               g_cacheBakesThisFrame < kMaxCacheBakesPerFrame &&
-              (GetTime() - lastCacheDirtyTime_ >= kCacheRebakeCooldown) &&
-              renderCacheBakeable()) {
+              (now - lastCacheDirtyTime_ >= kCacheRebakeCooldown) &&
+              renderCacheBakeable() &&
+              tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/true)) {
               bakeRenderCache();
               ++g_cacheBakesThisFrame;
           }

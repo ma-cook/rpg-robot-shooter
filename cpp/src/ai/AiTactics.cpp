@@ -6,6 +6,7 @@
 
 #include "core/MatchConfig.hpp"
 #include "robot/RobotFactory.hpp"
+#include "weapons/LaserSystem.hpp"
 #include "weapons/RocketSystem.hpp"
 #include "world/Arena.hpp"
 
@@ -43,7 +44,8 @@ constexpr float kHighGroundMinHealth = 0.6f;
 constexpr float kHighGroundMinDistance = 30.0f;
 
 // Aim discipline.
-constexpr float kLeadBoltSpeed = 120.0f;   // laser bolt flight speed (+20%)
+constexpr float kLeadBoltSpeed = LaserSystem::kBoltSpeed;            // standard laser bolt speed (180 u/s)
+constexpr float kRifleLeadBoltSpeed = LaserSystem::kRifleBoltSpeed;  // rifle laser bolt speed (+30% = 234 u/s)
 constexpr float kLeadFactor = 0.85f;       // fraction of perfect lead
 constexpr float kLeadMaxDistance = 6.0f;   // lead clamp (world units)
 constexpr float kHeadHuntTime = 1.55f;      // target stillness before head shots
@@ -551,7 +553,9 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
 
             const RobotPart aimPart = chooseTargetPart(self, *panicTarget, dist, dt);
             const Vector3 aimBase = targetPartAimPoint(*panicTarget, aimPart);
-            const float leadTime = std::min(dist / kLeadBoltSpeed, 0.5f) * kLeadFactor;
+            const float boltSpeed =
+                (self.weaponRange >= 300.0f) ? kRifleLeadBoltSpeed : kLeadBoltSpeed;
+            const float leadTime = std::min(dist / boltSpeed, 0.5f) * kLeadFactor;
             Vector3 leadOffset = Vector3Scale(panicTarget->velocity, leadTime);
             const float leadLen = Vector3Length(leadOffset);
             if (leadLen > kLeadMaxDistance && leadLen > 1e-4f) {
@@ -1258,8 +1262,10 @@ AiIntent AiTactics::update(float dt, const AiSelfSnapshot& self,
 
         // Lead the shot: bolts fly at a fixed speed, so aim where a moving
         // target will be when one arrives (flattened, clamped).
+        const float boltSpeed =
+            (self.weaponRange >= 300.0f) ? kRifleLeadBoltSpeed : kLeadBoltSpeed;
         Vector3 lead = Vector3Scale(player.velocity,
-                                    distancePlayer / kLeadBoltSpeed * kLeadFactor);
+                                    distancePlayer / boltSpeed * kLeadFactor);
         lead.y = 0.0f;
         const float leadLength = Vector3Length(lead);
         if (leadLength > kLeadMaxDistance) {

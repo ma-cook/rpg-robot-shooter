@@ -1842,6 +1842,7 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     layout.southMilitaryBase.center = Vector3{0.0f, 0.0f, -720.0f};
     layout.southMilitaryBase.mirrorZ = true;
     layout.southMilitaryBase.ruined = southBaseRuined;
+    layout.southMilitaryBase.hasBasement = true;
     layout.southMilitaryBase.teamId = southBaseRuined ? 1 : 0;
     {
         const MilitaryBaseSpec& smb = layout.southMilitaryBase;
@@ -1850,6 +1851,18 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         addRoad(0.0f, smb.center.z + smb.halfZ + 10.0f, 14.0f, 16.0f);
         addRoad(0.0f, smb.center.z - smb.halfZ - 11.0f, smb.halfX + 18.0f, 8.5f);
     }
+
+    // 9b3. Dedicated Robot Base Repair Bays:
+    //      - North Robot Base: functional operational bay in the open West courtyard
+    //        between Medium & Large Factories (x = +58, z = +462, portals facing Spine Road).
+    //      - South Robot Base: broken/damaged bay in the matching South Base West courtyard
+    //        (x = +58, z = -714, clear of factories, Crate #2 at x=+96, and rubble at x=+22).
+    layout.repairBays.push_back(RepairBaySpec{
+        Vector3{58.0f, 0.0f, 462.0f}, PI * 0.5f, /*initiallyDamaged=*/false,
+        "North Base Repair Bay"});
+    layout.repairBays.push_back(RepairBaySpec{
+        Vector3{58.0f, 0.0f, -714.0f}, PI * 0.5f, /*initiallyDamaged=*/true,
+        "South Base Repair Bay"});
 
     // 9c. Run-down East Weapons Factory Compound (180u x 240u half-collapsed
     //     walled compound spanning x in [-440, -260], z in [-120, +120] on the
@@ -2228,6 +2241,294 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         }
         if (!wasteProps.empty()) {
             layout.props.push_back(std::move(wasteProps));
+        }
+    }
+
+    // 9d2. South Robot Base East & West Cratered Ruins Flanks
+    //      (z in [-880, -600], East flank x in [-1200, -184] & West flank x in [+184, +600]):
+    //      - Traversable small, medium, and large blast craters on BOTH sides of the South Base
+    //      - Half-destroyed unlit buildings framing the solid pockets in-between craters
+    //      - Shattered flank road remnants & battlefield debris, keeping the South Base walls,
+    //        rear perimeter road, city seam (z = -600), and SE/SW highway spurs cleanly clear.
+    {
+        const MilitaryBaseSpec& smb = layout.southMilitaryBase;
+        const float southCityEdge = -layout.arenaSize * 0.5f;              // -600
+        const float southOuterEdge = southCityEdge - layout.southExtension; // -880
+        const float eastOuterEdge = -layout.arenaSize * 0.5f - layout.eastExtension; // -1200
+        const float westOuterEdge = layout.arenaSize * 0.5f;               // +600
+        const float baseClearHalfX = smb.halfX + 24.0f;                    // 184 (clears rear road +/-178)
+
+        const auto nearHighwaySpur = [&](float px, float pz, float pad) {
+            for (const HighwaySpurSpec& spur : layout.highway.spurs) {
+                const float vx = spur.end.x - spur.start.x;
+                const float vz = spur.end.z - spur.start.z;
+                const float lenSq = vx * vx + vz * vz;
+                if (lenSq < 1e-4f) continue;
+                const float t = std::clamp(
+                    ((px - spur.start.x) * vx + (pz - spur.start.z) * vz) / lenSq,
+                    0.0f, 1.0f);
+                const float dx = px - (spur.start.x + vx * t);
+                const float dz = pz - (spur.start.z + vz * t);
+                const float sc = spur.width * 0.5f + pad;
+                if (dx * dx + dz * dz < sc * sc) return true;
+            }
+            return false;
+        };
+
+        const auto southCraterAllowed = [&](float cx, float cz, float radius, float minOverlapScale) {
+            const float rimSpan = radius * 1.28f;
+            if (cx - rimSpan < eastOuterEdge + 8.0f || cx + rimSpan > westOuterEdge - 8.0f) {
+                return false;
+            }
+            // Keep z = -600 main-city seam and z = -880 south boundary wall flat at y = 0.
+            if (cz - rimSpan < southOuterEdge + 6.0f || cz + rimSpan > southCityEdge - 2.0f) {
+                return false;
+            }
+            // Strictly stay outside the South Robot Base perimeter & rear tactical road.
+            if (cx + rimSpan > -baseClearHalfX && cx - rimSpan < baseClearHalfX) {
+                return false;
+            }
+            // Keep diagonal SE & SW highway spurs and their piers on solid flat ground.
+            if (nearHighwaySpur(cx, cz, rimSpan + 12.0f)) return false;
+
+            for (const CraterSpec& other : layout.craters) {
+                const float dx = cx - other.position.x;
+                const float dz = cz - other.position.z;
+                const float minD = (radius + other.radius) * minOverlapScale;
+                if (dx * dx + dz * dz < minD * minD) return false;
+            }
+            return true;
+        };
+
+        // 1. Hand-anchored Large Blast Craters framing BOTH the East and West sides of South Base.
+        struct SouthLargeAnchor { float x, z, r, depth, rim; };
+        const SouthLargeAnchor southLargeAnchors[] = {
+            // West flank (+X, directly west of South Base)
+            { 312.0f, -752.0f, 48.0f, 19.5f, 2.2f},
+            { 488.0f, -714.0f, 46.0f, 18.5f, 2.1f},
+            // East flank (-X, directly east of South Base + continuing into SE wasteland)
+            {-312.0f, -752.0f, 48.0f, 19.5f, 2.2f},
+            {-492.0f, -712.0f, 50.0f, 21.0f, 2.3f},
+            {-648.0f, -778.0f, 44.0f, 17.5f, 2.0f},
+            {-978.0f, -736.0f, 52.0f, 22.2f, 2.4f},
+            {-1108.0f, -718.0f, 44.0f, 17.5f, 2.0f},
+        };
+        for (const SouthLargeAnchor& a : southLargeAnchors) {
+            if (southCraterAllowed(a.x, a.z, a.r, 1.02f)) {
+                layout.craters.push_back(
+                    CraterSpec{Vector3{a.x, 0.0f, a.z}, a.r, a.depth, a.rim});
+            }
+        }
+
+        // 2. Medium & Small Craters scattered across BOTH the West flank and East flank.
+        const auto scatterSouthCraters = [&](float xMin, float xMax, int targetMed, int targetSmall,
+                                             uint32_t seedBase) {
+            int medPlaced = 0;
+            for (int attempt = 0; attempt < 220 && medPlaced < targetMed; ++attempt) {
+                const uint32_t s = hash32(seedBase + static_cast<uint32_t>(attempt) * 7919u);
+                const float r = randFromSeed(s ^ 0x33u, 22.0f, 32.0f);
+                const float cx = randFromSeed(s ^ 0x11u, xMin + r * 1.28f, xMax - r * 1.28f);
+                const float cz = randFromSeed(s ^ 0x22u, southOuterEdge + r * 1.28f + 8.0f,
+                                              southCityEdge - r * 1.28f - 4.0f);
+                const float d = randFromSeed(s ^ 0x44u, 8.5f, 13.0f);
+                if (!southCraterAllowed(cx, cz, r, 1.05f)) continue;
+                layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 1.45f});
+                ++medPlaced;
+            }
+            int smallPlaced = 0;
+            for (int attempt = 0; attempt < 320 && smallPlaced < targetSmall; ++attempt) {
+                const uint32_t s = hash32((seedBase ^ 0x5A5Au) + static_cast<uint32_t>(attempt) * 6151u);
+                const float r = randFromSeed(s ^ 0x33u, 12.0f, 18.5f);
+                const float cx = randFromSeed(s ^ 0x11u, xMin + r * 1.28f, xMax - r * 1.28f);
+                const float cz = randFromSeed(s ^ 0x22u, southOuterEdge + r * 1.28f + 8.0f,
+                                              southCityEdge - r * 1.28f - 4.0f);
+                const float d = randFromSeed(s ^ 0x44u, 3.8f, 6.5f);
+                if (!southCraterAllowed(cx, cz, r, 1.06f)) continue;
+                layout.craters.push_back(CraterSpec{Vector3{cx, 0.0f, cz}, r, d, 0.90f});
+                ++smallPlaced;
+            }
+        };
+        // West flank of South Base (+184 .. +592) and East flank (-1192 .. -184).
+        scatterSouthCraters(baseClearHalfX, westOuterEdge - 8.0f, 5, 8, 0x5B100u);
+        scatterSouthCraters(eastOuterEdge + 8.0f, -baseClearHalfX, 9, 14, 0x5B200u);
+
+        const auto pointInSouthOrEastCrater = [&](float x, float z, float pad) {
+            for (const CraterSpec& c : layout.craters) {
+                const float r = c.radius * 1.24f + pad;
+                const float dx = x - c.position.x;
+                const float dz = z - c.position.z;
+                if (dx * dx + dz * dz < r * r) return true;
+            }
+            return false;
+        };
+
+        // 3. Shattered E-W flank roadways weaving around craters on both sides of South Base
+        //    (strictly clear of highway spurs so zero spur pillars ever touch a road).
+        const auto addSouthBrokenRoadX = [&](float zCenter, float halfW, float xStart, float xEnd,
+                                             uint32_t seedBase) {
+            constexpr float kStep = 14.0f;
+            float runStart = 0.0f;
+            bool inRun = false;
+            int segIdx = 0;
+            for (float x = xStart; x < xEnd; x += kStep, ++segIdx) {
+                const float xm = std::min(xEnd, x + kStep * 0.5f);
+                const uint32_t rs = hash32(seedBase + static_cast<uint32_t>(segIdx) * 109u);
+                const bool blocked =
+                    pointInSouthOrEastCrater(xm, zCenter, halfW + 4.5f) ||
+                    nearHighwaySpur(xm, zCenter, halfW + 18.0f) ||
+                    (randFromSeed(rs, 0.0f, 1.0f) < 0.30f);
+                if (!blocked && !inRun) {
+                    runStart = x;
+                    inRun = true;
+                } else if (blocked && inRun) {
+                    const float len = x - runStart;
+                    if (len >= 12.0f) {
+                        addRoad((runStart + x) * 0.5f, zCenter, len * 0.5f, halfW);
+                    }
+                    inRun = false;
+                }
+            }
+            if (inRun && xEnd - runStart >= 12.0f) {
+                addRoad((runStart + xEnd) * 0.5f, zCenter, (xEnd - runStart) * 0.5f, halfW);
+            }
+        };
+        // West flank shattered roadways
+        addSouthBrokenRoadX(-672.0f, 5.0f, baseClearHalfX + 12.0f, westOuterEdge - 18.0f, 0x5C101u);
+        addSouthBrokenRoadX(-796.0f, 5.0f, baseClearHalfX + 12.0f, westOuterEdge - 18.0f, 0x5C102u);
+        // East flank shattered roadways
+        addSouthBrokenRoadX(-672.0f, 5.0f, eastOuterEdge + 18.0f, -baseClearHalfX - 12.0f, 0x5C201u);
+        addSouthBrokenRoadX(-796.0f, 5.0f, eastOuterEdge + 18.0f, -baseClearHalfX - 12.0f, 0x5C202u);
+
+        // 4. Half-destroyed unlit buildings populating the flat pockets between craters on BOTH
+        //    the East and West flanks of the South Robot Base.
+        static constexpr float kSouthRuinYaws[4] = {0.0f, PI * 0.5f, PI, -PI * 0.5f};
+        int sRuinIdx = static_cast<int>(layout.buildings.size());
+        const auto tryAddSouthFlankRuin = [&](float x, float z, uint32_t s) {
+            if (x < eastOuterEdge + 22.0f || x > westOuterEdge - 22.0f) return false;
+            if (z < southOuterEdge + 22.0f || z > southCityEdge - 20.0f) return false;
+            if (std::fabs(x) < baseClearHalfX + 14.0f) return false;
+
+            BuildingSpec spec;
+            spec.position = Vector3{x, 0.0f, z};
+            int variant = 0;
+            spec.shape = shapeForCode(static_cast<int>(s >> 3), variant);
+            spec.variant = variant;
+            spec.yaw = kSouthRuinYaws[(s >> 7) & 3u];
+            spec.seed = 94000 + sRuinIdx * 59;
+            const uint32_t dRoll = hash32(s ^ 0x55u) % 10u;
+            spec.decay = (dRoll < 5u)
+                             ? BuildingDecay::TopHalfLost
+                             : (dRoll < 8u ? BuildingDecay::TopFloorLost
+                                           : BuildingDecay::TotalRuin);
+            spec.style = ((s & 3u) == 0u) ? BuildingStyle::Hybrid : BuildingStyle::Classic;
+            spec.floorsOverride = 3 + static_cast<int>((s >> 11) % 4u);  // 3..6 floors
+            spec.noLights = true;  // Dark bombed-out shells matching the cratered flanks
+
+            const float bRad = buildingFootprintRadius(spec);
+            if (pointInSouthOrEastCrater(x, z, bRad + 5.0f)) return false;
+            if (buildingOverlapsHighway(spec, layout.highway, 4.5f)) return false;
+            if (buildingOverlapsRoads(spec, layout.roads, 2.8f, nullptr)) return false;
+            if (buildingOverlapsOthers(spec, layout.buildings, 5.5f)) return false;
+
+            layout.buildings.push_back(spec);
+            ++sRuinIdx;
+            return true;
+        };
+
+        const auto populateSouthFlankRuins = [&](float xMin, float xMax, int targetMax,
+                                                 uint32_t seedBase) {
+            int added = 0;
+            for (float gz = southOuterEdge + 26.0f; gz <= southCityEdge - 24.0f && added < targetMax;
+                 gz += 32.0f) {
+                for (float gx = xMin; gx <= xMax && added < targetMax; gx += 32.0f) {
+                    const uint32_t s = hash32(
+                        seedBase ^ static_cast<uint32_t>(std::lround(gx + 3000.0f) * 97) ^
+                        static_cast<uint32_t>(std::lround(gz + 3000.0f) * 983));
+                    if (randFromSeed(s, 0.0f, 1.0f) > 0.72f) continue;
+                    const float x = gx + randFromSeed(s ^ 0x11u, -8.5f, 8.5f);
+                    const float z = gz + randFromSeed(s ^ 0x22u, -8.5f, 8.5f);
+                    if (tryAddSouthFlankRuin(x, z, s)) {
+                        ++added;
+                    }
+                }
+            }
+        };
+        // West flank half-destroyed buildings & East flank half-destroyed buildings.
+        populateSouthFlankRuins(baseClearHalfX + 18.0f, westOuterEdge - 26.0f, 24, 0x5D100u);
+        populateSouthFlankRuins(eastOuterEdge + 26.0f, -baseClearHalfX - 18.0f, 44, 0x5D200u);
+
+        // 5. Battlefield debris props (rubble rocks, concrete barriers, wrecked vehicles,
+        //    dead trees, battered containers, scorched patches) on both South Base flanks.
+        std::vector<PropSpec> southFlankProps;
+        southFlankProps.reserve(190);
+        const auto southPropBlocked = [&](float px, float pz, float rad) {
+            if (std::fabs(px) < baseClearHalfX + rad + 4.0f) return true;
+            for (const CraterSpec& c : layout.craters) {
+                const float dx = px - c.position.x;
+                const float dz = pz - c.position.z;
+                const float r = c.radius * 1.18f + rad;
+                if (dx * dx + dz * dz < r * r) return true;
+            }
+            for (const BuildingSpec& b : layout.buildings) {
+                if (b.position.z > southCityEdge + 20.0f) continue;
+                const float br = buildingFootprintRadius(b) + rad + 1.8f;
+                const float dx = px - b.position.x;
+                const float dz = pz - b.position.z;
+                if (dx * dx + dz * dz < br * br) return true;
+            }
+            return false;
+        };
+
+        const auto scatterSouthProps = [&](float xMin, float xMax, int targetCount, uint32_t seedBase) {
+            int added = 0;
+            for (int attempt = 0; attempt < targetCount * 5 && added < targetCount; ++attempt) {
+                const uint32_t s = hash32(seedBase + static_cast<uint32_t>(attempt) * 104729u);
+                const float px = randFromSeed(s ^ 0x1u, xMin, xMax);
+                const float pz = randFromSeed(s ^ 0x2u, southOuterEdge + 16.0f, southCityEdge - 14.0f);
+                const uint32_t roll = hash32(s ^ 0x3u) % 100u;
+                PropSpec prop;
+                prop.position = Vector3{px, 0.0f, pz};
+                prop.yaw = randFromSeed(s ^ 0x4u, 0.0f, 2.0f * PI);
+                prop.seed = s;
+                float rad = 2.6f;
+                if (roll < 38u) {
+                    prop.kind = PropSpec::Kind::Rock;
+                    prop.scale = randFromSeed(s ^ 0x5u, 0.9f, 2.2f);
+                    prop.pitch = randFromSeed(s ^ 0x6u, -0.25f, 0.25f);
+                    prop.roll = randFromSeed(s ^ 0x7u, -0.25f, 0.25f);
+                    rad = 2.4f * prop.scale;
+                } else if (roll < 60u) {
+                    prop.kind = PropSpec::Kind::Barrier;
+                    prop.scale = randFromSeed(s ^ 0x5u, 0.9f, 1.45f);
+                    prop.pitch = randFromSeed(s ^ 0x6u, -0.18f, 0.18f);
+                    rad = 2.5f;
+                } else if (roll < 76u) {
+                    prop.kind = PropSpec::Kind::CarWreck;
+                    prop.scale = randFromSeed(s ^ 0x5u, 0.95f, 1.25f);
+                    prop.roll = randFromSeed(s ^ 0x6u, -0.22f, 0.22f);
+                    rad = 3.2f;
+                } else if (roll < 86u) {
+                    prop.kind = PropSpec::Kind::DeadTree;
+                    prop.scale = randFromSeed(s ^ 0x5u, 0.85f, 1.45f);
+                    rad = 2.2f;
+                } else if (roll < 94u) {
+                    prop.kind = PropSpec::Kind::Container;
+                    prop.scale = randFromSeed(s ^ 0x5u, 0.9f, 1.15f);
+                    rad = 4.2f;
+                } else {
+                    prop.kind = PropSpec::Kind::Crater;
+                    prop.scale = randFromSeed(s ^ 0x5u, 1.2f, 2.4f);
+                    rad = 3.5f;
+                }
+                if (southPropBlocked(px, pz, rad)) continue;
+                southFlankProps.push_back(prop);
+                ++added;
+            }
+        };
+        scatterSouthProps(baseClearHalfX + 12.0f, westOuterEdge - 14.0f, 65, 0x5E100u);
+        scatterSouthProps(eastOuterEdge + 14.0f, -baseClearHalfX - 12.0f, 115, 0x5E200u);
+        if (!southFlankProps.empty()) {
+            layout.props.push_back(std::move(southFlankProps));
         }
     }
 

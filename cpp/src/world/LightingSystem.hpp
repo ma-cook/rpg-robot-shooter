@@ -206,6 +206,9 @@ public:
      */
     bool moveSpotLight(int lightId, const Vector3& position, const Vector3& direction);
 
+    /** Dynamically adjust a registered point/spot light's intensity (e.g. alarm strobes). */
+    bool setPointLightIntensity(int lightId, float intensity);
+
     /**
      * Deterministic "occasional failure" brightness multiplier: 1.0 for long
      * stretches, with a short burst of rapid dim/off/bright steps every few
@@ -216,6 +219,16 @@ public:
 
     /** Seconds elapsed since the lighting system started (drives flicker). */
     [[nodiscard]] float time() const { return time_; }
+
+    /**
+     * Prewarm lazy GPU meshes, textures, and materials (static surface materials,
+     * glow orbs, headlight cone, night sky dome, stars, and moon) during match
+     * loading so exiting the basement ramp or switching areas never stalls.
+     */
+    void prewarmEffectsAssets() const;
+    [[nodiscard]] bool effectsAssetsReady() const {
+        return staticMaterialsReady_ && orbAssetsReady_ && coneAssetsReady_ && skyAssetsReady_;
+    }
 
     /**
      * Unregister a point light by ID.
@@ -676,10 +689,37 @@ private:
   };
 
 /**
+ * Deferred GPU mesh unload queue & shared per-frame static mesh bake budget.
+ *
+ * Deleting obsolete static world VAOs synchronously during gameplay (e.g.
+ * replacing a chunk or facility zone cache after a laser hit) can stall older
+ * OpenGL drivers with bursts of 6-16 glDeleteVertexArrays calls in one frame.
+ * Routing obsolete Mesh handles through `deferUnloadMesh` spreads VRAM frees
+ * smoothly across subsequent frames (`flushDeferredMeshUnloads(2)` per frame),
+ * while `flushAllDeferredMeshUnloads()` drains everything immediately during
+ * match teardown / process shutdown.
+ */
+void deferUnloadMesh(Mesh& mesh);
+int flushDeferredMeshUnloads(int maxCount = 2);
+void flushAllDeferredMeshUnloads();
+[[nodiscard]] size_t pendingDeferredMeshUnloadCount();
+
+/** Reset the shared per-frame static mesh upload budget (called once per frame). */
+void beginFrameMeshBakeBudget();
+/**
+ * Try to reserve one static mesh VAO upload slot for the current frame.
+ * - Normal / scorch rebakes share 1 upload slot per frame across all world systems.
+ * - Critical destruction rebakes (piece died / wall breached) may use up to 2
+ *   slots per frame so freshly blown openings never visibly lag behind.
+ */
+bool tryConsumeFrameMeshBakeBudget(bool criticalDestruction = false);
+[[nodiscard]] int frameMeshBakesConsumed();
+
+/**
  * Baked world-space cube geometry shared by static-world render caches
  * (Building render cache, Arena ground cache). One mesh per SurfaceKind,
- * mirroring the batched world pass exactly. The destructor frees the GPU
- * buffers — build/destroy only while the GL context is live.
+ * mirroring the batched world pass exactly. The destructor queues obsolete
+ * GPU buffers for smoothed deferred unloading — flush before CloseWindow().
  */
 struct StaticCubeMeshCache {
     Mesh meshes[kSurfaceKindCount]{};

@@ -34,7 +34,7 @@ enum class ItemId {
     PartJumpJets,
     PartDashSR2,
     PartDashSR1,
-    // Tier 2 Weapons & Mech Parts (+20% better in all stats than Tier 1 Basic).
+    // Tier 2 Weapons (+20%) & SR2/Internal Mech Parts (+30% over Tier 1).
     LaserPistolT2,
     LaserRifleT2,
     ShoulderRocketPodT2,
@@ -47,6 +47,17 @@ enum class ItemId {
     PartJumpJetsT2,
     PartDashSR2T2,
     PartDashSR1T2,
+    // Dedicated SR1 Recon Tier 1 & Tier 2 (+30% over SR1 Tier 1) Mech Parts.
+    PartHeadSR1,
+    PartTorsoSR1,
+    PartArmSR1,
+    PartLegSR1,
+    PartJumpJetsSR1,
+    PartHeadSR1T2,
+    PartTorsoSR1T2,
+    PartArmSR1T2,
+    PartLegSR1T2,
+    PartJumpJetsSR1T2,
 };
 
 struct ItemDef {

@@ -211,6 +211,7 @@ private:
     bool dashPressed_ = false;
     bool dashHeld_ = false;
     bool mouseFire_ = false;
+    bool suppressFireUntilRelease_ = false;
     bool fire_ = false;
     bool firePressed_ = false;
     bool rocketPressed_ = false;

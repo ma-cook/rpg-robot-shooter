@@ -36,8 +36,12 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     // all surface city chunks, facilities, outdoor lights, and the sky dome.
     // Conversely, when outdoors above ground, skip sealed subterranean rooms.
     const BasementSpec& bm = game.cityLayout.basement;
+    const bool inSouthBasementBox =
+        game.southMilitaryBase.hasBasement() &&
+        game.southMilitaryBase.inBasementHorizontalBounds(camPos.x, camPos.z, 4.0f);
     const bool inBasementBox =
-        bm.enabled && game.arena.inBasementHorizontalBounds(camPos.x, camPos.z, 2.0f);
+        bm.enabled && !inSouthBasementBox &&
+        game.arena.inBasementHorizontalBounds(camPos.x, camPos.z, 2.0f);
     // Only consider the open South ramp skylight potentially visible when the
     // camera is actually near the ramp trench (beyond ~38u into the basement
     // halls or side rooms, the -11u concrete ceiling completely blocks the sky).
@@ -62,10 +66,13 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     // persistent 3x3 tiles in a 1024x1024 depth texture): player/close lights
     // refresh at 60 Hz when moved, while AI lights only refresh when dirty
     // (staggered up to 2 tiles/frame) — cutting shadow GPU cost by ~65-80%.
+    beginBuildingCacheFrame();
+    beginFrameMeshBakeBudget();
     BeginDrawing();
     const uint64_t shadowWorldRev =
         (static_cast<uint64_t>(game.damageSystem.navigationRevision()) << 8) ^
-        static_cast<uint64_t>(std::lround(game.arena.basementGateOpenFrac() * 20.0f));
+        static_cast<uint64_t>(std::lround(game.arena.basementGateOpenFrac() * 20.0f)) ^
+        (static_cast<uint64_t>(std::lround(game.southMilitaryBase.basementDoorOpenFrac() * 20.0f)) << 5);
     const int shadowSlots =
         game.lighting.beginShadowAtlasPass(game.camera, &frustum, deepUnderground, shadowWorldRev);
     for (int s = 0; s < shadowSlots; ++s) {
@@ -87,6 +94,11 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
             game.shippingContainers.draw(game.lighting, &slot.frustum, slot.origin, game.lighting.time());
             game.raisedRailway.draw(game.lighting, &slot.frustum, slot.origin, game.lighting.time());
             game.northFrontier.draw(game.lighting, &slot.frustum, slot.origin, game.lighting.time());
+        } else if (game.southMilitaryBase.hasBasement() &&
+                   game.southMilitaryBase.inBasementHorizontalBounds(
+                       slot.origin.x, slot.origin.z, 28.0f)) {
+            game.southMilitaryBase.draw(game.lighting, &slot.frustum, slot.origin,
+                                        game.lighting.time());
         }
         game.repairBays.draw(game.lighting, &slot.frustum, game.lighting.time(), &slot.origin);
         game.arena.draw(&game.lighting, &slot.origin, &slot.frustum, /*flushImmediately=*/false);
@@ -103,8 +115,6 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     BeginMode3D(game.camera);
     game.lighting.beginLighting(game.camera, &frustum, renderW, renderH, deepUnderground);
-
-    beginBuildingCacheFrame();  // budget static-mesh bakes across frames
 
     // 1. Render city buildings, surface facilities, roads, and basement.
     if (!deepUnderground) {
@@ -251,6 +261,10 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     if (!hideBasementRooms && allyFactoryVisible) {
         game.allyFactory.drawRig();
     }
+    if (game.southMilitaryBase.hasBasement() &&
+        frustum.intersectsSphere(game.southMilitaryBase.basementInactiveSr1Pos(), 16.0f)) {
+        game.southMilitaryBase.drawBasementRobot();
+    }
     game.salvageSystem.draw(&frustum, &camPos);
 
     game.lighting.clearNormalMap();
@@ -296,6 +310,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         }
     }
     game.drawOpeningDoorExplosionFx();
+    game.drawBasementWarningLights();
     game.drawVolumetricHeadlightCones(frustum);
 
     EndMode3D();
@@ -334,6 +349,24 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
                 : ItemId::None;
         game.inventory.drawContextMenu(game.mechLoadout.equipActionLabelFor(cId));
     }
+    // Draw live status / equip toast above Loadout & Inventory panels so field
+    // equip confirmations and factory-only warnings are always visible.
+    if (!game.gameOver && (game.mechLoadout.isOpen() || game.inventory.isOpen()) &&
+        game.salvageToastTimer_ > 0.01f && !game.salvageToast_.empty()) {
+        const float alpha = std::clamp(game.salvageToastTimer_ / 0.5f, 0.0f, 1.0f);
+        const int fontSize = 14;
+        const int tw = MeasureText(game.salvageToast_.c_str(), fontSize);
+        const float bw = static_cast<float>(tw + 28);
+        const float bh = static_cast<float>(fontSize + 14);
+        const Rectangle box{
+            static_cast<float>(GetScreenWidth()) * 0.5f - bw * 0.5f,
+            static_cast<float>(GetScreenHeight()) - bh - 18.0f, bw, bh};
+        DrawRectangleRec(box, Fade(Color{10, 15, 22, 238}, alpha));
+        DrawRectangleLinesEx(box, 1.5f, Fade(Color{232, 178, 84, 235}, alpha));
+        DrawText(game.salvageToast_.c_str(), static_cast<int>(box.x + 14.0f),
+                 static_cast<int>(box.y + (bh - fontSize) * 0.5f), fontSize,
+                 Fade(Color{255, 226, 150, 255}, alpha));
+    }
     game.worldMap.draw(game.player.position, game.player.yaw, game.repairBays);
     game.repairBays.drawUi(game.player, game.inventory);
     game.allyFactory.drawUi(game.inventory, game.companionAi_);
@@ -352,6 +385,9 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         game.profileDrawScene_ += now - game.profileSceneStart_;
         game.profilePresentStart_ = now;
     }
+    // Amortize GPU VAO frees (max 2 per frame) so replacing damaged building/chunk
+    // caches never causes multi-VAO driver stalls mid-frame.
+    flushDeferredMeshUnloads(2);
     EndDrawing();
     if (game.profileEnabled_) {
         const double now = GetTime();

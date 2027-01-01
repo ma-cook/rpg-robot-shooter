@@ -5,6 +5,7 @@
 
 #include "math/Geom.hpp"
 #include "rlgl.h"
+#include "world/LightingSystem.hpp"
 
 namespace {
 
@@ -1940,7 +1941,9 @@ struct RobotRig::SharedMeshes {
 
     ~SharedMeshes() {
         auto freeMesh = [](Mesh& m) {
-            if (m.vertexCount > 0) UnloadMesh(m);
+            if (m.vertexCount > 0 || m.vaoId != 0 || m.vboId != nullptr) {
+                deferUnloadMesh(m);
+            }
         };
         freeMesh(thigh);
         freeMesh(shin);

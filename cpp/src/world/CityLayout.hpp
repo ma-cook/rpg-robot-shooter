@@ -307,6 +307,8 @@ struct MilitaryBaseSpec {
     bool mirrorZ = false;
     /** Half-destroyed non-functional state (New Game South Base: no active buildings or turrets). */
     bool ruined = false;
+    /** Include a subterranean small basement level with a Small Robot Factory & inactive SR1. */
+    bool hasBasement = false;
     /** Owning team ID for operational turrets & factory replacements (0 = Player/South, 1 = Enemy/North). */
     int teamId = 1;
 };

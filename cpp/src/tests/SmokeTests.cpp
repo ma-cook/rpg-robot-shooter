@@ -2259,7 +2259,7 @@ bool runCombatSmokeTests() {
             tactics.update(kSmokeDelta, self, targets);  // settle into Engage
             const AiIntent intent = tactics.update(kSmokeDelta, self, targets);
             const float lead = intent.aimPoint.x - target.position.x;
-            aiLeadAim = lead > 1.2f && lead < 3.0f;
+            aiLeadAim = lead > 0.8f && lead < 2.0f;
         }
 
         // 6. Head hunting: a still close target draws aim to the head box.
@@ -3665,15 +3665,20 @@ bool runCombatSmokeTests() {
         Game bayGame(MatchConfig::survival());
         bayGame.smokeMode = true;
 
-        // 1. Verify 3 bays: North & South start damaged, Basement Repair Bay starts operational.
+        // 1. Verify 5 bays: North/South city & South Base start damaged, Basement & North Base operational.
         const auto& bays = bayGame.repairBays.bays();
         bool hasNorth = false, hasSouth = false, hasBasement = false;
+        bool hasNorthBase = false, hasSouthBase = false;
         bool surfaceDamaged = true, basementOperational = false;
         int northIdx = -1;
         for (size_t i = 0; i < bays.size(); ++i) {
             if (bays[i].position.y < -10.0f) {
                 hasBasement = true;
                 basementOperational = !bays[i].damaged;
+            } else if (bays[i].position.z > 300.0f) {
+                hasNorthBase = !bays[i].damaged;
+            } else if (bays[i].position.z < -500.0f) {
+                hasSouthBase = bays[i].damaged;
             } else if (bays[i].position.z > 60.0f) {
                 hasNorth = true;
                 northIdx = static_cast<int>(i);
@@ -3683,7 +3688,7 @@ bool runCombatSmokeTests() {
                 if (!bays[i].damaged) surfaceDamaged = false;
             }
         }
-        repairPlacementOk = bays.size() == 3 && hasNorth && hasSouth &&
+        repairPlacementOk = bays.size() == 5 && hasNorth && hasSouth && hasNorthBase && hasSouthBase &&
                             hasBasement && surfaceDamaged && basementOperational && northIdx >= 0 &&
                             RepairBaySystem::kHalfLength >= 6.0f &&
                             RepairBaySystem::kInteriorHalfW >= 3.0f &&
@@ -3845,14 +3850,18 @@ bool runCombatSmokeTests() {
         reloadedGame.applySaveData(bayLoaded);
         const auto& rb = reloadedGame.repairBays.bays();
         bool reloadedNorthOk = false, reloadedSouthDamaged = false, reloadedBasementOk = false;
+        bool reloadedNorthBaseOk = false, reloadedSouthBaseDamaged = false;
         for (const auto& b : rb) {
             if (b.position.y < -10.0f) reloadedBasementOk = !b.damaged;
+            else if (b.position.z > 300.0f) reloadedNorthBaseOk = !b.damaged;
+            else if (b.position.z < -500.0f) reloadedSouthBaseDamaged = b.damaged;
             else if (b.position.z > 60.0f) reloadedNorthOk = !b.damaged;
             else if (b.position.z < -60.0f) reloadedSouthDamaged = b.damaged;
         }
         repairSaveRoundTripOk =
-            savedBay && loadedBay && rb.size() == 3 &&
-            reloadedNorthOk && reloadedSouthDamaged && reloadedBasementOk;
+            savedBay && loadedBay && rb.size() == 5 &&
+            reloadedNorthOk && reloadedSouthDamaged && reloadedBasementOk &&
+            reloadedNorthBaseOk && reloadedSouthBaseDamaged;
         std::filesystem::remove_all(baySaveDir, ec);
     }
     passed = passed && repairPlacementOk && repairFacilityFlowOk &&
@@ -6615,19 +6624,19 @@ bool runCombatSmokeTests() {
             hg.glowRadius < 0.068f && hg.glowRadius < rf.glowRadius &&
             hg.flashScale < 0.90f && hg.flashScale < rf.flashScale;
 
-        // Verify bolt travels 120 units/s (+20% over 100 u/s): a 115u shot
-        // must still be in flight at 0.90s (108u) and finished by 1.02s (122.4u).
+        // Verify bolt travels 180 units/s (+50% over 120 u/s): a 115u shot
+        // must still be in flight at 0.60s (108u) and finished by 0.68s (122.4u).
         DamageSystem lsDmg;
         LaserSystem ls(lsDmg, nullptr);
         ls.fire(LaserShot{Vector3{0.0f, 3.0f, 0.0f}, Vector3{},
                           Vector3{0.0f, 3.0f, 115.0f}, nullptr, true, false,
                           Vector3{}, Vector3{}, false, false, 115.0f, 5.0f, -1.0f,
                           LaserWeaponKind::Handgun});
-        ls.update(0.90f);
+        ls.update(0.60f);
         const bool aliveAt090 = ls.boltCount() == 1;
-        ls.update(0.12f);
+        ls.update(0.08f);
         const bool finishedAt102 = ls.boltCount() == 0;
-        laserSpeed20Ok = std::fabs(LaserSystem::kBoltSpeed - 120.0f) < 0.01f &&
+        laserSpeed20Ok = std::fabs(LaserSystem::kBoltSpeed - 180.0f) < 0.01f &&
                          aliveAt090 && finishedAt102;
 
         // Visual verification screenshot: player blue Handgun & Rifle bolts +
@@ -8604,10 +8613,10 @@ bool runCombatSmokeTests() {
         // 2. Verify 3 unopened factory containers (1 per building: Handgun, Rifle, Rocket),
         //    each inside its building footprint holding 1.0t Steel + matching Mk-II weapon.
         int foundBuildings[3] = {0, 0, 0};
-        bool lootDefsOk = (scGame.shippingContainers.lootableCount() == 3);
+        bool lootDefsOk = (scGame.shippingContainers.factoryLootableCount() == 3);
         Vector3 lootPositions[3]{};
         for (const auto& c : allC) {
-            if (!c.isLootable) continue;
+            if (!c.isLootable || c.lootZone != ShippingContainerSystem::LootZone::WeaponsFactory) continue;
             if (c.factoryBuildingIdx < 0 || c.factoryBuildingIdx > 2) {
                 lootDefsOk = false;
                 continue;
@@ -8743,8 +8752,8 @@ bool runCombatSmokeTests() {
             loadedSc.smokeMode = true;
             loadedSc.applySaveData(scReloaded);
             const auto states = loadedSc.shippingContainers.captureLootStates();
-            bool allLootedSaved = (states.size() == 3);
-            for (const auto& st : states) {
+            bool allLootedSaved = (states.size() >= 3);
+            for (size_t si = 0; si < 3 && si < states.size(); ++si) { const auto& st = states[si];
                 if (!st.opened || st.steelRemainingTons > 1e-3f || !st.weaponTaken) {
                     allLootedSaved = false;
                 }
@@ -9647,7 +9656,7 @@ bool runCombatSmokeTests() {
 
         // 2. Verify each container has 10 slots & 10.0-ton max capacity (including multi-slot parts),
         //    and containers are independent.
-        bsGame.inventory.clear();
+        bsGame.basementStorage.containerMutable(0).storage.clear(); bsGame.basementStorage.containerMutable(4).storage.clear(); bsGame.inventory.clear();
         bsGame.inventory.addItem(ItemId::PartLeg, Inventory::itemDef(ItemId::PartLeg).unitWeightTons);
         bsGame.inventory.addItem(ItemId::PartArm, Inventory::itemDef(ItemId::PartArm).unitWeightTons);
         bsGame.inventory.addItem(ItemId::PartJumpJets, Inventory::itemDef(ItemId::PartJumpJets).unitWeightTons);
@@ -10531,20 +10540,20 @@ bool runCombatSmokeTests() {
             nearEq(msl2.weaponRange, msl1.weaponRange * 1.20f) &&
             nearEq(RocketSystem::kMissileT2SplashDamage, RocketSystem::kMissileSplashDamage * 1.20f) &&
             nearEq(RocketSystem::kMissileT2Cooldown, RocketSystem::kMissileCooldown * 0.80f) &&
-            nearEq(hd2.weaponDamage, hd1.weaponDamage * 1.20f) &&
-            nearEq(to2.weaponDamage, to1.weaponDamage * 1.20f) &&
-            nearEq(ar2.weaponDamage, ar1.weaponDamage * 1.20f) &&
-            nearEq(lg2.weaponDamage, lg1.weaponDamage * 1.20f) &&
-            nearEq(rc2.weaponEnergyUse, rc1.weaponEnergyUse * 1.20f) &&
-            nearEq(rc2.weaponDamage, rc1.weaponDamage * 1.20f) &&
-            nearEq(jj2.weaponEnergyUse, jj1.weaponEnergyUse * 1.20f) &&
-            nearEq(jj2.weaponDamage, jj1.weaponDamage * 1.20f) &&
-            nearEq(ds2_2.speedUnitsPerSec, ds2_1.speedUnitsPerSec * 1.20f) &&
-            nearEq(ds2_2.maxDistanceUnits, ds2_1.maxDistanceUnits * 1.20f) &&
-            nearEq(ds2_2.energyCost, ds2_1.energyCost * 0.80f) &&
-            nearEq(ds1_2.speedUnitsPerSec, ds1_1.speedUnitsPerSec * 1.20f) &&
-            nearEq(ds1_2.maxDistanceUnits, ds1_1.maxDistanceUnits * 1.20f) &&
-            nearEq(ds1_2.energyCost, ds1_1.energyCost * 0.80f);
+            nearEq(hd2.weaponDamage, hd1.weaponDamage * 1.30f) &&
+            nearEq(to2.weaponDamage, to1.weaponDamage * 1.30f) &&
+            nearEq(ar2.weaponDamage, ar1.weaponDamage * 1.30f) &&
+            nearEq(lg2.weaponDamage, lg1.weaponDamage * 1.30f) &&
+            nearEq(rc2.weaponEnergyUse, rc1.weaponEnergyUse * 1.30f) &&
+            nearEq(rc2.weaponDamage, rc1.weaponDamage * 1.30f) &&
+            nearEq(jj2.weaponEnergyUse, jj1.weaponEnergyUse * 1.30f) &&
+            nearEq(jj2.weaponDamage, jj1.weaponDamage * 1.30f) &&
+            nearEq(ds2_2.speedUnitsPerSec, ds2_1.speedUnitsPerSec * 1.30f) &&
+            nearEq(ds2_2.maxDistanceUnits, ds2_1.maxDistanceUnits * 1.30f) &&
+            nearEq(ds2_2.energyCost, ds2_1.energyCost * 0.70f) &&
+            nearEq(ds1_2.speedUnitsPerSec, ds1_1.speedUnitsPerSec * 1.30f) &&
+            nearEq(ds1_2.maxDistanceUnits, ds1_1.maxDistanceUnits * 1.30f) &&
+            nearEq(ds1_2.energyCost, ds1_1.energyCost * 0.70f);
 
         // 2. New Game (Survival) starting Small & Medium AI have ~30% Tier 2 rate;
         //    Large & Titan stay unaffected; fabricated replacements also follow 30%!
@@ -10563,14 +10572,14 @@ bool runCombatSmokeTests() {
                     ++smMedTier2;
                     const RobotBuild base = buildForClass(cls);
                     const RobotPartTiers& pt = bot->partTiers();
-                    if ((pt.torso >= 2 && nearEq(bot->maxShield, base.shield * 1.20f)) ||
-                        (pt.reactor >= 2 && nearEq(bot->maxEnergy, base.maxEnergy * 1.20f)) ||
+                    if ((pt.torso >= 2 && nearEq(bot->maxShield, base.shield * 1.30f)) ||
+                        (pt.reactor >= 2 && nearEq(bot->maxEnergy, base.maxEnergy * 1.30f)) ||
                         (pt.handWeapon >= 2 && nearEq(bot->build().weaponDamage, base.weaponDamage * 1.20f)) ||
-                        (pt.head >= 2 && nearEq(bot->parts[static_cast<int>(RobotPart::Head)].max, base.headHealth * 1.20f)) ||
-                        (pt.armL >= 2 && nearEq(bot->parts[static_cast<int>(RobotPart::ArmL)].max, base.armHealth * 1.20f)) ||
-                        (pt.legL >= 2 && nearEq(bot->parts[static_cast<int>(RobotPart::LegL)].max, base.legHealth * 1.20f)) ||
-                        (pt.jumpJets >= 2 && nearEq(bot->maxJumpjetFuel(), base.maxJumpjetFuel * 1.20f)) ||
-                        (pt.dash >= 2 && nearEq(bot->dashPart().speedUnitsPerSec, base.dashPart.speedUnitsPerSec * 1.20f))) {
+                        (pt.head >= 2 && nearEq(bot->parts[static_cast<int>(RobotPart::Head)].max, base.headHealth * 1.30f)) ||
+                        (pt.armL >= 2 && nearEq(bot->parts[static_cast<int>(RobotPart::ArmL)].max, base.armHealth * 1.30f)) ||
+                        (pt.legL >= 2 && nearEq(bot->parts[static_cast<int>(RobotPart::LegL)].max, base.legHealth * 1.30f)) ||
+                        (pt.jumpJets >= 2 && nearEq(bot->maxJumpjetFuel(), base.maxJumpjetFuel * 1.30f)) ||
+                        (pt.dash >= 2 && nearEq(bot->dashPart().speedUnitsPerSec, base.dashPart.speedUnitsPerSec * 1.30f))) {
                         anyStatBoostVerified = true;
                     }
                 }
@@ -10627,9 +10636,9 @@ bool runCombatSmokeTests() {
         tGame.inventory.setOpen(false);
         tierPlayerEquipOk =
             eqP2 && eqRkt2 && eqMsl2 && eqHd2 && eqJj2 && eqDs2 &&
-            nearEq(tGame.player.parts[static_cast<int>(RobotPart::Head)].max, baseHeadMax * 1.20f) &&
-            nearEq(tGame.player.maxJumpjetFuel(), baseJetFuel * 1.20f) &&
-            nearEq(tGame.player.dashPart().speedUnitsPerSec, baseDashSpd * 1.20f) &&
+            nearEq(tGame.player.parts[static_cast<int>(RobotPart::Head)].max, baseHeadMax * 1.30f) &&
+            nearEq(tGame.player.maxJumpjetFuel(), baseJetFuel * 1.30f) &&
+            nearEq(tGame.player.dashPart().speedUnitsPerSec, baseDashSpd * 1.30f) &&
             tGame.mechLoadout.hasTier2ShoulderRocket() &&
             tGame.mechLoadout.hasTier2ShoulderMissile();
 
@@ -11440,7 +11449,7 @@ bool runCombatSmokeTests() {
             std::fabs(lrg.headHealth - 195.0f) < 1e-3f &&
             std::fabs(tit.headHealth - 390.0f) < 1e-3f &&
             std::fabs(hd1.weaponDamage - 97.5f) < 1e-3f &&
-            std::fabs(hd2.weaponDamage - 117.0f) < 1e-3f;
+            std::fabs(hd2.weaponDamage - 126.75f) < 1e-3f;
 
         // Verify dead-center headshot hits RobotPart::Head while grazing shots at
         // the old wider/taller head edge miss the tighter sleek head hitbox.

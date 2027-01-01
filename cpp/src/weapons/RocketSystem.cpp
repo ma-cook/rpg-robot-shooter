@@ -431,7 +431,10 @@ void RocketSystem::integrate(Rocket& rocket, float dt) {
                 }
             }
             float basementT = 0.0f;
-            if (arena_->rayHitBasement(ray, bestT, basementT) && basementT < bestT) {
+            // Avoid floating-point tie-breaks wiping out a destructible BuildingPiece
+            // hit on CentralTower / WeaponsFactory / MilitaryBase.
+            const float baseEps = (hitEntity != nullptr) ? 0.08f : 0.0f;
+            if (arena_->rayHitBasement(ray, bestT, basementT) && basementT < bestT - baseEps) {
                 bestT = basementT;
                 hitEntity = nullptr;
                 hitPart = RobotPart::None;

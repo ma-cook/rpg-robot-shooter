@@ -368,28 +368,37 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
             pool[poolCount++] = PoolEntry{id, weight};
             totalWeight += weight;
         };
+        const RobotClass cls = robot.build().robotClass;
+        const bool isSR1 = (cls == RobotClass::ScoutSR1);
         const bool anyArmIntact = !robot.rig.armDestroyed[0] || !robot.rig.armDestroyed[1];
         const bool anyLegIntact = !robot.rig.legDestroyed[0] || !robot.rig.legDestroyed[1];
         if (anyArmIntact) {
             const bool armT2 = (!robot.rig.armDestroyed[0] && pt.armL >= 2) ||
                                (!robot.rig.armDestroyed[1] && pt.armR >= 2);
-            addEntry(armT2 ? ItemId::PartArmT2 : ItemId::PartArm, 3);  // 1.5x (+50%)
+            const ItemId armId = isSR1 ? (armT2 ? ItemId::PartArmSR1T2 : ItemId::PartArmSR1)
+                                       : (armT2 ? ItemId::PartArmT2 : ItemId::PartArm);
+            addEntry(armId, 3);  // 1.5x (+50%)
         }
         if (anyLegIntact) {
             const bool legT2 = (!robot.rig.legDestroyed[0] && pt.legL >= 2) ||
                                (!robot.rig.legDestroyed[1] && pt.legR >= 2);
-            addEntry(legT2 ? ItemId::PartLegT2 : ItemId::PartLeg, 3);  // 1.5x (+50%)
+            const ItemId legId = isSR1 ? (legT2 ? ItemId::PartLegSR1T2 : ItemId::PartLegSR1)
+                                       : (legT2 ? ItemId::PartLegT2 : ItemId::PartLeg);
+            addEntry(legId, 3);  // 1.5x (+50%)
         }
         addEntry((pt.reactor >= 2) ? ItemId::PartReactorT2 : ItemId::PartReactor, 2);
-        addEntry((pt.jumpJets >= 2) ? ItemId::PartJumpJetsT2 : ItemId::PartJumpJets, 2);
-        const RobotClass cls = robot.build().robotClass;
+        const ItemId jetsId = isSR1 ? ((pt.jumpJets >= 2) ? ItemId::PartJumpJetsSR1T2 : ItemId::PartJumpJetsSR1)
+                                    : ((pt.jumpJets >= 2) ? ItemId::PartJumpJetsT2 : ItemId::PartJumpJets);
+        addEntry(jetsId, 2);
         if (cls == RobotClass::ScoutSR1) {
             addEntry((pt.dash >= 2) ? ItemId::PartDashSR1T2 : ItemId::PartDashSR1, 2);
         } else if (cls != RobotClass::Titan) {
             addEntry((pt.dash >= 2) ? ItemId::PartDashSR2T2 : ItemId::PartDashSR2, 2);
         }
         if (cause != RobotDeathCause::HeadDestroyed) {
-            addEntry((pt.head >= 2) ? ItemId::PartHeadT2 : ItemId::PartHead, 2);
+            const ItemId headId = isSR1 ? ((pt.head >= 2) ? ItemId::PartHeadSR1T2 : ItemId::PartHeadSR1)
+                                        : ((pt.head >= 2) ? ItemId::PartHeadT2 : ItemId::PartHead);
+            addEntry(headId, 2);
         }
         if (pt.handWeapon >= 2 && (cls == RobotClass::Standard || cls == RobotClass::ScoutSR1)) {
             addEntry(ItemId::LaserPistolT2, 2);
@@ -448,6 +457,8 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
         body.fallAngularVel = 0.45f;
         body.fallSign = 1.0f;  // topples forward onto the ground
         body.restRadius = b.torsoTopDepth * 0.55f;
+        body.glowScale = std::clamp(b.torsoTopWidth, 1.0f, 1.65f);
+        body.spawnedUnderground = (robot.position.y < -1.0f);
         body.settled = false;
         pieces_.push_back(body);
         hasUnsettledPieces_ = true;
@@ -555,22 +566,23 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
     }
 
     // 4. Ejected glowing reactor power-charge pickup flings out of the
-    //    destroyed torso and lands on the ground for the player (or AI) to use!
+    //    destroyed torso in a high, clearly visible glowing arc and lands on
+    //    the ground for the player (or AI) to use!
     {
         const uint32_t rSeed =
             static_cast<uint32_t>(wreckIdx) * 2654435761u ^ 0x5EED42u;
         const float ejectAngle = robot.yaw + (scrapRand01(rSeed + 1u) - 0.5f) * 1.4f;
         const float horizSpeed =
-            (5.8f + scrapRand01(rSeed + 2u) * 3.0f) * std::min(1.25f, scaleRatio);
+            (5.2f + scrapRand01(rSeed + 2u) * 2.6f) * std::min(1.25f, scaleRatio);
         const float upSpeed =
-            (5.5f + scrapRand01(rSeed + 3u) * 2.0f) * std::min(1.2f, scaleRatio);
+            (9.2f + scrapRand01(rSeed + 3u) * 2.4f) * std::min(1.25f, scaleRatio);
 
         SalvagePiece core;
         core.wreckIndex = wreckIdx;
         core.kind = PieceKind::EjectedReactor;
         core.position = Vector3Add(
             torsoPos, Vector3{std::sin(ejectAngle) * (b.torsoTopDepth * 0.65f),
-                              0.25f * scaleRatio,
+                              0.45f * scaleRatio,
                               std::cos(ejectAngle) * (b.torsoTopDepth * 0.65f)});
         core.velocity = Vector3{
             std::sin(ejectAngle) * horizSpeed,
@@ -584,10 +596,21 @@ void SalvageSystem::spawnFromRobot(const AIRobot& robot, const Arena* arena,
             (scrapRand01(rSeed + 6u) - 0.5f) * 9.0f,
         };
         core.yaw = ejectAngle;
-        core.restRadius = 0.42f * std::clamp(scaleRatio, 0.85f, 1.45f);
+        core.restRadius = 0.52f * std::clamp(scaleRatio, 0.90f, 1.45f);
+        core.glowScale = std::clamp(b.torsoTopWidth, 1.0f, 1.65f);
+        core.spawnedUnderground = (robot.position.y < -1.0f);
         core.settled = false;
         pieces_.push_back(core);
         hasUnsettledPieces_ = true;
+
+        // Colored reactor-ejection pulse light matching Green/Orange/Red core.
+        if (lighting != nullptr) {
+            const Color rc = reactorCoreColor(wreck.reactorType, false);
+            lighting->registerPointLight(
+                core.position,
+                Vector3{rc.r / 255.0f, rc.g / 255.0f, rc.b / 255.0f},
+                10.0f, 18.0f * scaleRatio, false, 0, false, 0.95f);
+        }
     }
     (void)arena;
 }
@@ -722,21 +745,49 @@ void SalvageSystem::update(float dt, const Arena* arena) {
             continue;
         }
 
-        // Flung arms: ballistic arc, tumble spin, ground bounce, and slide settle.
+        // Flung arms, rifles, scrap, and ejected reactors: ballistic arc, bounce, and settle.
         p.velocity.y -= kGravity * dt;
+        const Vector3 prevPos = p.position;
         p.position = Vector3Add(p.position, Vector3Scale(p.velocity, dt));
         p.rotation = Vector3Add(p.rotation, Vector3Scale(p.spin, dt));
 
-        // Clamp inside arena walls if present.
+        // Keep flung reactors bouncing cleanly off walls/buildings/basement walls
+        // instead of clipping inside walls or escaping the underground basement.
         if (arena != nullptr) {
-            const float limit = arena->size() * 0.5f - Arena::kWallThickness - p.restRadius;
-            if (p.position.x < -limit) { p.position.x = -limit; p.velocity.x *= -0.4f; }
-            if (p.position.x >  limit) { p.position.x =  limit; p.velocity.x *= -0.4f; }
-            if (p.position.z < -limit) { p.position.z = -limit; p.velocity.z *= -0.4f; }
-            if (p.position.z >  limit) { p.position.z =  limit; p.velocity.z *= -0.4f; }
+            if (p.kind == PieceKind::EjectedReactor) {
+                Vector3 testPos = p.position;
+                testPos.y = p.position.y - p.restRadius;
+                (void)arena->collide(testPos, p.restRadius * 1.15f, p.restRadius * 2.2f);
+                if (std::fabs(testPos.x - p.position.x) > 1e-3f) {
+                    p.position.x = testPos.x;
+                    p.velocity.x *= -0.45f;
+                }
+                if (std::fabs(testPos.z - p.position.z) > 1e-3f) {
+                    p.position.z = testPos.z;
+                    p.velocity.z *= -0.45f;
+                }
+                if (p.spawnedUnderground && arena->basement().enabled) {
+                    const float ceilY = arena->basement().ceilingY - p.restRadius - 0.2f;
+                    if (p.position.y > ceilY) {
+                        p.position.y = ceilY;
+                        if (p.velocity.y > 0.0f) p.velocity.y *= -0.35f;
+                    }
+                }
+            } else {
+                const float limit = arena->size() * 0.5f - Arena::kWallThickness - p.restRadius;
+                if (p.position.x < -limit) { p.position.x = -limit; p.velocity.x *= -0.4f; }
+                if (p.position.x >  limit) { p.position.x =  limit; p.velocity.x *= -0.4f; }
+                if (p.position.z < -limit) { p.position.z = -limit; p.velocity.z *= -0.4f; }
+                if (p.position.z >  limit) { p.position.z =  limit; p.velocity.z *= -0.4f; }
+            }
         }
+        (void)prevPos;
 
-        const float floorY = surfaceFloorAt(p.position, arena);
+        float floorY = surfaceFloorAt(p.position, arena);
+        if (p.spawnedUnderground && arena != nullptr && arena->basement().enabled &&
+            floorY > arena->basement().ceilingY) {
+            floorY = arena->basement().floorY;
+        }
         if (p.position.y < floorY + p.restRadius) {
             p.position.y = floorY + p.restRadius;
             if (p.velocity.y < -1.8f) {
@@ -949,10 +1000,12 @@ std::optional<SalvageSystem::ExamineTarget> SalvageSystem::findExamineTarget(
         // Subtle priority bonus when pointing at the matching limb (arm/leg) for a part drop.
         float partBonus = 0.0f;
         if (hasPart) {
-            if ((wreck.lootPartId == ItemId::PartArm || wreck.lootPartId == ItemId::PartArmT2) &&
+            if ((wreck.lootPartId == ItemId::PartArm || wreck.lootPartId == ItemId::PartArmT2 ||
+                 wreck.lootPartId == ItemId::PartArmSR1 || wreck.lootPartId == ItemId::PartArmSR1T2) &&
                 (piece.kind == PieceKind::ArmLeft || piece.kind == PieceKind::ArmRight)) {
                 partBonus = -1.2f;
-            } else if ((wreck.lootPartId == ItemId::PartLeg || wreck.lootPartId == ItemId::PartLegT2) &&
+            } else if ((wreck.lootPartId == ItemId::PartLeg || wreck.lootPartId == ItemId::PartLegT2 ||
+                        wreck.lootPartId == ItemId::PartLegSR1 || wreck.lootPartId == ItemId::PartLegSR1T2) &&
                        piece.kind == PieceKind::Legs) {
                 partBonus = -1.2f;
             }
@@ -1089,31 +1142,36 @@ void SalvageSystem::draw(const geom::Frustum* frustum,
                 Vector3DistanceSqr(*cameraPos, piece.position) > maxDistSq) {
                 continue;
             }
-            if (frustum != nullptr && !frustum->intersectsSphere(piece.position, 2.2f)) {
+            if (frustum != nullptr && !frustum->intersectsSphere(piece.position, 2.8f)) {
                 continue;
             }
             ensureReactorMeshes();
-            const float s = std::clamp(piece.restRadius / 0.42f, 0.85f, 1.55f);
+            const float s = std::clamp(piece.glowScale > 0.1f ? (piece.glowScale * 0.72f)
+                                                               : (piece.restRadius / 0.42f),
+                                       0.95f, 1.55f);
             Matrix baseXf = MatrixRotateXYZ(piece.rotation);
             baseXf = MatrixMultiply(baseXf, MatrixTranslate(piece.position.x, piece.position.y,
                                                             piece.position.z));
-            // Armored dark reactor containment end-caps & ribbed side struts framing the core.
-            for (const float capY : {-0.26f * s, 0.26f * s}) {
+            // Open-cage armored reactor containment rings & slender corner struts so the
+            // vivid glowing reactor core is brightly visible from every angle.
+            for (const float capY : {-0.46f * s, 0.46f * s}) {
                 Matrix capXf = MatrixMultiply(
-                    MatrixScale(0.68f * s, 0.14f * s, 0.68f * s),
+                    MatrixScale(0.64f * s, 0.10f * s, 0.64f * s),
                     MatrixTranslate(0.0f, capY, 0.0f));
                 DrawMesh(reactorCavityMesh_, reactorShardMat_, MatrixMultiply(capXf, baseXf));
             }
-            for (const float sx : {-0.26f * s, 0.26f * s}) {
-                Matrix ribXf = MatrixMultiply(
-                    MatrixScale(0.11f * s, 0.56f * s, 0.11f * s),
-                    MatrixTranslate(sx, 0.0f, 0.0f));
-                DrawMesh(reactorCavityMesh_, reactorCavityMat_, MatrixMultiply(ribXf, baseXf));
+            for (const float sx : {-0.34f * s, 0.34f * s}) {
+                for (const float sz : {-0.34f * s, 0.34f * s}) {
+                    Matrix ribXf = MatrixMultiply(
+                        MatrixScale(0.07f * s, 0.88f * s, 0.07f * s),
+                        MatrixTranslate(sx, 0.0f, sz));
+                    DrawMesh(reactorCavityMesh_, reactorCavityMat_, MatrixMultiply(ribXf, baseXf));
+                }
             }
-            // Glowing green / orange / red reactor core visible inside the ejected canister.
+            // Prominent glowing green / orange / red reactor core filling the open cage.
             reactorCoreMat_.maps[MATERIAL_MAP_DIFFUSE].color =
                 reactorCoreColor(wreck.reactorType, wreck.reactorConsumed);
-            Matrix coreXf = MatrixScale(0.32f * s, 0.30f * s, 0.32f * s);
+            Matrix coreXf = MatrixScale(0.42f * s, 0.40f * s, 0.42f * s);
             DrawMesh(reactorCoreMesh_, reactorCoreMat_, MatrixMultiply(coreXf, baseXf));
             continue;
         }
@@ -1265,22 +1323,37 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
         if (Vector3DistanceSqr(playerPos, rPos) > 110.0f * 110.0f) continue;
 
         const float scale =
-            isEjectedReactor
-                ? std::clamp(piece.restRadius / 0.42f, 0.90f, 1.55f)
+            (piece.glowScale > 0.1f)
+                ? piece.glowScale
                 : ((wreck.owner != nullptr)
-                       ? std::clamp(wreck.owner->build().torsoTopWidth / 1.0f, 0.85f, 1.65f)
-                       : 1.0f);
+                       ? std::clamp(wreck.owner->build().torsoTopWidth, 1.0f, 1.65f)
+                       : 1.25f);
         const Color c = reactorCoreColor(wreck.reactorType, false);
         const Vector3 glowCenter{rPos.x, rPos.y + 0.06f * scale, rPos.z};
-        // Compact tight inner core + subtle close-fitting plasma halo & low rising ring.
-        DrawSphere(glowCenter, 0.09f * scale * fastPulse, Color{255, 255, 255, 175});
-        DrawSphere(glowCenter, 0.19f * scale * pulse, Fade(c, 0.50f));
-        DrawSphere(glowCenter, 0.30f * scale * (0.88f + 0.12f * pulse), Fade(c, 0.18f));
+        // Identical vivid plasma aura for BOTH head-destroyed cracked-torso reactors
+        // and torso-ejected ground reactors (wraps cleanly outside the solid core so
+        // it is unmistakable in night streets & the dark basement without flooding screen).
+        DrawSphere(glowCenter, 0.24f * scale * fastPulse, Color{255, 255, 255, 200});
+        DrawSphere(glowCenter, 0.48f * scale * pulse, Fade(c, 0.58f));
+        DrawSphere(glowCenter, 0.76f * scale * (0.88f + 0.12f * pulse), Fade(c, 0.24f));
         const float ringPhase = std::fmod(timeSec * 0.85f, 1.0f);
-        const float ringY = rPos.y + 0.10f + ringPhase * 0.36f * scale;
-        const float ringAlpha = (1.0f - ringPhase) * 0.45f;
-        DrawCylinderWires(Vector3{rPos.x, ringY, rPos.z}, 0.21f * scale, 0.21f * scale,
-                          0.03f, 10, Fade(c, ringAlpha));
+        const float ringY = rPos.y + 0.12f + ringPhase * 0.62f * scale;
+        const float ringAlpha = (1.0f - ringPhase) * 0.55f;
+        DrawCylinderWires(Vector3{rPos.x, ringY, rPos.z}, 0.44f * scale, 0.44f * scale,
+                          0.04f, 12, Fade(c, ringAlpha));
+
+        // While the torso-ejected reactor is flying through the air, render a bright
+        // trailing energy streak behind its velocity vector so the ejection arc is
+        // immediately readable right out of the exploding torso!
+        if (isEjectedReactor && !piece.settled && Vector3LengthSqr(piece.velocity) > 2.0f) {
+            const Vector3 backDir = Vector3Normalize(Vector3Negate(piece.velocity));
+            for (int t = 1; t <= 5; ++t) {
+                const float frac = static_cast<float>(t) / 5.0f;
+                const Vector3 tp = Vector3Add(rPos, Vector3Scale(backDir, frac * 2.8f));
+                const float tr = (0.34f - 0.05f * static_cast<float>(t)) * scale;
+                DrawSphere(tp, std::max(0.08f, tr), Fade(c, 0.52f * (1.0f - frac * 0.75f)));
+            }
+        }
     }
 
     // 3. Subtle pulsing salvage beacon above uncollected wreckage pieces nearby

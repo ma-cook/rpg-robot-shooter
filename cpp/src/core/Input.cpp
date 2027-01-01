@@ -217,8 +217,13 @@ void InputManager::update(bool allowPointerLock, float dt) {
     lightsToggled_ = false;
     menuPressed_ = false;
 
-    // Window lost focus: clear every pressed key/button and pending look delta.
+    // Window lost focus: release pointer lock cleanly so cursor state stays in sync
+    // with the OS and clear transient button states until focus returns.
     if (!IsWindowFocused()) {
+        if (pointerLocked_) {
+            EnableCursor();
+            pointerLocked_ = false;
+        }
         reset();
         return;
     }
@@ -247,32 +252,50 @@ void InputManager::update(bool allowPointerLock, float dt) {
     lightsToggled_ = IsKeyPressed(KEY_F1);
     menuPressed_ = IsKeyPressed(KEY_ESCAPE);
 
-    // Mouse pointer lock & fire/rocket buttons.
+    // Mouse pointer lock & fire/rocket buttons:
+    // Automatically keep mouse look active during gameplay (no "Click to Play"
+    // required) and unlock/center the cursor only while a menu owns the mouse.
+    bool justLockedThisFrame = false;
     if (!allowPointerLock) {
         if (pointerLocked_) releasePointerLock();
         mouseFire_ = false;
-    } else if (!pointerLocked_) {
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        suppressFireUntilRelease_ = false;
+    } else {
+        if (!pointerLocked_ || !IsCursorHidden()) {
             DisableCursor();
             pointerLocked_ = true;
-        }
-    } else {
-        if (IsKeyPressed(KEY_ESCAPE)) {
-            releasePointerLock();
-        } else if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-            mouseFire_ = true;
-            firePressed_ = true;
-        }
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+            justLockedThisFrame = true;
+            // Discard raw cursor-warp delta on lock transition and wait for any
+            // button held from clicking a menu item to be released before firing.
+            (void)GetMouseDelta();
+            dx_ = 0.0f;
+            dy_ = 0.0f;
             mouseFire_ = false;
+            suppressFireUntilRelease_ = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        } else {
+            if (suppressFireUntilRelease_) {
+                if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    suppressFireUntilRelease_ = false;
+                }
+                mouseFire_ = false;
+            } else {
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    mouseFire_ = true;
+                    firePressed_ = true;
+                }
+                if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) ||
+                    !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    mouseFire_ = false;
+                }
+            }
+            rocketPressed_ = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+            missilePressed_ = IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE);
         }
-        rocketPressed_ = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
-        missilePressed_ = IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE);
     }
 
     fire_ = mouseFire_;
 
-    if (pointerLocked_ && allowPointerLock) {
+    if (pointerLocked_ && allowPointerLock && !justLockedThisFrame) {
         const Vector2 delta = GetMouseDelta();
         dx_ += delta.x;
         dy_ += delta.y;
@@ -319,8 +342,17 @@ Vector2 InputManager::consumeMouseDelta() const {
 void InputManager::releasePointerLock() {
     if (pointerLocked_) {
         EnableCursor();
+        // Center cursor safely inside the game window so switching from raw
+        // locked mouse-look to a UI menu never warps the OS cursor off-window
+        // (which could cause accidental focus loss on right-click / menu clicks).
+        const int sw = GetScreenWidth();
+        const int sh = GetScreenHeight();
+        if (sw > 0 && sh > 0) {
+            SetMousePosition(sw / 2, sh / 2);
+        }
         pointerLocked_ = false;
         mouseFire_ = false;
+        suppressFireUntilRelease_ = false;
         fire_ = false;
         dx_ = 0.0f;
         dy_ = 0.0f;

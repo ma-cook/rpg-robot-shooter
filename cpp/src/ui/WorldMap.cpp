@@ -385,6 +385,18 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         DrawRectangleRec(Rectangle{wTL.x, wTL.y, wBR.x - wTL.x, wBR.y - wTL.y},
                          Color{28, 25, 22, 255});
     }
+    if (southExtension_ > 1.0f && !craters_.empty()) {
+        // Dark scorched wasteland tint on the East & West cratered flanks of the South Robot Base.
+        const float flankEdge = 178.0f;
+        const Vector2 sEastTL = worldToMapPixel(-flankEdge, -half, mapRect);
+        const Vector2 sEastBR = worldToMapPixel(xEastMin, zMin, mapRect);
+        DrawRectangleRec(Rectangle{sEastTL.x, sEastTL.y, sEastBR.x - sEastTL.x, sEastBR.y - sEastTL.y},
+                         Color{28, 25, 22, 255});
+        const Vector2 sWestTL = worldToMapPixel(half, -half, mapRect);
+        const Vector2 sWestBR = worldToMapPixel(flankEdge, zMin, mapRect);
+        DrawRectangleRec(Rectangle{sWestTL.x, sWestTL.y, sWestBR.x - sWestTL.x, sWestBR.y - sWestTL.y},
+                         Color{28, 25, 22, 255});
+    }
     for (float coord = std::ceil(zMin / 100.0f) * 100.0f; coord < zMax; coord += 100.0f) {
         const Vector2 h0 = worldToMapPixel(xEastMin, coord, mapRect);
         const Vector2 h1 = worldToMapPixel(half, coord, mapRect);
@@ -753,6 +765,48 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                  bay.damaged ? kRepairDmgAccent : kRepairOkAccent);
     }
 
+    // 7b. Mission Waypoints (bright yellow diamond beacons drawn ABOVE fog-of-war
+    //     so the player can always locate marked objectives like the South Base Gate).
+    if (!waypoints_.empty()) {
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) * 5.2f);
+        constexpr Color kWaypointDark{28, 22, 6, 235};
+        for (const Waypoint& item : waypoints_) {
+            const Vector2 wp = worldToMapPixel(item.position.x, item.position.z, mapRect);
+            const Color wpCol = item.color;
+
+            // Animated outer targeting pulse ring
+            DrawCircleLines(static_cast<int>(wp.x), static_cast<int>(wp.y),
+                            11.0f + pulse * 5.5f,
+                            Fade(wpCol, 0.45f + 0.40f * (1.0f - pulse)));
+            // Crisp rotated diamond marker
+            const float r = 8.5f;
+            const Vector2 top{wp.x, wp.y - r};
+            const Vector2 right{wp.x + r, wp.y};
+            const Vector2 bot{wp.x, wp.y + r};
+            const Vector2 left{wp.x - r, wp.y};
+            DrawTriangle(top, left, bot, wpCol);
+            DrawTriangle(top, bot, right, wpCol);
+            DrawLineEx(top, right, 1.5f, kWaypointDark);
+            DrawLineEx(right, bot, 1.5f, kWaypointDark);
+            DrawLineEx(bot, left, 1.5f, kWaypointDark);
+            DrawLineEx(left, top, 1.5f, kWaypointDark);
+            DrawCircleV(wp, 2.6f, kWaypointDark);
+
+            const char* tag = item.label.empty() ? "WAYPOINT" : item.label.c_str();
+            const int tw = MeasureText(tag, 11);
+            const float tx = std::clamp(wp.x - static_cast<float>(tw) * 0.5f,
+                                        mapRect.x + 4.0f,
+                                        mapRect.x + mapRect.width - tw - 4.0f);
+            const float ty = std::min(mapRect.y + mapRect.height - 16.0f, wp.y + 12.0f);
+            DrawRectangle(static_cast<int>(tx - 4.0f), static_cast<int>(ty - 2.0f),
+                          tw + 8, 14, Color{20, 18, 8, 225});
+            DrawRectangleLinesEx(Rectangle{tx - 4.0f, ty - 2.0f,
+                                           static_cast<float>(tw + 8), 14.0f},
+                                 1.0f, Fade(wpCol, 0.85f));
+            DrawText(tag, static_cast<int>(tx), static_cast<int>(ty), 11, wpCol);
+        }
+    }
+
     // 8. Live player position, 200-unit scan radius ring, and heading wedge.
     const Vector2 pp = worldToMapPixel(playerPos.x, playerPos.z, mapRect);
     const float revealPx = kRevealRadius * scale;
@@ -819,4 +873,17 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
     DrawTriangle(Vector2{lx + 6.0f, legY + 3.0f}, Vector2{lx + 1.0f, legY + 14.0f},
                  Vector2{lx + 11.0f, legY + 14.0f}, kPlayerArrow);
     DrawText("YOU", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f), 11, kTitleColor);
+    lx += 16.0f + static_cast<float>(MeasureText("YOU", 11)) + 16.0f;
+
+    if (!waypoints_.empty()) {
+        const Color wpCol = waypoints_.front().color;
+        const float wx = lx + 6.0f;
+        const float wy = legY + 9.0f;
+        DrawTriangle(Vector2{wx, wy - 6.0f}, Vector2{wx - 6.0f, wy}, Vector2{wx, wy + 6.0f},
+                     wpCol);
+        DrawTriangle(Vector2{wx, wy - 6.0f}, Vector2{wx, wy + 6.0f}, Vector2{wx + 6.0f, wy},
+                     wpCol);
+        DrawText("WAYPOINT", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f),
+                 11, wpCol);
+    }
 }

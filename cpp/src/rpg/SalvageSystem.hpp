@@ -53,6 +53,15 @@ public:
     void setShader(const Shader& shader);
     void setMetalTexture(const Texture2D& texture);
     void setWeaponTexture(const Texture2D& texture);
+    /** Prewarm scrap, rifle, and reactor GPU meshes during match loading. */
+    void prewarmDrawCaches() const {
+        ensureScrapMesh();
+        ensureRifleMesh();
+        ensureReactorMeshes();
+    }
+    [[nodiscard]] bool drawCachesReady() const {
+        return scrapMeshReady_ && rifleMeshReady_ && reactorMeshesReady_;
+    }
 
     struct SalvageWreck {
         const AIRobot* owner = nullptr;
@@ -79,6 +88,8 @@ public:
         float fallSign = 1.0f;
         float restRadius = 0.5f;
         bool settled = false;
+        float glowScale = 1.0f;  // visual core & glow scale (matched between head-kill and torso-ejected reactors)
+        bool spawnedUnderground = false;
     };
 
     struct ExamineTarget {

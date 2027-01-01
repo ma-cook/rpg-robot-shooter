@@ -49,9 +49,19 @@ public:
     /** Reset all weapon hardpoints to the standard starting loadout for the chosen chassis. */
     void resetToStock(RobotClass chassis = RobotClass::Standard);
 
+    /** Prewarm SR1/SR2 loadout portrait textures during match loading. */
+    void prewarmResources() const { ensurePortraitTextures(); }
+    [[nodiscard]] bool portraitsReady() const { return portraitsAttempted_; }
+
     /** Toggle / query the [U] Mech Loadout overlay (field mode: weapons only). */
     void setOpen(bool open);
     [[nodiscard]] bool isOpen() const { return open_; }
+    /** Cancel any active item drag (e.g. when right-click context menu opens). */
+    void cancelDrag() {
+        dragSource_ = DragSource::None;
+        dragItem_ = ItemId::None;
+        dragInventoryIndex_ = -1;
+    }
 
     /**
      * Open / close the Small Robot Factory Refit Terminal (entered by pressing [E]
@@ -91,22 +101,27 @@ public:
     void restoreChassisAndInternalParts(const std::array<ItemId, 9>& parts);
 
     [[nodiscard]] static bool isHeadPartItem(ItemId id) {
-        return id == ItemId::PartHead || id == ItemId::PartHeadT2;
+        return id == ItemId::PartHead || id == ItemId::PartHeadT2 ||
+               id == ItemId::PartHeadSR1 || id == ItemId::PartHeadSR1T2;
     }
     [[nodiscard]] static bool isTorsoPartItem(ItemId id) {
-        return id == ItemId::PartTorso || id == ItemId::PartTorsoT2;
+        return id == ItemId::PartTorso || id == ItemId::PartTorsoT2 ||
+               id == ItemId::PartTorsoSR1 || id == ItemId::PartTorsoSR1T2;
     }
     [[nodiscard]] static bool isArmPartItem(ItemId id) {
-        return id == ItemId::PartArm || id == ItemId::PartArmT2;
+        return id == ItemId::PartArm || id == ItemId::PartArmT2 ||
+               id == ItemId::PartArmSR1 || id == ItemId::PartArmSR1T2;
     }
     [[nodiscard]] static bool isLegPartItem(ItemId id) {
-        return id == ItemId::PartLeg || id == ItemId::PartLegT2;
+        return id == ItemId::PartLeg || id == ItemId::PartLegT2 ||
+               id == ItemId::PartLegSR1 || id == ItemId::PartLegSR1T2;
     }
     [[nodiscard]] static bool isReactorPartItem(ItemId id) {
         return id == ItemId::PartReactor || id == ItemId::PartReactorT2;
     }
     [[nodiscard]] static bool isJumpJetsPartItem(ItemId id) {
-        return id == ItemId::PartJumpJets || id == ItemId::PartJumpJetsT2;
+        return id == ItemId::PartJumpJets || id == ItemId::PartJumpJetsT2 ||
+               id == ItemId::PartJumpJetsSR1 || id == ItemId::PartJumpJetsSR1T2;
     }
     [[nodiscard]] static bool isDashPartItem(ItemId id) {
         return id == ItemId::PartDashSR2 || id == ItemId::PartDashSR1 ||

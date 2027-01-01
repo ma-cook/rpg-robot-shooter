@@ -40,17 +40,27 @@ void drawContainerItemIcon(ItemId id, float x, float y, float sz) {
         case ItemId::ShoulderMissilePod:   ui::drawMissilePodIcon(x, y, sz); break;
         case ItemId::ShoulderMissilePodT2: ui::drawMissilePodIcon(x, y, sz, acc); break;
         case ItemId::PartHead:
-        case ItemId::PartHeadT2:           ui::drawMechPartIcon(0, x, y, sz, acc); break;
+        case ItemId::PartHeadT2:
+        case ItemId::PartHeadSR1:
+        case ItemId::PartHeadSR1T2:        ui::drawMechPartIcon(0, x, y, sz, acc); break;
         case ItemId::PartTorso:
-        case ItemId::PartTorsoT2:          ui::drawMechPartIcon(1, x, y, sz, acc); break;
+        case ItemId::PartTorsoT2:
+        case ItemId::PartTorsoSR1:
+        case ItemId::PartTorsoSR1T2:       ui::drawMechPartIcon(1, x, y, sz, acc); break;
         case ItemId::PartArm:
-        case ItemId::PartArmT2:            ui::drawMechPartIcon(2, x, y, sz, acc); break;
+        case ItemId::PartArmT2:
+        case ItemId::PartArmSR1:
+        case ItemId::PartArmSR1T2:         ui::drawMechPartIcon(2, x, y, sz, acc); break;
         case ItemId::PartLeg:
-        case ItemId::PartLegT2:            ui::drawMechPartIcon(3, x, y, sz, acc); break;
+        case ItemId::PartLegT2:
+        case ItemId::PartLegSR1:
+        case ItemId::PartLegSR1T2:         ui::drawMechPartIcon(3, x, y, sz, acc); break;
         case ItemId::PartReactor:
         case ItemId::PartReactorT2:        ui::drawMechPartIcon(4, x, y, sz, acc); break;
         case ItemId::PartJumpJets:
-        case ItemId::PartJumpJetsT2:       ui::drawMechPartIcon(5, x, y, sz, acc); break;
+        case ItemId::PartJumpJetsT2:
+        case ItemId::PartJumpJetsSR1:
+        case ItemId::PartJumpJetsSR1T2:    ui::drawMechPartIcon(5, x, y, sz, acc); break;
         case ItemId::PartDashSR2:
         case ItemId::PartDashSR1:
         case ItemId::PartDashSR2T2:
@@ -89,6 +99,8 @@ void BasementStorageSystem::configure(const BasementSpec& basement) {
             u.position = Vector3{xc, shelfY, zc};
             u.interactPos = Vector3{xc, floorY_, interactZ};
             u.storage.clear();
+            // Seed 1.0 ton of Steel (2x scrap value) in every basement storage container.
+            u.storage.addItem(ItemId::Steel, 1.0f);
             ++idx;
         }
     }
@@ -319,6 +331,7 @@ void BasementStorageSystem::prewarmDrawCaches() const {
     const Color boxSteel  = ColorHex(0x2c3c4c);
     const Color boxTrim   = ColorHex(0x4e6276);
     const Color boxBumper = ColorHex(0x1e2630);
+    const Color boxLatch  = ColorHex(0xd8a238);
     const Color upperCrate = ColorHex(0x3a4048);
     const Color upperTrim  = ColorHex(0x5c646e);
 
@@ -329,25 +342,50 @@ void BasementStorageSystem::prewarmDrawCaches() const {
         const float cz = u.position.z;
         const float faceSign = u.northWall ? -1.0f : 1.0f;
         const float frontZ = cz + faceSign * 3.24f;
+        // Main heavy-gauge steel cargo container body + ISO top/bottom corner frames
         buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 2.15f, cz},
                       Vector3{9.2f, 4.1f, 6.4f}, 0.0f, 0.0f, 0.0f, boxSteel);
-        buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 4.22f, cz},
-                      Vector3{9.5f, 0.28f, 6.7f}, 0.0f, 0.0f, 0.0f, boxBumper);
-        buf.appendBox(SurfaceKind::Metal, Vector3{cx, cy + 0.12f, cz},
-                      Vector3{9.5f, 0.24f, 6.7f}, 0.0f, 0.0f, 0.0f, boxBumper);
-        for (const float lx : {-3.2f, -0.55f, 0.55f, 3.2f}) {
-            buf.appendBox(SurfaceKind::Metal, Vector3{cx + lx, cy + 2.15f, frontZ},
-                          Vector3{0.28f, 3.65f, 0.16f}, 0.0f, 0.0f, 0.0f, boxTrim);
+        buf.appendBox(SurfaceKind::FacadeTrim, Vector3{cx, cy + 4.22f, cz},
+                      Vector3{9.55f, 0.30f, 6.75f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        buf.appendBox(SurfaceKind::FacadeTrim, Vector3{cx, cy + 0.14f, cz},
+                      Vector3{9.55f, 0.28f, 6.75f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        // 4 heavy vertical ISO corner castings + forklift pocket cutouts at base
+        for (const float kx : {-4.55f, 4.55f}) {
+            buf.appendBox(SurfaceKind::Metal, Vector3{cx + kx, cy + 2.15f, frontZ - faceSign * 0.12f},
+                          Vector3{0.46f, 4.32f, 0.46f}, 0.0f, 0.0f, 0.0f, boxTrim);
         }
+        for (const float fx : {-2.2f, 2.2f}) {
+            buf.appendBox(SurfaceKind::Metal, Vector3{cx + fx, cy + 0.26f, frontZ + faceSign * 0.04f},
+                          Vector3{1.15f, 0.34f, 0.18f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        }
+        // Corrugated vertical door ribs + twin brass cargo locking bars & latch handles
+        for (const float lx : {-3.35f, -2.0f, -0.52f, 0.52f, 2.0f, 3.35f}) {
+            buf.appendBox(SurfaceKind::FacadeTrim, Vector3{cx + lx, cy + 2.15f, frontZ},
+                          Vector3{0.24f, 3.55f, 0.16f}, 0.0f, 0.0f, 0.0f, boxTrim);
+        }
+        for (const float rodX : {-1.15f, 1.15f}) {
+            buf.appendBox(SurfaceKind::Metal, Vector3{cx + rodX, cy + 2.10f, frontZ + faceSign * 0.08f},
+                          Vector3{0.14f, 3.45f, 0.14f}, 0.0f, 0.0f, 0.0f, boxLatch);
+            buf.appendBox(SurfaceKind::Metal, Vector3{cx + rodX, cy + 1.55f, frontZ + faceSign * 0.16f},
+                          Vector3{0.55f, 0.22f, 0.16f}, 0.0f, 0.0f, 0.0f, boxLatch);
+        }
+        // Mid-tier heavy sealed supply container with corner braces & top ribs
         const float midY = floorY_ + 5.95f;
         buf.appendBox(SurfaceKind::Metal, Vector3{cx, midY + 2.0f, cz},
                       Vector3{8.8f, 3.85f, 6.2f}, 0.0f, 0.0f, 0.0f, upperCrate);
-        buf.appendBox(SurfaceKind::Metal, Vector3{cx, midY + 3.92f, cz},
-                      Vector3{9.1f, 0.22f, 6.45f}, 0.0f, 0.0f, 0.0f, upperTrim);
+        buf.appendBox(SurfaceKind::FacadeTrim, Vector3{cx, midY + 3.92f, cz},
+                      Vector3{9.15f, 0.24f, 6.45f}, 0.0f, 0.0f, 0.0f, upperTrim);
+        for (const float mx : {-3.0f, 0.0f, 3.0f}) {
+            buf.appendBox(SurfaceKind::FacadeTrim, Vector3{cx + mx, midY + 2.0f, cz + faceSign * 3.14f},
+                          Vector3{0.28f, 3.35f, 0.14f}, 0.0f, 0.0f, 0.0f, boxBumper);
+        }
+        // Top-tier stacked armored cases with amber banding straps
         const float topY = floorY_ + 11.05f;
         for (const float tx : {-2.3f, 2.3f}) {
             buf.appendBox(SurfaceKind::Metal, Vector3{cx + tx, topY + 1.35f, cz},
                           Vector3{3.9f, 2.6f, 5.4f}, 0.0f, 0.0f, 0.0f, boxBumper);
+            buf.appendBox(SurfaceKind::FacadeTrim, Vector3{cx + tx, topY + 1.35f, cz + faceSign * 2.72f},
+                          Vector3{3.4f, 0.26f, 0.14f}, 0.0f, 0.0f, 0.0f, boxLatch);
         }
     }
     staticCache_ = std::make_unique<StaticCubeMeshCache>();

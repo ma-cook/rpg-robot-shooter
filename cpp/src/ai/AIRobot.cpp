@@ -134,8 +134,11 @@ void AIRobot::setJumpJetsInstalled(bool installed) {
 void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
     partTiers_ = tiers;
     const RobotBuild& base = buildForClass(build().robotClass);
-    const auto multFor = [](int tier) {
+    const auto weapMultFor = [](int tier) {
         return (tier >= 2) ? RobotPartTiers::kTier2StatMult : 1.0f;
+    };
+    const auto partMultFor = [](int tier) {
+        return (tier >= 2) ? RobotPartTiers::kTier2PartStatMult : 1.0f;
     };
 
     const auto setPartMax = [&](RobotPart p, float newMax) {
@@ -149,12 +152,12 @@ void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
         pv.health = newMax * ratio;
     };
 
-    setPartMax(RobotPart::Head, base.headHealth * multFor(tiers.head));
-    setPartMax(RobotPart::Torso, base.torsoHealth * multFor(tiers.torso));
-    setPartMax(RobotPart::ArmL, base.armHealth * multFor(tiers.armL));
-    setPartMax(RobotPart::ArmR, base.armHealth * multFor(tiers.armR));
-    setPartMax(RobotPart::LegL, base.legHealth * multFor(tiers.legL));
-    setPartMax(RobotPart::LegR, base.legHealth * multFor(tiers.legR));
+    setPartMax(RobotPart::Head, base.headHealth * partMultFor(tiers.head));
+    setPartMax(RobotPart::Torso, base.torsoHealth * partMultFor(tiers.torso));
+    setPartMax(RobotPart::ArmL, base.armHealth * partMultFor(tiers.armL));
+    setPartMax(RobotPart::ArmR, base.armHealth * partMultFor(tiers.armR));
+    setPartMax(RobotPart::LegL, base.legHealth * partMultFor(tiers.legL));
+    setPartMax(RobotPart::LegR, base.legHealth * partMultFor(tiers.legR));
 
     maxHealth = parts[static_cast<int>(RobotPart::Torso)].max;
     if (!parts[static_cast<int>(RobotPart::Torso)].destroyed &&
@@ -164,28 +167,28 @@ void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
 
     const float shieldRatio =
         (maxShield > 1e-4f) ? std::clamp(shield / maxShield, 0.0f, 1.0f) : 1.0f;
-    maxShield = base.shield * multFor(tiers.torso);
+    maxShield = base.shield * partMultFor(tiers.torso);
     shield = maxShield * shieldRatio;
 
     const float energyRatio =
         (maxEnergy > 1e-4f) ? std::clamp(energy / maxEnergy, 0.0f, 1.0f) : 1.0f;
-    maxEnergy = base.maxEnergy * multFor(tiers.reactor);
+    maxEnergy = base.maxEnergy * partMultFor(tiers.reactor);
     energy = maxEnergy * energyRatio;
-    energyRegenRate = base.energyRegen * multFor(tiers.reactor);
+    energyRegenRate = base.energyRegen * partMultFor(tiers.reactor);
 
-    // Legs: +10% movement speed per Tier 2 leg (+20% with both legs Tier 2).
+    // Legs: +15% movement speed per Tier 2 leg (+30% with both legs Tier 2).
     const int t2Legs = (tiers.legL >= 2 ? 1 : 0) + (tiers.legR >= 2 ? 1 : 0);
-    legTierSpeedScale_ = 1.0f + 0.10f * static_cast<float>(t2Legs);
+    legTierSpeedScale_ = 1.0f + 0.15f * static_cast<float>(t2Legs);
 
-    // Jump Jets: +20% fuel capacity and +20% vertical thrust.
-    const float jetMult = multFor(tiers.jumpJets);
+    // Jump Jets: +30% fuel capacity and +30% vertical thrust.
+    const float jetMult = partMultFor(tiers.jumpJets);
     maxJumpjetFuel_ = base.maxJumpjetFuel * jetMult;
     jumpjetThrustScale_ = jetMult;
     if (jumpJetsInstalled_) {
         jumpjetFuel_ = maxJumpjetFuel_;
     }
 
-    // Dash Unit: +20% speed, +20% distance, -20% energy cost.
+    // Dash Unit: +30% speed, +30% distance, -30% energy cost.
     if (base.robotClass == RobotClass::Titan) {
         dashPart_ = dashPartSpecNone();
     } else if (base.robotClass == RobotClass::ScoutSR1) {
@@ -195,7 +198,7 @@ void AIRobot::applyTieredLoadout(const RobotPartTiers& tiers) {
     }
 
     // Hand Weapons: +20% damage, +20% range, -20% laser energy cost.
-    const float weapMult = multFor(tiers.handWeapon);
+    const float weapMult = weapMultFor(tiers.handWeapon);
     const bool rifle = base.weaponLoadout == WeaponLoadout::TwoHandedRifle;
     const bool rightPistol =
         base.weaponLoadout == WeaponLoadout::DualPistols ||
@@ -597,7 +600,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         hasThinkIntent_ = true;
         // Nearby fallen glowing reactor: walk directly over the cracked torso and
     // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
-    if (reactorSeekActive_ && health > 0.0f && !isPanicking()) {
+    if (reactorSeekActive_ && health > 0.0f && !isPanicking() && !stationaryGuard_) {
         const float dx = reactorSeekPos_.x - position.x;
         const float dz = reactorSeekPos_.z - position.z;
         const float distXz = std::sqrt(dx * dx + dz * dz);
@@ -734,7 +737,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
 
     // Nearby fallen glowing reactor: walk directly over the cracked torso and
     // crouch for 3.0 seconds to absorb the +30%/+60% weapon power charge!
-    if (reactorSeekActive_ && health > 0.0f && !isPanicking()) {
+    if (reactorSeekActive_ && health > 0.0f && !isPanicking() && !stationaryGuard_) {
         const float dx = reactorSeekPos_.x - position.x;
         const float dz = reactorSeekPos_.z - position.z;
         const float distXz = std::sqrt(dx * dx + dz * dz);
@@ -749,6 +752,103 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
             cachedIntent_.moveDir = Vector3{dx / distXz, 0.0f, dz / distXz};
             cachedIntent_.crouch = false;
             cachedIntent_.dash = false;
+        }
+    }
+
+    // Stationary guard post: either marching once to its assigned firing post
+    // (`stationaryGuardPostPos_`) or rooted permanently in place — never dashes,
+    // jumps, or chases/follows targets, while freely aiming and firing at
+    // hostiles within weapon range.
+    if (stationaryGuard_) {
+        cachedIntent_.moveDir = Vector3{};
+        cachedIntent_.dash = false;
+        cachedIntent_.jump = false;
+        cachedIntent_.jetting = false;
+        cachedIntent_.crouch = false;
+
+        if (stationaryGuardMovingToPost_) {
+            lod_ = AiLod::Active;
+            activeTimer_ = std::max(activeTimer_, 2.0f);
+            const float dxGoal = stationaryGuardPostPos_.x - position.x;
+            const float dzGoal = stationaryGuardPostPos_.z - position.z;
+            const float goalDist = std::sqrt(dxGoal * dxGoal + dzGoal * dzGoal);
+            if (goalDist <= 3.2f) {
+                stationaryGuardMovingToPost_ = false;
+                marchNavPath_.clear();
+                marchNavIdx_ = 0;
+                setSearchAnchor(stationaryGuardPostPos_);
+                setSearchCenter(stationaryGuardPostPos_);
+            } else {
+                Vector3 steerTarget = stationaryGuardPostPos_;
+                if (tacticalMap_ != nullptr && tacticalMap_->ready()) {
+                    marchRepathTimer_ -= dt;
+                    if (marchRepathTimer_ <= 0.0f || marchNavPath_.empty()) {
+                        marchRepathTimer_ = 2.0f;
+                        marchNavPath_.clear();
+                        marchNavIdx_ = 0;
+                        const Vector3 dest =
+                            tacticalMap_->snapToWalkable(stationaryGuardPostPos_)
+                                .value_or(stationaryGuardPostPos_);
+                        tacticalMap_->findPath(position, dest, marchNavPath_);
+                    }
+                    while (marchNavIdx_ < marchNavPath_.size()) {
+                        const Vector3& wp = marchNavPath_[marchNavIdx_];
+                        const float wdx = wp.x - position.x;
+                        const float wdz = wp.z - position.z;
+                        if (wdx * wdx + wdz * wdz <= 3.5f * 3.5f) {
+                            ++marchNavIdx_;
+                        } else {
+                            steerTarget = wp;
+                            break;
+                        }
+                    }
+                }
+                Vector3 dir{steerTarget.x - position.x, 0.0f, steerTarget.z - position.z};
+                const float len = Vector3Length(dir);
+                if (len > 1e-4f) {
+                    dir = Vector3Scale(dir, 1.0f / len);
+                    // Proactive Medium-chassis obstacle clearance steer: if straight ahead is
+                    // blocked by a building corner or prop, blend a clean side-step around it.
+                    if (arena_ != nullptr) {
+                        const Vector3 probe = Vector3Add(position, Vector3Scale(dir, build().radius + 1.8f));
+                        if (arena_->isBlockedXZ(probe, build().radius + 0.25f, build().topHeight)) {
+                            const Vector3 leftPerp{-dir.z, 0.0f, dir.x};
+                            const Vector3 rightPerp{dir.z, 0.0f, -dir.x};
+                            const Vector3 pL = Vector3Add(position, Vector3Scale(leftPerp, build().radius + 2.2f));
+                            const Vector3 pR = Vector3Add(position, Vector3Scale(rightPerp, build().radius + 2.2f));
+                            const bool lFree = !arena_->isBlockedXZ(pL, build().radius + 0.2f, build().topHeight);
+                            const bool rFree = !arena_->isBlockedXZ(pR, build().radius + 0.2f, build().topHeight);
+                            if (lFree && !rFree) dir = Vector3Normalize(Vector3Add(dir, Vector3Scale(leftPerp, 1.6f)));
+                            else if (rFree && !lFree) dir = Vector3Normalize(Vector3Add(dir, Vector3Scale(rightPerp, 1.6f)));
+                            else dir = Vector3Normalize(Vector3Add(dir, Vector3Scale(leftPerp, 1.4f)));
+                        }
+                    }
+                    cachedIntent_.moveDir = dir;
+                    if (!hasThinkIntent_ || cachedIntent_.state == AiState::Search) {
+                        cachedIntent_.aimPoint = Vector3Add(
+                            position, Vector3{dir.x * 24.0f, build().shoulderY, dir.z * 24.0f});
+                        cachedIntent_.armRaise = 0.35f;
+                    }
+                }
+            }
+        } else if (stationaryGuardHasFacePos_ &&
+                   (!hasThinkIntent_ || cachedIntent_.state == AiState::Search)) {
+            cachedIntent_.aimPoint = Vector3{
+                stationaryGuardFacePos_.x, build().shoulderY, stationaryGuardFacePos_.z};
+            cachedIntent_.armRaise = 0.55f;
+        }
+
+        // Keep active LOD when a hostile target is within laser range so the guard
+        // locks on and fires immediately without waiting for coarse LOD ticks.
+        const float maxRange = build().weaponRange;
+        for (const AiTargetSnapshot& t : targets) {
+            if (t.entity == this || t.entity == nullptr || t.health <= 0.0f) continue;
+            if (t.teamId == teamId) continue;
+            if (Vector3Distance(position, t.position) <= maxRange + 12.0f) {
+                lod_ = AiLod::Active;
+                activeTimer_ = std::max(activeTimer_, 1.5f);
+                break;
+            }
         }
     }
 
@@ -1398,7 +1498,7 @@ void AIRobot::updateShoulderTurret(float dt, const std::vector<AiTargetSnapshot>
     }
 
     const float dist = Vector3Distance(pivotW, bestTarget->position);
-    const float leadT = std::min(dist / LaserSystem::kBoltSpeed, 1.5f) * 0.55f;
+    const float leadT = std::min(dist / LaserSystem::kRifleBoltSpeed, 1.5f) * 0.55f;
     // Aim the Titan's independent dual-rifle shoulder turret across intact parts
     // of the target, weighted heavily toward torso/arms/legs so headshots stay rare.
     static constexpr RobotPart kTurretCycle[8] = {

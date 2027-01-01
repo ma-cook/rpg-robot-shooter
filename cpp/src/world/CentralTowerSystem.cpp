@@ -1189,6 +1189,31 @@ void CentralTowerSystem::buildGeometry(LightingSystem* lighting) {
         endZone(zStart);
     }
 
+    // Bind any unparented above-ground decor boxes (such as ceiling light strips)
+    // to their nearest supporting destructible piece so nothing floats after demolition.
+    for (VisualBox& vb : staticVisuals_) {
+        if (vb.parentPieceIndex >= 0 || vb.center.y <= 0.25f) continue;
+        int bestPiece = -1;
+        float bestDistSq = 12.0f * 12.0f;
+        for (const SolidBox& sb : solids_) {
+            if (sb.pieceIndex < 0) continue;
+            const float px = std::clamp(vb.center.x, sb.min.x, sb.max.x);
+            const float py = std::clamp(vb.center.y, sb.min.y, sb.max.y);
+            const float pz = std::clamp(vb.center.z, sb.min.z, sb.max.z);
+            const float dx = vb.center.x - px;
+            const float dy = vb.center.y - py;
+            const float dz = vb.center.z - pz;
+            const float dSq = dx * dx + dy * dy + dz * dz;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestPiece = sb.pieceIndex;
+            }
+        }
+        if (bestPiece >= 0) {
+            vb.parentPieceIndex = bestPiece;
+        }
+    }
+
     if (lighting != nullptr) {
         const int lidSouth = lighting->registerPointLight(
             Vector3{cx, fh - 2.0f, cz - roomD}, Vector3{0.84f, 0.92f, 1.0f},
@@ -1650,8 +1675,10 @@ void CentralTowerSystem::draw(const LightingSystem& lighting,
                     ++aliveNow;
                 }
             }
-            const double cooldown = (aliveNow != zc.lastAliveCount) ? 0.12 : 0.75;
-            if (now - zc.lastBakeTime >= cooldown) {
+            const bool structuralChange = (aliveNow != zc.lastAliveCount);
+            const double cooldown = structuralChange ? 0.12 : 0.75;
+            if (now - zc.lastBakeTime >= cooldown &&
+                tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange)) {
                 bakeZoneCache(z);
             }
         }

@@ -39,17 +39,27 @@ void drawItemIconSimple(ItemId item, Rectangle r) {
         case ItemId::ShoulderMissilePod:
         case ItemId::ShoulderMissilePodT2: ui::drawMissilePodIcon(ix, iy, sz, acc); break;
         case ItemId::PartHead:
-        case ItemId::PartHeadT2:           ui::drawMechPartIcon(0, ix, iy, sz, acc); break;
+        case ItemId::PartHeadT2:
+        case ItemId::PartHeadSR1:
+        case ItemId::PartHeadSR1T2:        ui::drawMechPartIcon(0, ix, iy, sz, acc); break;
         case ItemId::PartTorso:
-        case ItemId::PartTorsoT2:          ui::drawMechPartIcon(1, ix, iy, sz, acc); break;
+        case ItemId::PartTorsoT2:
+        case ItemId::PartTorsoSR1:
+        case ItemId::PartTorsoSR1T2:       ui::drawMechPartIcon(1, ix, iy, sz, acc); break;
         case ItemId::PartArm:
-        case ItemId::PartArmT2:            ui::drawMechPartIcon(2, ix, iy, sz, acc); break;
+        case ItemId::PartArmT2:
+        case ItemId::PartArmSR1:
+        case ItemId::PartArmSR1T2:         ui::drawMechPartIcon(2, ix, iy, sz, acc); break;
         case ItemId::PartLeg:
-        case ItemId::PartLegT2:            ui::drawMechPartIcon(3, ix, iy, sz, acc); break;
+        case ItemId::PartLegT2:
+        case ItemId::PartLegSR1:
+        case ItemId::PartLegSR1T2:         ui::drawMechPartIcon(3, ix, iy, sz, acc); break;
         case ItemId::PartReactor:
         case ItemId::PartReactorT2:        ui::drawMechPartIcon(4, ix, iy, sz, acc); break;
         case ItemId::PartJumpJets:
-        case ItemId::PartJumpJetsT2:       ui::drawMechPartIcon(5, ix, iy, sz, acc); break;
+        case ItemId::PartJumpJetsT2:
+        case ItemId::PartJumpJetsSR1:
+        case ItemId::PartJumpJetsSR1T2:    ui::drawMechPartIcon(5, ix, iy, sz, acc); break;
         case ItemId::PartDashSR2:
         case ItemId::PartDashSR1:
         case ItemId::PartDashSR2T2:

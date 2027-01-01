@@ -23,12 +23,13 @@ void Game::updateAutoRenderScale(float rawDt) {
             break;
         }
     }
-    // Responsive hysteresis band + cooldown keeps 60 FPS locked during
-    // dense 1080p city scenes without pumping when tilting up/down.
-    if (avgFrameMs_ > 19.5f && curIdx < 3) {
+    // Responsive hysteresis band + cooldown calibrated for the 34 FPS cap
+    // (~29.4 ms/frame) so Auto mode only scales down when dipping below ~29 FPS
+    // and recovers smoothly once holding 34 FPS steady.
+    if (avgFrameMs_ > 34.0f && curIdx < 3) {
         renderScale3D_ = kRenderScalePresets[curIdx + 1];
         autoScaleCooldown_ = 3.5f;
-    } else if (avgFrameMs_ < 14.0f && curIdx > 0) {
+    } else if (avgFrameMs_ < 30.0f && curIdx > 0) {
         renderScale3D_ = kRenderScalePresets[curIdx - 1];
         if (renderScale3D_ >= 0.999f) {
             renderScale3D_ = 1.0f;
@@ -131,6 +132,9 @@ Game::~Game() {
         UnloadShader(fxaaShader_);
         fxaaShader_ = Shader{};
     }
+    // Drain all deferred static-mesh VAO unloads cleanly on match teardown
+    // rather than leaving stale handles queued between matches.
+    flushAllDeferredMeshUnloads();
 }
 
 CityLayout Game::makeLayoutForConfig(const MatchConfig& cfg) {
@@ -209,9 +213,37 @@ bool Game::stepDeferredLoad(double maxStepSec) {
             arena.addBuildingPieces(highway.building.pieces, damageSystem);
             collapseSystem.setHighway(&highway);
                 collapseSystem.setArena(&arena);
+            collapseSystem.onFloorCollapsed([this](const Building& bld, int /*floor*/) {
+                if (!gameOver) {
+                    const Vector3 collapsePos{
+                        bld.origin.x,
+                        (bld.boundsMin.y + bld.boundsMax.y) * 0.5f,
+                        bld.origin.z};
+                    soundSystem.playWeapon(WeaponSound::BuildingDestroyed,
+                                           collapsePos, /*isPlayer=*/false);
+                }
+            });
             collapseSystem.onBuildingDestroyed([this](const Building& bld) {
                 salvageSystem.spawnFromDestroyedBuilding(bld, &arena, &lighting,
                                                          /*preDestroyed=*/false);
+                // If destroyed via >45% multi-floor structural loss without a
+                // single-floor collapse already triggering building_collapse.ogg,
+                // fire the building-destroyed collapse sound here too.
+                bool anyFloorCollapsed = false;
+                for (uint8_t flag : bld.collapsedFloors) {
+                    if (flag != 0) {
+                        anyFloorCollapsed = true;
+                        break;
+                    }
+                }
+                if (!anyFloorCollapsed && !gameOver) {
+                    const Vector3 collapsePos{
+                        bld.origin.x,
+                        (bld.boundsMin.y + bld.boundsMax.y) * 0.5f,
+                        bld.origin.z};
+                    soundSystem.playWeapon(WeaponSound::BuildingDestroyed,
+                                           collapsePos, /*isPlayer=*/false);
+                }
             });
             for (Building& bld : buildings) {
                 if (bld.decay == BuildingDecay::TotalRuin) {
@@ -244,6 +276,7 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 if (config.isFfa()) northSpec.teamId = -1;
                 militaryBase.configure(northSpec, damageSystem, &lighting);
                 arena.setMilitaryBase(&militaryBase);
+                arena.addRayOnlyPieces(militaryBase.destructiblePieces(), damageSystem);
                 ++loadCursor_;
                 if (!withinBudget()) return false;
             }
@@ -256,6 +289,7 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 }
                 southMilitaryBase.configure(southSpec, damageSystem, &lighting);
                 arena.setSouthMilitaryBase(&southMilitaryBase);
+                arena.addRayOnlyPieces(southMilitaryBase.destructiblePieces(), damageSystem);
                 ++loadCursor_;
                 if (!withinBudget()) return false;
             }
@@ -618,6 +652,13 @@ bool Game::stepDeferredLoad(double maxStepSec) {
             visibleFarOrbsScratch_.reserve(128);
 
             damageSystem.addDeathListener([this](Damageable& entity) { onRobotDeath(entity); });
+            damageSystem.addDeathListener([this](Damageable& entity) {
+                if (gameOver) return;
+                if (const auto* piece = dynamic_cast<const BuildingPiece*>(&entity)) {
+                    soundSystem.playWeapon(WeaponSound::BuildingPieceDestroyed,
+                                           piece->center, /*isPlayer=*/false);
+                }
+            });
             // Pre-bake the static ground/road/pathway/basement VAO tiles
             // during loading so the first gameplay frame has zero bake hitch.
             arena.prewarmDrawCaches(&lighting);
@@ -650,8 +691,15 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 } else if (loadCursor_ == 9) {
                     repairBays.prewarmDrawCaches(lighting);
                     basementStorage.prewarmDrawCaches();
+                } else if (loadCursor_ == 10) {
+                    lighting.prewarmEffectsAssets();
+                    salvageSystem.prewarmDrawCaches();
+                } else if (loadCursor_ == 11) {
+                    hud.prewarmResources();
+                    worldMap.prewarmResources();
+                    mechLoadout.prewarmResources();
                 } else {
-                    const size_t propIdx = loadCursor_ - 10u;
+                    const size_t propIdx = loadCursor_ - 12u;
                     if (propIdx >= propsBuildings.size()) break;
                     propsBuildings[propIdx].prewarmRenderCache();
                 }
@@ -668,6 +716,9 @@ bool Game::stepDeferredLoad(double maxStepSec) {
             while (cityChunks.prewarmNextChunk(buildings)) {
                 if (!withinBudget()) return false;
             }
+            // Drain any temporary VAOs replaced during match construction so
+            // live gameplay frame 1 begins with an empty deferred-unload queue.
+            flushAllDeferredMeshUnloads();
             loadStage_ = kLoadStageDone;
             return true;
         }

@@ -83,6 +83,14 @@ public:
         onBuildingDestroyed_ = std::move(callback);
     }
 
+    /**
+     * Callback fired whenever a floor (and all floors above it) or an entire
+     * building collapses (used for building_collapse.ogg audio).
+     */
+    void onFloorCollapsed(std::function<void(const Building&, int)> callback) {
+        onFloorCollapsed_ = std::move(callback);
+    }
+
     /** Death-listener hook: evaluate the 40% rule for the floor that lost a piece. */
     void onPieceDeath(Damageable& entity);
 
@@ -130,4 +138,5 @@ private:
     bool activeDirty_ = true;
     float rescanTimer_ = 0.0f;
     std::function<void(const Building&)> onBuildingDestroyed_;
+    std::function<void(const Building&, int)> onFloorCollapsed_;
 };

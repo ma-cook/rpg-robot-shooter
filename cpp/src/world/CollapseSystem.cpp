@@ -123,6 +123,7 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
     building.collapsedFloors[index] = 1;
     damageSystem_.notifyNavigationChanged();
     building.triggerCollapse(floor);
+    if (onFloorCollapsed_) onFloorCollapsed_(building, floor);
     if (highway_ == nullptr || &building != &highway_->building) {
         building.schedulePillarCollapse(floor, kPillarCollapseDelay);
     }
@@ -150,6 +151,7 @@ bool CollapseSystem::collapseBuildingForPiece(const BuildingPiece* piece) {
         for (auto& flag : owner->collapsedFloors) flag = 1;
         damageSystem_.notifyNavigationChanged();
         owner->triggerCollapse(0);
+        if (onFloorCollapsed_) onFloorCollapsed_(*owner, 0);
         // Single-story structures have no floorIndex > 0 above ground: drop
         // their standing walls/windows directly so they collapse immediately too.
         if (owner->floors == 1) {

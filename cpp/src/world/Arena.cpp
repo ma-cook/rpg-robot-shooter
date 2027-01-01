@@ -154,6 +154,10 @@ bool Arena::inBasementMediumFactoryRoom(float x, float z, float margin) const {
 }
 
 bool Arena::inBasementHorizontalBounds(float x, float z, float margin) const {
+    if (southMilitaryBase_ != nullptr && southMilitaryBase_->hasBasement() &&
+        southMilitaryBase_->inBasementHorizontalBounds(x, z, margin)) {
+        return true;
+    }
     if (!basement_.enabled) return false;
     const float xMin = basement_.center.x - basement_.halfX;
     const float xMax = basement_.center.x + basement_.halfX;
@@ -207,6 +211,10 @@ void Arena::updateBasement(float dt, const std::vector<Vector3>& robotPositions)
 }
 
 bool Arena::inBasementRampOpening(float x, float z, float margin) const {
+    if (southMilitaryBase_ != nullptr && southMilitaryBase_->hasBasement() &&
+        southMilitaryBase_->inBasementRampOpening(x, z, margin)) {
+        return true;
+    }
     if (!basement_.enabled) return false;
     return z >= basement_.rampTopZ - margin &&
            z <= basement_.rampBottomZ + margin &&
@@ -229,10 +237,16 @@ float Arena::basementGroundHeight(const Vector3& pos, float bodyY, float stepUp,
         (void)militaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
         if (baseBlocked && blockedOut != nullptr) *blockedOut = true;
     }
-    if (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled() && bodyY >= -0.45f) {
-        bool baseBlocked = false;
-        (void)southMilitaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
-        if (baseBlocked && blockedOut != nullptr) *blockedOut = true;
+    if (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled()) {
+        if (southMilitaryBase_->hasBasement() &&
+            southMilitaryBase_->inBasementHorizontalBounds(pos.x, pos.z, 6.0f)) {
+            return southMilitaryBase_->basementGroundHeight(pos, bodyY, stepUp, blockedOut);
+        }
+        if (bodyY >= -0.45f) {
+            bool baseBlocked = false;
+            (void)southMilitaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
+            if (baseBlocked && blockedOut != nullptr) *blockedOut = true;
+        }
     }
     if (centralTower_ != nullptr && centralTower_->enabled() && bodyY >= -0.45f) {
         bool towerBlocked = false;
@@ -292,6 +306,10 @@ float Arena::basementCeilingAbove(const Vector3& pos, float fromY) const {
         best = std::min(best, northFrontier_->ceilingAbove(pos, fromY));
     }
     if (!basement_.enabled) return best;
+    if (southMilitaryBase_ != nullptr && southMilitaryBase_->hasBasement() &&
+        southMilitaryBase_->inBasementHorizontalBounds(pos.x, pos.z, 2.0f)) {
+        return best;
+    }
     if (!inBasementHorizontalBounds(pos.x, pos.z, 2.0f)) return best;
     if (fromY >= basement_.ceilingY) return best;
     if (inBasementRampOpening(pos.x, pos.z, -0.15f)) return best;
@@ -729,8 +747,10 @@ float Arena::hillGroundHeight(const Vector3& pos) const {
 
 float Arena::craterGroundDelta(const Vector3& pos) const {
     if (craters_.empty()) return 0.0f;
-    const float eastEdge = -arenaSize_ * 0.5f;
-    if (pos.x > eastEdge + 24.0f) return 0.0f;
+    const float half = arenaSize_ * 0.5f;
+    // Fast-path skip for intact main city & North Frontier (craters only exist
+    // in the East Wasteland x <= -half or the South Base flanks z <= -half).
+    if (pos.x > -half + 24.0f && pos.z > -half + 24.0f) return 0.0f;
     float minBowl = 0.0f;
     float maxRim = 0.0f;
     for (const CraterSpec& c : craters_) {
@@ -761,64 +781,93 @@ bool Arena::rayHitTerrain(const Ray& ray, float maxDistance, float& hitDistOut,
                           Vector3* normalOut) const {
     if (craters_.empty() || maxDistance <= 0.0f) return false;
     const float half = arenaSize_ * 0.5f;
-    const BoundingBox wasteBox{
-        Vector3{minX() - 2.0f, -26.0f, -half - 2.0f},
-        Vector3{-half + 2.0f, 5.0f, half + 2.0f}};
-    // Compute exact ray interval [t0, t1] inside the East Wasteland terrain box.
-    float t0 = 0.0f;
-    float t1 = maxDistance;
-    auto clipAxis = [&](float o, float d, float bMin, float bMax) {
-        if (std::fabs(d) < 1e-7f) return o >= bMin && o <= bMax;
-        float invD = 1.0f / d;
-        float a = (bMin - o) * invD;
-        float b = (bMax - o) * invD;
-        if (a > b) std::swap(a, b);
-        t0 = std::max(t0, a);
-        t1 = std::min(t1, b);
-        return t0 <= t1;
-    };
-    if (!clipAxis(ray.position.x, ray.direction.x, wasteBox.min.x, wasteBox.max.x) ||
-        !clipAxis(ray.position.y, ray.direction.y, wasteBox.min.y, wasteBox.max.y) ||
-        !clipAxis(ray.position.z, ray.direction.z, wasteBox.min.z, wasteBox.max.z)) {
-        return false;
-    }
 
-    constexpr float kStep = 3.0f;
-    float prevT = t0;
-    Vector3 prevP = Vector3Add(ray.position, Vector3Scale(ray.direction, prevT));
-    float prevDiff = prevP.y - terrainGroundHeight(prevP);
-    if (prevDiff <= 0.0f && t0 > 0.0f) {
-        hitDistOut = t0;
-        if (normalOut != nullptr) *normalOut = Vector3{0.0f, 1.0f, 0.0f};
-        return true;
-    }
-    for (float t = t0 + kStep; t <= t1 + kStep; t += kStep) {
-        const float ct = std::min(t, t1);
-        const Vector3 p = Vector3Add(ray.position, Vector3Scale(ray.direction, ct));
-        const float diff = p.y - terrainGroundHeight(p);
-        if (diff <= 0.0f && prevDiff > 0.0f) {
-            float lo = prevT;
-            float hi = ct;
-            for (int it = 0; it < 6; ++it) {
-                const float mid = 0.5f * (lo + hi);
-                const Vector3 mp = Vector3Add(ray.position, Vector3Scale(ray.direction, mid));
-                if (mp.y - terrainGroundHeight(mp) > 0.0f) lo = mid;
-                else hi = mid;
-            }
-            hitDistOut = 0.5f * (lo + hi);
-            if (normalOut != nullptr) {
-                const Vector3 hp = Vector3Add(ray.position, Vector3Scale(ray.direction, hitDistOut));
-                const float hx = terrainGroundHeight(Vector3{hp.x + 0.5f, 0.0f, hp.z}) -
-                                 terrainGroundHeight(Vector3{hp.x - 0.5f, 0.0f, hp.z});
-                const float hz = terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z + 0.5f}) -
-                                 terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z - 0.5f});
-                *normalOut = Vector3Normalize(Vector3{-hx, 1.0f, -hz});
-            }
-            return true;
+    // Test both cratered terrain regions:
+    //  0: East Cratered Wasteland  [minX, -half] x [-half, +half]
+    //  1: South Base Crater Flanks [minX, +half] x [minZ, -half]
+    const BoundingBox regionBoxes[2] = {
+        BoundingBox{Vector3{minX() - 2.0f, -26.0f, -half - 2.0f},
+                    Vector3{-half + 2.0f, 5.0f, half + 2.0f}},
+        BoundingBox{Vector3{minX() - 2.0f, -26.0f, minZ() - 2.0f},
+                    Vector3{maxX() + 2.0f, 5.0f, -half + 2.0f}},
+    };
+
+    bool anyHit = false;
+    float bestT = maxDistance;
+    Vector3 bestNormal{0.0f, 1.0f, 0.0f};
+
+    for (int ri = 0; ri < 2; ++ri) {
+        if (ri == 0 && eastExtension_ <= 1.0f) continue;
+        if (ri == 1 && southExtension_ <= 1.0f) continue;
+        const BoundingBox& box = regionBoxes[ri];
+
+        float t0 = 0.0f;
+        float t1 = bestT;
+        auto clipAxis = [&](float o, float d, float bMin, float bMax) {
+            if (std::fabs(d) < 1e-7f) return o >= bMin && o <= bMax;
+            const float invD = 1.0f / d;
+            float a = (bMin - o) * invD;
+            float b = (bMax - o) * invD;
+            if (a > b) std::swap(a, b);
+            t0 = std::max(t0, a);
+            t1 = std::min(t1, b);
+            return t0 <= t1;
+        };
+        if (!clipAxis(ray.position.x, ray.direction.x, box.min.x, box.max.x) ||
+            !clipAxis(ray.position.y, ray.direction.y, box.min.y, box.max.y) ||
+            !clipAxis(ray.position.z, ray.direction.z, box.min.z, box.max.z)) {
+            continue;
         }
-        prevT = ct;
-        prevDiff = diff;
-        if (ct >= t1) break;
+
+        constexpr float kStep = 3.0f;
+        float prevT = t0;
+        Vector3 prevP = Vector3Add(ray.position, Vector3Scale(ray.direction, prevT));
+        float prevDiff = prevP.y - terrainGroundHeight(prevP);
+        if (prevDiff <= 0.0f && t0 > 0.0f) {
+            if (t0 < bestT) {
+                bestT = t0;
+                bestNormal = Vector3{0.0f, 1.0f, 0.0f};
+                anyHit = true;
+            }
+            continue;
+        }
+        for (float t = t0 + kStep; t <= t1 + kStep; t += kStep) {
+            const float ct = std::min(t, t1);
+            const Vector3 p = Vector3Add(ray.position, Vector3Scale(ray.direction, ct));
+            const float diff = p.y - terrainGroundHeight(p);
+            if (diff <= 0.0f && prevDiff > 0.0f) {
+                float lo = prevT;
+                float hi = ct;
+                for (int it = 0; it < 6; ++it) {
+                    const float mid = 0.5f * (lo + hi);
+                    const Vector3 mp = Vector3Add(ray.position, Vector3Scale(ray.direction, mid));
+                    if (mp.y - terrainGroundHeight(mp) > 0.0f) lo = mid;
+                    else hi = mid;
+                }
+                const float hitT = 0.5f * (lo + hi);
+                if (hitT < bestT) {
+                    bestT = hitT;
+                    anyHit = true;
+                    if (normalOut != nullptr) {
+                        const Vector3 hp = Vector3Add(ray.position, Vector3Scale(ray.direction, hitT));
+                        const float hx = terrainGroundHeight(Vector3{hp.x + 0.5f, 0.0f, hp.z}) -
+                                         terrainGroundHeight(Vector3{hp.x - 0.5f, 0.0f, hp.z});
+                        const float hz = terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z + 0.5f}) -
+                                         terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z - 0.5f});
+                        bestNormal = Vector3Normalize(Vector3{-hx, 1.0f, -hz});
+                    }
+                }
+                break;
+            }
+            prevT = ct;
+            prevDiff = diff;
+            if (ct >= t1) break;
+        }
+    }
+    if (anyHit) {
+        hitDistOut = bestT;
+        if (normalOut != nullptr) *normalOut = bestNormal;
+        return true;
     }
     return false;
 }
@@ -1359,7 +1408,11 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
         const float rhw = basement_.rampHalfWidth;
         constexpr float kWallHalf = 0.4f;
 
-        if (position.y < basement_.ceilingY + 0.35f &&
+        const bool inSouthBaseBasement =
+            southMilitaryBase_ != nullptr && southMilitaryBase_->hasBasement() &&
+            southMilitaryBase_->inBasementHorizontalBounds(position.x, position.z, 10.0f);
+        if (!inSouthBaseBasement &&
+            position.y < basement_.ceilingY + 0.35f &&
             inBasementHorizontalBounds(position.x, position.z, 10.0f)) {
             // Underground: stay inside the main basement hall, the South ramp corridor,
             // OR any excavated side room.
@@ -1676,10 +1729,14 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
     // 6. North & South Robot Bases, East Weapons Factory, South Raised Railway,
     //    and North Canyon/Bridge/Mountain Frontier.
     if (militaryBase_ != nullptr && militaryBase_->enabled()) {
-        militaryBase_->collide(position, radius, bodyTop);
+        if (BuildingPiece* mbHit = militaryBase_->collide(position, radius, bodyTop)) {
+            contacted = mbHit;
+        }
     }
     if (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled()) {
-        southMilitaryBase_->collide(position, radius, bodyTop);
+        if (BuildingPiece* smbHit = southMilitaryBase_->collide(position, radius, bodyTop)) {
+            contacted = smbHit;
+        }
     }
     if (centralTower_ != nullptr && centralTower_->enabled()) {
         if (BuildingPiece* ctHit = centralTower_->collide(position, radius, bodyTop)) {
@@ -1752,8 +1809,9 @@ float Arena::roadSidewalkHeight(const Vector3& pos) const {
             onRoad = true;
             continue;
         }
-        // Destroyed East Wasteland roads have no raised concrete sidewalks.
+        // Destroyed East Wasteland & South Base flank roads have no raised concrete sidewalks.
         if (r.center.x + r.half.x < -half + 4.0f) continue;
+        if (r.center.z + r.half.z < -half + 4.0f && std::fabs(r.center.x) > 182.0f) continue;
         if (alongX) {
             if (dx <= r.half.x && dz > r.half.z && dz <= r.half.z + kSidewalkW) {
                 onSidewalk = true;
@@ -2371,21 +2429,22 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     }
                 }
 
-                // East Cratered Wasteland continuous heightfield ground mesh (x in [xEastMin, -half],
-                // z in [-half, +half]), baked cleanly into the 300u spatial tiles with smooth normals
-                // and depth-darkened blast crater shading (zero flat y=0 lid covering craters!).
-                if (eastExtension_ > 1.0f) {
+                // Continuous heightfield ground mesh helper for cratered regions
+                // (baked cleanly into 300u spatial tiles with smooth analytical normals
+                // and depth-darkened blast crater shading — zero flat y=0 lid!).
+                const auto emitHeightfieldRegion = [&](float rx0, float rx1, float rz0, float rz1) {
+                    if (rx1 - rx0 <= 0.5f || rz1 - rz0 <= 0.5f) return;
                     const float tile = LightingSystem::tileSizeFor(SurfaceKind::Sand);
                     constexpr float kCell = 10.0f;
-                    const int eastTileCols = std::max(1, static_cast<int>(std::ceil(eastExtension_ / kGroundTileSize)));
-                    const int eastTileRows = std::max(1, static_cast<int>(std::ceil(arenaSize_ / kGroundTileSize)));
-                    for (int tr = 0; tr < eastTileRows; ++tr) {
-                        const float tz0 = -half + static_cast<float>(tr) * kGroundTileSize;
-                        const float tz1 = std::min(half, tz0 + kGroundTileSize);
+                    const int rCols = std::max(1, static_cast<int>(std::ceil((rx1 - rx0) / kGroundTileSize)));
+                    const int rRows = std::max(1, static_cast<int>(std::ceil((rz1 - rz0) / kGroundTileSize)));
+                    for (int tr = 0; tr < rRows; ++tr) {
+                        const float tz0 = rz0 + static_cast<float>(tr) * kGroundTileSize;
+                        const float tz1 = std::min(rz1, tz0 + kGroundTileSize);
                         if (tz1 - tz0 <= 0.5f) continue;
-                        for (int tc = 0; tc < eastTileCols; ++tc) {
-                            const float tx0 = xEastMin + static_cast<float>(tc) * kGroundTileSize;
-                            const float tx1 = std::min(-half, tx0 + kGroundTileSize);
+                        for (int tc = 0; tc < rCols; ++tc) {
+                            const float tx0 = rx0 + static_cast<float>(tc) * kGroundTileSize;
+                            const float tx1 = std::min(rx1, tx0 + kGroundTileSize);
                             if (tx1 - tx0 <= 0.5f) continue;
                             const int nx = std::max(1, static_cast<int>(std::round((tx1 - tx0) / kCell)));
                             const int nz = std::max(1, static_cast<int>(std::round((tz1 - tz0) / kCell)));
@@ -2431,7 +2490,14 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                             }
                             const int stride = nx + 1;
                             for (int iz = 0; iz < nz; ++iz) {
+                                const float czMid = tz0 + (static_cast<float>(iz) + 0.5f) * dz;
                                 for (int ix = 0; ix < nx; ++ix) {
+                                    const float cxMid = tx0 + (static_cast<float>(ix) + 0.5f) * dx;
+                                    if (southMilitaryBase_ != nullptr &&
+                                        southMilitaryBase_->hasBasement() &&
+                                        southMilitaryBase_->inBasementRampOpening(cxMid, czMid, -0.25f)) {
+                                        continue;
+                                    }
                                     const unsigned short v00 = static_cast<unsigned short>(baseV + iz * stride + ix);
                                     const unsigned short v10 = static_cast<unsigned short>(v00 + 1);
                                     const unsigned short v01 = static_cast<unsigned short>(v00 + stride);
@@ -2442,9 +2508,18 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                             }
                         }
                     }
+                };
+
+                // East Cratered Wasteland continuous heightfield ground mesh (x in [xEastMin, -half],
+                // z in [-half, +half]).
+                if (eastExtension_ > 1.0f) {
+                    emitHeightfieldRegion(xEastMin, -half, -half, half);
                 }
 
                 // Northern & Southern frontier sand plateaus (spanning full [xEastMin, xWestMax]).
+                // The South extension uses the continuous heightfield mesh so craters flanking the
+                // East and West sides of the South Robot Base carve cleanly below y = 0 with rims,
+                // while the South Robot Base footprint itself stays completely flat at y = 0.
                 if (northExtension_ > 1.0f || southExtension_ > 1.0f) {
                     const auto emitSandBand = [&](float bz0, float bz1) {
                         if (bz1 - bz0 <= 0.5f) return;
@@ -2467,7 +2542,7 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                         }
                     }
                     if (southExtension_ > 1.0f) {
-                        emitSandBand(zSouthMin, -half);
+                        emitHeightfieldRegion(xEastMin, xWestMax, zSouthMin, -half);
                     }
                 }
             }
@@ -2580,9 +2655,10 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     }
                 }
 
-                // Skip intact concrete sidewalks on destroyed East Wasteland roads
+                // Skip intact concrete sidewalks on destroyed East Wasteland & South Base flank roads
                 // so shattered asphalt blends organically into the scorched rubble.
                 if (road.center.x + road.half.x < -half + 4.0f) continue;
+                if (road.center.z + road.half.z < -half + 4.0f && std::fabs(road.center.x) > 182.0f) continue;
 
                 // Continuous raised beveled concrete sidewalks + curbstones
                 // along both sides of the road, cleanly trimmed at crossing
@@ -2930,20 +3006,105 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                 const float rx = basement_.rampX;
                 const float rhw = basement_.rampHalfWidth;
 
-                const Color floorCol = ColorHex(0x9a9ea4);
-                const Color ceilCol = ColorHex(0x7d838b);
-                const Color wallCol = ColorHex(0x888e96);
-                const Color ribCol = ColorHex(0x6e747c);
-                const Color pillarCol = ColorHex(0x9ea4ac);
-                const Color stripeCol = ColorHex(0xc48c2c);
-                const Color laneCol = ColorHex(0xb8a878);
+                const Color floorCol = ColorHex(0x888f98);
+                const Color ceilCol = ColorHex(0x6c737c);
+                const Color wallCol = ColorHex(0x7c848e);
+                const Color ribCol = ColorHex(0x525a66);
+                const Color darkSteel = ColorHex(0x2c3440);
+                const Color pipeSteel = ColorHex(0x465260);
+                const Color pipeCopper = ColorHex(0x8a6440);
+                const Color grateDark = ColorHex(0x222830);
+                const Color pillarCol = ColorHex(0x8a929c);
+                const Color stripeCol = ColorHex(0xd4962e);
+                const Color laneDeckCol = ColorHex(0x5e6670);
+                const Color cyanGlow = Color{56, 224, 255, 0};
+                const Color greenGlow = Color{70, 234, 152, 0};
+                const Color amberGlow = Color{248, 178, 58, 0};
 
-                // Floor slab + subtle central North-South aisle markings from South ramp to North side room.
-                appendBTopQuad(SurfaceKind::Concrete, xMin, xMax, zMin, zMax, fy, floorCol);
-                appendBTopQuad(SurfaceKind::Default, rx - rhw, rx - rhw + 0.25f,
-                               rz1 - 2.0f, zMax - 8.0f, fy + 0.015f, laneCol);
-                appendBTopQuad(SurfaceKind::Default, rx + rhw - 0.25f, rx + rhw,
-                               rz1 - 2.0f, zMax - 8.0f, fy + 0.015f, laneCol);
+                // Helper: detailed framed industrial rollout walkway (replaces plain flat beige rectangles)
+                // with bolted IndustrialFloor center plates, recessed grate borders, and narrow hazard lines.
+                const auto addFramedLaneX = [&](float lx0, float lx1, float lz0, float lz1, Color accent) {
+                    const float midZ = (lz0 + lz1) * 0.5f;
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, lx0, lx1, lz0, lz1, fy + 0.015f, laneDeckCol);
+                    appendBTopQuad(SurfaceKind::Default, lx0, lx1, lz0, lz0 + 0.36f, fy + 0.028f, stripeCol);
+                    appendBTopQuad(SurfaceKind::Default, lx0, lx1, lz1 - 0.36f, lz1, fy + 0.028f, stripeCol);
+                    appendBTopQuad(SurfaceKind::Metal, lx0, lx1, midZ - 0.55f, midZ + 0.55f, fy + 0.022f, grateDark);
+                    for (float dx = lx0 + 4.0f; dx < lx1 - 4.0f; dx += 10.0f) {
+                        appendBTopQuad(SurfaceKind::Default, dx, dx + 3.2f,
+                                       midZ - 0.14f, midZ + 0.14f, fy + 0.032f, accent);
+                    }
+                };
+                const auto addFramedLaneZ = [&](float lx0, float lx1, float lz0, float lz1, Color accent) {
+                    const float midX = (lx0 + lx1) * 0.5f;
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, lx0, lx1, lz0, lz1, fy + 0.015f, laneDeckCol);
+                    appendBTopQuad(SurfaceKind::Default, lx0, lx0 + 0.36f, lz0, lz1, fy + 0.028f, stripeCol);
+                    appendBTopQuad(SurfaceKind::Default, lx1 - 0.36f, lx1, lz0, lz1, fy + 0.028f, stripeCol);
+                    appendBTopQuad(SurfaceKind::Metal, midX - 0.55f, midX + 0.55f, lz0, lz1, fy + 0.022f, grateDark);
+                    for (float dz = lz0 + 4.0f; dz < lz1 - 4.0f; dz += 10.0f) {
+                        appendBTopQuad(SurfaceKind::Default, midX - 0.14f, midX + 0.14f,
+                                       dz, dz + 3.2f, fy + 0.032f, accent);
+                    }
+                };
+
+                // Helper: detailed armored dado rail + dual wall utility pipes + upper cable tray
+                // along any straight interior wall segment (zero collision impact, baked static VAO).
+                const auto addWallUtilityRunZ = [&](float wallFaceX, float inSign, float za, float zb) {
+                    const float len = zb - za;
+                    if (len < 4.0f) return;
+                    const float midZ = (za + zb) * 0.5f;
+                    // Heavy steel armored dado bumper kickplate along floor edge
+                    appendBBox(SurfaceKind::Metal, Vector3{wallFaceX + inSign * 0.24f, fy + 1.25f, midZ},
+                               Vector3{0.48f, 2.5f, len}, darkSteel);
+                    appendBBox(SurfaceKind::FacadeTrim, Vector3{wallFaceX + inSign * 0.32f, fy + 2.62f, midZ},
+                               Vector3{0.64f, 0.26f, len}, ribCol);
+                    // Mid-height twin coolant/power conduits + high ceiling cable tray
+                    appendBBox(SurfaceKind::Metal, Vector3{wallFaceX + inSign * 0.38f, fy + 6.4f, midZ},
+                               Vector3{0.34f, 0.34f, len}, pipeSteel);
+                    appendBBox(SurfaceKind::Metal, Vector3{wallFaceX + inSign * 0.38f, fy + 7.2f, midZ},
+                               Vector3{0.28f, 0.28f, len}, pipeCopper);
+                    appendBBox(SurfaceKind::Metal, Vector3{wallFaceX + inSign * 0.52f, cy - 2.4f, midZ},
+                               Vector3{0.85f, 0.36f, len}, darkSteel);
+                };
+                const auto addWallUtilityRunX = [&](float wallFaceZ, float inSign, float xa, float xb) {
+                    const float len = xb - xa;
+                    if (len < 4.0f) return;
+                    const float midX = (xa + xb) * 0.5f;
+                    appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 1.25f, wallFaceZ + inSign * 0.24f},
+                               Vector3{len, 2.5f, 0.48f}, darkSteel);
+                    appendBBox(SurfaceKind::FacadeTrim, Vector3{midX, fy + 2.62f, wallFaceZ + inSign * 0.32f},
+                               Vector3{len, 0.26f, 0.64f}, ribCol);
+                    appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 6.4f, wallFaceZ + inSign * 0.38f},
+                               Vector3{len, 0.34f, 0.34f}, pipeSteel);
+                    appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 7.2f, wallFaceZ + inSign * 0.38f},
+                               Vector3{len, 0.28f, 0.28f}, pipeCopper);
+                    appendBBox(SurfaceKind::Metal, Vector3{midX, cy - 2.4f, wallFaceZ + inSign * 0.52f},
+                               Vector3{len, 0.36f, 0.85f}, darkSteel);
+                };
+
+                // Main underground bunker floor (IndustrialFloor textured steel/concrete deck)
+                // + central North-South heavy rollout spine + East-West cross-corridor lanes.
+                appendBTopQuad(SurfaceKind::IndustrialFloor, xMin, xMax, zMin, zMax, fy, floorCol);
+                addFramedLaneZ(rx - rhw, rx + rhw, rz1 + 1.5f, zMax - 1.5f, stripeCol);
+                // East-West cross corridor connecting West Storage Vault (z=86) to East Ally/Command wing
+                if (basement_.hasStorageSideRoom || basement_.hasAllySideRoom) {
+                    addFramedLaneX(xMin + 2.0f, xMax - 2.0f, 76.0f, 96.0f, stripeCol);
+                }
+                // Secondary East-West corridor connecting Basement Repair Bay (-76, -36) to Medium Bay (-60)
+                if (basement_.hasMediumFactorySideRoom) {
+                    addFramedLaneX(rx + rhw + 1.0f, xMax - 2.0f,
+                                   basement_.mediumDoorCenterZ - 9.0f,
+                                   basement_.mediumDoorCenterZ + 9.0f, greenGlow);
+                }
+                if (basement_.hasCommandSideRoom) {
+                    addFramedLaneX(rx + rhw + 1.0f, xMax - 2.0f,
+                                   basement_.commandDoorCenterZ - 7.5f,
+                                   basement_.commandDoorCenterZ + 7.5f, cyanGlow);
+                }
+                // Recessed drainage grate strips flanking the main hall perimeter
+                appendBTopQuad(SurfaceKind::Metal, xMin + 3.2f, xMin + 5.0f, zMin + 4.0f, zMax - 4.0f,
+                               fy + 0.012f, grateDark);
+                appendBTopQuad(SurfaceKind::Metal, xMax - 5.0f, xMax - 3.2f, zMin + 4.0f, zMax - 4.0f,
+                               fy + 0.012f, grateDark);
 
                 // Ceiling underside (split cleanly around the South ramp cutout).
                 emitRectAroundRamp(
@@ -2953,7 +3114,7 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                           cy, ceilCol);
                     });
 
-                // Heavy reinforced concrete ceiling beams connecting the pillar grid.
+                // Heavy reinforced ceiling beams + overhead industrial ventilation ducts & cable trays.
                 static constexpr float kBeamXs[6] = {
                     -76.0f, -46.0f, -16.0f, 16.0f, 46.0f, 76.0f};
                 static constexpr float kBeamZs[8] = {
@@ -2961,8 +3122,27 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                 for (float bx : kBeamXs) {
                     if (bx < xMin + 1.0f || bx > xMax - 1.0f) continue;
                     appendBBox(SurfaceKind::Concrete,
-                               Vector3{bx, cy - 0.35f, basement_.center.z},
-                               Vector3{1.1f, 0.7f, basement_.halfZ * 2.0f}, ribCol);
+                               Vector3{bx, cy - 0.45f, basement_.center.z},
+                               Vector3{1.25f, 0.9f, basement_.halfZ * 2.0f}, ribCol);
+                    appendBBox(SurfaceKind::Metal,
+                               Vector3{bx, cy - 0.96f, basement_.center.z},
+                               Vector3{0.72f, 0.16f, basement_.halfZ * 2.0f}, darkSteel);
+                }
+                // Twin suspended galvanized HVAC ventilation trunks running North-South along the main hall
+                for (const float dx : {-31.0f, 31.0f}) {
+                    appendBBox(SurfaceKind::Metal, Vector3{dx, cy - 1.65f, basement_.center.z},
+                               Vector3{2.8f, 1.45f, basement_.halfZ * 2.0f - 8.0f}, pipeSteel);
+                    for (float dz = zMin + 16.0f; dz <= zMax - 16.0f; dz += 26.0f) {
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{dx, cy - 1.65f, dz},
+                                   Vector3{3.15f, 1.75f, 0.42f}, darkSteel);
+                    }
+                }
+                // Suspended main-corridor power conduit bundles along x = +/-11
+                for (const float cxRun : {-11.5f, 11.5f}) {
+                    appendBBox(SurfaceKind::Metal, Vector3{cxRun, cy - 1.35f, basement_.center.z + 18.0f},
+                               Vector3{0.85f, 0.32f, basement_.halfZ * 2.0f - 42.0f}, darkSteel);
+                    appendBBox(SurfaceKind::Metal, Vector3{cxRun, cy - 1.08f, basement_.center.z + 18.0f},
+                               Vector3{0.26f, 0.26f, basement_.halfZ * 2.0f - 42.0f}, pipeCopper);
                 }
                 for (float bz : kBeamZs) {
                     if (bz < zMin + 1.0f || bz > zMax - 1.0f) continue;
@@ -2970,16 +3150,26 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                         const float eLen = (rx - rhw) - xMin;
                         const float wLen = xMax - (rx + rhw);
                         appendBBox(SurfaceKind::Concrete,
-                                   Vector3{xMin + eLen * 0.5f, cy - 0.35f, bz},
-                                   Vector3{eLen, 0.7f, 1.1f}, ribCol);
+                                   Vector3{xMin + eLen * 0.5f, cy - 0.45f, bz},
+                                   Vector3{eLen, 0.9f, 1.25f}, ribCol);
                         appendBBox(SurfaceKind::Concrete,
-                                   Vector3{rx + rhw + wLen * 0.5f, cy - 0.35f, bz},
-                                   Vector3{wLen, 0.7f, 1.1f}, ribCol);
+                                   Vector3{rx + rhw + wLen * 0.5f, cy - 0.45f, bz},
+                                   Vector3{wLen, 0.9f, 1.25f}, ribCol);
                     } else {
                         appendBBox(SurfaceKind::Concrete,
-                                   Vector3{basement_.center.x, cy - 0.35f, bz},
-                                   Vector3{basement_.halfX * 2.0f, 0.7f, 1.1f}, ribCol);
+                                   Vector3{basement_.center.x, cy - 0.45f, bz},
+                                   Vector3{basement_.halfX * 2.0f, 0.9f, 1.25f}, ribCol);
                     }
+                }
+                // Heavy steel recessed light-fixture housings flush against the ceiling above every ceiling lamp!
+                for (const Vector3& lp : basement_.lights) {
+                    if (lp.y > 0.0f || lp.y < cy - 0.8f) continue;
+                    appendBBox(SurfaceKind::Metal, Vector3{lp.x, cy - 0.11f, lp.z},
+                               Vector3{4.5f, 0.20f, 1.35f}, darkSteel);
+                    appendBBox(SurfaceKind::FacadeTrim, Vector3{lp.x - 2.18f, cy - 0.22f, lp.z},
+                               Vector3{0.22f, 0.22f, 1.38f}, ribCol);
+                    appendBBox(SurfaceKind::FacadeTrim, Vector3{lp.x + 2.18f, cy - 0.22f, lp.z},
+                               Vector3{0.22f, 0.22f, 1.38f}, ribCol);
                 }
 
                 // Four concrete perimeter walls (North wall split around 24u side-room archway;
@@ -2998,35 +3188,96 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float stMidZ = (stMinZ + stMaxZ) * 0.5f;
                     const float southLen = sd0 - zMin;
                     const float northLen = zMax - sd1;
-                    // -X wall flanking the 24u West Storage room archway + lintel + steel jambs.
-                    appendBBox(SurfaceKind::Concrete,
+                    // -X wall flanking the 24u West Storage room archway + lintel + steel jambs + glowing amber header.
+                    appendBBox(SurfaceKind::IndustrialWall,
                                Vector3{xMin - 0.6f, wallMidY, zMin + southLen * 0.5f},
                                Vector3{1.2f, totalWallH, southLen}, wallCol);
-                    appendBBox(SurfaceKind::Concrete,
+                    appendBBox(SurfaceKind::IndustrialWall,
                                Vector3{xMin - 0.6f, wallMidY, sd1 + northLen * 0.5f},
                                Vector3{1.2f, totalWallH, northLen}, wallCol);
+                    addWallUtilityRunZ(xMin, +1.0f, zMin + 2.0f, sd0 - 2.0f);
+                    addWallUtilityRunZ(xMin, +1.0f, sd1 + 2.0f, zMax - 2.0f);
                     const float archTopY = std::min(cy, fy + 16.5f);
                     appendBBox(SurfaceKind::Metal,
                                Vector3{xMin - 0.6f, (archTopY + cy) * 0.5f, basement_.storageDoorCenterZ},
                                Vector3{2.2f, cy - archTopY, basement_.storageDoorHalfW * 2.0f + 2.0f}, ribCol);
+                    appendBBox(SurfaceKind::Default,
+                               Vector3{xMin + 0.55f, archTopY + 0.55f, basement_.storageDoorCenterZ},
+                               Vector3{0.18f, 0.36f, basement_.storageDoorHalfW * 1.6f}, amberGlow);
                     for (const float jz : {sd0 - 0.8f, sd1 + 0.8f}) {
                         appendBBox(SurfaceKind::Metal,
                                    Vector3{xMin - 0.6f, fy + clearH * 0.5f, jz},
                                    Vector3{2.6f, clearH, 1.8f}, ColorHex(0x4c5460));
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{xMin + 0.72f, fy + 7.5f, jz},
+                                   Vector3{0.18f, 9.0f, 0.28f}, amberGlow);
                     }
-                    // Excavated West Storage Vault floor, ceiling, outer walls, beam, & center aisle.
-                    appendBTopQuad(SurfaceKind::Concrete, stMinX, xMin, stMinZ, stMaxZ, fy, floorCol);
+                    // Excavated West Storage Vault floor, ceiling, armored walls, beams, & framed loading aisle.
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, stMinX, xMin, stMinZ, stMaxZ, fy, floorCol);
                     appendBBottomQuad(SurfaceKind::Concrete, stMinX, xMin, stMinZ, stMaxZ, cy, ceilCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{stMidX, wallMidY, stMinZ - 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{stMidX, wallMidY, stMinZ - 0.6f},
                                Vector3{stD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{stMidX, wallMidY, stMaxZ + 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{stMidX, wallMidY, stMaxZ + 0.6f},
                                Vector3{stD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{stMinX - 0.6f, wallMidY, stMidZ},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{stMinX - 0.6f, wallMidY, stMidZ},
                                Vector3{1.2f, totalWallH, stW + 2.4f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{stMidX, cy - 0.35f, stMidZ},
-                               Vector3{1.2f, 0.7f, stW}, ribCol);
-                    appendBTopQuad(SurfaceKind::Default, stMinX + 6.0f, xMin + 2.0f,
-                                   sd0 + 1.0f, sd1 - 1.0f, fy + 0.015f, laneCol);
+                    for (const float bx : {stMinX + 16.0f, stMidX, xMin - 16.0f}) {
+                        appendBBox(SurfaceKind::Concrete, Vector3{bx, cy - 0.45f, stMidZ},
+                                   Vector3{1.25f, 0.9f, stW}, ribCol);
+                    }
+                    addFramedLaneX(stMinX + 6.0f, xMin + 2.0f, sd0 + 1.2f, sd1 - 1.2f, amberGlow);
+
+                    // Overhead Storage Vault Bridge-Crane Rails & Central Hoist Carriage!
+                    for (const float railZ : {stMidZ - 14.5f, stMidZ + 14.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{stMidX, cy - 2.6f, railZ},
+                                   Vector3{stD - 6.0f, 0.85f, 0.95f}, darkSteel);
+                        appendBBox(SurfaceKind::Default, Vector3{stMidX, cy - 3.05f, railZ},
+                                   Vector3{stD - 10.0f, 0.16f, 0.35f}, stripeCol);
+                    }
+                    appendBBox(SurfaceKind::Metal, Vector3{stMidX - 4.0f, cy - 3.4f, stMidZ},
+                               Vector3{2.4f, 1.25f, 31.0f}, ColorHex(0x4c5868));
+                    appendBBox(SurfaceKind::Default, Vector3{stMidX - 4.0f, cy - 3.4f, stMidZ},
+                               Vector3{2.55f, 0.34f, 28.0f}, stripeCol);
+                    appendBBox(SurfaceKind::Metal, Vector3{stMidX - 4.0f, cy - 4.4f, stMidZ + 2.0f},
+                               Vector3{3.6f, 1.2f, 4.2f}, darkSteel);
+
+                    // Detailed Back West Wall Cargo Manifest Terminal, Lift Rails & Louver Ducts!
+                    addWallUtilityRunZ(stMinX, +1.0f, stMinZ + 10.0f, stMaxZ - 10.0f);
+                    appendBBox(SurfaceKind::Metal, Vector3{stMinX + 1.1f, fy + 9.2f, stMidZ},
+                               Vector3{1.8f, 14.8f, 22.0f}, darkSteel);
+                    appendBBox(SurfaceKind::FacadeTrim, Vector3{stMinX + 2.05f, fy + 16.8f, stMidZ},
+                               Vector3{0.6f, 0.9f, 23.0f}, ribCol);
+                    // Glowing overhead cargo manifest board & telemetry rows
+                    appendBBox(SurfaceKind::Metal, Vector3{stMinX + 2.15f, fy + 11.4f, stMidZ},
+                               Vector3{0.45f, 5.4f, 14.6f}, ColorHex(0x161c24));
+                    appendBBox(SurfaceKind::Default, Vector3{stMinX + 2.42f, fy + 13.4f, stMidZ},
+                               Vector3{0.12f, 0.34f, 13.2f}, amberGlow);
+                    for (int row = 0; row < 4; ++row) {
+                        const float ry = fy + 12.2f - static_cast<float>(row) * 0.95f;
+                        appendBBox(SurfaceKind::Default, Vector3{stMinX + 2.42f, ry, stMidZ - 2.6f},
+                                   Vector3{0.12f, 0.36f, 6.2f}, (row % 2 == 0) ? cyanGlow : amberGlow);
+                        appendBBox(SurfaceKind::Default, Vector3{stMinX + 2.42f, ry, stMidZ + 3.8f},
+                                   Vector3{0.12f, 0.36f, 4.0f}, greenGlow);
+                    }
+                    // Sloped cargo manifest desk against the back West wall
+                    appendBBox(SurfaceKind::Metal, Vector3{stMinX + 3.2f, fy + 1.7f, stMidZ},
+                               Vector3{3.6f, 3.4f, 12.0f}, ColorHex(0x2e3946));
+                    appendBBox(SurfaceKind::Metal, Vector3{stMinX + 3.6f, fy + 3.6f, stMidZ},
+                               Vector3{3.0f, 0.45f, 11.4f}, ColorHex(0x465566),
+                               0.0f, 1.0f, 0.0f, 0.42f);
+                    appendBBox(SurfaceKind::Default, Vector3{stMinX + 3.9f, fy + 3.82f, stMidZ},
+                               Vector3{1.4f, 0.14f, 7.6f}, cyanGlow, 0.0f, 1.0f, 0.0f, 0.42f);
+                    // Twin vertical industrial cargo-lift guide rails & ventilation louver grilles flanking the board
+                    for (const float vz : {stMidZ - 14.5f, stMidZ + 14.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{stMinX + 0.95f, fy + clearH * 0.5f, vz},
+                                   Vector3{1.5f, clearH - 1.0f, 1.4f}, ribCol);
+                        for (int lv = 0; lv < 4; ++lv) {
+                            appendBBox(SurfaceKind::FacadeTrim,
+                                       Vector3{stMinX + 0.75f, fy + 10.0f + static_cast<float>(lv) * 1.4f,
+                                               vz + (vz < stMidZ ? -6.0f : 6.0f)},
+                                       Vector3{0.7f, 0.55f, 7.2f}, darkSteel);
+                        }
+                    }
 
                     // --- Heavy Industrial 3-Tier Steel Storage Racks along South & North walls ---
                     const Color rackSteel = ColorHex(0x3a4654);
@@ -3119,9 +3370,10 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                             const float d1 = arches[i].centerZ + arches[i].halfW;
                             const float segLen = d0 - curZ;
                             if (segLen > 0.25f) {
-                                appendBBox(SurfaceKind::Concrete,
+                                appendBBox(SurfaceKind::IndustrialWall,
                                            Vector3{xMax + 0.6f, wallMidY, curZ + segLen * 0.5f},
                                            Vector3{1.2f, totalWallH, segLen}, wallCol);
+                                addWallUtilityRunZ(xMax, -1.0f, curZ + 1.5f, d0 - 1.5f);
                             }
                             const float archTopY = std::min(cy, fy + arches[i].archH);
                             appendBBox(SurfaceKind::Metal,
@@ -3135,14 +3387,19 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                 appendBBox(SurfaceKind::Metal,
                                            Vector3{xMax + 0.6f, fy + clearH * 0.5f, jz},
                                            Vector3{2.6f, clearH, 1.8f}, ColorHex(0x4c5460));
+                                appendBBox(SurfaceKind::Default,
+                                           Vector3{xMax - 0.72f, fy + 7.5f, jz},
+                                           Vector3{0.18f, 9.0f, 0.28f},
+                                           Color{arches[i].accent.r, arches[i].accent.g, arches[i].accent.b, 0});
                             }
                             curZ = std::max(curZ, d1);
                         }
                         const float tailLen = zMax - curZ;
                         if (tailLen > 0.25f) {
-                            appendBBox(SurfaceKind::Concrete,
+                            appendBBox(SurfaceKind::IndustrialWall,
                                        Vector3{xMax + 0.6f, wallMidY, curZ + tailLen * 0.5f},
                                        Vector3{1.2f, totalWallH, tailLen}, wallCol);
+                            addWallUtilityRunZ(xMax, -1.0f, curZ + 1.5f, zMax - 1.5f);
                         }
                     }
                 }
@@ -3157,29 +3414,39 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float arW = arMaxZ - arMinZ;
                     const float arMidX = (xMax + arMaxX) * 0.5f;
                     const float arMidZ = (arMinZ + arMaxZ) * 0.5f;
-                    // Excavated Ally Side Room floor, ceiling, outer walls, beam, lane, & 2 pillars.
-                    appendBTopQuad(SurfaceKind::Concrete, xMax, arMaxX, arMinZ, arMaxZ, fy, floorCol);
+                    // Excavated Ally Side Room floor, ceiling, armored walls, beams, framed lane, & 2 pillars.
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, xMax, arMaxX, arMinZ, arMaxZ, fy, floorCol);
                     appendBBottomQuad(SurfaceKind::Concrete, xMax, arMaxX, arMinZ, arMaxZ, cy, ceilCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{arMidX, wallMidY, arMinZ - 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{arMidX, wallMidY, arMinZ - 0.6f},
                                Vector3{arD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{arMidX, wallMidY, arMaxZ + 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{arMidX, wallMidY, arMaxZ + 0.6f},
                                Vector3{arD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{arMaxX + 0.6f, wallMidY, arMidZ},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{arMaxX + 0.6f, wallMidY, arMidZ},
                                Vector3{1.2f, totalWallH, arW + 2.4f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{arMidX, cy - 0.35f, arMidZ},
-                               Vector3{1.2f, 0.7f, arW}, ribCol);
-                    appendBTopQuad(SurfaceKind::Default, xMax - 2.0f, arMaxX - 8.0f,
-                                   ad0 + 1.0f, ad1 - 1.0f, fy + 0.015f, laneCol);
+                    addWallUtilityRunX(arMinZ, +1.0f, xMax + 2.0f, arMaxX - 2.0f);
+                    addWallUtilityRunX(arMaxZ, -1.0f, xMax + 2.0f, arMaxX - 2.0f);
+                    for (const float bx : {xMax + 18.0f, arMidX, arMaxX - 18.0f}) {
+                        appendBBox(SurfaceKind::Concrete, Vector3{bx, cy - 0.45f, arMidZ},
+                                   Vector3{1.25f, 0.9f, arW}, ribCol);
+                    }
+                    // Overhead power umbilical rails feeding the Ally gantry hoist
+                    for (const float rz : {arMidZ - 7.5f, arMidZ + 7.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{arMidX, cy - 1.65f, rz},
+                                   Vector3{arD - 8.0f, 0.65f, 0.85f}, darkSteel);
+                    }
+                    addFramedLaneX(xMax - 2.0f, arMaxX - 24.0f, ad0 + 1.5f, ad1 - 1.5f, greenGlow);
                     const float aps = basement_.pillarSize;
                     for (const Vector3& p : basement_.allyRoomPillars) {
                         appendBBox(SurfaceKind::Concrete, Vector3{p.x, fy + clearH * 0.5f, p.z},
                                    Vector3{aps, clearH, aps}, pillarCol);
-                        appendBBox(SurfaceKind::Concrete, Vector3{p.x, fy + 0.45f, p.z},
-                                   Vector3{aps + 0.55f, 0.9f, aps + 0.55f}, ribCol, 0.0f, 0.85f);
-                        appendBBox(SurfaceKind::Concrete, Vector3{p.x, cy - 0.45f, p.z},
-                                   Vector3{aps + 0.7f, 0.9f, aps + 0.7f}, ribCol);
+                        appendBBox(SurfaceKind::Metal, Vector3{p.x, fy + 0.55f, p.z},
+                                   Vector3{aps + 0.65f, 1.1f, aps + 0.65f}, darkSteel, 0.0f, 0.85f);
+                        appendBBox(SurfaceKind::Metal, Vector3{p.x, cy - 0.55f, p.z},
+                                   Vector3{aps + 0.85f, 1.1f, aps + 0.85f}, ribCol);
                         appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.2f, p.z},
-                                   Vector3{aps + 0.06f, 0.45f, aps + 0.06f}, stripeCol);
+                                   Vector3{aps + 0.08f, 0.45f, aps + 0.08f}, stripeCol);
+                        appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.85f, p.z},
+                                   Vector3{aps + 0.08f, 0.16f, aps + 0.08f}, greenGlow);
                     }
 
                     // --- Second Small Robot Factory (Ally Assembly & Support Rig) ---
@@ -3260,12 +3527,17 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                Vector3{0.18f, 1.45f, 2.1f}, facGreen);
                     appendBBox(SurfaceKind::Default, Vector3{fx - 10.0f, fy + 5.6f, fz - 10.5f},
                                Vector3{0.45f, 0.35f, 2.0f}, facCyan);
-                    // Flanking spare parts storage crates along the side alcoves
+                    // Flanking spare parts workbenches, actuator tool racks & diagnostic monitor wall
                     for (const float czCrate : {-32.0f, 32.0f}) {
                         appendBBox(SurfaceKind::Metal, Vector3{fx + 8.0f, fy + 1.8f, fz + czCrate},
                                    Vector3{10.5f, 3.6f, 5.8f}, facSteel);
                         appendBBox(SurfaceKind::Default, Vector3{fx + 8.0f, fy + 3.7f, fz + czCrate},
                                    Vector3{8.2f, 0.25f, 4.6f}, facAmber);
+                        // Adjacent hydraulic power pack & wall-mounted schematic screen
+                        appendBBox(SurfaceKind::Metal, Vector3{fx - 8.5f, fy + 2.4f, fz + czCrate + (czCrate < 0 ? -3.0f : 3.0f)},
+                                   Vector3{6.2f, 4.8f, 3.4f}, darkSteel);
+                        appendBBox(SurfaceKind::Default, Vector3{fx - 8.5f, fy + 3.8f, fz + czCrate + (czCrate < 0 ? -1.25f : 1.25f)},
+                                   Vector3{4.2f, 1.3f, 0.16f}, greenGlow);
                     }
                 }
 
@@ -3284,19 +3556,56 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float cd0 = basement_.commandDoorCenterZ - basement_.commandDoorHalfW;
                     const float cd1 = basement_.commandDoorCenterZ + basement_.commandDoorHalfW;
 
-                    // Room floor, ceiling, outer walls, ceiling structural ribs, & entry lane.
-                    appendBTopQuad(SurfaceKind::Concrete, xMax, crMaxX, crMinZ, crMaxZ, fy, floorCol);
+                    // Room floor (dark armored tech deck), ceiling, walls, overhead canopy, & flush tactical floor grid!
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, xMax, crMaxX, crMinZ, crMaxZ, fy, ColorHex(0x6e7884));
                     appendBBottomQuad(SurfaceKind::Concrete, xMax, crMaxX, crMinZ, crMaxZ, cy, ceilCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{crMidX, wallMidY, crMinZ - 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{crMidX, wallMidY, crMinZ - 0.6f},
                                Vector3{crD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{crMidX, wallMidY, crMaxZ + 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{crMidX, wallMidY, crMaxZ + 0.6f},
                                Vector3{crD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{crMaxX + 0.6f, wallMidY, crMidZ},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{crMaxX + 0.6f, wallMidY, crMidZ},
                                Vector3{1.2f, totalWallH, crW + 2.4f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{crMidX, cy - 0.35f, crMidZ},
-                               Vector3{1.2f, 0.7f, crW}, ribCol);
-                    appendBTopQuad(SurfaceKind::Default, xMax - 2.0f, crMaxX - 10.0f,
-                                   cd0 + 1.0f, cd1 - 1.0f, fy + 0.015f, laneCol);
+                    for (const float bx : {xMax + 16.0f, crMidX, crMaxX - 16.0f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{bx, cy - 0.45f, crMidZ},
+                                   Vector3{1.3f, 0.9f, crW}, darkSteel);
+                    }
+                    // Overhead octagonal tactical light baffle canopy & cooling plenum above center floor
+                    appendBBox(SurfaceKind::Metal, Vector3{crMidX, cy - 1.45f, crMidZ},
+                               Vector3{20.0f, 1.1f, 24.0f}, darkSteel);
+                    appendBBox(SurfaceKind::Default, Vector3{crMidX, cy - 2.04f, crMidZ - 11.4f},
+                               Vector3{18.0f, 0.16f, 0.32f}, cyanGlow);
+                    appendBBox(SurfaceKind::Default, Vector3{crMidX, cy - 2.04f, crMidZ + 11.4f},
+                               Vector3{18.0f, 0.16f, 0.32f}, cyanGlow);
+                    // Flush illuminated floor tactical briefing grid + conduit channels to all 3 console banks
+                    appendBTopQuad(SurfaceKind::Metal, crMidX - 12.0f, crMidX + 12.0f,
+                                   crMidZ - 14.0f, crMidZ + 14.0f, fy + 0.018f, grateDark);
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, crMidX - 10.6f, crMidX + 10.6f,
+                                   crMidZ - 12.6f, crMidZ + 12.6f, fy + 0.025f, ColorHex(0x465260));
+                    for (const float gz : {crMidZ - 12.6f, crMidZ + 12.2f}) {
+                        appendBTopQuad(SurfaceKind::Default, crMidX - 10.8f, crMidX + 10.8f,
+                                       gz, gz + 0.36f, fy + 0.035f, cyanGlow);
+                    }
+                    for (const float gx : {crMidX - 10.8f, crMidX + 10.44f}) {
+                        appendBTopQuad(SurfaceKind::Default, gx, gx + 0.36f,
+                                       crMidZ - 12.6f, crMidZ + 12.6f, fy + 0.035f, cyanGlow);
+                    }
+                    appendBTopQuad(SurfaceKind::Default, xMax + 1.0f, crMidX - 12.0f,
+                                   crMidZ - 0.25f, crMidZ + 0.25f, fy + 0.03f, cyanGlow);
+                    appendBTopQuad(SurfaceKind::Default, crMidX + 12.0f, crMaxX - 8.5f,
+                                   crMidZ - 0.25f, crMidZ + 0.25f, fy + 0.03f, cyanGlow);
+                    // Server rack mainframe towers tucked cleanly in the West corners flanking the entrance!
+                    for (const float szRack : {crMinZ + 11.5f, crMaxZ - 11.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{xMax + 3.2f, fy + 6.4f, szRack},
+                                   Vector3{3.6f, 12.8f, 9.5f}, darkSteel);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{xMax + 3.2f, fy + 13.0f, szRack},
+                                   Vector3{4.0f, 0.55f, 10.0f}, ribCol);
+                        for (int led = 0; led < 4; ++led) {
+                            const float ly = fy + 3.0f + static_cast<float>(led) * 2.4f;
+                            appendBBox(SurfaceKind::Default, Vector3{xMax + 5.06f, ly, szRack},
+                                       Vector3{0.12f, 0.28f, 6.8f},
+                                       (led == 1) ? amberGlow : cyanGlow);
+                        }
+                    }
 
                     const Color alcoveDark  = ColorHex(0x1e2530);
                     const Color slopeSteel  = ColorHex(0x465264);
@@ -3467,21 +3776,23 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float md0 = basement_.mediumDoorCenterZ - basement_.mediumDoorHalfW;
                     const float md1 = basement_.mediumDoorCenterZ + basement_.mediumDoorHalfW;
 
-                    // Excavated Chamber floor, ceiling, outer walls, heavy trusses, & entry lane.
-                    appendBTopQuad(SurfaceKind::Concrete, xMax, mrMaxX, mrMinZ, mrMaxZ, fy, floorCol);
+                    // Excavated Chamber floor (IndustrialFloor), ceiling, armored walls, heavy trusses, & framed lane.
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, xMax, mrMaxX, mrMinZ, mrMaxZ, fy, floorCol);
                     appendBBottomQuad(SurfaceKind::Concrete, xMax, mrMaxX, mrMinZ, mrMaxZ, cy, ceilCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{mrMidX, wallMidY, mrMinZ - 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{mrMidX, wallMidY, mrMinZ - 0.6f},
                                Vector3{mrD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{mrMidX, wallMidY, mrMaxZ + 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{mrMidX, wallMidY, mrMaxZ + 0.6f},
                                Vector3{mrD + 1.2f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{mrMaxX + 0.6f, wallMidY, mrMidZ},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{mrMaxX + 0.6f, wallMidY, mrMidZ},
                                Vector3{1.2f, totalWallH, mrW + 2.4f}, wallCol);
-                    for (const float tx : {xMax + 22.0f, xMax + 54.0f}) {
-                        appendBBox(SurfaceKind::Metal, Vector3{tx, cy - 0.45f, mrMidZ},
-                                   Vector3{1.6f, 0.9f, mrW}, ribCol);
+                    addWallUtilityRunX(mrMinZ, +1.0f, xMax + 2.0f, mrMaxX - 2.0f);
+                    addWallUtilityRunX(mrMaxZ, -1.0f, xMax + 2.0f, mrMaxX - 2.0f);
+                    for (const float tx : {xMax + 18.0f, xMax + 40.0f, xMax + 62.0f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{tx, cy - 0.55f, mrMidZ},
+                                   Vector3{1.6f, 1.1f, mrW}, ribCol);
                     }
-                    appendBTopQuad(SurfaceKind::Default, xMax - 2.0f, mrMaxX - 12.0f,
-                                   md0 + 1.0f, md1 - 1.0f, fy + 0.015f, laneCol);
+                    addFramedLaneX(xMax - 2.0f, basement_.mediumFactoryPos.x - 14.5f,
+                                   md0 + 1.5f, md1 - 1.5f, greenGlow);
 
                     // --- Empty Allied Medium Robot Construction Building (centered at mediumFactoryPos) ---
                     const float mx = basement_.mediumFactoryPos.x;  // 146
@@ -3533,11 +3844,28 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                    Vector3{42.0f, 0.35f, 0.22f}, ambGlow);
 
                         // Elevated Interior Inspection Catwalk along each side wall (height 9.2u)
+                        // with handrail stanchions, knee rail, support brackets & access ladder rails!
                         const float catZ = wz - side * 5.2f;
                         appendBBox(SurfaceKind::Metal, Vector3{mx + 1.0f, fy + 9.2f, catZ},
                                    Vector3{42.0f, 0.65f, 5.4f}, bldDark);
                         appendBBox(SurfaceKind::Metal, Vector3{mx + 1.0f, fy + 10.6f, catZ - side * 2.4f},
                                    Vector3{42.0f, 0.28f, 0.28f}, bldTrim);
+                        appendBBox(SurfaceKind::Metal, Vector3{mx + 1.0f, fy + 9.95f, catZ - side * 2.4f},
+                                   Vector3{42.0f, 0.16f, 0.16f}, bldArmor);
+                        for (float stx = mx - 18.0f; stx <= mx + 20.0f; stx += 6.0f) {
+                            appendBBox(SurfaceKind::Metal, Vector3{stx, fy + 9.9f, catZ - side * 2.4f},
+                                       Vector3{0.24f, 1.5f, 0.24f}, bldTrim);
+                        }
+                        // Vertical steel ladder stringers rising to the inspection catwalk
+                        for (const float lx : {mx - 17.6f, mx - 16.0f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{lx, fy + 4.8f, catZ - side * 2.55f},
+                                       Vector3{0.22f, 9.6f, 0.22f}, bldTrim);
+                        }
+                        // Wall-mounted high-voltage transformer cabinet under the front catwalk
+                        appendBBox(SurfaceKind::Metal, Vector3{mx - 12.0f, fy + 2.4f, wz - side * 3.8f},
+                                   Vector3{5.6f, 4.8f, 2.8f}, bldDark);
+                        appendBBox(SurfaceKind::Default, Vector3{mx - 12.0f, fy + 3.6f, wz - side * 5.25f},
+                                   Vector3{3.6f, 0.45f, 0.16f}, ambGlow);
 
                         // Front West Building Portal Wall framing the 28u-wide open rollout bay
                         appendBBox(SurfaceKind::IndustrialWall,
@@ -3553,12 +3881,24 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     appendBBox(SurfaceKind::Default, Vector3{mx - 24.75f, fy + 17.6f, mz},
                                Vector3{0.22f, 0.75f, 24.0f}, allyGlow);
 
-                    // 3. Overhead Heavy Bridge-Crane Gantry + 4 Parked Hydraulic Assembly Arms
+                    // 3. Overhead Heavy Bridge-Crane Gantry + Central Hoist Trolley + 4 Hydraulic Assembly Arms
                     for (const float bx : {mx - 14.0f, mx, mx + 14.0f}) {
                         appendBBox(SurfaceKind::Metal, Vector3{bx, fy + 18.6f, mz},
                                    Vector3{2.8f, 2.0f, 52.0f}, bldHull);
                         appendBBox(SurfaceKind::Default, Vector3{bx, fy + 17.4f, mz},
                                    Vector3{0.65f, 0.32f, 28.0f}, cyanGlow);
+                    }
+                    // Heavy central hoist winch drum carriage suspended over the Medium cradle pad
+                    appendBBox(SurfaceKind::Metal, Vector3{mx, fy + 17.0f, mz},
+                               Vector3{5.8f, 1.8f, 6.4f}, bldTrim);
+                    appendBBox(SurfaceKind::Default, Vector3{mx, fy + 16.0f, mz},
+                               Vector3{3.8f, 0.28f, 4.2f}, ambGlow);
+                    // Floor power umbilical cable runs connecting rear fabrication core to the cradle pad
+                    for (const float uz : {-4.2f, 4.2f}) {
+                        appendBTopQuad(SurfaceKind::Metal, mx + 11.0f, mx + 20.0f,
+                                       mz + uz - 0.55f, mz + uz + 0.55f, fy + 0.05f, bldDark);
+                        appendBTopQuad(SurfaceKind::Default, mx + 11.2f, mx + 19.8f,
+                                       mz + uz - 0.14f, mz + uz + 0.14f, fy + 0.065f, allyGlow);
                     }
                     for (const float side : {-1.0f, 1.0f}) {
                         for (const float ax : {mx - 7.0f, mx + 7.0f}) {
@@ -3600,17 +3940,19 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float westLen = (rx - rhw) - xMin;
                     const float eastLen = xMax - (rx + rhw);
                     if (westLen > 0.25f) {
-                        appendBBox(SurfaceKind::Concrete,
+                        appendBBox(SurfaceKind::IndustrialWall,
                                    Vector3{xMin + westLen * 0.5f, wallMidY, zMin - 1.2f},
                                    Vector3{westLen, totalWallH, 2.4f}, wallCol);
+                        addWallUtilityRunX(zMin, +1.0f, xMin + 2.0f, (rx - rhw) - 3.5f);
                     }
                     if (eastLen > 0.25f) {
-                        appendBBox(SurfaceKind::Concrete,
+                        appendBBox(SurfaceKind::IndustrialWall,
                                    Vector3{(rx + rhw) + eastLen * 0.5f, wallMidY, zMin - 1.2f},
                                    Vector3{eastLen, totalWallH, 2.4f}, wallCol);
+                        addWallUtilityRunX(zMin, +1.0f, (rx + rhw) + 3.5f, xMax - 2.0f);
                     }
                 } else {
-                    appendBBox(SurfaceKind::Concrete,
+                    appendBBox(SurfaceKind::IndustrialWall,
                                Vector3{basement_.center.x, wallMidY, zMin - 0.6f},
                                Vector3{basement_.halfX * 2.0f, totalWallH, 1.2f}, wallCol);
                 }
@@ -3625,46 +3967,65 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float srMidZ = (zMax + srMaxZ) * 0.5f;
                     const float leftLen = (-doorHalf) - xMin;
                     const float rightLen = xMax - doorHalf;
-                    // North wall flanking the 24u fortified archway into the side room.
-                    appendBBox(SurfaceKind::Concrete,
+                    // North wall flanking the 24u fortified archway into the Player Factory side room.
+                    appendBBox(SurfaceKind::IndustrialWall,
                                Vector3{xMin + leftLen * 0.5f, wallMidY, zMax + 0.6f},
                                Vector3{leftLen, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete,
+                    appendBBox(SurfaceKind::IndustrialWall,
                                Vector3{doorHalf + rightLen * 0.5f, wallMidY, zMax + 0.6f},
                                Vector3{rightLen, totalWallH, 1.2f}, wallCol);
-                    // Overhead armored bunker lintel & flanking jamb piers framing the archway.
+                    addWallUtilityRunX(zMax, -1.0f, xMin + 2.0f, -doorHalf - 2.0f);
+                    addWallUtilityRunX(zMax, -1.0f, doorHalf + 2.0f, xMax - 2.0f);
+                    // Overhead armored bunker lintel, glowing cyan room header, & flanking jamb piers.
                     const float archTopY = std::min(cy, fy + 16.5f);
                     appendBBox(SurfaceKind::Metal,
                                Vector3{0.0f, (archTopY + cy) * 0.5f, zMax + 0.6f},
                                Vector3{doorHalf * 2.0f + 2.0f, cy - archTopY, 2.2f}, ribCol);
+                    appendBBox(SurfaceKind::Default,
+                               Vector3{0.0f, archTopY + 0.55f, zMax - 0.55f},
+                               Vector3{doorHalf * 1.6f, 0.36f, 0.18f}, cyanGlow);
                     for (const float jx : {-doorHalf - 0.8f, doorHalf + 0.8f}) {
                         appendBBox(SurfaceKind::Metal,
                                    Vector3{jx, fy + clearH * 0.5f, zMax + 0.6f},
                                    Vector3{1.8f, clearH, 2.6f}, ColorHex(0x4c5460));
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{jx, fy + 7.5f, zMax - 0.72f},
+                                   Vector3{0.28f, 9.0f, 0.18f}, cyanGlow);
                     }
-                    // Excavated Side Room floor, ceiling, outer walls, beams, & 4 support pillars!
-                    appendBTopQuad(SurfaceKind::Concrete, srMinX, srMaxX, zMax, srMaxZ, fy, floorCol);
+                    // Excavated North Factory Side Room floor, ceiling, armored walls, beams, & framed rollout lane!
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, srMinX, srMaxX, zMax, srMaxZ, fy, floorCol);
                     appendBBottomQuad(SurfaceKind::Concrete, srMinX, srMaxX, zMax, srMaxZ, cy, ceilCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{srMinX - 0.6f, wallMidY, srMidZ},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{srMinX - 0.6f, wallMidY, srMidZ},
                                Vector3{1.2f, totalWallH, srD + 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{srMaxX + 0.6f, wallMidY, srMidZ},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{srMaxX + 0.6f, wallMidY, srMidZ},
                                Vector3{1.2f, totalWallH, srD + 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{srMidX, wallMidY, srMaxZ + 0.6f},
+                    appendBBox(SurfaceKind::IndustrialWall, Vector3{srMidX, wallMidY, srMaxZ + 0.6f},
                                Vector3{srW + 2.4f, totalWallH, 1.2f}, wallCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{srMidX, cy - 0.35f, zMax + srD * 0.5f},
-                               Vector3{srW, 0.7f, 1.2f}, ribCol);
-                    appendBTopQuad(SurfaceKind::Default, -doorHalf + 1.0f, doorHalf - 1.0f,
-                                   zMax - 2.0f, srMaxZ - 8.0f, fy + 0.015f, laneCol);
+                    addWallUtilityRunZ(srMinX, +1.0f, zMax + 2.0f, srMaxZ - 2.0f);
+                    addWallUtilityRunZ(srMaxX, -1.0f, zMax + 2.0f, srMaxZ - 2.0f);
+                    for (const float bz : {zMax + 18.0f, zMax + srD * 0.5f, srMaxZ - 16.0f}) {
+                        appendBBox(SurfaceKind::Concrete, Vector3{srMidX, cy - 0.45f, bz},
+                                   Vector3{srW, 0.9f, 1.25f}, ribCol);
+                    }
+                    // Overhead steel gantry crane rails spanning North-South above the Player Factory bay
+                    for (const float rxRail : {-9.5f, 9.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{rxRail, cy - 1.65f, srMidZ},
+                                   Vector3{0.85f, 0.65f, srD - 8.0f}, darkSteel);
+                    }
+                    addFramedLaneZ(-doorHalf + 1.5f, doorHalf - 1.5f, zMax - 2.0f,
+                                   basement_.factorySpawnPos.z - 6.0f, cyanGlow);
                     const float sps = basement_.pillarSize;
                     for (const Vector3& p : basement_.sideRoomPillars) {
                         appendBBox(SurfaceKind::Concrete, Vector3{p.x, fy + clearH * 0.5f, p.z},
                                    Vector3{sps, clearH, sps}, pillarCol);
-                        appendBBox(SurfaceKind::Concrete, Vector3{p.x, fy + 0.45f, p.z},
-                                   Vector3{sps + 0.55f, 0.9f, sps + 0.55f}, ribCol, 0.0f, 0.85f);
-                        appendBBox(SurfaceKind::Concrete, Vector3{p.x, cy - 0.45f, p.z},
-                                   Vector3{sps + 0.7f, 0.9f, sps + 0.7f}, ribCol);
+                        appendBBox(SurfaceKind::Metal, Vector3{p.x, fy + 0.55f, p.z},
+                                   Vector3{sps + 0.65f, 1.1f, sps + 0.65f}, darkSteel, 0.0f, 0.85f);
+                        appendBBox(SurfaceKind::Metal, Vector3{p.x, cy - 0.55f, p.z},
+                                   Vector3{sps + 0.85f, 1.1f, sps + 0.85f}, ribCol);
                         appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.2f, p.z},
-                                   Vector3{sps + 0.06f, 0.45f, sps + 0.06f}, stripeCol);
+                                   Vector3{sps + 0.08f, 0.45f, sps + 0.08f}, stripeCol);
+                        appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.85f, p.z},
+                                   Vector3{sps + 0.08f, 0.16f, sps + 0.08f}, cyanGlow);
                     }
 
                     // --- Small Robot Factory Fabrication Bay inside North Side Room ---
@@ -3731,13 +4092,33 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                             appendBBox(SurfaceKind::Default, Vector3{rxCore, fy + 8.2f, fz + 17.3f},
                                        Vector3{1.8f, 9.6f, 0.45f}, facCyan);
                         }
-                        // Flanking spare SR1/SR2 chassis parts crates along the side alcoves
+                        // Flanking spare SR1/SR2 chassis parts crates, hydraulic power packs &
+                        // Operator Upload/Diagnostic Terminal Desk in the West alcove!
                         for (const float cxCrate : {-32.0f, 32.0f}) {
                             appendBBox(SurfaceKind::Metal, Vector3{cxCrate, fy + 1.8f, fz + 8.0f},
                                        Vector3{5.8f, 3.6f, 10.5f}, facSteel);
                             appendBBox(SurfaceKind::Default, Vector3{cxCrate, fy + 3.7f, fz + 8.0f},
                                        Vector3{4.6f, 0.25f, 8.2f}, facAmber);
+                            // Tall diagnostic cabinet & status screen against the outer alcove wall
+                            const float wallSideX = (cxCrate < 0.0f) ? (srMinX + 2.2f) : (srMaxX - 2.2f);
+                            const float faceInX = (cxCrate < 0.0f) ? (srMinX + 3.95f) : (srMaxX - 3.95f);
+                            appendBBox(SurfaceKind::Metal, Vector3{wallSideX, fy + 4.4f, fz - 10.5f},
+                                       Vector3{3.2f, 8.8f, 9.0f}, darkSteel);
+                            appendBBox(SurfaceKind::Default, Vector3{faceInX, fy + 6.4f, fz - 10.5f},
+                                       Vector3{0.16f, 2.4f, 6.2f}, cyanGlow);
                         }
+                        // Operator Upload Workstation Desk tucked in the SW alcove (intro cutscene desk!)
+                        appendBBox(SurfaceKind::Metal, Vector3{-24.5f, fy + 1.25f, zMax + 11.0f},
+                                   Vector3{7.2f, 2.5f, 3.4f}, darkSteel);
+                        appendBBox(SurfaceKind::Metal, Vector3{-24.5f, fy + 3.15f, zMax + 10.2f},
+                                   Vector3{5.2f, 1.45f, 0.45f}, ColorHex(0x161c24));
+                        appendBBox(SurfaceKind::Default, Vector3{-24.5f, fy + 3.15f, zMax + 10.48f},
+                                   Vector3{4.6f, 1.05f, 0.12f}, cyanGlow);
+                        // Overhead hoist carriage directly over player spawn pad
+                        appendBBox(SurfaceKind::Metal, Vector3{0.0f, fy + 13.8f, fz},
+                                   Vector3{4.4f, 1.4f, 3.6f}, facTrim);
+                        appendBBox(SurfaceKind::Default, Vector3{0.0f, fy + 12.9f, fz},
+                                   Vector3{2.8f, 0.25f, 2.4f}, facAmber);
                     }
                 } else {
                     appendBBox(SurfaceKind::Concrete,
@@ -3763,11 +4144,31 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     appendBBox(SurfaceKind::Default,
                                Vector3{rx, gateTopY + 0.7f, gateZ + 1.65f},
                                Vector3{rhw * 2.0f + 1.0f, 0.75f, 0.25f}, stripeCol);
-                    // Heavy flanking armored bunker gate jamb pylons (inner face flush at x = rx +/- rhw).
+                    // Heavy flanking armored bunker gate jamb pylons + hydraulic door-drive pistons
+                    // + glowing status bezel + floor drainage grate at the threshold!
                     for (const float side : {-1.0f, 1.0f}) {
+                        const float px = rx + side * (rhw + 1.2f);
                         appendBBox(SurfaceKind::Metal,
-                                   Vector3{rx + side * (rhw + 1.2f), fy + clearH * 0.5f, gateZ},
+                                   Vector3{px, fy + clearH * 0.5f, gateZ},
                                    Vector3{2.4f, clearH, 3.2f}, armorMid);
+                        // Flared concrete/steel blast buttress flanking the jamb into the hall
+                        appendBBox(SurfaceKind::FacadeTrim,
+                                   Vector3{rx + side * (rhw + 3.1f), fy + 4.8f, gateZ + 1.55f},
+                                   Vector3{1.8f, 9.6f, 2.4f}, armorDark, 0.0f, 0.78f);
+                        // Twin horizontal hydraulic blast-door actuator cylinders above threshold
+                        appendBBox(SurfaceKind::Metal,
+                                   Vector3{rx + side * (rhw + 4.5f), gateTopY + 1.4f, gateZ + 1.65f},
+                                   Vector3{5.2f, 0.95f, 0.95f}, pipeSteel);
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{px, fy + 7.5f, gateZ + 1.68f},
+                                   Vector3{0.28f, 8.5f, 0.16f}, amberGlow);
+                    }
+                    // Heavy steel floor threshold drainage grate right inside the blast doors
+                    appendBTopQuad(SurfaceKind::Metal, rx - rhw, rx + rhw,
+                                   rz1 + 0.1f, rz1 + 2.4f, fy + 0.025f, grateDark);
+                    for (float gx = rx - rhw + 1.2f; gx < rx + rhw - 0.8f; gx += 2.2f) {
+                        appendBTopQuad(SurfaceKind::FacadeTrim, gx, gx + 0.35f,
+                                       rz1 + 0.2f, rz1 + 2.3f, fy + 0.032f, ribCol);
                     }
                 }
 
@@ -3800,18 +4201,36 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     }
                 }
 
-                // Spaced concrete support pillars with chamfered plinth,
-                // hazard safety band, and flared ceiling capital.
+                // Spaced concrete support pillars with heavy steel plinth armor,
+                // corner bumper brackets, double hazard bands, ceiling corbels & junction boxes.
                 const float ps = basement_.pillarSize;
-                for (const Vector3& p : basement_.pillars) {
+                for (size_t pi = 0; pi < basement_.pillars.size(); ++pi) {
+                    const Vector3& p = basement_.pillars[pi];
                     appendBBox(SurfaceKind::Concrete, Vector3{p.x, fy + clearH * 0.5f, p.z},
                                Vector3{ps, clearH, ps}, pillarCol);
-                    appendBBox(SurfaceKind::Concrete, Vector3{p.x, fy + 0.45f, p.z},
-                               Vector3{ps + 0.55f, 0.9f, ps + 0.55f}, ribCol, 0.0f, 0.85f);
-                    appendBBox(SurfaceKind::Concrete, Vector3{p.x, cy - 0.45f, p.z},
-                               Vector3{ps + 0.7f, 0.9f, ps + 0.7f}, ribCol);
-                    appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.0f, p.z},
-                               Vector3{ps + 0.06f, 0.45f, ps + 0.06f}, stripeCol);
+                    appendBBox(SurfaceKind::Metal, Vector3{p.x, fy + 0.65f, p.z},
+                               Vector3{ps + 0.65f, 1.3f, ps + 0.65f}, darkSteel, 0.0f, 0.84f);
+                    appendBBox(SurfaceKind::Metal, Vector3{p.x, cy - 0.65f, p.z},
+                               Vector3{ps + 0.95f, 1.3f, ps + 0.95f}, ribCol);
+                    appendBBox(SurfaceKind::Metal, Vector3{p.x, fy + 11.5f, p.z},
+                               Vector3{ps + 0.28f, 0.55f, ps + 0.28f}, darkSteel);
+                    appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.15f, p.z},
+                               Vector3{ps + 0.08f, 0.42f, ps + 0.08f}, stripeCol);
+                    appendBBox(SurfaceKind::Default, Vector3{p.x, fy + 2.75f, p.z},
+                               Vector3{ps + 0.08f, 0.16f, ps + 0.08f}, amberGlow);
+                    // Vertical steel electrical conduit & breaker box mounted on alternating pillars
+                    if (pi % 2 == 0) {
+                        const float sideSign = (p.x >= 0.0f) ? -1.0f : 1.0f;
+                        appendBBox(SurfaceKind::Metal,
+                                   Vector3{p.x + sideSign * (ps * 0.5f + 0.22f), fy + 4.8f, p.z},
+                                   Vector3{0.44f, 2.2f, 1.35f}, darkSteel);
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{p.x + sideSign * (ps * 0.5f + 0.46f), fy + 5.45f, p.z},
+                                   Vector3{0.08f, 0.26f, 0.55f}, greenGlow);
+                        appendBBox(SurfaceKind::Metal,
+                                   Vector3{p.x + sideSign * (ps * 0.5f + 0.18f), fy + 14.5f, p.z},
+                                   Vector3{0.24f, 17.5f, 0.24f}, pipeSteel);
+                    }
                 }
 
                 // Single sloped asphalt access ramp descending North from (rx, 0, rz0) down to (rx, fy, rz1).
@@ -3869,12 +4288,22 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                 const float underMaxZ = southWallFlushWithDoors ? (rz1 - 1.2f) : (rz1 + 0.8f);
                 const float underLen = underMaxZ - underMinZ;
                 const float underMidZ = (underMinZ + underMaxZ) * 0.5f;
-                appendBBox(SurfaceKind::Concrete,
+                appendBBox(SurfaceKind::IndustrialWall,
                            Vector3{rx - rhw - 0.4f, (cy + fy) * 0.5f, underMidZ},
                            Vector3{0.8f, cy - fy, underLen}, wallCol);
-                appendBBox(SurfaceKind::Concrete,
+                appendBBox(SurfaceKind::IndustrialWall,
                            Vector3{rx + rhw + 0.4f, (cy + fy) * 0.5f, underMidZ},
                            Vector3{0.8f, cy - fy, underLen}, wallCol);
+                // Vertical structural steel rib pilasters & recessed curb strips along the descent ramp walls
+                for (float rpz = rz0 + 8.0f; rpz < rz1 - 6.0f; rpz += 12.0f) {
+                    const float ryWall = basementRampY(rpz);
+                    const float ribH = std::max(2.0f, cy - ryWall);
+                    for (const float side : {-1.0f, 1.0f}) {
+                        appendBBox(SurfaceKind::Metal,
+                                   Vector3{rx + side * (rhw - 0.14f), ryWall + ribH * 0.5f, rpz},
+                                   Vector3{0.34f, ribH, 0.75f}, darkSteel);
+                    }
+                }
                 const float paraLen = (rz1 - rz0) + 0.8f;
                 const float paraMidZ = (rz0 + rz1 + 0.8f) * 0.5f;
                 appendBBox(SurfaceKind::Concrete,

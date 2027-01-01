@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
     // distance, eliminating visor/facade z-fighting) and extend far clip past
     // kVisorGlowRange (1200u).
     rlSetClipPlanes(0.15, 1400.0);
-    SetTargetFPS(60);
+    SetTargetFPS(34);
 
     // Immediately start pure-CPU background prewarm for procedural/CC0 surface
     // textures and .ogg audio clips while the Main Menu / Mech Select renders!
@@ -756,7 +756,9 @@ int main(int argc, char** argv) {
                 !game->allyFactory.isAnyModalOpen() && !game->isSkirmishAllyMenuOpen() &&
                 !game->basementJournal.isModalOpen() &&
                 !game->basementStorage.isModalOpen()) {
-                if (game->mechLoadout.isFactoryTerminalOpen()) {
+                if (game->inventory.isContextMenuOpen()) {
+                    game->inventory.closeContextMenu();
+                } else if (game->mechLoadout.isFactoryTerminalOpen()) {
                     if (game->mechLoadout.isFactoryWarningOpen()) {
                         game->mechLoadout.cancelFactoryWarning();
                     } else if (game->mechLoadout.requestCloseFactoryTerminal()) {
@@ -765,10 +767,13 @@ int main(int argc, char** argv) {
                 } else if (game->mechLoadout.isOpen()) {
                     game->mechLoadout.setOpen(false);
                     game->inventory.setOpen(false);
+                } else if (game->inventory.isOpen()) {
+                    game->inventory.setOpen(false);
                 } else if (game->worldMap.isOpen()) {
                     game->worldMap.setOpen(false);
                 } else {
                     game->input.releasePointerLock();
+                    game->soundSystem.stopAllThrusters();
                     pauseMenu.setRenderScale(game->renderScale3D_, game->autoRenderScale());
                     pauseMenu.openPauseMenu();
                     game->draw(&pauseMenu);

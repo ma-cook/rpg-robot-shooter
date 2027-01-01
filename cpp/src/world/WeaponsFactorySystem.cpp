@@ -1088,22 +1088,83 @@ void WeaponsFactorySystem::addRampedBuildingShell(
                           0.0f, kFloorHeight - kSlabThickness,
                           /*doorX=*/-999.0f, 0.0f, wallCol, trimCol, true);
 
-        // Furnish & light Ground-Floor Extra Room A (South annex room)
+        // Furnish & light Ground-Floor Extra Room A (Tooling & Fabrication Lab)
         const float rmMidX = (inX0 + partX) * 0.5f;
         const float rmAMidZ = (inZ0 + rooms.splitZ) * 0.5f;
         const float rmBMidZ = clipPartForHwy
                                   ? (highwayGapHalfZ + inZ1) * 0.5f
                                   : (rooms.splitZ + inZ1) * 0.5f;
+        const float rmW = (partX - partT * 0.5f) - inX0;
+
+        // Shared annex-room industrial detailing helper (floor grates, doorway hazard mat,
+        // overhead ceiling cross-beams, light fixture shroud, and wall pipe runs).
+        const auto detailAnnexRoom = [&](float zA, float zB, float floorY, float ceilY,
+                                         float doorZ, Color roomAccent) {
+            const float rLen = zB - zA;
+            if (rLen < 12.0f || rmW < 8.0f) return;
+            const float rzMid = (zA + zB) * 0.5f;
+            // Recessed steel perimeter floor trim & doorway threshold hazard mat
+            addDecorBox(Vector3{rmMidX, floorY + 0.09f, rzMid},
+                        Vector3{rmW - 3.6f, 0.025f, rLen - 4.0f},
+                        kFrameSteel, SurfaceKind::IndustrialFloor);
+            if (doorZ > zA + 2.0f && doorZ < zB - 2.0f) {
+                addDecorBox(Vector3{partX - partT * 0.5f - 1.4f, floorY + 0.11f, doorZ},
+                            Vector3{2.2f, 0.025f, kDoorWidth - 0.8f},
+                            kFadedHazard, SurfaceKind::Metal);
+            }
+            // Overhead structural ceiling beams + recessed industrial lamp fixture shroud
+            for (const float frac : {0.25f, 0.50f, 0.75f}) {
+                const float bz = zA + rLen * frac;
+                addDecorBox(Vector3{rmMidX, ceilY - 0.32f, bz},
+                            Vector3{rmW - 0.8f, 0.52f, 0.62f},
+                            kFrameSteel, SurfaceKind::Metal);
+            }
+            addDecorBox(Vector3{rmMidX, ceilY - 0.14f, rzMid},
+                        Vector3{7.4f, 0.24f, 1.35f},
+                        kFrameSteel, SurfaceKind::Metal);
+            addDecorBox(Vector3{rmMidX, ceilY - 0.28f, rzMid},
+                        Vector3{6.5f, 0.18f, 0.82f},
+                        kLampAmber, SurfaceKind::Default, true, 1.45f);
+            // Overhead wall coolant pipe along East interior wall
+            addDecorHorizCyl(Vector3{inX0 + 0.55f, ceilY - 1.8f, rzMid},
+                             Vector3{rLen - 3.0f, 0.42f, 0.42f},
+                             kRustMetal, SurfaceKind::Metal, PI * 0.5f);
+            // Wall-mounted electrical breaker cabinet & telemetry strip near doorway jamb
+            const float cabZ = (doorZ + kDoorWidth * 0.5f + 3.2f < zB - 2.2f)
+                                   ? (doorZ + kDoorWidth * 0.5f + 2.4f)
+                                   : (zA + 3.0f);
+            addDecorBox(Vector3{partX - partT * 0.5f - 0.55f, floorY + 4.4f, cabZ},
+                        Vector3{0.85f, 3.2f, 2.2f}, kFrameSteel, SurfaceKind::Metal);
+            addDecorBox(Vector3{partX - partT * 0.5f - 1.02f, floorY + 5.1f, cabZ},
+                        Vector3{0.12f, 0.75f, 1.5f}, roomAccent, SurfaceKind::Default, true, 1.35f);
+        };
+
+        detailAnnexRoom(inZ0, rooms.splitZ, 0.0f, kFloorHeight - kSlabThickness,
+                        rooms.doorRoom0Z, accentGlow);
         const int benchA = addDestructibleSolid(
             Vector3{inX0 + 1.2f, 0.0f, rmAMidZ - 5.0f},
             Vector3{inX0 + 6.4f, 2.4f, rmAMidZ + 5.0f},
             kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, true);
+        // Multi-tier fabrication workbench: overhead light hood, tool gantry posts, & telemetry screen
         addDecorBox(Vector3{inX0 + 3.8f, 3.3f, rmAMidZ}, Vector3{2.4f, 1.4f, 6.2f},
                     accentGlow, SurfaceKind::Default, true, 1.35f, 0, 0, 0, 1.0f, benchA);
-        addDecorBox(Vector3{rmMidX, kFloorHeight - kSlabThickness - 0.18f, rmAMidZ},
-                    Vector3{6.5f, 0.22f, 0.85f}, kLampAmber, SurfaceKind::Default, true, 1.4f);
+        for (const float pz : {-4.4f, 4.4f}) {
+            addDecorBox(Vector3{inX0 + 2.0f, 4.6f, rmAMidZ + pz},
+                        Vector3{0.45f, 4.8f, 0.45f}, kFrameSteel, SurfaceKind::Metal,
+                        false, 1.0f, 0, 0, 0, 1.0f, benchA);
+        }
+        addDecorBox(Vector3{inX0 + 3.4f, 6.8f, rmAMidZ}, Vector3{3.6f, 0.55f, 9.6f},
+                    kDarkRust, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, benchA);
+        // Corner steel parts locker tucked against South partition wall (clear of crate & patrol)
+        addDecorBox(Vector3{inX0 + 3.2f, 3.2f, inZ0 + 1.4f},
+                    Vector3{4.6f, 6.4f, 2.2f}, kFrameSteel, SurfaceKind::Metal);
+        addDecorBox(Vector3{inX0 + 3.2f, 5.4f, inZ0 + 2.58f},
+                    Vector3{3.4f, 0.28f, 0.14f}, kFadedHazard, SurfaceKind::Default, true, 1.25f);
 
-        // Furnish & light Ground-Floor Extra Room B (North annex room)
+        // Furnish & light Ground-Floor Extra Room B (Quality Control & Ordnance Storage)
+        const float rmBZ0 = clipPartForHwy ? highwayGapHalfZ : rooms.splitZ;
+        detailAnnexRoom(rmBZ0, inZ1, 0.0f, kFloorHeight - kSlabThickness,
+                        rooms.doorRoom1Z, kTestCyan);
         const float benchBHalfZ = clipPartForHwy ? 3.8f : 5.5f;
         const int benchB = addDestructibleSolid(
             Vector3{inX0 + 1.2f, 0.0f, rmBMidZ - benchBHalfZ},
@@ -1111,10 +1172,19 @@ void WeaponsFactorySystem::addRampedBuildingShell(
             kDarkRust, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, true);
         addDecorBox(Vector3{inX0 + 3.8f, 3.6f, rmBMidZ}, Vector3{2.2f, 1.2f, benchBHalfZ * 1.25f},
                     kTestCyan, SurfaceKind::Default, true, 1.35f, 0, 0, 0, 1.0f, benchB);
-        addDecorBox(Vector3{rmMidX, kFloorHeight - kSlabThickness - 0.18f, rmBMidZ},
-                    Vector3{6.5f, 0.22f, 0.85f}, kLampAmber, SurfaceKind::Default, true, 1.4f);
+        // Wall-mounted 3-shelf ordnance parts rack tucked against North wall (clear of crates!)
+        addDecorBox(Vector3{rmMidX, 3.6f, inZ1 - 1.3f}, Vector3{9.2f, 7.2f, 1.8f},
+                    kFrameSteel, SurfaceKind::Metal);
+        for (const float sy : {1.8f, 4.0f, 6.2f}) {
+            addDecorBox(Vector3{rmMidX, sy, inZ1 - 1.5f}, Vector3{8.6f, 0.24f, 1.6f},
+                        kFadedHazard, SurfaceKind::Metal);
+            addDecorBox(Vector3{rmMidX - 2.2f, sy + 0.65f, inZ1 - 1.4f},
+                        Vector3{2.8f, 1.0f, 1.2f}, kWeatheredSteel, SurfaceKind::Metal);
+            addDecorBox(Vector3{rmMidX + 2.2f, sy + 0.65f, inZ1 - 1.4f},
+                        Vector3{2.6f, 1.0f, 1.2f}, kRustMetal, SurfaceKind::Metal);
+        }
 
-        // 2nd Floor (Floor 1): 1 Extra Room in the East annex (y = 13..26)
+        // 2nd Floor (Floor 1): 1 Extra Room in the East annex (Foreman Control & Telemetry Office)
         const float f1Bot = kFloorHeight;
         const float f1Top = kFloorHeight * 2.0f - kSlabThickness;
         addPartitionWallZ(partX, partT, rooms.floor1Z0, rooms.floor1Z1, f1Bot, f1Top,
@@ -1128,29 +1198,50 @@ void WeaponsFactorySystem::addRampedBuildingShell(
                               -999.0f, 0.0f, wallCol, trimCol, false);
         }
         const float rm1MidZ = (rooms.floor1Z0 + rooms.floor1Z1) * 0.5f;
+        detailAnnexRoom(rooms.floor1Z0, rooms.floor1Z1, f1Bot, f1Top,
+                        rooms.doorFloor1Z, accentGlow);
         const int console1 = addDestructibleSolid(
-            Vector3{inX0 + 1.4f, f1Bot, rm1MidZ - 6.0f},
-            Vector3{inX0 + 6.8f, f1Bot + 2.8f, rm1MidZ + 6.0f},
+            Vector3{inX0 + 1.4f, f1Bot, rm1MidZ - 6.5f},
+            Vector3{inX0 + 6.8f, f1Bot + 2.8f, rm1MidZ + 6.5f},
             kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, false);
-        addDecorBox(Vector3{inX0 + 4.2f, f1Bot + 3.9f, rm1MidZ},
-                    Vector3{1.8f, 2.0f, 8.2f}, accentGlow, SurfaceKind::Default,
-                    true, 1.45f, 0, 0, 0, 1.0f, console1);
-        addDecorBox(Vector3{rmMidX, f1Top - 0.18f, rm1MidZ},
-                    Vector3{7.0f, 0.22f, 0.9f}, kLampAmber, SurfaceKind::Default, true, 1.4f);
+        // 3-panel angled supervisory monitor bank + overhead cable conduit + corner server racks
+        for (int m = -1; m <= 1; ++m) {
+            const float mz = rm1MidZ + static_cast<float>(m) * 4.0f;
+            addDecorBox(Vector3{inX0 + 3.4f, f1Bot + 4.3f, mz},
+                        Vector3{0.55f, 2.3f, 3.4f}, kFrameSteel, SurfaceKind::Metal,
+                        false, 1.0f, 0, 0, 0.14f, 1.0f, console1);
+            addDecorBox(Vector3{inX0 + 3.74f, f1Bot + 4.3f, mz},
+                        Vector3{0.14f, 1.75f, 2.8f},
+                        (m == 0) ? accentGlow : kTestCyan,
+                        SurfaceKind::Default, true, 1.45f, 0, 0, 0.14f, 1.0f, console1);
+        }
+        addDecorBox(Vector3{inX0 + 5.2f, f1Bot + 2.95f, rm1MidZ},
+                    Vector3{2.4f, 0.28f, 11.4f}, kFrameSteel, SurfaceKind::Metal,
+                    false, 1.0f, 0, 0, -0.35f, 1.0f, console1);
+        for (const float sz : {rooms.floor1Z0 + 2.6f, rooms.floor1Z1 - 2.6f}) {
+            addDecorBox(Vector3{inX0 + 2.4f, f1Bot + 4.2f, sz},
+                        Vector3{2.6f, 8.4f, 3.2f}, kFrameSteel, SurfaceKind::Metal);
+            addDecorBox(Vector3{inX0 + 3.76f, f1Bot + 5.8f, sz},
+                        Vector3{0.14f, 3.6f, 1.8f}, kTestCyan, SurfaceKind::Default, true, 1.3f);
+        }
 
         if (lighting != nullptr) {
             const int lid0 = lighting->registerPointLight(
                 Vector3{rmMidX, kFloorHeight - 2.4f, rmAMidZ},
-                Vector3{1.0f, 0.78f, 0.48f}, 1.9f, 34.0f, false, 0, true);
+                Vector3{1.0f, 0.78f, 0.48f}, 2.1f, 36.0f, false, 0, true);
             if (lid0 >= 0) lightIds_.push_back(lid0);
+            const int lidB = lighting->registerPointLight(
+                Vector3{rmMidX, kFloorHeight - 2.4f, rmBMidZ},
+                Vector3{0.88f, 0.92f, 1.0f}, 2.0f, 36.0f, false, 0, true);
+            if (lidB >= 0) lightIds_.push_back(lidB);
             const int lid1 = lighting->registerPointLight(
                 Vector3{rmMidX, f1Bot + kFloorHeight - 2.4f, rm1MidZ},
-                Vector3{0.82f, 0.92f, 1.0f}, 1.9f, 36.0f, false, 0, true);
+                Vector3{0.82f, 0.92f, 1.0f}, 2.1f, 38.0f, false, 0, true);
             if (lid1 >= 0) lightIds_.push_back(lid1);
         }
     }
 
-    // --- 3. Register & render wide 9.0u unobstructed interior ramps ---
+    // --- 3. Register & render wide 9.0u unobstructed interior ramps with steel stringers ---
     for (const RampSlab& r : bldRamps) {
         ramps_.push_back(r);
         const float zMin = std::min(r.zStart, r.zEnd);
@@ -1166,9 +1257,13 @@ void WeaponsFactorySystem::addRampedBuildingShell(
         addDecorBox(mid, Vector3{r.xMax - r.xMin, thick, len}, kRampConcrete,
                     SurfaceKind::IndustrialFloor, false, 1.0f, 0.0f, pitch);
         for (const float ex : {r.xMin + 0.3f, r.xMax - 0.3f}) {
-            addDecorBox(Vector3{ex, mid.y + thick * 0.52f, mid.z},
-                        Vector3{0.24f, 0.12f, len * 0.96f},
-                        kFadedHazard, SurfaceKind::Default, true, 1.15f, 0.0f, pitch);
+            // Heavy steel side stringer curb + illuminated amber safety rail strip
+            addDecorBox(Vector3{ex, mid.y + 0.15f, mid.z},
+                        Vector3{0.42f, thick + 0.45f, len},
+                        kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, pitch);
+            addDecorBox(Vector3{ex, mid.y + thick * 0.58f, mid.z},
+                        Vector3{0.22f, 0.14f, len * 0.96f},
+                        kFadedHazard, SurfaceKind::Default, true, 1.2f, 0.0f, pitch);
         }
     }
 
@@ -1224,18 +1319,45 @@ void WeaponsFactorySystem::addRampedBuildingShell(
                                  40.0f, false, false, false);
         }
 
-        // Overhead steel ceiling I-beams & industrial fluorescent strip beneath slab.
+        // Overhead steel ceiling I-beams, galvanized HVAC ventilation ducts,
+        // recessed industrial light shrouds & upper-floor safety aisle lines!
+        const float hallSpanX = (inX1 - rooms.annexX1) - 1.2f;
         for (float bz = inZ0 + 14.0f; bz <= inZ1 - 14.0f; bz += 18.0f) {
             if (level == 1 && highwayGapHalfZ > 0.5f && std::fabs(bz) < highwayGapHalfZ + 2.5f) {
                 continue;
             }
-            addDecorBox(Vector3{hallMidX, yBot - 0.32f, bz},
-                        Vector3{(inX1 - rooms.annexX1) - 1.2f, 0.55f, 0.72f},
+            addDecorBox(Vector3{hallMidX, yBot - 0.34f, bz},
+                        Vector3{hallSpanX, 0.60f, 0.76f},
                         kFrameSteel, SurfaceKind::Metal);
         }
-        addDecorBox(Vector3{hallMidX, yBot - 0.16f, midZ},
-                    Vector3{(inX1 - rooms.annexX1) * 0.46f, 0.22f, 0.9f},
-                    kLampAmber, SurfaceKind::Default, true, 1.35f);
+        // Longitudinal ceiling HVAC duct & dual recessed ceiling light fixtures per floor
+        if (!(level == 1 && highwayGapHalfZ > 0.5f)) {
+            addDecorBox(Vector3{inX1 - 3.6f, yBot - 0.95f, midZ},
+                        Vector3{1.9f, 1.1f, (inZ1 - inZ0) - 14.0f},
+                        kWeatheredSteel, SurfaceKind::Metal);
+            for (const float fz : {inZ0 + (inZ1 - inZ0) * 0.30f, inZ0 + (inZ1 - inZ0) * 0.70f}) {
+                addDecorBox(Vector3{hallMidX, yBot - 0.14f, fz},
+                            Vector3{hallSpanX * 0.44f, 0.22f, 1.35f},
+                            kFrameSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{hallMidX, yBot - 0.28f, fz},
+                            Vector3{hallSpanX * 0.40f, 0.18f, 0.80f},
+                            kLampAmber, SurfaceKind::Default, true, 1.4f);
+            }
+            // Upper-floor yellow safety walkway edge strips
+            addDecorBox(Vector3{hallMidX - std::min(hallSpanX * 0.32f, 10.5f), yTop + 0.03f, midZ},
+                        Vector3{0.28f, 0.02f, (inZ1 - inZ0) - 16.0f},
+                        kFadedHazard, SurfaceKind::Metal);
+        } else {
+            // Rocket Foundry Floor 1 split around highway tunnel: lights on South & North wings
+            for (const float fz : {inZ0 + 26.0f, inZ0 + 58.0f, inZ1 - 12.0f}) {
+                addDecorBox(Vector3{hallMidX, yBot - 0.14f, fz},
+                            Vector3{hallSpanX * 0.42f, 0.22f, 1.35f},
+                            kFrameSteel, SurfaceKind::Metal);
+                addDecorBox(Vector3{hallMidX, yBot - 0.28f, fz},
+                            Vector3{hallSpanX * 0.38f, 0.18f, 0.80f},
+                            kLampAmber, SurfaceKind::Default, true, 1.4f);
+            }
+        }
     }
 
     // --- 5. Destructible weathered corrugated roof + HVAC units & cylindrical vents ---
@@ -1314,6 +1436,28 @@ void WeaponsFactorySystem::buildHandgunPlant(LightingSystem* lighting) {
         kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, true);
     addDecorBox(Vector3{-244.0f, 2.35f, -90.0f}, Vector3{5.8f, 0.25f, 34.0f},
                 kDarkRust, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pConv);
+    // Conveyor side guide rails & end-of-line CNC operator terminal kiosk
+    for (const float rx : {-247.3f, -240.7f}) {
+        addDecorBox(Vector3{rx, 2.55f, -90.0f}, Vector3{0.35f, 0.55f, 35.0f},
+                    kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pConv);
+    }
+    addDecorBox(Vector3{-244.0f, 3.6f, -73.0f}, Vector3{4.6f, 2.6f, 1.4f},
+                kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pConv);
+    addDecorBox(Vector3{-244.0f, 3.9f, -72.22f}, Vector3{3.6f, 1.4f, 0.16f},
+                kTestCyan, SurfaceKind::Default, true, 1.5f, 0, 0, 0, 1.0f, pConv);
+    // 3 overhead robotic micro-welding gantry arches straddling the pistol conveyor!
+    for (const float gz : {-102.0f, -90.0f, -78.0f}) {
+        for (const float gx : {-247.6f, -240.4f}) {
+            addDecorBox(Vector3{gx, 5.2f, gz}, Vector3{0.75f, 6.4f, 0.85f},
+                        kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pConv);
+        }
+        addDecorBox(Vector3{-244.0f, 8.2f, gz}, Vector3{8.2f, 0.85f, 1.15f},
+                    kRustMetal, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pConv);
+        addDecorBox(Vector3{-244.0f, 6.5f, gz}, Vector3{0.65f, 2.5f, 0.65f},
+                    kWeatheredSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pConv);
+        addDecorBox(Vector3{-244.0f, 5.1f, gz}, Vector3{0.48f, 0.42f, 0.48f},
+                    kTestCyan, SurfaceKind::Default, true, 1.65f, 0, 0, 0, 1.0f, pConv);
+    }
     for (int p = 0; p < 5; ++p) {
         const float pz = -103.0f + static_cast<float>(p) * 6.5f;
         addDecorBox(Vector3{-244.0f, 3.05f, pz - 0.8f}, Vector3{0.75f, 1.3f, 0.85f},
@@ -1323,18 +1467,33 @@ void WeaponsFactorySystem::buildHandgunPlant(LightingSystem* lighting) {
         addDecorBox(Vector3{-244.0f, 3.85f, pz + 1.0f}, Vector3{0.92f, 0.22f, 2.1f},
                     kTestCyan, SurfaceKind::Default, true, 1.4f, 0, 0, 0, 1.0f, pConv);
     }
-    addDecorBox(Vector3{-244.0f, 8.6f, -90.0f}, Vector3{1.4f, 0.9f, 34.0f},
+    addDecorBox(Vector3{-244.0f, 8.9f, -90.0f}, Vector3{1.4f, 0.9f, 34.0f},
                 kRustMetal, SurfaceKind::Metal);
 
-    // Floor 1 (y = 13.0): Handgun ballistic test bench in Main Hall
+    // Floor 1 (y = 13.0): Handgun ballistic test range bench with armored target hood
+    // & twin laser-chronograph sensor arches!
     const float f1 = kFloorHeight;
     const int pBench1 = addDestructibleSolid(
         Vector3{-248.0f, f1, -104.0f}, Vector3{-240.0f, f1 + 2.4f, -78.0f},
         kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, false);
-    addDecorBox(Vector3{-244.0f, f1 + 3.4f, -102.0f}, Vector3{4.6f, 2.2f, 0.5f},
+    addDecorBox(Vector3{-244.0f, f1 + 4.4f, -102.6f}, Vector3{6.4f, 4.2f, 2.4f},
+                kDarkRust, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 0.90f, pBench1);
+    addDecorBox(Vector3{-244.0f, f1 + 4.2f, -101.3f}, Vector3{4.6f, 2.4f, 0.35f},
                 kTestCyan, SurfaceKind::Default, true, 1.5f, 0, 0, 0, 1.0f, pBench1);
+    for (const float cz : {-94.0f, -84.0f}) {
+        addDecorBox(Vector3{-244.0f, f1 + 5.2f, cz}, Vector3{5.8f, 0.55f, 0.65f},
+                    kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pBench1);
+        for (const float cx : {-246.8f, -241.2f}) {
+            addDecorBox(Vector3{cx, f1 + 3.8f, cz}, Vector3{0.45f, 2.8f, 0.55f},
+                        kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pBench1);
+        }
+        addDecorBox(Vector3{-244.0f, f1 + 4.85f, cz}, Vector3{4.2f, 0.16f, 0.16f},
+                    kTestCyan, SurfaceKind::Default, true, 1.4f, 0, 0, 0, 1.0f, pBench1);
+    }
 
-    // Exterior pistol silhouette emblem mounted on West facade!
+    // Exterior pistol silhouette emblem mounted on dark riveted steel signboard backing!
+    addDecorBox(Vector3{x1 + 0.24f, 18.2f, -89.0f}, Vector3{0.28f, 7.6f, 16.4f},
+                kFrameSteel, SurfaceKind::FacadeTrim);
     addDecorBox(Vector3{x1 + 0.45f, 19.2f, -89.0f}, Vector3{0.45f, 2.4f, 12.0f},
                 kWeatheredSteel, SurfaceKind::Metal);
     addDecorBox(Vector3{x1 + 0.45f, 16.5f, -92.5f}, Vector3{0.45f, 3.6f, 3.2f},
@@ -1374,12 +1533,24 @@ void WeaponsFactorySystem::buildRifleArsenal(LightingSystem* lighting) {
                            /*doorWestZ=*/79.0f,
                            kWornConcrete, kWeatheredSteel, kGrimeFloor, kTestCyan, lighting);
 
-    // Ground floor: long-barrel boring lathe bench in Main Hall
+    // Ground floor: long-barrel boring lathe bench with headstocks, overhead hoist rail & coolant tanks
     const int pLathe = addDestructibleSolid(
         Vector3{-250.0f, 0.0f, 52.0f}, Vector3{-241.0f, 2.4f, 104.0f},
         kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, true);
+    for (const float lx : {-249.4f, -241.6f}) {
+        addDecorBox(Vector3{lx, 2.65f, 78.0f}, Vector3{0.45f, 0.55f, 51.0f},
+                    kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pLathe);
+    }
+    // Overhead barrel-hoist monorail beam + pulley carriage spanning above the lathe
+    addDecorBox(Vector3{-245.5f, 9.4f, 78.0f}, Vector3{1.3f, 0.95f, 50.0f},
+                kRustMetal, SurfaceKind::Metal);
+    addDecorBox(Vector3{-245.5f, 8.3f, 76.0f}, Vector3{2.4f, 1.3f, 3.2f},
+                kFrameSteel, SurfaceKind::Metal);
     for (int r = 0; r < 3; ++r) {
         const float rz = 60.0f + static_cast<float>(r) * 16.0f;
+        // Heavy spindle headstock + tailstock clamp + overhead coolant hood
+        addDecorBox(Vector3{-245.5f, 3.8f, rz - 4.8f}, Vector3{4.6f, 3.0f, 2.2f},
+                    kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pLathe);
         addDecorBox(Vector3{-245.5f, 3.3f, rz - 2.6f}, Vector3{1.1f, 1.5f, 3.4f},
                     kDarkRust, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pLathe);
         addDecorBox(Vector3{-245.5f, 3.6f, rz + 2.2f}, Vector3{0.75f, 0.9f, 7.6f},
@@ -1390,27 +1561,49 @@ void WeaponsFactorySystem::buildRifleArsenal(LightingSystem* lighting) {
                     kTestCyan, SurfaceKind::Default, true, 1.6f, 0, 0, 0, 1.0f, pLathe);
     }
 
-    // Floor 1 (y = 13.0): Plasma-coil barrel calibration rig
+    // Floor 1 (y = 13.0): Plasma-coil barrel calibration rig with copper busbars & capacitor banks
     const float f1 = kFloorHeight;
     const int pCal = addDestructibleSolid(
         Vector3{-250.0f, f1, 58.0f}, Vector3{-241.0f, f1 + 2.6f, 94.0f},
         kDarkRust, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, false);
+    for (const float bx : {-248.2f, -242.8f}) {
+        addDecorHorizCyl(Vector3{bx, f1 + 5.6f, 76.0f}, Vector3{30.0f, 0.45f, 0.45f},
+                         kRustMetal, SurfaceKind::Metal, PI * 0.5f, pCal);
+    }
     for (const float cz : {64.0f, 76.0f, 88.0f}) {
         addDecorBox(Vector3{-245.5f, f1 + 4.4f, cz}, Vector3{5.0f, 3.6f, 0.9f},
                     kWeatheredSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pCal);
         addDecorBox(Vector3{-245.5f, f1 + 4.4f, cz}, Vector3{3.2f, 1.8f, 1.05f},
                     kTestCyan, SurfaceKind::Default, true, 1.5f, 0, 0, 0, 1.0f, pCal);
     }
+    addDecorBox(Vector3{-245.5f, f1 + 4.2f, 93.0f}, Vector3{6.4f, 3.2f, 1.8f},
+                kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pCal);
+    addDecorBox(Vector3{-245.5f, f1 + 4.5f, 93.96f}, Vector3{4.2f, 1.4f, 0.16f},
+                kLampAmber, SurfaceKind::Default, true, 1.45f, 0, 0, 0, 1.0f, pCal);
 
-    // Floor 2 (y = 26.0): Upper rifle storage racks
+    // Floor 2 (y = 26.0): Multi-tier upper rifle storage racks with racked glowing rifle barrels
     const float f2 = kFloorHeight * 2.0f;
     const int pRack = addDestructibleSolid(
         Vector3{-250.0f, f2, 62.0f}, Vector3{-241.0f, f2 + 3.2f, 92.0f},
         kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, false);
-    addDecorBox(Vector3{-245.5f, f2 + 3.6f, 77.0f}, Vector3{1.2f, 0.8f, 22.0f},
-                kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pRack);
+    for (const float ry : {f2 + 4.6f, f2 + 6.4f}) {
+        addDecorBox(Vector3{-245.5f, ry, 77.0f}, Vector3{6.2f, 0.35f, 27.0f},
+                    kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pRack);
+        for (const float rx : {-247.4f, -243.6f}) {
+            addDecorBox(Vector3{rx, ry + 0.52f, 77.0f}, Vector3{0.55f, 0.55f, 23.0f},
+                        kTestCyan, SurfaceKind::Default, true, 1.25f, 0, 0, 0, 1.0f, pRack);
+        }
+    }
+    for (const float pz : {64.0f, 77.0f, 90.0f}) {
+        for (const float px : {-248.6f, -242.4f}) {
+            addDecorBox(Vector3{px, f2 + 5.2f, pz}, Vector3{0.55f, 4.4f, 0.55f},
+                        kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pRack);
+        }
+    }
 
-    // Exterior giant rifle relief sign mounted on West facade!
+    // Exterior giant rifle relief sign mounted on riveted steel backing plate!
+    addDecorBox(Vector3{x1 + 0.24f, 27.6f, 79.0f}, Vector3{0.28f, 6.8f, 32.0f},
+                kFrameSteel, SurfaceKind::FacadeTrim);
     addDecorBox(Vector3{x1 + 0.45f, 28.0f, 79.0f}, Vector3{0.45f, 2.2f, 28.0f},
                 kWeatheredSteel, SurfaceKind::Metal);
     addDecorBox(Vector3{x1 + 0.45f, 26.0f, 70.0f}, Vector3{0.45f, 3.2f, 6.2f},
@@ -1453,10 +1646,14 @@ void WeaponsFactorySystem::buildRocketFoundry(LightingSystem* lighting) {
                            kCrackedConcrete, kRustMetal, kGrimeFloor, kRocketOrange,
                            lighting, /*highwayGapHalfZ=*/11.2f);
 
-    // Ground floor: Heavy ordnance conveyor & warhead assembly cradles in Main Hall
+    // Ground floor: Heavy ordnance conveyor, warhead assembly cradles & overhead bridge crane!
     const int pOrd = addDestructibleSolid(
         Vector3{-355.0f, 0.0f, -96.0f}, Vector3{-341.0f, 2.8f, -24.0f},
         kDarkRust, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth * 1.3f, true);
+    for (const float ox : {-354.5f, -341.5f}) {
+        addDecorBox(Vector3{ox, 3.05f, -60.0f}, Vector3{0.55f, 0.65f, 71.0f},
+                    kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pOrd);
+    }
     for (int m = 0; m < 5; ++m) {
         const float mz = -88.0f + static_cast<float>(m) * 14.0f;
         addDecorBox(Vector3{-348.0f, 4.4f, mz}, Vector3{3.6f, 3.2f, 7.2f},
@@ -1465,29 +1662,55 @@ void WeaponsFactorySystem::buildRocketFoundry(LightingSystem* lighting) {
                     kRocketOrange, SurfaceKind::Default, true, 1.55f, 0, 0, 0, 1.0f, pOrd);
         addDecorBox(Vector3{-348.0f, 4.4f, mz - 1.5f}, Vector3{3.8f, 3.4f, 1.1f},
                     kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pOrd);
+        // Twin flanking hydraulic warhead clamping jaws on every second cradle
+        if (m % 2 == 0) {
+            for (const float side : {-1.0f, 1.0f}) {
+                addDecorBox(Vector3{-348.0f + side * 4.4f, 4.6f, mz},
+                            Vector3{1.1f, 3.6f, 1.4f}, kFrameSteel, SurfaceKind::Metal,
+                            false, 1.0f, 0, 0, side * 0.25f, 1.0f, pOrd);
+            }
+        }
     }
+    // Overhead heavy yellow bridge-crane girder + central hoist winch carriage
     addDecorBox(Vector3{-348.0f, 10.6f, -60.0f}, Vector3{44.0f, 1.4f, 3.2f},
                 kFadedHazard, SurfaceKind::Metal);
+    addDecorBox(Vector3{-348.0f, 9.3f, -60.0f}, Vector3{5.4f, 1.8f, 4.4f},
+                kFrameSteel, SurfaceKind::Metal);
+    addDecorBox(Vector3{-348.0f, 8.2f, -60.0f}, Vector3{3.4f, 0.30f, 2.6f},
+                kRocketOrange, SurfaceKind::Default, true, 1.4f);
 
-    // Floor 1 (y = 13.0): Cylindrical propellant mixing vats & furnace core
+    // Floor 1 (y = 13.0): Cylindrical propellant mixing vats, overhead pipe manifolds & exhaust hoods
     const float f1 = kFloorHeight;
     const int pVats = addDestructibleSolid(
         Vector3{-355.0f, f1, -88.0f}, Vector3{-341.0f, f1 + 4.2f, -34.0f},
         kRustMetal, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, false);
+    addDecorHorizCyl(Vector3{-348.0f, f1 + 9.4f, -61.0f}, Vector3{42.0f, 1.1f, 1.1f},
+                     kFrameSteel, SurfaceKind::Metal, PI * 0.5f, pVats);
     for (const float vz : {-78.0f, -61.0f, -44.0f}) {
         addDecorPrism(Vector3{-348.0f, f1 + 6.4f, vz}, Vector3{5.2f, 4.8f, 5.2f},
                       kWeatheredSteel, SurfaceKind::FacadeTrim, 0.88f, 0.0f, pVats);
         addDecorBox(Vector3{-348.0f, f1 + 5.8f, vz}, Vector3{5.0f, 0.7f, 5.0f},
                     kFurnaceRed, SurfaceKind::Default, true, 1.6f, 0, 0, 0, 1.0f, pVats);
+        // Overhead conical exhaust riser venting propellant fumes into ceiling manifold
+        addDecorPrism(Vector3{-348.0f, f1 + 10.6f, vz}, Vector3{3.2f, 3.4f, 3.2f},
+                      kDarkRust, SurfaceKind::Metal, 0.65f, 0.0f, pVats);
     }
 
-    // Floor 2 (y = 26.0): Rocket pod staging cradles & guidance test rack
+    // Floor 2 (y = 26.0): 3 angled 4-tube rocket pod staging cradles & guidance test tower
     const float f2 = kFloorHeight * 2.0f;
     const int pStage = addDestructibleSolid(
         Vector3{-355.0f, f2, -84.0f}, Vector3{-341.0f, f2 + 3.0f, -36.0f},
         kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, kEquipPieceHealth, false);
-    addDecorBox(Vector3{-348.0f, f2 + 4.2f, -60.0f}, Vector3{3.8f, 2.2f, 26.0f},
-                kRocketOrange, SurfaceKind::Default, true, 1.45f, 0, 0, 0, 1.0f, pStage);
+    for (const float pz : {-76.0f, -60.0f, -44.0f}) {
+        addDecorBox(Vector3{-348.0f, f2 + 4.8f, pz}, Vector3{5.2f, 3.4f, 7.6f},
+                    kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0.0f, -0.18f, 0.0f, 1.0f, pStage);
+        addDecorBox(Vector3{-348.0f, f2 + 5.3f, pz + 3.9f}, Vector3{4.2f, 2.4f, 0.35f},
+                    kRocketOrange, SurfaceKind::Default, true, 1.55f, 0.0f, -0.18f, 0.0f, 1.0f, pStage);
+    }
+    addDecorBox(Vector3{-348.0f, f2 + 5.4f, -82.0f}, Vector3{6.4f, 4.8f, 2.2f},
+                kDarkRust, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, pStage);
+    addDecorBox(Vector3{-348.0f, f2 + 6.0f, -80.82f}, Vector3{4.6f, 2.2f, 0.16f},
+                kTestCyan, SurfaceKind::Default, true, 1.45f, 0, 0, 0, 1.0f, pStage);
 
     // 3 towering 8-sided tapered foundry smokestacks atop the roof (y = 56u)
     const float totalH = 3.0f * kFloorHeight;
@@ -1503,7 +1726,9 @@ void WeaponsFactorySystem::buildRocketFoundry(LightingSystem* lighting) {
                     kFurnaceRed, SurfaceKind::Default, true, 1.85f);
     }
 
-    // Exterior giant rocket-pod relief sign on West facade facing central yard!
+    // Exterior giant 4-cell rocket-pod relief sign mounted on riveted steel backing!
+    addDecorBox(Vector3{x1 + 0.24f, 28.0f, -47.0f}, Vector3{0.28f, 8.6f, 29.0f},
+                kFrameSteel, SurfaceKind::FacadeTrim);
     addDecorBox(Vector3{x1 + 0.45f, 28.0f, -49.0f}, Vector3{0.55f, 5.2f, 22.0f},
                 kWeatheredSteel, SurfaceKind::FacadeTrim);
     addDecorBox(Vector3{x1 + 0.70f, 28.0f, -36.5f}, Vector3{0.45f, 3.8f, 4.8f},
@@ -1512,7 +1737,7 @@ void WeaponsFactorySystem::buildRocketFoundry(LightingSystem* lighting) {
 
 void WeaponsFactorySystem::buildExteriorYardDetails(LightingSystem* /*lighting*/) {
     // Northwest exterior propellant silo yard (x in [-410, -322], z in [+56, +132]):
-    // 3 destructible 8-sided cylindrical domed propellant silos + catwalk + feed pipes
+    // 3 destructible 8-sided cylindrical domed propellant silos + ladders + catwalk + feed pipes
     for (int i = 0; i < 3; ++i) {
         const float sx = -396.0f + static_cast<float>(i) * 24.0f;
         const int sid = addDestructibleSolid(
@@ -1524,21 +1749,36 @@ void WeaponsFactorySystem::buildExteriorYardDetails(LightingSystem* /*lighting*/
                       kFadedHazard, SurfaceKind::Metal, 1.0f, 0.0f, sid);
         addDecorPrism(Vector3{sx, 19.6f, 86.8f}, Vector3{10.8f, 3.4f, 10.8f},
                       kDarkRust, SurfaceKind::Metal, 0.34f, 0.0f, sid);
+        // Vertical exterior inspection ladder & top pressure-relief vent cap
+        addDecorBox(Vector3{sx, 9.2f, 92.65f}, Vector3{0.95f, 17.6f, 0.32f},
+                    kFrameSteel, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, sid);
+        addDecorPrism(Vector3{sx, 21.8f, 86.8f}, Vector3{2.4f, 1.6f, 2.4f},
+                      kWeatheredSteel, SurfaceKind::Metal, 0.80f, 0.0f, sid);
     }
     addDecorBox(Vector3{-372.0f, 18.2f, 86.8f}, Vector3{52.0f, 0.6f, 2.4f},
                 kWeatheredSteel, SurfaceKind::Metal);
-    addDecorBox(Vector3{-372.0f, 13.5f, 60.0f}, Vector3{2.4f, 2.4f, 52.0f},
-                kDarkRust, SurfaceKind::Metal);
+    addDecorBox(Vector3{-372.0f, 19.5f, 88.0f}, Vector3{52.0f, 0.24f, 0.24f},
+                kFadedHazard, SurfaceKind::Metal);
+    addDecorBox(Vector3{-372.0f, 19.5f, 85.6f}, Vector3{52.0f, 0.24f, 0.24f},
+                kFadedHazard, SurfaceKind::Metal);
+    addDecorHorizCyl(Vector3{-372.0f, 13.5f, 60.0f}, Vector3{52.0f, 2.4f, 2.4f},
+                     kDarkRust, SurfaceKind::Metal, PI * 0.5f);
     for (const float pz : {46.0f, 60.0f, 74.0f}) {
         addDecorPrism(Vector3{-372.0f, 6.75f, pz}, Vector3{1.1f, 13.5f, 1.1f},
                       kWeatheredSteel, SurfaceKind::Metal, 0.85f);
     }
 
-    // Destructible weathered weapon-crate stacks & containers in the yard.
-    addDestructibleSolid(Vector3{-310.0f, 0.0f, -124.0f}, Vector3{-300.0f, 3.6f, -110.0f},
-                         kRustMetal, SurfaceKind::Metal, PieceType::Container, 45.0f, true);
-    addDestructibleSolid(Vector3{-310.0f, 0.0f, 108.0f}, Vector3{-302.0f, 3.4f, 124.0f},
-                         kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, 45.0f, true);
+    // Destructible weathered weapon-crate stacks with steel pallets & amber banding straps.
+    const int stA = addDestructibleSolid(
+        Vector3{-310.0f, 0.0f, -124.0f}, Vector3{-300.0f, 3.6f, -110.0f},
+        kRustMetal, SurfaceKind::Metal, PieceType::Container, 45.0f, true);
+    addDecorBox(Vector3{-305.0f, 1.8f, -117.0f}, Vector3{10.4f, 0.35f, 14.4f},
+                kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, stA);
+    const int stB = addDestructibleSolid(
+        Vector3{-310.0f, 0.0f, 108.0f}, Vector3{-302.0f, 3.4f, 124.0f},
+        kWeatheredSteel, SurfaceKind::Metal, PieceType::Container, 45.0f, true);
+    addDecorBox(Vector3{-306.0f, 1.7f, 116.0f}, Vector3{8.4f, 0.35f, 16.4f},
+                kFadedHazard, SurfaceKind::Metal, false, 1.0f, 0, 0, 0, 1.0f, stB);
 }
 
 void WeaponsFactorySystem::buildPatrolRoutes() {
@@ -2132,8 +2372,10 @@ void WeaponsFactorySystem::draw(const LightingSystem& lighting,
                     ++aliveNow;
                 }
             }
-            const double cooldown = (aliveNow != zc.lastAliveCount) ? 0.15 : 0.80;
-            if (now - zc.lastBakeTime >= cooldown) {
+            const bool structuralChange = (aliveNow != zc.lastAliveCount);
+            const double cooldown = structuralChange ? 0.15 : 0.80;
+            if (now - zc.lastBakeTime >= cooldown &&
+                tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange)) {
                 bakeZoneCache(z);
             }
         }

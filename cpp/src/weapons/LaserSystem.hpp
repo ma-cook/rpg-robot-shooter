@@ -39,8 +39,14 @@ class SoundSystem;
 
 class LaserSystem {
 public:
-    /** Bolt flight speed (units/second; +20% faster than original 100 u/s). */
-    static constexpr float kBoltSpeed = 120.0f;
+    /** Bolt flight speed (units/second; +50% faster than 120 u/s). */
+    static constexpr float kBoltSpeed = 180.0f;
+    /** Rifle laser bolt flight speed (+30% faster than standard 180 u/s bolts). */
+    static constexpr float kRifleBoltSpeed = kBoltSpeed * 1.30f;
+
+    [[nodiscard]] static constexpr float boltSpeedFor(LaserWeaponKind kind) {
+        return (kind == LaserWeaponKind::Rifle) ? kRifleBoltSpeed : kBoltSpeed;
+    }
     /** Default / per-weapon visible lengths of the glowing bolt slug. */
     static constexpr float kBoltLength = 1.25f;
     static constexpr float kHandgunBoltLength = 0.90f;

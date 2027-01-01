@@ -253,38 +253,43 @@ struct DashPartSpec {
     };
 }
 
-/** Tier 2 SR2 Dash Drive (+20% speed, +20% max distance, -20% energy cost). */
+/** Tier 2 SR2 Dash Drive (+30% speed, +30% max distance, -30% energy cost). */
 [[nodiscard]] inline DashPartSpec dashPartSpecSR2T2() {
     return DashPartSpec{
         "SR2-D2 Dash Drive T2",
         "SR2 DASH T2",
-        robotMove::kSr2DashSpeed * 1.20f,
-        robotMove::kSr2DashDistance * 1.20f,
-        robotMove::kDashFuelCost * 0.80f,
+        robotMove::kSr2DashSpeed * 1.30f,
+        robotMove::kSr2DashDistance * 1.30f,
+        robotMove::kDashFuelCost * 0.70f,
         true,
     };
 }
 
-/** Tier 2 SR1 Vector Dash (+20% speed, +20% max distance, -20% energy cost). */
+/** Tier 2 SR1 Vector Dash (+30% speed, +30% max distance, -30% energy cost). */
 [[nodiscard]] inline DashPartSpec dashPartSpecSR1T2() {
     return DashPartSpec{
         "SR1-D1 Vector Dash T2",
         "SR1 DASH T2",
-        robotMove::kSr1DashSpeed * 1.20f,
-        robotMove::kSr1DashDistance * 1.20f,
-        robotMove::kDashFuelCost * 0.80f,
+        robotMove::kSr1DashSpeed * 1.30f,
+        robotMove::kSr1DashDistance * 1.30f,
+        robotMove::kDashFuelCost * 0.70f,
         true,
     };
 }
 
 /**
- * Per-slot equipment tier levels (1 = Basic Tier 1, 2 = Tier 2: +20% better in all stats).
+ * Per-slot equipment tier levels:
+ *   - Tier 2 Weapons: +20% better stats / -20% energy & cooldown (kTier2StatMult / kTier2CostMult)
+ *   - Tier 2 Robot Chassis & Internal Parts: +30% better stats / -30% dash energy cost
+ *     (kTier2PartStatMult / kTier2PartCostMult)
  * Shared by PlayerRobot (from MechLoadout), Ally companion (from AllyFactorySystem),
  * and Small/Medium New Game AI robots (30% chance to spawn/fabricate with Tier 2 parts).
  */
 struct RobotPartTiers {
     static constexpr float kTier2StatMult = 1.20f;
     static constexpr float kTier2CostMult = 0.80f;
+    static constexpr float kTier2PartStatMult = 1.30f;
+    static constexpr float kTier2PartCostMult = 0.70f;
 
     int head = 1;
     int torso = 1;

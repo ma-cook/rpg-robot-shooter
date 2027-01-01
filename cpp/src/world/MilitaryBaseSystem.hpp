@@ -25,7 +25,9 @@
 #include "core/DamageSystem.hpp"
 #include "core/LaserShot.hpp"
 #include "robot/RobotFactory.hpp"
+#include "world/BuildingFactory.hpp"
 #include "world/CityLayout.hpp"
+#include "world/CollapseSystem.hpp"
 #include "world/LightingSystem.hpp"
 
 class Arena;
@@ -54,6 +56,9 @@ public:
     static constexpr int kHqFloors = 4;                     // levels 0, 1, 2, 3
     static constexpr float kHqFloorHeight = 13.0f;
     static constexpr float kHqSlabThickness = 0.8f;
+    // Per-facility baked mesh zones so destroying a wall only re-bakes that one facility!
+    // 0=Perimeter/Towers, 1=SmallFac, 2=MedFac, 3=LargeFac, 4=Power, 5=HQ, 6=Basement
+    static constexpr int kZoneCount = 7;
 
     /** AABB solid structural block inside the base (walls, towers, factories, HQ). */
     struct SolidBox {
@@ -62,6 +67,8 @@ public:
         bool blocksNav = true;      // blocks ground-level TacticalMap cells
         bool walkableTop = false;   // HQ floor slabs robots can stand on
         bool ceilingBlock = false;  // HQ floor/roof undersides for jumpjet bonk
+        int pieceIndex = -1;        // index into destructiblePieces_ (-1 = indestructible)
+        int zoneIndex = 0;
     };
 
     /** Walkable interior ramp inside the HQ connecting two adjacent floors. */
@@ -72,6 +79,7 @@ public:
         float zEnd = 0.0f;          // z where height == yEnd
         float yStart = 0.0f;
         float yEnd = 0.0f;
+        int pieceIndex = -1;
     };
 
     /** Animated twin-leaf heavy blast gate (Front or Rear). */
@@ -112,6 +120,7 @@ public:
         float flashTimer = 0.0f;
         bool destroyed = false;
         bool targetLocked = false;
+        int supportPieceIndex = -1;  // guard tower shaft piece supporting this turret
 
     private:
         DamageSystem* damageSystem_ = nullptr;
@@ -161,6 +170,71 @@ public:
     [[nodiscard]] bool isOperational() const { return spec_.enabled && !spec_.ruined; }
     [[nodiscard]] Vector3 smallFactoryPad() const { return smallFactoryPad_; }
     [[nodiscard]] const MilitaryBaseSpec& spec() const { return spec_; }
+
+    /** Subterranean small basement level beneath the South Robot Base. */
+    struct SubBasementSpec {
+        bool enabled = false;
+        float floorY = -13.0f;
+        float ceilingY = -1.0f;
+        float roomMinX = -118.0f;
+        float roomMaxX = -64.0f;
+        float roomMinZ = -784.0f;
+        float roomMaxZ = -730.0f;
+        float rampX = -85.0f;
+        float rampHalfWidth = 5.0f;
+        float rampTopZ = -690.0f;     // y = 0.0f (surface entrance mouth)
+        float rampBottomZ = -730.0f;  // y = floorY (joins North wall doorway)
+        Vector3 factoryPos{-85.0f, -13.0f, -764.0f};
+        Vector3 sr1Pos{-85.0f, -12.84f, -764.0f};
+        Vector3 terminalPos{-95.5f, -13.0f, -756.5f};
+    };
+
+    /** Fortified twin-leaf sliding & destructible bunker door at the bottom of the South Base basement ramp. */
+    struct BasementDoor {
+        bool enabled = false;
+        Vector3 center{};          // (-85, -13, -729.45)
+        float openingHalfW = 5.0f; // 10u clear doorway width
+        float clearHeight = 10.7f; // clears doorway lintel at ceilingY - 1.2
+        float thickness = 1.65f;
+        float openFrac = 0.0f;     // 0 = sealed, 1 = retracted into wall pockets
+        bool targetOpen = false;   // toggled via [E]
+        int leftPieceIndex = -1;
+        int rightPieceIndex = -1;
+        bool leftBreachedFx = false;
+        bool rightBreachedFx = false;
+    };
+
+    struct BasementDoorPrompt {
+        bool visible = false;
+        const char* text = "";
+    };
+
+    [[nodiscard]] bool hasBasement() const { return spec_.enabled && basement_.enabled; }
+    [[nodiscard]] const SubBasementSpec& basement() const { return basement_; }
+    [[nodiscard]] const BasementDoor& basementDoor() const { return basementDoor_; }
+    [[nodiscard]] float basementDoorOpenFrac() const { return basementDoor_.openFrac; }
+    [[nodiscard]] bool isBasementDoorPassable() const;
+    [[nodiscard]] BasementDoorPrompt queryBasementDoorPrompt(const Vector3& playerPos) const;
+    bool toggleBasementDoor();
+    void updateBasementDoor(float dt, DebrisSystem* debrisSystem = nullptr,
+                            LightingSystem* lighting = nullptr);
+    [[nodiscard]] const std::vector<int>& basementRampDebrisPieces() const {
+        return basementRampDebrisPieces_;
+    }
+    [[nodiscard]] int aliveBasementRampDebrisCount() const;
+    [[nodiscard]] bool inBasementHorizontalBounds(float x, float z,
+                                                  float margin = 0.0f) const;
+    [[nodiscard]] bool inBasementRampOpening(float x, float z,
+                                             float margin = 0.0f) const;
+    [[nodiscard]] float basementRampY(float z) const;
+    [[nodiscard]] float basementGroundHeight(const Vector3& pos, float bodyY,
+                                             float stepUp,
+                                             bool* blockedOut = nullptr) const;
+    [[nodiscard]] Vector3 basementFactoryPad() const { return basement_.factoryPos; }
+    [[nodiscard]] Vector3 basementInactiveSr1Pos() const { return basement_.sr1Pos; }
+    [[nodiscard]] const RobotRig* basementInactiveSr1Rig() const {
+        return basementSr1Rig_.get();
+    }
     [[nodiscard]] int liveTurretCount() const {
         int n = 0;
         for (const auto& t : turrets_) {
@@ -194,11 +268,32 @@ public:
     /** Fast-forward factory timers (for smoke tests). */
     std::vector<CompletedOrder> advanceProductionOnly(float dt);
 
+    /**
+     * Detect newly unsupported upper wall coping, guard tower tops, and
+     * fortified gatehouse overhead lintels when supporting pieces beneath
+     * them are destroyed, simulate their gravity fall & tumble to the ground,
+     * apply falling-debris damage to robots underneath (with Titan 80%
+     * reduction), and crumble fallen rubble when stepped on.
+     * Runs even on ruined bases so South Base walls/gates collapse too.
+     */
+    void updateStructuralCollapse(
+        float dt,
+        const std::vector<CollapseSystem::RobotTarget>& robots,
+        DebrisSystem* debrisSystem = nullptr,
+        LightingSystem* lighting = nullptr,
+        SoundSystem* soundSystem = nullptr);
+
+    /** Number of base pieces currently falling or resting fallen on the ground (diagnostics). */
+    [[nodiscard]] int fallingOrFallenPieceCount() const {
+        return static_cast<int>(fallingPieceIndices_.size());
+    }
+
     // --- Physics, HQ Ramp/Floor Surface, and Raycast Queries -----------------
     [[nodiscard]] bool inBaseBoundsXZ(float x, float z, float margin = 0.0f) const;
 
-    /** Push a robot circle out of base walls, closed gates, towers, factories, and HQ walls. */
-    void collide(Vector3& pos, float radius, float bodyTop) const;
+    /** Push a robot circle out of base walls, closed gates, towers, factories, and HQ walls.
+     *  Returns the contacted destructible BuildingPiece (if any) for ram/Titan crush damage. */
+    BuildingPiece* collide(Vector3& pos, float radius, float bodyTop) const;
 
     /** True when a cell at (pos, levelY) is blocked by static base walls (gates stay open for nav). */
     [[nodiscard]] bool isBlockedXZ(const Vector3& pos, float radius,
@@ -223,13 +318,20 @@ public:
     void draw(const LightingSystem& lighting, const geom::Frustum* frustum,
               const Vector3& cameraPos, float timeSec) const;
 
-    /** Pre-bake static fortress VAO during match loading. */
-    void prewarmDrawCaches(const LightingSystem& lighting) const {
-        if (spec_.enabled) ensureStaticCache(lighting);
+    /** Pre-bake static fortress VAOs during match loading. */
+    void prewarmDrawCaches(const LightingSystem& lighting) const;
+
+    /** All destructible wall, tower, factory, power-station, and HQ BuildingPieces. */
+    [[nodiscard]] const std::vector<std::unique_ptr<BuildingPiece>>& destructiblePieces() const {
+        return destructiblePieces_;
     }
 
     /** Draw additive factory assembly glows, power coils, and turret optics. */
     void drawEffects(const Vector3& cameraPos, float timeSec) const;
+
+    /** Draw the inactive SR1 robot inside the South Base basement Small Robot Factory
+     *  (call during the metallic PBR robot pass). */
+    void drawBasementRobot() const;
 
     // --- Inspection, WorldMap & SaveSystem Helpers ---------------------------
     [[nodiscard]] const std::array<BlastGate, 2>& gates() const { return gates_; }
@@ -264,7 +366,41 @@ private:
         SurfaceKind surface = SurfaceKind::Concrete;
         bool isPrism = false;
         float taper = 1.0f;
+        int zoneIndex = 0;
+        int parentPieceIndex = -1;  // hides & darkens with parent BuildingPiece
     };
+
+    struct ZoneCache {
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        Vector3 boundsCenter{};
+        float boundsRadius = 0.0f;
+        std::unique_ptr<StaticCubeMeshCache> cache;
+        std::unique_ptr<bool> dirtyFlag;
+        double lastBakeTime = -10.0;
+        int lastAliveCount = 0;
+        bool built = false;
+    };
+
+    struct PieceCollapseMeta {
+        Vector3 initialCenter{};
+        int zoneIndex = 0;
+        std::vector<int> supportPieces;
+        std::vector<int> childVisuals;
+        bool hasSupport = false;
+        std::vector<Damageable*> hitRobots;
+    };
+
+    [[nodiscard]] bool pieceAlive(int pieceIndex) const;
+    [[nodiscard]] bool pieceStanding(int pieceIndex) const;
+    void buildSupportGraph();
+    void drawFallingPieces(const LightingSystem& lighting,
+                           const geom::Frustum* frustum,
+                           const Vector3& cameraPos) const;
+    int registerDestructiblePiece(const Vector3& center, const Vector3& half,
+                                  float yaw, float pitch, Color color,
+                                  SurfaceKind surface, PieceType pieceType,
+                                  float maxHealth, int floorIndex);
 
     [[nodiscard]] float mapZ(float refZ) const {
         const float dz = refZ - 468.0f;
@@ -279,32 +415,49 @@ private:
     void addRubbleCluster(const Vector3& center, float radiusX, float radiusZ,
                           int pieces, unsigned int seed);
 
-    void buildGeometry(DamageSystem& damageSystem, LightingSystem* lighting);
+    void buildGeometry(DamageSystem& damageSystem, LightingSystem* lighting,
+                       LightingSystem* basementLighting);
     void buildPerimeterAndTowers(DamageSystem& damageSystem, LightingSystem* lighting);
     void buildSmallFactory(LightingSystem* lighting);
     void buildMediumFactory(LightingSystem* lighting);
     void buildLargeFactory(LightingSystem* lighting);
     void buildPowerStation(LightingSystem* lighting);
     void buildHeadquarters(LightingSystem* lighting);
+    void buildBasement(LightingSystem* lighting);
 
-    void addSolidVisual(const Vector3& minPt, const Vector3& maxPt, Color color,
-                        SurfaceKind surface = SurfaceKind::Concrete,
-                        bool blocksNav = true, bool walkableTop = false,
-                        bool ceilingBlock = false);
+    void addBasementSolid(const Vector3& minPt, const Vector3& maxPt, Color color,
+                          SurfaceKind surface = SurfaceKind::Concrete,
+                          bool blocksNav = false, bool walkableTop = false,
+                          bool ceilingBlock = false);
+    void addBasementDecor(const Vector3& center, const Vector3& size, Color color,
+                          SurfaceKind surface = SurfaceKind::Metal,
+                          bool emissive = false, float emissiveScale = 1.0f,
+                          float yaw = 0.0f, float pitch = 0.0f, float taper = 1.0f);
+
+    int addSolidVisual(const Vector3& minPt, const Vector3& maxPt, Color color,
+                       SurfaceKind surface = SurfaceKind::Concrete,
+                       bool blocksNav = true, bool walkableTop = false,
+                       bool ceilingBlock = false,
+                       PieceType pieceType = PieceType::WallPanel,
+                       float maxHealth = 90.0f);
     void addDecorBox(const Vector3& center, const Vector3& size, Color color,
                      SurfaceKind surface = SurfaceKind::Metal,
                      bool emissive = false, float emissiveScale = 1.0f,
-                     float yaw = 0.0f, float pitch = 0.0f, float taper = 1.0f);
+                     float yaw = 0.0f, float pitch = 0.0f, float taper = 1.0f,
+                     int parentPiece = -1);
     void addDecorPrism(const Vector3& center, const Vector3& size, Color color,
                        SurfaceKind surface = SurfaceKind::Metal,
-                       float taper = 1.0f, float yaw = 0.0f);
+                       float taper = 1.0f, float yaw = 0.0f,
+                       int parentPiece = -1);
     void addDetailedFactoryFacade(float x0, float x1, float z0, float z1,
                                   float y0, float y1, bool alongX, float outSign,
                                   Color panelCol, Color trimCol, Color glowCol,
                                   float skipCenter = -9999.0f, float skipHalf = 0.0f);
-    void ensureStaticCache(const LightingSystem& lighting) const;
+    void bakeZoneCache(int zoneIdx) const;
     void drawBlastGate(const BlastGate& gate, const LightingSystem& lighting,
                        const geom::Frustum* frustum, const Vector3& cameraPos) const;
+    void drawBasementDoor(const LightingSystem& lighting,
+                          const geom::Frustum* frustum, const Vector3& cameraPos) const;
     void drawTurret(const TurretEntity& turret, const LightingSystem& lighting,
                     const geom::Frustum* frustum, const Vector3& cameraPos) const;
     [[nodiscard]] Vector3 turretMuzzleWorld(const TurretEntity& turret, bool leftBarrel) const;
@@ -316,10 +469,16 @@ private:
     };
 
     MilitaryBaseSpec spec_{};
+    DamageSystem* damageSystem_ = nullptr;
+    int currentZone_ = 0;
     std::vector<SolidBox> solids_;
     std::vector<SolidZone> solidZones_;
     std::vector<RampSlab> hqRamps_;
     std::vector<VisualBox> staticVisuals_;
+    std::vector<std::unique_ptr<BuildingPiece>> destructiblePieces_;
+    std::vector<PieceCollapseMeta> pieceMeta_;
+    std::vector<int> fallingPieceIndices_;
+    int lastCheckedAlivePieces_ = -1;
     std::array<BlastGate, 2> gates_{};
     std::vector<std::unique_ptr<TurretEntity>> turrets_;
     std::vector<ProductionOrder> orders_;
@@ -332,5 +491,10 @@ private:
     Vector3 largeFactoryPad_{};
     std::vector<Vector3> powerCoilAnchors_;
 
-    mutable std::unique_ptr<StaticCubeMeshCache> staticCache_;
+    SubBasementSpec basement_{};
+    BasementDoor basementDoor_{};
+    std::vector<int> basementRampDebrisPieces_;
+    std::unique_ptr<RobotRig> basementSr1Rig_;
+
+    mutable std::vector<ZoneCache> zoneCaches_;
 };

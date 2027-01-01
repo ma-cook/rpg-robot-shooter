@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "common.hpp"
@@ -66,11 +67,48 @@ public:
     void draw(const Vector3& playerPos, float playerYaw,
               const RepairBaySystem& repairBays) const;
 
+    /** Prewarm the 256x256 fog-of-war GPU texture during match loading. */
+    void prewarmResources() const {
+        ensureFogTexture();
+        uploadFogTextureIfDirty();
+    }
+    [[nodiscard]] bool fogTextureReady() const { return fogTextureLoaded_; }
+
     /** Save/load accessors for explored fog-of-war centers (world XZ). */
     [[nodiscard]] const std::vector<Vector2>& revealPoints() const {
         return revealPoints_;
     }
     void restoreRevealPoints(const std::vector<Vector2>& points);
+
+    /** One persistent map waypoint (shown on World Map above fog, Minimap, and HUD Compass). */
+    struct Waypoint {
+        Vector3 position{};
+        std::string label = "WAYPOINT";
+        Color color{255, 224, 48, 255};
+    };
+
+    /** Set a single persistent mission waypoint (replaces existing waypoints). */
+    void setWaypoint(const Vector3& worldPos, const char* label = "WAYPOINT",
+                     Color color = Color{255, 224, 48, 255}) {
+        waypoints_.clear();
+        addWaypoint(worldPos, label, color);
+    }
+    /** Add an additional persistent waypoint (shown on World Map, Minimap, and HUD Compass). */
+    void addWaypoint(const Vector3& worldPos, const char* label = "WAYPOINT",
+                     Color color = Color{255, 224, 48, 255}) {
+        Waypoint wp{};
+        wp.position = worldPos;
+        wp.label = (label != nullptr && label[0] != '\0') ? label : "WAYPOINT";
+        wp.color = color;
+        waypoints_.push_back(std::move(wp));
+    }
+    void clearWaypoint() { waypoints_.clear(); }
+    void clearWaypoints() { waypoints_.clear(); }
+    [[nodiscard]] bool hasWaypoint() const { return !waypoints_.empty(); }
+    [[nodiscard]] Vector3 waypointPosition() const {
+        return waypoints_.empty() ? Vector3{} : waypoints_.front().position;
+    }
+    [[nodiscard]] const std::vector<Waypoint>& waypoints() const { return waypoints_; }
 
     /** Map world (x, z) -> screen pixel inside `mapRect` (North = up, -X = right). */
     [[nodiscard]] Vector2 worldToMapPixel(float worldX, float worldZ,
@@ -107,6 +145,9 @@ private:
     WeaponsFactorySpec weaponsFactory_{};
     std::vector<WeaponsFactorySystem::FacilityFootprint> factoryFacilities_;
     std::vector<MapBuilding> buildings_;
+
+    // Mission/map waypoints (drawn above fog-of-war so objectives are always visible).
+    std::vector<Waypoint> waypoints_;
 
     // Exploration state: deduplicated visited points + 256x256 smooth alpha mask.
     std::vector<Vector2> revealPoints_;

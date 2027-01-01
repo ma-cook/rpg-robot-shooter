@@ -227,6 +227,16 @@ using namespace gameConst;
 #include "game/WorldRenderer.hpp"
 
 struct Game {
+    /**
+     * Declared FIRST so C++ destroys it DEAD LAST (after arena, buildings,
+     * highway, streetLights, cityChunks, and every facility have run their
+     * destructors), draining all queued StaticCubeMeshCache VAOs cleanly on
+     * match teardown so zero stale handles carry over into the next match.
+     */
+    struct DeferredMeshFlushGuard {
+        ~DeferredMeshFlushGuard() { flushAllDeferredMeshUnloads(); }
+    } deferredMeshFlushGuard_;
+
     MatchConfig config;
     /** Deterministic, mode-specific city description. */
     CityLayout cityLayout;
@@ -258,6 +268,8 @@ struct Game {
     std::vector<AiTargetSnapshot> targetScratch_;
     std::vector<Vector3> robotPositionScratch_;
     std::vector<MinimapBlip> minimapBlipsScratch_;
+    std::vector<CompassBlip> compassBlipsScratch_;
+    std::vector<HudWaypoint> hudWaypointsScratch_;
     struct VisibleRobotRef {
         AIRobot* robot = nullptr;
         RigLod lod = RigLod::Full;
@@ -649,6 +661,7 @@ struct Game {
     void applyNewGameTieredEquipment(AIRobot& robot);
 
     void handleFootstep(const Vector3& footPos, RobotClass cls, bool isPlayer);
+    void updateRobotMobilityAudio();
 
     void handleAiMissile(AIRobot& robot, const AIRobot::MissileLaunchEvent& ev);
 
@@ -663,7 +676,16 @@ struct Game {
 
     void firePlayerVolley(const Vector3* aimOverride = nullptr);
 
-    /** Advance the player's 3.0s shoulder-missile weapons lock (500u range, 1.0s re-acquire). */
+    /**
+     * Project an enemy AI robot's missile targeting square into screen space.
+     * Shared by Game::updatePlayerMissileLock and Game::updateHud so the
+     * reticle lock-on area matches the visible red targeting square exactly.
+     */
+    [[nodiscard]] bool projectMissileTargetSquare(const AIRobot& bot,
+                                                  Vector2& outCenter,
+                                                  float& outBoxSize) const;
+
+    /** Advance the player's shoulder-missile weapons lock (500u range, 1.0s re-acquire). */
     void updatePlayerMissileLock(float dt);
 
     /** Middle-mouse click: fire 3 homing missiles from the spare shoulder once locked! */
@@ -741,6 +763,100 @@ struct Game {
     }
     [[nodiscard]] const std::array<AIRobot*, 2>& openingBreachRobots() const {
         return openingBreachRobots_;
+    }
+
+    // --- Post-Breach XR3 Neural-Link Dialogue & Basement Alarm Sequence ------
+    static constexpr float kXr3BeatPlayerReply1Start = 1.0f;   // 1s after XR3 opens
+    static constexpr float kXr3BeatRobotLine2Start   = 4.5f;   // "I am XR3..."
+    static constexpr float kXr3BeatPlayerReply2Start = 9.5f;   // "I don't know..."
+    static constexpr float kXr3BeatRobotLine3Start   = 13.5f;  // "I have detected...missing MBR"
+    static constexpr float kXr3BeatFleeWarningStart  = 18.5f;  // Warning lights restart + "More are on the way..."
+    static constexpr float kXr3DialogueFadeStart     = 23.5f;
+    static constexpr float kXr3DialogueTotalDuration = 24.5f;
+
+    static constexpr float kXr3RampDialogueFadeStart     = 6.5f;
+    static constexpr float kXr3RampDialogueTotalDuration = 7.5f;
+
+    // Halfway-to-first-waypoint XR3 context-discrepancy dialogue sequence:
+    //   0.0..4.0s  : XR3 "Context discrepancy...thinking" (disappears after 4s)
+    //   4.0..6.0s  : 2-second silent pause (dialogue card hidden)
+    //   6.0..8.0s  : XR3 "Previous diagnosis states emergency shutdown..."
+    //   8.0..12.0s : + Player "Is that why these....robots, are attacking us?"
+    //   12.0..18.5s: XR3 "Highly Likely. More information might be found..."
+    static constexpr float kXr3MidwayLine1End          = 4.0f;
+    static constexpr float kXr3MidwayLine2Start        = 6.0f;
+    static constexpr float kXr3MidwayPlayerReplyStart  = 8.0f;
+    static constexpr float kXr3MidwayLine3Start        = 12.0f;
+    static constexpr float kXr3MidwayFadeStart         = 17.5f;
+    static constexpr float kXr3MidwayTotalDuration     = 18.5f;
+
+    bool xr3DialogueTriggered_ = false;
+    bool xr3DialogueActive_ = false;
+    float xr3DialogueElapsed_ = 0.0f;
+    bool xr3AlarmRestarted_ = false;
+
+    bool xr3RampDialogueTriggered_ = false;
+    bool xr3RampDialogueActive_ = false;
+    float xr3RampDialogueElapsed_ = 0.0f;
+
+    bool xr3MidwayDialogueTriggered_ = false;
+    bool xr3MidwayDialogueActive_ = false;
+    float xr3MidwayDialogueElapsed_ = 0.0f;
+    Vector3 xr3FirstWaypointTarget_{};
+    float xr3FirstWaypointStartDist_ = 0.0f;
+    Xr3VoiceLine xr3LastSpokenLine_ = Xr3VoiceLine::None;
+
+    // 4 industrial rotating/strobing red warning beacons mounted in the 4
+    // corners of the main basement hall (ON on door blast, OFF when the 2
+    // breachers fall, ON again after XR3's "missing MBR" line).
+    bool basementWarningLightsActive_ = false;
+    float basementWarningLightsPhase_ = 0.0f;
+    float basementAlarmSoundTimer_ = 0.0f;
+    std::array<int, 4> basementWarningLightIds_{-1, -1, -1, -1};
+
+    // 2 stationary enemy Medium robots staged 100u further East & West; when the
+    // player passes through the basement doorway onto the ramp they march to their
+    // firing posts flanking the ramp top and hold there while firing in range.
+    bool rampGuardsSpawned_ = false;
+    bool rampGuardsMobilized_ = false;
+    std::array<AIRobot*, 2> rampTopGuards_{nullptr, nullptr};
+    std::array<Vector3, 2> rampGuardPostPos_{};
+    std::array<Vector3, 2> rampGuardStartPos_{};
+
+    void setBasementWarningLights(bool active);
+    void updateBasementWarningLights(float dt);
+    void drawBasementWarningLights() const;
+    void spawnRampTopMediumGuards();
+
+    [[nodiscard]] bool xr3DialogueActive() const { return xr3DialogueActive_; }
+    [[nodiscard]] bool xr3DialogueTriggered() const { return xr3DialogueTriggered_; }
+    [[nodiscard]] float xr3DialogueElapsed() const { return xr3DialogueElapsed_; }
+    [[nodiscard]] bool xr3RampDialogueActive() const { return xr3RampDialogueActive_; }
+    [[nodiscard]] bool xr3RampDialogueTriggered() const { return xr3RampDialogueTriggered_; }
+    [[nodiscard]] bool xr3MidwayDialogueActive() const { return xr3MidwayDialogueActive_; }
+    [[nodiscard]] bool xr3MidwayDialogueTriggered() const { return xr3MidwayDialogueTriggered_; }
+    [[nodiscard]] float xr3MidwayDialogueElapsed() const { return xr3MidwayDialogueElapsed_; }
+    [[nodiscard]] bool basementWarningLightsActive() const { return basementWarningLightsActive_; }
+    [[nodiscard]] bool rampGuardsMobilized() const { return rampGuardsMobilized_; }
+    [[nodiscard]] const std::array<AIRobot*, 2>& rampTopGuards() const { return rampTopGuards_; }
+    [[nodiscard]] const std::array<Vector3, 2>& rampGuardPostPositions() const {
+        return rampGuardPostPos_;
+    }
+    [[nodiscard]] const std::array<Vector3, 2>& rampGuardStartPositions() const {
+        return rampGuardStartPos_;
+    }
+    [[nodiscard]] std::array<Vector3, 4> basementWarningLightPositions() const;
+
+    [[nodiscard]] bool isAnyMenuOpen() const {
+        return gameOver ||
+               mechLoadout.isOpen() ||
+               inventory.isOpen() ||
+               worldMap.isOpen() ||
+               repairBays.isModalOpen() ||
+               allyFactory.isAnyModalOpen() ||
+               isSkirmishAllyMenuOpen() ||
+               basementJournal.isModalOpen() ||
+               basementStorage.isModalOpen();
     }
 
     void draw(const PauseMenu* overlayMenu = nullptr) {

@@ -12,7 +12,9 @@ CityChunkRenderer::~CityChunkRenderer() {
 void CityChunkRenderer::SurfaceSubMeshes::clear() {
     for (int s = 0; s < kSurfaceKindCount; ++s) {
         for (Mesh& m : meshes[s]) {
-            if (m.vertexCount > 0) UnloadMesh(m);
+            if (m.vertexCount > 0 || m.vaoId != 0 || m.vboId != nullptr) {
+                deferUnloadMesh(m);
+            }
         }
         meshes[s].clear();
     }
@@ -143,19 +145,12 @@ void CityChunkRenderer::configure(const std::vector<Building>& buildings) {
              buildings.size(), chunks_.size());
 }
 
-void CityChunkRenderer::reattachSettledInChunk(const Chunk& chunk,
-                                               const std::vector<Building>& buildings,
-                                               double now) const {
-    for (const size_t bIdx : chunk.buildingIndices) {
-        if (bIdx >= detached_.size() || detached_[bIdx] == 0) continue;
-        const Building& b = buildings[bIdx];
-        if (b.renderCacheBakeable() && (now - detachTime_[bIdx] >= kChunkReattachCooldown)) {
-            detached_[bIdx] = 0;
-            if (b.cacheDirtyFlag_ != nullptr) *b.cacheDirtyFlag_ = false;
-            b.renderCache.reset();
-            b.midLodCache.reset();
-        }
-    }
+void CityChunkRenderer::reattachSettledInChunk(const Chunk& /*chunk*/,
+                                               const std::vector<Building>& /*buildings*/,
+                                               double /*now*/) const {
+    // Damaged buildings stay permanently detached onto their small per-building
+    // cache rather than bouncing back into the 150u city chunk every 3 seconds,
+    // which previously caused repeated multi-VAO unload+upload storms in combat.
 }
 
 void CityChunkRenderer::bakeChunkNear(const Chunk& chunk,
@@ -256,10 +251,22 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
     for (const int ci : visibleScratch_) {
         const Chunk& chunk = chunks_[static_cast<size_t>(ci)];
 
+        // Measure horizontal XZ distance to chunk footprint with 15u hysteresis
+        // so looking up/down (vertical third-person camera boom movement) or
+        // walking across the 155u boundary NEVER flips Near <-> Mid-LOD!
+        const float clampedX = std::clamp(cameraPos.x, chunk.boundsMin.x, chunk.boundsMax.x);
+        const float clampedZ = std::clamp(cameraPos.z, chunk.boundsMin.z, chunk.boundsMax.z);
+        const float minDist = std::hypot(cameraPos.x - clampedX, cameraPos.z - clampedZ);
+        if (!chunk.usingMidLod && minDist >= kMidLodEnterDist) {
+            chunk.usingMidLod = true;
+        } else if (chunk.usingMidLod && minDist <= kMidLodExitDist) {
+            chunk.usingMidLod = false;
+        }
+        const bool useMidLod = chunk.usingMidLod;
+
         // Detect newly damaged / collapsing buildings inside this visible chunk.
-        // Once detached, a building stays detached during active combat so the
-        // surrounding 150u chunk VBO is NOT unloaded/re-uploaded on every shot.
-        bool anySettledToReattach = false;
+        // Once detached, a building stays detached on its small per-building
+        // cache so the surrounding 150u chunk VBO never thrashes on every shot.
         bool newlyDetached = false;
         for (const size_t bIdx : chunk.buildingIndices) {
             const Building& b = buildings[bIdx];
@@ -276,56 +283,39 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
                     chunk.nearDirty = true;
                     chunk.midDirty = true;
                     chunk.lastDirtyTime = now;
-                    // Drop stale chunk meshes so the newly damaged building
-                    // never double-renders over its missing walls.
-                    chunk.nearMeshes.clear();
-                    chunk.midLodMeshes.clear();
-                    chunk.nearBuilt = false;
-                    chunk.midBuilt = false;
+                    // Drop ONLY the currently active LOD's stale meshes right away
+                    // (queued via deferUnloadMesh) so the newly damaged building
+                    // never double-renders; the inactive LOD refreshes silently on
+                    // a quiet frame before the player crosses the 155u boundary.
+                    if (useMidLod) {
+                        chunk.midLodMeshes.clear();
+                        chunk.midBuilt = false;
+                    } else {
+                        chunk.nearMeshes.clear();
+                        chunk.nearBuilt = false;
+                    }
                 }
-            } else if (detached_[bIdx] != 0 &&
-                       (now - detachTime_[bIdx] >= kChunkReattachCooldown)) {
-                anySettledToReattach = true;
             }
         }
-
-        // Measure horizontal XZ distance to chunk footprint with 15u hysteresis
-        // so looking up/down (vertical third-person camera boom movement) or
-        // walking across the 155u boundary NEVER flips Near <-> Mid-LOD!
-        const float clampedX = std::clamp(cameraPos.x, chunk.boundsMin.x, chunk.boundsMax.x);
-        const float clampedZ = std::clamp(cameraPos.z, chunk.boundsMin.z, chunk.boundsMax.z);
-        const float minDist = std::hypot(cameraPos.x - clampedX, cameraPos.z - clampedZ);
-        if (!chunk.usingMidLod && minDist >= kMidLodEnterDist) {
-            chunk.usingMidLod = true;
-        } else if (chunk.usingMidLod && minDist <= kMidLodExitDist) {
-            chunk.usingMidLod = false;
-        }
-        const bool useMidLod = chunk.usingMidLod;
 
         const bool coldStart = (chunk.lastDirtyTime < 0.0);
         const int bakeBudget = coldStart ? kMaxColdChunkBakesPerFrame : kMaxChunkBakesPerFrame;
         const bool cooldownReady =
             coldStart || newlyDetached || (now - chunk.lastDirtyTime >= kChunkRebakeCooldown);
 
-        // If a detached building has been calm for 3s, mark both LODs dirty
-        // right when we have bake budget so the active LOD re-merges in-place
-        // cleanly (clearing detached_[bIdx] = 0 so it NEVER loops!).
-        if (anySettledToReattach && bakesThisFrame < bakeBudget) {
-            chunk.nearDirty = true;
-            chunk.midDirty = true;
-        }
-
         if (useMidLod) {
             if ((!chunk.midBuilt || chunk.midDirty) && cooldownReady &&
-                (newlyDetached || (bakesThisFrame < bakeBudget &&
-                                   (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec))) {
+                (bakesThisFrame < bakeBudget || newlyDetached) &&
+                (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec &&
+                tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/newlyDetached)) {
                 bakeChunkMid(chunk, buildings, now);
                 ++bakesThisFrame;
             }
         } else {
             if ((!chunk.nearBuilt || chunk.nearDirty) && cooldownReady &&
-                (newlyDetached || (bakesThisFrame < bakeBudget &&
-                                   (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec))) {
+                (bakesThisFrame < bakeBudget || newlyDetached) &&
+                (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec &&
+                tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/newlyDetached)) {
                 bakeChunkNear(chunk, buildings, now);
                 ++bakesThisFrame;
             }
@@ -368,6 +358,27 @@ int CityChunkRenderer::draw(const std::vector<Building>& buildings,
                 b.draw(&lighting, frustum, &cameraPos, /*allowStaticCache=*/isDetached);
                 if (isDetached) ++lastDetachedDrawn_;
             }
+        }
+    }
+
+    // On calm frames with spare budget, silently refresh at most 1 dirty
+    // inactive-LOD chunk so walking across the 155u Near/Mid boundary later
+    // triggers zero runtime VAO uploads.
+    if (bakesThisFrame == 0 && (GetTime() - frameBakeStart) < kRuntimeBakeBudgetSec) {
+        for (const int ci : visibleScratch_) {
+            const Chunk& chunk = chunks_[static_cast<size_t>(ci)];
+            if (now - chunk.lastDirtyTime < kChunkRebakeCooldown) continue;
+            const bool inactiveDirty = chunk.usingMidLod
+                ? (!chunk.nearBuilt || chunk.nearDirty)
+                : (!chunk.midBuilt || chunk.midDirty);
+            if (!inactiveDirty) continue;
+            if (!tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/false)) break;
+            if (chunk.usingMidLod) {
+                bakeChunkNear(chunk, buildings, now);
+            } else {
+                bakeChunkMid(chunk, buildings, now);
+            }
+            break;
         }
     }
 

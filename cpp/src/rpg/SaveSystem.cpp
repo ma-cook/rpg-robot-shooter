@@ -241,6 +241,17 @@ bool SaveSystem::saveToSlot(int slotIndex, const GameSaveData& data,
         }
     }
 
+    if (!data.lootContainers.empty()) {
+        out << "CONTAINERS_EXTRA " << data.lootContainers.size() << '\n';
+        for (const SavedContainerState& c : data.lootContainers) {
+            out << static_cast<int>(c.weaponItem) << ' ' << c.extraLoot.size();
+            for (const auto& [itemId, taken] : c.extraLoot) {
+                out << ' ' << static_cast<int>(itemId) << ' ' << (taken ? 1 : 0);
+            }
+            out << '\n';
+        }
+    }
+
     out.flush();
     return out.good();
 }
@@ -583,6 +594,30 @@ bool SaveSystem::loadFromSlot(int slotIndex, GameSaveData& outData,
                 }
                 if (!ok) break;
                 loaded.basementStorageContainers.push_back(c);
+            }
+        } else if (optTag == "CONTAINERS_EXTRA") {
+            size_t exCount = 0;
+            if (!(in >> exCount)) break;
+            for (size_t i = 0; i < exCount; ++i) {
+                int wItem = 0;
+                size_t nExtra = 0;
+                if (!(in >> wItem >> nExtra)) break;
+                std::vector<std::pair<ItemId, bool>> extras;
+                extras.reserve(nExtra);
+                bool ok = true;
+                for (size_t k = 0; k < nExtra; ++k) {
+                    int eid = 0, etaken = 0;
+                    if (!(in >> eid >> etaken)) {
+                        ok = false;
+                        break;
+                    }
+                    extras.emplace_back(static_cast<ItemId>(eid), etaken != 0);
+                }
+                if (!ok) break;
+                if (i < loaded.lootContainers.size()) {
+                    loaded.lootContainers[i].weaponItem = static_cast<ItemId>(wItem);
+                    loaded.lootContainers[i].extraLoot = std::move(extras);
+                }
             }
         } else {
             break;

@@ -176,6 +176,15 @@ void ShippingContainerSystem::shutdown(LightingSystem* lighting) {
     openCityCount_ = 0;
     openFactoryYardCount_ = 0;
     lootableCount_ = 0;
+    factoryLootableCount_ = 0;
+}
+
+int ShippingContainerSystem::zoneLootableCount(LootZone zone) const {
+    int count = 0;
+    for (const Container& c : containers_) {
+        if (c.isLootable && c.lootZone == zone) ++count;
+    }
+    return count;
 }
 
 void ShippingContainerSystem::configure(const CityLayout& layout,
@@ -217,6 +226,7 @@ void ShippingContainerSystem::configure(const CityLayout& layout,
             c.accentColor = def.accentCol;
             c.inWeaponsFactory = true;
             c.isLootable = true;
+            c.lootZone = LootZone::WeaponsFactory;
             c.opened = false;
             c.doorOpenFrac = 0.0f;
             c.factoryBuildingIdx = def.buildingIdx;
@@ -235,6 +245,7 @@ void ShippingContainerSystem::configure(const CityLayout& layout,
             }
             containers_.push_back(std::move(c));
             ++lootableCount_;
+            ++factoryLootableCount_;
         }
 
         // 2. Scatter OPEN shipping containers across the empty yard areas of the
@@ -267,6 +278,133 @@ void ShippingContainerSystem::configure(const CityLayout& layout,
             c.doorOpenFrac = 1.0f;
             containers_.push_back(std::move(c));
             ++openFactoryYardCount_;
+        }
+    }
+
+    // 2b. Place 3 UNOPENED Tier-2 supply shipping containers in EACH of:
+    //       - South Robot Base (3 crates)
+    //       - Central Tower Building (3 crates, one in each ground-floor hall)
+    //       - North Robot Base (3 crates)
+    //     Each crate contains a random selection of Tier-2 weapons, 1 or 2
+    //     Tier-2 SR1/SR2/Internal robot parts, and some Steel (0.5t or 1.0t).
+    {
+        static constexpr ItemId kTier2Weapons[4] = {
+            ItemId::LaserPistolT2,
+            ItemId::LaserRifleT2,
+            ItemId::ShoulderRocketPodT2,
+            ItemId::ShoulderMissilePodT2,
+        };
+        static constexpr ItemId kTier2RobotParts[13] = {
+            ItemId::PartHeadT2,
+            ItemId::PartTorsoT2,
+            ItemId::PartArmT2,
+            ItemId::PartLegT2,
+            ItemId::PartHeadSR1T2,
+            ItemId::PartTorsoSR1T2,
+            ItemId::PartArmSR1T2,
+            ItemId::PartLegSR1T2,
+            ItemId::PartReactorT2,
+            ItemId::PartJumpJetsT2,
+            ItemId::PartJumpJetsSR1T2,
+            ItemId::PartDashSR2T2,
+            ItemId::PartDashSR1T2,
+        };
+        uint32_t lootRng = static_cast<uint32_t>(GetRandomValue(1, 0x7fffffff)) ^ 0xA53C9E1Du;
+        auto nextLootU32 = [&]() {
+            lootRng = hashU32(lootRng + 0x9E3779B9u);
+            return lootRng;
+        };
+
+        auto spawnTier2SupplyCrate = [&](LootZone zone, const Vector3& pos, float yaw,
+                                         Color bodyCol, Color accentCol, const char* label) {
+            Container c;
+            c.position = pos;
+            c.yaw = yaw;
+            c.bodyColor = bodyCol;
+            c.accentColor = accentCol;
+            c.inWeaponsFactory = false;
+            c.isLootable = true;
+            c.lootZone = zone;
+            c.opened = false;
+            c.doorOpenFrac = 0.0f;
+            c.factoryBuildingIdx = -1;
+            c.label = label;
+            // Some Steel (0.5t or 1.0t), 1 random Tier 2 weapon, and strictly 1 or 2 Tier 2 robot parts.
+            c.steelRemainingTons = (nextLootU32() % 2u == 0u) ? 1.0f : 0.5f;
+            c.weaponItem = kTier2Weapons[nextLootU32() % 4u];
+            c.weaponTaken = false;
+            const int partCount = 1 + static_cast<int>(nextLootU32() % 2u);  // strictly 1 or 2
+            const size_t firstIdx = nextLootU32() % 13u;
+            c.extraLoot.push_back(LootEntry{kTier2RobotParts[firstIdx], false});
+            if (partCount >= 2) {
+                size_t secondIdx = nextLootU32() % 13u;
+                if (secondIdx == firstIdx) secondIdx = (secondIdx + 1u) % 13u;
+                c.extraLoot.push_back(LootEntry{kTier2RobotParts[secondIdx], false});
+            }
+            if (lighting != nullptr) {
+                const Vector3 beaconPos = localToWorld(c, 0.0f, kHeight + 1.0f, kHalfLength + 0.6f);
+                c.lightId = lighting->registerPointLight(
+                    beaconPos,
+                    Vector3{static_cast<float>(accentCol.r) / 255.0f,
+                            static_cast<float>(accentCol.g) / 255.0f,
+                            static_cast<float>(accentCol.b) / 255.0f},
+                    3.2f, 24.0f, false, 0, false);
+            }
+            containers_.push_back(std::move(c));
+            ++lootableCount_;
+        };
+
+        auto mapBaseZ = [](const MilitaryBaseSpec& mb, float refZ) {
+            const float dz = refZ - 468.0f;
+            return mb.center.z + (mb.mirrorZ ? -dz : dz);
+        };
+
+        // 3 containers in the South Robot Base (open yard aprons clear of buildings & rubble).
+        if (layout.southMilitaryBase.enabled) {
+            const MilitaryBaseSpec& smb = layout.southMilitaryBase;
+            const float cx = smb.center.x;
+            spawnTier2SupplyCrate(
+                LootZone::SouthBase, Vector3{cx - 56.0f, 0.0f, mapBaseZ(smb, 396.0f)}, PI * 0.5f,
+                Color{42, 78, 96, 255}, Color{255, 214, 92, 255}, "SOUTH BASE CRATE #1");
+            spawnTier2SupplyCrate(
+                LootZone::SouthBase, Vector3{cx + 96.0f, 0.0f, mapBaseZ(smb, 462.0f)}, -PI * 0.5f,
+                Color{48, 82, 74, 255}, Color{255, 214, 92, 255}, "SOUTH BASE CRATE #2");
+            spawnTier2SupplyCrate(
+                LootZone::SouthBase, Vector3{cx - 38.0f, 0.0f, mapBaseZ(smb, 548.0f)},
+                smb.mirrorZ ? 0.0f : PI,
+                Color{68, 76, 92, 255}, Color{255, 214, 92, 255}, "SOUTH BASE CRATE #3");
+        }
+
+        // 3 containers inside the Central Tower Building (one in each 60u x 48u ground-floor room,
+        // completely clear of portals, side doors, central dividers, highway corridor, and ramp).
+        if (layout.centralTower.enabled) {
+            const float cx = layout.centralTower.center.x;
+            const float cz = layout.centralTower.center.z;
+            spawnTier2SupplyCrate(
+                LootZone::CentralTower, Vector3{cx + 16.5f, 0.0f, cz - 34.5f}, -PI * 0.5f,
+                Color{38, 72, 108, 255}, Color{92, 244, 232, 255}, "CENTRAL TOWER CRATE #1");
+            spawnTier2SupplyCrate(
+                LootZone::CentralTower, Vector3{cx - 17.5f, 0.0f, cz + 17.5f}, PI * 0.5f,
+                Color{54, 72, 98, 255}, Color{92, 244, 232, 255}, "CENTRAL TOWER CRATE #2");
+            spawnTier2SupplyCrate(
+                LootZone::CentralTower, Vector3{cx + 16.5f, 0.0f, cz + 32.5f}, -PI * 0.5f,
+                Color{44, 84, 96, 255}, Color{92, 244, 232, 255}, "CENTRAL TOWER CRATE #3");
+        }
+
+        // 3 containers in the North Robot Base (open yard aprons clear of buildings & spine road).
+        if (layout.militaryBase.enabled) {
+            const MilitaryBaseSpec& nmb = layout.militaryBase;
+            const float cx = nmb.center.x;
+            spawnTier2SupplyCrate(
+                LootZone::NorthBase, Vector3{cx - 56.0f, 0.0f, mapBaseZ(nmb, 396.0f)}, PI * 0.5f,
+                Color{104, 48, 44, 255}, Color{255, 178, 66, 255}, "NORTH BASE CRATE #1");
+            spawnTier2SupplyCrate(
+                LootZone::NorthBase, Vector3{cx + 96.0f, 0.0f, mapBaseZ(nmb, 462.0f)}, -PI * 0.5f,
+                Color{92, 54, 44, 255}, Color{255, 178, 66, 255}, "NORTH BASE CRATE #2");
+            spawnTier2SupplyCrate(
+                LootZone::NorthBase, Vector3{cx - 38.0f, 0.0f, mapBaseZ(nmb, 548.0f)},
+                nmb.mirrorZ ? 0.0f : PI,
+                Color{78, 52, 58, 255}, Color{255, 178, 66, 255}, "NORTH BASE CRATE #3");
         }
     }
 
@@ -441,7 +579,15 @@ ShippingContainerSystem::PromptInfo ShippingContainerSystem::queryPrompt(
         if (!c.isLootable) continue;
         const bool hasSteel = c.steelRemainingTons > 1e-3f;
         const bool hasWeapon = !c.weaponTaken && c.weaponItem != ItemId::None;
-        if (c.opened && !hasSteel && !hasWeapon) continue;
+        int extraRem = 0;
+        ItemId firstExtra = ItemId::None;
+        for (const LootEntry& e : c.extraLoot) {
+            if (!e.taken && e.id != ItemId::None) {
+                if (firstExtra == ItemId::None) firstExtra = e.id;
+                ++extraRem;
+            }
+        }
+        if (c.opened && !hasSteel && !hasWeapon && extraRem == 0) continue;
 
         // Measure from the front cargo-door face so approaching the doors feels natural.
         const Vector3 frontPt = localToWorld(c, 0.0f, 0.0f, kHalfLength * 0.55f);
@@ -455,21 +601,27 @@ ShippingContainerSystem::PromptInfo ShippingContainerSystem::queryPrompt(
         bestDistSq = distSq;
         info.visible = true;
         info.containerIndex = static_cast<int>(i);
-        const char* wName = hasWeapon ? Inventory::itemDef(c.weaponItem).name : "";
-        if (!c.opened) {
-            if (hasSteel && hasWeapon) {
-                info.text = TextFormat("[E] OPEN %s  (%.1ft STEEL + %s)",
-                                       c.label.c_str(), c.steelRemainingTons, wName);
+        std::string summary;
+        if (hasSteel) {
+            summary += TextFormat("%.1ft STEEL", c.steelRemainingTons);
+        }
+        if (hasWeapon) {
+            if (!summary.empty()) summary += " + ";
+            summary += Inventory::itemDef(c.weaponItem).name;
+        }
+        if (extraRem > 0) {
+            if (!summary.empty()) summary += " + ";
+            if (extraRem == 1) {
+                summary += Inventory::itemDef(firstExtra).name;
             } else {
-                info.text = TextFormat("[E] OPEN %s", c.label.c_str());
+                summary += TextFormat("%d T2 PARTS", extraRem);
             }
-        } else if (hasSteel && hasWeapon) {
-            info.text = TextFormat("[E] LOOT %s  (%.1ft STEEL + %s)",
-                                   c.label.c_str(), c.steelRemainingTons, wName);
-        } else if (hasSteel) {
-            info.text = TextFormat("[E] LOOT %.1ft STEEL", c.steelRemainingTons);
+        }
+        const char* verb = c.opened ? "LOOT" : "OPEN";
+        if (!summary.empty()) {
+            info.text = TextFormat("[E] %s %s  (%s)", verb, c.label.c_str(), summary.c_str());
         } else {
-            info.text = TextFormat("[E] LOOT %s", wName);
+            info.text = TextFormat("[E] %s %s", verb, c.label.c_str());
         }
     }
     return info;
@@ -497,8 +649,7 @@ bool ShippingContainerSystem::tryInteract(const Vector3& playerPos,
     std::string weaponName;
     if (!c.weaponTaken && c.weaponItem != ItemId::None) {
         const ItemDef& def = Inventory::itemDef(c.weaponItem);
-        if (inventory.usedSlotCount() < Inventory::kSlotCount &&
-            inventory.remainingCapacityTons() + 1e-4f >= def.unitWeightTons) {
+        if (inventory.canFitItem(c.weaponItem)) {
             const float added = inventory.addItem(c.weaponItem, def.unitWeightTons);
             if (added >= def.unitWeightTons - 1e-3f) {
                 c.weaponTaken = true;
@@ -508,26 +659,50 @@ bool ShippingContainerSystem::tryInteract(const Vector3& playerPos,
         }
     }
 
-    // Dim/remove the beacon light once the crate is fully looted.
-    if (c.steelRemainingTons <= 1e-3f && c.weaponTaken &&
-        lighting != nullptr && c.lightId >= 0) {
+    std::vector<std::string> collectedParts;
+    int partsStillLeft = 0;
+    for (LootEntry& entry : c.extraLoot) {
+        if (entry.taken || entry.id == ItemId::None) continue;
+        const ItemDef& def = Inventory::itemDef(entry.id);
+        if (inventory.canFitItem(entry.id)) {
+            const float added = inventory.addItem(entry.id, def.unitWeightTons);
+            if (added >= def.unitWeightTons - 1e-3f) {
+                entry.taken = true;
+                collectedParts.push_back(def.name);
+                continue;
+            }
+        }
+        ++partsStillLeft;
+    }
+
+    // Dim/remove the beacon light once the crate is completely empty.
+    const bool allEmpty =
+        (c.steelRemainingTons <= 1e-3f) &&
+        (c.weaponTaken || c.weaponItem == ItemId::None) &&
+        (partsStillLeft == 0);
+    if (allEmpty && lighting != nullptr && c.lightId >= 0) {
         lighting->unregisterPointLight(c.lightId);
         c.lightId = -1;
     }
 
     if (messageOut != nullptr) {
-        if (collectedSteel > 1e-3f && collectedWeapon) {
-            *messageOut = TextFormat("%s: +%.1ft STEEL (2X SCRAP) + %s",
+        std::string gained;
+        if (collectedSteel > 1e-3f) {
+            gained += TextFormat("+%.1ft STEEL", collectedSteel);
+        }
+        if (collectedWeapon) {
+            if (!gained.empty()) gained += " ";
+            gained += "+" + weaponName;
+        }
+        for (const std::string& pName : collectedParts) {
+            if (!gained.empty()) gained += " ";
+            gained += "+" + pName;
+        }
+        if (!gained.empty()) {
+            *messageOut = TextFormat("%s: %s%s",
                                      wasClosed ? "OPENED CRATE" : "LOOTED CRATE",
-                                     collectedSteel, weaponName.c_str());
-        } else if (collectedWeapon) {
-            *messageOut = TextFormat("%s: +%s",
-                                     wasClosed ? "OPENED CRATE" : "LOOTED CRATE",
-                                     weaponName.c_str());
-        } else if (collectedSteel > 1e-3f) {
-            *messageOut = TextFormat("%s: +%.1ft STEEL (2X SCRAP)",
-                                     wasClosed ? "OPENED CRATE" : "LOOTED CRATE",
-                                     collectedSteel);
+                                     gained.c_str(),
+                                     (!allEmpty ? " (MORE INSIDE - CLEAR SPACE)" : ""));
         } else {
             *messageOut = wasClosed
                               ? "OPENED CRATE (CARGO FULL - CLEAR SPACE TO LOOT)"
@@ -752,12 +927,19 @@ void ShippingContainerSystem::draw(const LightingSystem& lighting,
                  0.16f, doorH * 0.88f, 0.16f, kDoorLatchGold, SurfaceKind::Metal, ang);
         }
 
-        // Visible interior loot pallets (steel alloy ingots + weapon case) inside the container!
+        // Visible interior loot pallets (steel alloy ingots + weapon case + Tier-2 mech part crates)!
         if (c.steelRemainingTons > 1e-3f) {
             qBox(-0.95f, 1.05f, 1.8f, 1.6f, 1.3f, 2.8f, Color{168, 206, 238, 255}, SurfaceKind::Metal);
         }
-        if (!c.weaponTaken) {
+        if (!c.weaponTaken && c.weaponItem != ItemId::None) {
             qBox(+0.95f, 0.95f, 1.8f, 1.5f, 1.1f, 3.2f, c.accentColor, SurfaceKind::Metal);
+        }
+        int partSlot = 0;
+        for (const LootEntry& entry : c.extraLoot) {
+            if (entry.taken || entry.id == ItemId::None) continue;
+            const float px = (partSlot == 0) ? -0.95f : +0.95f;
+            qBox(px, 1.25f, -2.1f, 1.7f, 1.7f, 2.4f, Color{246, 198, 72, 255}, SurfaceKind::Metal);
+            ++partSlot;
         }
     }
 }
@@ -767,7 +949,15 @@ void ShippingContainerSystem::drawEffects(const Vector3& cameraPos, float timeSe
     bool began = false;
     for (const Container& c : containers_) {
         if (!c.isLootable) continue;
-        const bool hasLoot = (c.steelRemainingTons > 1e-3f) || !c.weaponTaken;
+        bool hasExtra = false;
+        for (const LootEntry& e : c.extraLoot) {
+            if (!e.taken && e.id != ItemId::None) {
+                hasExtra = true;
+                break;
+            }
+        }
+        const bool hasLoot = (c.steelRemainingTons > 1e-3f) ||
+                             (!c.weaponTaken && c.weaponItem != ItemId::None) || hasExtra;
         if (!hasLoot && c.opened) continue;
 
         const float dx = c.position.x - cameraPos.x;
@@ -801,7 +991,16 @@ std::vector<SavedContainerState> ShippingContainerSystem::captureLootStates() co
     std::vector<SavedContainerState> states;
     for (const Container& c : containers_) {
         if (!c.isLootable) continue;
-        states.push_back(SavedContainerState{c.opened, c.steelRemainingTons, c.weaponTaken});
+        SavedContainerState st;
+        st.opened = c.opened;
+        st.steelRemainingTons = c.steelRemainingTons;
+        st.weaponTaken = c.weaponTaken;
+        st.weaponItem = c.weaponItem;
+        st.extraLoot.reserve(c.extraLoot.size());
+        for (const LootEntry& e : c.extraLoot) {
+            st.extraLoot.emplace_back(e.id, e.taken);
+        }
+        states.push_back(std::move(st));
     }
     return states;
 }
@@ -817,7 +1016,24 @@ void ShippingContainerSystem::applyLootStates(const std::vector<SavedContainerSt
         c.doorOpenFrac = st.opened ? 1.0f : 0.0f;
         c.steelRemainingTons = std::max(0.0f, st.steelRemainingTons);
         c.weaponTaken = st.weaponTaken;
-        if (c.steelRemainingTons <= 1e-3f && c.weaponTaken &&
+        if (st.weaponItem != ItemId::None) {
+            c.weaponItem = st.weaponItem;
+        }
+        if (!st.extraLoot.empty()) {
+            c.extraLoot.clear();
+            c.extraLoot.reserve(st.extraLoot.size());
+            for (const auto& [id, taken] : st.extraLoot) {
+                c.extraLoot.push_back(LootEntry{id, taken});
+            }
+        }
+        bool anyExtraLeft = false;
+        for (const LootEntry& e : c.extraLoot) {
+            if (!e.taken && e.id != ItemId::None) {
+                anyExtraLeft = true;
+                break;
+            }
+        }
+        if (c.steelRemainingTons <= 1e-3f && c.weaponTaken && !anyExtraLeft &&
             lighting != nullptr && c.lightId >= 0) {
             lighting->unregisterPointLight(c.lightId);
             c.lightId = -1;

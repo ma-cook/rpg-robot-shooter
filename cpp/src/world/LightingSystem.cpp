@@ -311,6 +311,7 @@ CachedLightingShaders gCachedLightingShaders{};
 }  // namespace
 
 void LightingSystem::releaseProcessCache() {
+    flushAllDeferredMeshUnloads();
     SurfaceTextures::releaseProcessCache();
     if (gCachedLightingShaders.depthOnlyShader.id != 0) {
         UnloadShader(gCachedLightingShaders.depthOnlyShader);
@@ -1913,6 +1914,15 @@ bool LightingSystem::moveSpotLight(int lightId, const Vector3& position,
     return true;
 }
 
+bool LightingSystem::setPointLightIntensity(int lightId, float intensity) {
+    const auto it = lightIndexById_.find(lightId);
+    if (it == lightIndexById_.end()) return false;
+    PointLight& light = pointLights_[it->second];
+    if (!light.active) return false;
+    light.intensity = std::max(0.0f, intensity);
+    return true;
+}
+
 void LightingSystem::unregisterPointLight(int lightId) {
     const auto it = lightIndexById_.find(lightId);
     if (it == lightIndexById_.end()) return;
@@ -2474,9 +2484,76 @@ void LightingSystem::flushStaticCubeMeshes() const {
     }
 }
 
+namespace {
+std::vector<Mesh> gDeferredMeshUnloads;
+int gFrameMeshBakes = 0;
+}  // namespace
+
+void deferUnloadMesh(Mesh& mesh) {
+    if (mesh.vertexCount <= 0 && mesh.vaoId == 0 && mesh.vboId == nullptr) {
+        mesh = Mesh{};
+        return;
+    }
+    gDeferredMeshUnloads.push_back(mesh);
+    mesh = Mesh{};
+}
+
+int flushDeferredMeshUnloads(int maxCount) {
+    if (maxCount <= 0 || gDeferredMeshUnloads.empty()) return 0;
+    int unloaded = 0;
+    while (unloaded < maxCount && !gDeferredMeshUnloads.empty()) {
+        Mesh m = gDeferredMeshUnloads.back();
+        gDeferredMeshUnloads.pop_back();
+        if (m.vertexCount > 0 || m.vaoId != 0 || m.vboId != nullptr) {
+            UnloadMesh(m);
+            ++unloaded;
+        }
+    }
+    return unloaded;
+}
+
+void flushAllDeferredMeshUnloads() {
+    while (!gDeferredMeshUnloads.empty()) {
+        Mesh m = gDeferredMeshUnloads.back();
+        gDeferredMeshUnloads.pop_back();
+        if (m.vertexCount > 0 || m.vaoId != 0 || m.vboId != nullptr) {
+            UnloadMesh(m);
+        }
+    }
+}
+
+size_t pendingDeferredMeshUnloadCount() {
+    return gDeferredMeshUnloads.size();
+}
+
+void beginFrameMeshBakeBudget() {
+    gFrameMeshBakes = 0;
+}
+
+bool tryConsumeFrameMeshBakeBudget(bool criticalDestruction) {
+    const int limit = criticalDestruction ? 2 : 1;
+    if (gFrameMeshBakes >= limit) return false;
+    ++gFrameMeshBakes;
+    return true;
+}
+
+int frameMeshBakesConsumed() {
+    return gFrameMeshBakes;
+}
+
+void LightingSystem::prewarmEffectsAssets() const {
+    if (!ready_) return;
+    ensureStaticMaterials();
+    ensureOrbAssets();
+    ensureConeAssets();
+    ensureSkyAssets();
+}
+
 StaticCubeMeshCache::~StaticCubeMeshCache() {
     for (Mesh& mesh : meshes) {
-        if (mesh.vertexCount > 0) UnloadMesh(mesh);
+        if (mesh.vertexCount > 0 || mesh.vaoId != 0 || mesh.vboId != nullptr) {
+            deferUnloadMesh(mesh);
+        }
     }
 }
 

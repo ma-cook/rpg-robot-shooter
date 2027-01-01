@@ -763,18 +763,17 @@ void Game::respawnPlayer() {
     // Restore complete stock chassis/internal parts at the Small Robot Factory
     // while preserving any upgraded Dash Unit & equipped weapons.
     auto respawnParts = mechLoadout.captureChassisAndInternalParts();
-    respawnParts[0] = ItemId::PartHead;
-    respawnParts[1] = ItemId::PartTorso;
-    respawnParts[2] = ItemId::PartArm;
-    respawnParts[3] = ItemId::PartArm;
-    respawnParts[4] = ItemId::PartLeg;
-    respawnParts[5] = ItemId::PartLeg;
+    const bool isSR1 = (player.rig.build().robotClass == RobotClass::ScoutSR1);
+    respawnParts[0] = isSR1 ? ItemId::PartHeadSR1 : ItemId::PartHead;
+    respawnParts[1] = isSR1 ? ItemId::PartTorsoSR1 : ItemId::PartTorso;
+    respawnParts[2] = isSR1 ? ItemId::PartArmSR1 : ItemId::PartArm;
+    respawnParts[3] = isSR1 ? ItemId::PartArmSR1 : ItemId::PartArm;
+    respawnParts[4] = isSR1 ? ItemId::PartLegSR1 : ItemId::PartLeg;
+    respawnParts[5] = isSR1 ? ItemId::PartLegSR1 : ItemId::PartLeg;
     respawnParts[6] = ItemId::PartReactor;
-    respawnParts[7] = ItemId::PartJumpJets;
+    respawnParts[7] = isSR1 ? ItemId::PartJumpJetsSR1 : ItemId::PartJumpJets;
     if (!MechLoadout::isDashPartItem(respawnParts[8])) {
-        respawnParts[8] = (player.rig.build().robotClass == RobotClass::ScoutSR1)
-                              ? ItemId::PartDashSR1
-                              : ItemId::PartDashSR2;
+        respawnParts[8] = isSR1 ? ItemId::PartDashSR1 : ItemId::PartDashSR2;
     }
     mechLoadout.restoreChassisAndInternalParts(respawnParts);
     player.respawnAt(factoryPos, respawnYaw, skills);
@@ -813,6 +812,13 @@ void Game::onRobotDeath(Damageable& entity) {
     }
     const bool aiDied = deadAi != nullptr;
     if (!playerDied && !aiDied) return;
+
+    // Immediately silence any active continuous jumpjet/dash thruster audio for the destroyed mech.
+    if (playerDied) {
+        soundSystem.stopThrustersForOwner(reinterpret_cast<uintptr_t>(&player));
+    } else if (deadAi != nullptr) {
+        soundSystem.stopThrustersForOwner(reinterpret_cast<uintptr_t>(deadAi));
+    }
 
     // Play class-specific robot destruction sound effect.
     if (playerDied) {
@@ -934,6 +940,47 @@ void Game::handleFootstep(const Vector3& footPos, RobotClass cls, bool isPlayer)
             pitch = 0.65f; volumeScale = 1.25f; maxRange = 330.0f; break;
     }
     soundSystem.playFootstep(footPos, isPlayer, pitch, volumeScale, maxRange);
+}
+
+void Game::updateRobotMobilityAudio() {
+    if (gameOver) {
+        soundSystem.stopAllThrusters();
+        return;
+    }
+
+    const auto thrusterPitchFor = [](RobotClass cls) -> float {
+        switch (cls) {
+            case RobotClass::ScoutSR1: return 1.06f;
+            case RobotClass::Standard: return 1.00f;
+            case RobotClass::Heavy:    return 0.92f;
+            case RobotClass::Large:    return 0.84f;
+            case RobotClass::Titan:    return 0.76f;
+        }
+        return 1.0f;
+    };
+
+    const bool pAlive = playerAlive() && !spectating_;
+    const float pPitch = thrusterPitchFor(player.rig.build().robotClass);
+    const uintptr_t playerKey = reinterpret_cast<uintptr_t>(&player);
+    soundSystem.updateThrusterSound(WeaponSound::Jumpjet, playerKey,
+                                    pAlive && player.jumpjetActive(),
+                                    player.position, /*isPlayer=*/true, pPitch);
+    soundSystem.updateThrusterSound(WeaponSound::Dash, playerKey,
+                                    pAlive && player.dashing(),
+                                    player.position, /*isPlayer=*/true, pPitch);
+
+    for (const auto& robot : aiRobots) {
+        if (!robot) continue;
+        const bool alive = damageSystem.isAlive(*robot);
+        const float aiPitch = thrusterPitchFor(robot->build().robotClass);
+        const uintptr_t aiKey = reinterpret_cast<uintptr_t>(robot.get());
+        soundSystem.updateThrusterSound(WeaponSound::Jumpjet, aiKey,
+                                        alive && robot->jumpjetActive(),
+                                        robot->position, /*isPlayer=*/false, aiPitch);
+        soundSystem.updateThrusterSound(WeaponSound::Dash, aiKey,
+                                        alive && robot->dashing(),
+                                        robot->position, /*isPlayer=*/false, aiPitch);
+    }
 }
 
 void Game::handleAiMissile(AIRobot& robot, const AIRobot::MissileLaunchEvent& ev) {
@@ -1149,6 +1196,34 @@ void Game::firePlayerVolley(const Vector3* aimOverride) {
     }
 }
 
+bool Game::projectMissileTargetSquare(const AIRobot& bot,
+                                      Vector2& outCenter,
+                                      float& outBoxSize) const {
+    const Vector3 camDelta = Vector3Subtract(camera.target, camera.position);
+    if (Vector3LengthSqr(camDelta) < 1e-8f) {
+        return false;
+    }
+    const Vector3 camFwd = Vector3Normalize(camDelta);
+    const RobotBuild& tb = bot.build();
+    const Vector3 centerW =
+        Vector3Add(bot.position, Vector3{0.0f, tb.topHeight * 0.52f, 0.0f});
+    const Vector3 topW =
+        Vector3Add(bot.position, Vector3{0.0f, tb.topHeight, 0.0f});
+    const Vector3 botW = bot.position;
+
+    const Vector3 toTarget = Vector3Subtract(centerW, camera.position);
+    if (Vector3DotProduct(toTarget, camFwd) <= 0.5f) {
+        return false;
+    }
+
+    outCenter = GetWorldToScreen(centerW, camera);
+    const Vector2 sTop = GetWorldToScreen(topW, camera);
+    const Vector2 sBot = GetWorldToScreen(botW, camera);
+    const float pixelH = std::fabs(sBot.y - sTop.y);
+    outBoxSize = std::clamp(pixelH * 1.12f, 44.0f, 185.0f);
+    return true;
+}
+
 void Game::updatePlayerMissileLock(float dt) {
     if (gameOver || spectating_ || !playerAlive() ||
         !mechLoadout.hasAnyShoulderMissile() ||
@@ -1159,13 +1234,10 @@ void Game::updatePlayerMissileLock(float dt) {
     }
 
     const Vector3 rayOrigin = camera.position;
-    Vector3 rayDir = cameraController.aimDirection;
-    if (Vector3LengthSqr(rayDir) < 1e-8f) {
-        rayDir = Vector3{std::sin(player.yaw), 0.0f, std::cos(player.yaw)};
-    } else {
-        rayDir = Vector3Normalize(rayDir);
-    }
-    const Ray aimRay{rayOrigin, rayDir};
+    const Vector2 reticleScreen{
+        static_cast<float>(GetScreenWidth()) * 0.5f + cameraController.aimSwayPixels.x,
+        static_cast<float>(GetScreenHeight()) * 0.5f + cameraController.aimSwayPixels.y,
+    };
 
     const AIRobot* reticleEnemy = nullptr;
     float bestMetric = 1e30f;
@@ -1191,21 +1263,22 @@ void Game::updatePlayerMissileLock(float dt) {
         }
         if (!inRange) continue;
 
-        const Vector3 toChest = Vector3Subtract(chest, rayOrigin);
-        const float proj = Vector3DotProduct(toChest, rayDir);
-        if (proj <= 1.0f || proj > maxMslRange + 12.0f) continue;
+        // Lock-on zone matches the exact screen-space red targeting square
+        // drawn around the enemy AI robot on the HUD.
+        Vector2 boxCenter{};
+        float boxSize = 0.0f;
+        if (!projectMissileTargetSquare(bot, boxCenter, boxSize)) continue;
 
-        // Check either exact ray hit on the robot OR tight crosshair reticle cone.
-        const bool directHit = (bot.rayHit(aimRay, proj + bot.build().radius * 2.0f, nullptr) >= 0.0f);
-        const Vector3 closest = Vector3Add(rayOrigin, Vector3Scale(rayDir, proj));
-        const float perpDist = Vector3Distance(chest, closest);
-        const float coneRadius = bot.build().radius * 1.45f + proj * 0.022f;
-        if (!directHit && perpDist > coneRadius) continue;
+        const float halfBox = boxSize * 0.5f;
+        const float dx = std::fabs(reticleScreen.x - boxCenter.x);
+        const float dy = std::fabs(reticleScreen.y - boxCenter.y);
+        if (dx > halfBox || dy > halfBox) continue;
 
         // Require clear line of sight to start/hold reticle on target.
         if (!tacticalMap.lineOfSight(rayOrigin, chest)) continue;
 
-        const float metric = directHit ? (perpDist * 0.25f) : perpDist;
+        const float metric =
+            std::hypot(dx, dy) / std::max(halfBox, 1.0f) + distFromPlayer * 1e-4f;
         if (metric < bestMetric) {
             bestMetric = metric;
             reticleEnemy = &bot;
@@ -1525,6 +1598,27 @@ void Game::beginOpeningBreachSequence() {
     openingSurgeElapsed_ = 0.0f;
     openingDoorBlastFxTimer_ = 0.0f;
     openingBreachRobots_ = {nullptr, nullptr};
+    xr3DialogueTriggered_ = false;
+    xr3DialogueActive_ = false;
+    xr3DialogueElapsed_ = 0.0f;
+    xr3AlarmRestarted_ = false;
+    xr3RampDialogueTriggered_ = false;
+    xr3RampDialogueActive_ = false;
+    xr3RampDialogueElapsed_ = 0.0f;
+    xr3MidwayDialogueTriggered_ = false;
+    xr3MidwayDialogueActive_ = false;
+    xr3MidwayDialogueElapsed_ = 0.0f;
+    xr3FirstWaypointTarget_ = Vector3{};
+    xr3FirstWaypointStartDist_ = 0.0f;
+    xr3LastSpokenLine_ = Xr3VoiceLine::None;
+    soundSystem.stopXr3Voice();
+    rampGuardsSpawned_ = false;
+    rampGuardsMobilized_ = false;
+    rampTopGuards_ = {nullptr, nullptr};
+    rampGuardPostPos_ = {};
+    rampGuardStartPos_ = {};
+    worldMap.clearWaypoint();
+    setBasementWarningLights(false);
     // Initial power surge makes the player's shield invulnerable to weapons
     // fire for 30 seconds (plus protection through the surge activation).
     player.shield = player.maxShield;
@@ -1547,6 +1641,124 @@ void Game::updateOpeningBreachSequence(float dt) {
     if (openingDoorBlastFxTimer_ > 0.0f) {
         openingDoorBlastFxTimer_ = std::max(0.0f, openingDoorBlastFxTimer_ - dt);
     }
+    updateBasementWarningLights(dt);
+
+    // Post-breach XR3 neural-link dialogue: begins as soon as the player finishes
+    // defeating both breaching SR2 robots at the start of a New Game match,
+    // shutting off the basement corner warning lights until XR3's MBR fault triggers
+    // the second alarm wave.
+    if (!openingBreachActive_ && openingDoorsExploded_ && !xr3DialogueTriggered_ &&
+        playerAlive() && !gameOver &&
+        openingBreachRobots_[0] != nullptr && openingBreachRobots_[1] != nullptr &&
+        !damageSystem.isAlive(*openingBreachRobots_[0]) &&
+        !damageSystem.isAlive(*openingBreachRobots_[1])) {
+        xr3DialogueTriggered_ = true;
+        xr3DialogueActive_ = true;
+        xr3DialogueElapsed_ = 0.0f;
+        setBasementWarningLights(false);
+    }
+    if (xr3DialogueActive_) {
+        xr3DialogueElapsed_ += dt;
+        // Right after XR3's "missing MBR" line, restart the basement corner
+        // warning lights and deploy the 2 stationary Medium guards at ramp top!
+        if (!xr3AlarmRestarted_ && xr3DialogueElapsed_ >= kXr3BeatFleeWarningStart) {
+            xr3AlarmRestarted_ = true;
+            setBasementWarningLights(true);
+            spawnRampTopMediumGuards();
+        }
+        if (xr3DialogueElapsed_ >= kXr3DialogueTotalDuration) {
+            xr3DialogueActive_ = false;
+        }
+    }
+
+    // Ramp doorway trigger: the moment the player walks through the blown South
+    // basement doorway and starts walking up the ramp, mobilize the 2 Medium
+    // guards from their +100u East/West staging spots so they march into their
+    // firing posts flanking the top of the ramp!
+    if (xr3DialogueTriggered_ && !rampGuardsMobilized_ &&
+        playerAlive() && !gameOver && arena.basement().enabled) {
+        const BasementSpec& b = arena.basement();
+        const bool inRampOrEmerging =
+            (player.position.z <= b.rampBottomZ - 2.0f &&
+             std::fabs(player.position.x - b.rampX) <= b.rampHalfWidth + 6.0f) ||
+            (player.position.y >= -1.8f && player.position.z <= b.rampTopZ + 12.0f);
+        if (inRampOrEmerging) {
+            rampGuardsMobilized_ = true;
+            spawnRampTopMediumGuards();
+            const Vector3 rampMouth{b.rampX, 0.0f, b.rampTopZ - 8.0f};
+            for (size_t s = 0; s < 2; ++s) {
+                AIRobot* guard = rampTopGuards_[s];
+                if (guard == nullptr || !damageSystem.isAlive(*guard)) continue;
+                guard->moveToStationaryGuardPost(rampGuardPostPos_[s], rampMouth);
+            }
+        }
+    }
+
+    // Top-of-ramp trigger: once the player emerges from the basement ramp after
+    // defeating the initial attackers, XR3 directs the player South, marks a
+    // yellow waypoint at the South Robot Base front gates on the World Map (M),
+    // and alerts the 2 East/West Medium guards to fire on the player!
+    if (xr3DialogueTriggered_ && !xr3RampDialogueTriggered_ &&
+        playerAlive() && !gameOver && arena.basement().enabled) {
+        const BasementSpec& b = arena.basement();
+        if (player.position.y >= -1.8f &&
+            player.position.z <= b.rampTopZ + 12.0f &&
+            std::fabs(player.position.x - b.rampX) <= 55.0f) {
+            xr3RampDialogueTriggered_ = true;
+            xr3RampDialogueActive_ = true;
+            xr3RampDialogueElapsed_ = 0.0f;
+            xr3DialogueActive_ = false;
+            spawnRampTopMediumGuards();
+            if (!rampGuardsMobilized_) {
+                rampGuardsMobilized_ = true;
+                const Vector3 rampMouth{b.rampX, 0.0f, b.rampTopZ - 8.0f};
+                for (size_t s = 0; s < 2; ++s) {
+                    AIRobot* guard = rampTopGuards_[s];
+                    if (guard == nullptr || !damageSystem.isAlive(*guard)) continue;
+                    guard->moveToStationaryGuardPost(rampGuardPostPos_[s], rampMouth);
+                }
+            }
+
+            const MilitaryBaseSpec& smb = cityLayout.southMilitaryBase;
+            const Vector3 southGatePos{smb.center.x, 0.0f, smb.center.z + smb.halfZ};
+            worldMap.setWaypoint(southGatePos, "SOUTH BASE GATE");
+            xr3FirstWaypointTarget_ = southGatePos;
+            xr3FirstWaypointStartDist_ = distanceXz(player.position, southGatePos);
+
+            for (AIRobot* guard : rampTopGuards_) {
+                if (guard == nullptr || !damageSystem.isAlive(*guard)) continue;
+                guard->notifyAttackedBy(&player, player.position);
+            }
+        }
+    }
+    if (xr3RampDialogueActive_) {
+        xr3RampDialogueElapsed_ += dt;
+        if (xr3RampDialogueElapsed_ >= kXr3RampDialogueTotalDuration) {
+            xr3RampDialogueActive_ = false;
+        }
+    }
+
+    // Halfway-to-first-waypoint XR3 context-discrepancy dialogue: triggers once
+    // the player has traveled at least halfway from the basement ramp mouth to
+    // the marked South Robot Base gate waypoint.
+    if (xr3RampDialogueTriggered_ && !xr3MidwayDialogueTriggered_ &&
+        playerAlive() && !gameOver && xr3FirstWaypointStartDist_ > 1.0f) {
+        const float distRemaining = distanceXz(player.position, xr3FirstWaypointTarget_);
+        if (distRemaining <= xr3FirstWaypointStartDist_ * 0.5f) {
+            xr3MidwayDialogueTriggered_ = true;
+            xr3MidwayDialogueActive_ = true;
+            xr3MidwayDialogueElapsed_ = 0.0f;
+            xr3RampDialogueActive_ = false;
+            xr3DialogueActive_ = false;
+        }
+    }
+    if (xr3MidwayDialogueActive_) {
+        xr3MidwayDialogueElapsed_ += dt;
+        if (xr3MidwayDialogueElapsed_ >= kXr3MidwayTotalDuration) {
+            xr3MidwayDialogueActive_ = false;
+        }
+    }
+
     if (!openingBreachActive_) return;
 
     openingSurgeElapsed_ += dt;
@@ -1559,6 +1771,7 @@ void Game::updateOpeningBreachSequence(float dt) {
         const BasementSpec& b = arena.basement();
         arena.explodeBasementDoors();
         damageSystem.notifyNavigationChanged();
+        setBasementWarningLights(true);
 
         const Vector3 blastCenter{b.rampX, b.floorY + 7.5f, b.rampBottomZ + 1.0f};
         openingDoorBlastPos_ = blastCenter;
@@ -1695,5 +1908,337 @@ void Game::drawOpeningDoorExplosionFx() const {
                Color{255, 175, 82, static_cast<unsigned char>(62.0f * fade * fade)});
     rlEnableDepthMask();
     EndBlendMode();
+}
+
+std::array<Vector3, 4> Game::basementWarningLightPositions() const {
+    const BasementSpec& b = arena.basement();
+    const float xMin = b.center.x - b.halfX;
+    const float xMax = b.center.x + b.halfX;
+    const float zMin = b.center.z - b.halfZ;
+    const float zMax = b.center.z + b.halfZ;
+    const float y = b.ceilingY - 1.55f;
+    constexpr float kInset = 3.6f;
+    return {
+        Vector3{xMin + kInset, y, zMin + kInset},  // SE corner
+        Vector3{xMax - kInset, y, zMin + kInset},  // SW corner
+        Vector3{xMin + kInset, y, zMax - kInset},  // NE corner
+        Vector3{xMax - kInset, y, zMax - kInset},  // NW corner
+    };
+}
+
+void Game::setBasementWarningLights(bool active) {
+    if (basementWarningLightsActive_ == active) return;
+    basementWarningLightsActive_ = active;
+    if (!arena.basement().enabled) return;
+
+    if (active) {
+        basementWarningLightsPhase_ = 0.0f;
+        basementAlarmSoundTimer_ = 0.0f;
+        const auto corners = basementWarningLightPositions();
+        const BasementSpec& b = arena.basement();
+        for (size_t i = 0; i < 4; ++i) {
+            if (basementWarningLightIds_[i] >= 0) {
+                lighting.unregisterPointLight(basementWarningLightIds_[i]);
+                basementWarningLightIds_[i] = -1;
+            }
+            // Shift light slightly inward from each corner wall so it washes both
+            // corner walls, nearby pillars, and the floor in dramatic red light.
+            const float inX = (corners[i].x < b.center.x) ? 3.2f : -3.2f;
+            const float inZ = (corners[i].z < b.center.z) ? 3.2f : -3.2f;
+            const Vector3 lightPos{corners[i].x + inX, corners[i].y - 1.4f, corners[i].z + inZ};
+            basementWarningLightIds_[i] = lighting.registerPointLight(
+                lightPos, Vector3{1.0f, 0.14f, 0.08f},
+                14.0f, 128.0f, /*flickers=*/false, 0,
+                /*managed=*/true, /*lifetime=*/0.0f, /*reserved=*/true);
+        }
+    } else {
+        soundSystem.stopSound(WeaponSound::BasementAlarm);
+        for (size_t i = 0; i < 4; ++i) {
+            if (basementWarningLightIds_[i] >= 0) {
+                lighting.unregisterPointLight(basementWarningLightIds_[i]);
+                basementWarningLightIds_[i] = -1;
+            }
+        }
+    }
+}
+
+void Game::updateBasementWarningLights(float dt) {
+    if (!basementWarningLightsActive_ || dt <= 0.0f) return;
+    basementWarningLightsPhase_ += dt * 5.4f;
+    for (size_t i = 0; i < 4; ++i) {
+        if (basementWarningLightIds_[i] < 0) continue;
+        const float wave = 0.5f + 0.5f * std::sin(
+            basementWarningLightsPhase_ + static_cast<float>(i) * (PI * 0.5f));
+        const float intensity = 3.0f + 18.0f * wave * wave;
+        lighting.setPointLightIntensity(basementWarningLightIds_[i], intensity);
+    }
+
+    // Pulse the industrial bunker klaxon alarm in sync with the corner warning lights,
+    // spatialized from the nearest basement corner beacon (so it fades naturally as
+    // the player flees up the ramp and out of the basement).
+    basementAlarmSoundTimer_ -= dt;
+    if (basementAlarmSoundTimer_ <= 0.0f) {
+        basementAlarmSoundTimer_ = 1.35f;
+        const auto corners = basementWarningLightPositions();
+        Vector3 nearestCorner = corners[0];
+        float bestDistSq = Vector3DistanceSqr(camera.position, corners[0]);
+        for (size_t i = 1; i < 4; ++i) {
+            const float dSq = Vector3DistanceSqr(camera.position, corners[i]);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                nearestCorner = corners[i];
+            }
+        }
+        soundSystem.playWeapon(WeaponSound::BasementAlarm, nearestCorner, /*isPlayer=*/false, 1.0f);
+    }
+}
+
+void Game::drawBasementWarningLights() const {
+    if (!arena.basement().enabled) return;
+    // Skip drawing underground corner fixtures when the camera is high above street level.
+    if (camera.position.y > 14.0f) return;
+
+    const BasementSpec& b = arena.basement();
+    const auto corners = basementWarningLightPositions();
+    const Color steelDark{42, 46, 52, 255};
+    const Color steelTrim{74, 80, 88, 255};
+    const Color cageCol{28, 30, 34, 255};
+
+    for (size_t i = 0; i < 4; ++i) {
+        const Vector3& p = corners[i];
+        const float dirX = (p.x < b.center.x) ? -1.0f : 1.0f;
+        const float dirZ = (p.z < b.center.z) ? -1.0f : 1.0f;
+
+        // 1. Industrial steel corner mounting bracket anchored to ceiling & upper walls.
+        DrawCube(Vector3{p.x, b.ceilingY - 0.30f, p.z}, 2.0f, 0.55f, 2.0f, steelDark);
+        DrawCube(Vector3{p.x + dirX * 1.45f, p.y + 0.95f, p.z}, 2.6f, 0.42f, 0.65f, steelTrim);
+        DrawCube(Vector3{p.x, p.y + 0.95f, p.z + dirZ * 1.45f}, 0.65f, 0.42f, 2.6f, steelTrim);
+        // Heavy cast-metal beacon base collar & lower protective cap.
+        DrawCylinderEx(Vector3{p.x, p.y + 0.85f, p.z}, Vector3{p.x, p.y + 0.35f, p.z},
+                       0.92f, 0.86f, 12, steelDark);
+        DrawCylinderEx(Vector3{p.x, p.y - 0.82f, p.z}, Vector3{p.x, p.y - 0.98f, p.z},
+                       0.68f, 0.52f, 12, steelTrim);
+
+        // 4 slender vertical steel cage ribs surrounding the rotating warning dome.
+        for (int rib = 0; rib < 4; ++rib) {
+            const float a = static_cast<float>(rib) * (PI * 0.5f) + PI * 0.25f;
+            const float rx = p.x + std::cos(a) * 0.78f;
+            const float rz = p.z + std::sin(a) * 0.78f;
+            DrawCylinderEx(Vector3{rx, p.y + 0.40f, rz}, Vector3{rx, p.y - 0.85f, rz},
+                           0.055f, 0.055f, 6, cageCol);
+        }
+
+        // 2. Beacon glass dome (dormant dark glass when OFF; blazing strobing crimson when ON).
+        const float phase = basementWarningLightsPhase_ + static_cast<float>(i) * (PI * 0.5f);
+        const float wave = 0.5f + 0.5f * std::sin(phase);
+        const float pulse = wave * wave;
+        if (basementWarningLightsActive_) {
+            const Color domeCol{
+                255,
+                static_cast<unsigned char>(34 + 68 * pulse),
+                static_cast<unsigned char>(18 + 30 * pulse),
+                255};
+            DrawCylinderEx(Vector3{p.x, p.y + 0.35f, p.z}, Vector3{p.x, p.y - 0.65f, p.z},
+                           0.62f, 0.58f, 12, domeCol);
+            DrawSphere(Vector3{p.x, p.y - 0.58f, p.z}, 0.58f, domeCol);
+
+            // Additive rotating twin warning light beams + intense glowing siren halo.
+            BeginBlendMode(BLEND_ADDITIVE);
+            rlDisableDepthMask();
+            const Vector3 corePos{p.x, p.y - 0.22f, p.z};
+            DrawSphere(corePos, 1.35f + 0.85f * pulse,
+                       Color{255, 58, 30, static_cast<unsigned char>(125 + 95 * pulse)});
+            DrawSphere(corePos, 3.2f + 1.8f * pulse,
+                       Color{255, 28, 16, static_cast<unsigned char>(38 + 46 * pulse)});
+
+            // Twin opposite-facing rotating red beacon sweep beams.
+            const float spin = basementWarningLightsPhase_ * 0.85f + static_cast<float>(i) * 1.1f;
+            for (int arm = 0; arm < 2; ++arm) {
+                const float ang = spin + static_cast<float>(arm) * PI;
+                const Vector3 tip{
+                    corePos.x + std::cos(ang) * 16.0f,
+                    corePos.y - 3.6f,
+                    corePos.z + std::sin(ang) * 16.0f};
+                DrawCylinderEx(corePos, tip, 0.35f, 4.2f, 10,
+                               Color{255, 36, 20, static_cast<unsigned char>(42 + 44 * pulse)});
+            }
+            rlEnableDepthMask();
+            EndBlendMode();
+        } else {
+            DrawCylinderEx(Vector3{p.x, p.y + 0.35f, p.z}, Vector3{p.x, p.y - 0.65f, p.z},
+                           0.62f, 0.58f, 12, Color{58, 16, 16, 255});
+            DrawSphere(Vector3{p.x, p.y - 0.58f, p.z}, 0.58f, Color{48, 12, 12, 255});
+        }
+    }
+}
+
+void Game::spawnRampTopMediumGuards() {
+    if (rampGuardsSpawned_ || !arena.basement().enabled) return;
+    rampGuardsSpawned_ = true;
+
+    const BasementSpec& b = arena.basement();
+    const Vector3 rampMouth{b.rampX, 0.0f, b.rampTopZ - 8.0f};
+    const Vector3 rampEye{rampMouth.x, 3.6f, rampMouth.z};
+    const RobotBuild medB = heavyBuild();
+    const unsigned int bodyCols[2] = {0x3c2018u, 0x222832u};
+
+    auto findGuardSpot = [&](float sideSign) -> Vector3 {
+        // sideSign = -1 -> East (-X), +1 -> West (+X).
+        // First pass: clear footprint + unobstructed LOS directly to top of ramp within laser range.
+        const float dzOffsets[] = {0.0f, -8.0f, 8.0f, -16.0f, 16.0f, -24.0f, 24.0f, -32.0f};
+        for (float distX = 44.0f; distX <= 104.0f; distX += 6.0f) {
+            for (float dz : dzOffsets) {
+                const Vector3 cand{
+                    b.rampX + sideSign * distX, 0.0f, rampMouth.z + dz};
+                if (Vector3Distance(cand, rampMouth) > 118.0f) continue;
+                if (arena.isBlockedXZ(cand, medB.radius + 0.9f, medB.topHeight)) continue;
+                const Vector3 guardEye{cand.x, medB.shoulderY, cand.z};
+                const float rayLen = Vector3Distance(rampEye, guardEye);
+                if (rayLen < 1.0f) continue;
+                const auto tr = laserSystem.traceBeam(
+                    rampEye, guardEye, &player, rayLen, /*includeDebris=*/false);
+                if (tr.distance >= rayLen - 2.0f) {
+                    return cand;
+                }
+            }
+        }
+        // Fallback: any clear street-level position on the requested flank within laser range.
+        for (float distX = 34.0f; distX <= 122.0f; distX += 6.0f) {
+            for (float dz = -36.0f; dz <= 36.0f; dz += 6.0f) {
+                const Vector3 cand{
+                    b.rampX + sideSign * distX, 0.0f, rampMouth.z + dz};
+                if (!arena.isBlockedXZ(cand, medB.radius + 0.6f, medB.topHeight)) {
+                    return cand;
+                }
+            }
+        }
+        return Vector3{b.rampX + sideSign * 56.0f, 0.0f, rampMouth.z};
+    };
+
+    auto findStagingSpot = [&](const Vector3& postPos, float sideSign) -> Vector3 {
+        // Start 100 units further East (-X) or West (+X) from the firing post on
+        // a clear walkable spot with a short, clean surface nav path back to `postPos`.
+        const float idealX = postPos.x + sideSign * 100.0f;
+        const float dzOffsets[] = {0.0f, -6.0f, 6.0f, -12.0f, 12.0f, -18.0f, 18.0f, -24.0f, 24.0f, -32.0f, 32.0f};
+        const float dxOffsets[] = {0.0f, 6.0f, -6.0f, 12.0f, -12.0f, 18.0f, -18.0f};
+        std::vector<Vector3> testPath;
+        Vector3 bestCand{};
+        float bestPathLen = 1e30f;
+        bool foundPath = false;
+        const Vector3 dst = tacticalMap.ready()
+                                ? tacticalMap.snapToWalkable(postPos).value_or(postPos)
+                                : postPos;
+        auto segmentClearForMedium = [&](const Vector3& a, const Vector3& b) -> bool {
+            const float segLen = Vector3Distance(a, b);
+            const int steps = std::max(1, static_cast<int>(std::ceil(segLen / 3.0f)));
+            for (int k = 0; k <= steps; ++k) {
+                const float t = static_cast<float>(k) / static_cast<float>(steps);
+                const Vector3 pt = Vector3Lerp(a, b, t);
+                if (arena.isBlockedXZ(pt, medB.radius + 0.7f, medB.topHeight)) return false;
+            }
+            return true;
+        };
+        for (float dx : dxOffsets) {
+            for (float dz : dzOffsets) {
+                const Vector3 cand{idealX + sideSign * dx, 0.0f, postPos.z + dz};
+                if (arena.isBlockedXZ(cand, medB.radius + 0.9f, medB.topHeight)) continue;
+                if (tacticalMap.ready()) {
+                    testPath.clear();
+                    if (!tacticalMap.findPath(cand, dst, testPath) || testPath.empty()) continue;
+                    // Verify every waypoint and segment clears the wider Medium chassis!
+                    bool wideClear = segmentClearForMedium(cand, testPath.front()) &&
+                                     segmentClearForMedium(testPath.back(), postPos);
+                    float pathLen = Vector3Distance(cand, testPath.front());
+                    for (size_t pi = 1; pi < testPath.size() && wideClear; ++pi) {
+                        if (!segmentClearForMedium(testPath[pi - 1], testPath[pi])) {
+                            wideClear = false;
+                            break;
+                        }
+                        pathLen += Vector3Distance(testPath[pi - 1], testPath[pi]);
+                    }
+                    if (!wideClear) continue;
+                    pathLen += Vector3Distance(testPath.back(), postPos);
+                    if (pathLen < bestPathLen) {
+                        bestPathLen = pathLen;
+                        bestCand = cand;
+                        foundPath = true;
+                    }
+                    if (pathLen <= 122.0f) return cand;
+                } else {
+                    return cand;
+                }
+            }
+        }
+        if (foundPath) return bestCand;
+        for (float dx : dxOffsets) {
+            for (float dz : dzOffsets) {
+                const Vector3 cand{idealX + sideSign * dx, 0.0f, postPos.z + dz};
+                if (!arena.isBlockedXZ(cand, medB.radius + 0.6f, medB.topHeight)) {
+                    return cand;
+                }
+            }
+        }
+        return Vector3{idealX, 0.0f, postPos.z};
+    };
+
+    const float sideSigns[2] = {-1.0f, 1.0f};  // [0] = East (-X), [1] = West (+X)
+    for (int s = 0; s < 2; ++s) {
+        const Vector3 postPos = findGuardSpot(sideSigns[s]);
+        const Vector3 spawnPos = findStagingSpot(postPos, sideSigns[s]);
+        rampGuardPostPos_[static_cast<size_t>(s)] = postPos;
+        rampGuardStartPos_[static_cast<size_t>(s)] = spawnPos;
+        const float faceYaw = std::atan2(postPos.x - spawnPos.x, postPos.z - spawnPos.z);
+
+        auto robot = std::make_unique<AIRobot>(damageSystem, &debrisSystem, RobotClass::Heavy);
+        robot->teamId = kEnemyTeam;
+        robot->position = spawnPos;
+        robot->yaw = faceYaw;
+        robot->rig.position = spawnPos;
+        robot->rig.yaw = faceYaw;
+        robot->rig.pelvisYaw = faceYaw;
+        robot->rig.setShader(lighting.getShader());
+        robot->rig.setMetalTexture(lighting.robotMetalTexture(),
+                                   &lighting.robotMetalNormalTexture());
+        robot->rig.setWeaponTexture(lighting.weaponMetalTexture(),
+                                    &lighting.weaponMetalNormalTexture());
+        robot->rig.setColors(bodyCols[s], 0xd88a3a);
+        robot->rig.setVisorColor(kEnemyVisorColor);
+        robot->setWorld(&arena, &tacticalMap);
+        robot->setHighway(&highway);
+        robot->setCollapseSystem(&collapseSystem);
+        robot->setPanicEnabled(false);
+        robot->setStationaryGuard(true);
+        robot->setSearchAnchor(postPos);
+        robot->setSearchCenter(postPos);
+        robot->setSearchRadius(4.0f);
+
+        AIRobot* rawPtr = robot.get();
+        rawPtr->onFire([this, rawPtr](const LaserShot& shot) {
+            handleAiShot(*rawPtr, shot);
+        });
+        rawPtr->onFireRocket([this, rawPtr](const Vector3& origin, const Vector3& dir) {
+            handleAiRocket(*rawPtr, origin, dir);
+        });
+        rawPtr->onFireArtillery([this, rawPtr](const Vector3& origin, const Vector3& vel) {
+            handleAiArtillery(*rawPtr, origin, vel);
+        });
+        rawPtr->onFireShoulderTurret([this, rawPtr](const LaserShot& shot) {
+            handleAiTurretShot(*rawPtr, shot);
+        });
+        rawPtr->onFireMissile([this, rawPtr](const AIRobot::MissileLaunchEvent& ev) {
+            handleAiMissile(*rawPtr, ev);
+        });
+        rawPtr->onFootstep([this, rawPtr](const Vector3& footPos) {
+            handleFootstep(footPos, rawPtr->build().robotClass, /*isPlayer=*/false);
+        });
+
+        aiRobots.push_back(std::move(robot));
+        aiTargets.push_back(rawPtr);
+        aiSpawns.push_back(spawnPos);
+        collapseRobots.push_back(CollapseSystem::RobotTarget{
+            rawPtr, &rawPtr->position, rawPtr->build().topHeight,
+            rawPtr->build().radius, false, false});
+        rampTopGuards_[static_cast<size_t>(s)] = rawPtr;
+    }
 }
 

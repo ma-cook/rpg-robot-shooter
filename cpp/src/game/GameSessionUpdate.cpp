@@ -304,24 +304,72 @@ void Game::updateHud() {
     }
     hud.setFollowingAlly(followAlly);
 
-    // Minimap sensor frame: moving robots inside the sensor range around
-    // the player (or the spectated ally), reusing scratch buffer.
+    // Minimap sensor frame + top HUD compass bar detected-enemy bearings.
     {
         const bool spectated = spectating_ && spectatorAi_ != nullptr;
         const Vector3 focusPos = spectated ? spectatorAi_->position : player.position;
         const float focusYaw = spectated ? spectatorAi_->yaw : player.yaw;
+        const float compassYaw = spectated ? spectatorAi_->yaw : cameraController.yaw;
+        const Vector3 focusEye{focusPos.x, focusPos.y + player.rig.build().eyeHeight, focusPos.z};
+        constexpr float kCompassRangeSq = HUD::kMinimapRange * HUD::kMinimapRange;
+        constexpr float kSightRangeSq = kPlayerDetectionRange * kPlayerDetectionRange;
         minimapBlipsScratch_.clear();
+        compassBlipsScratch_.clear();
         for (size_t i = 0; i < aiRobots.size(); ++i) {
+            const AIRobot* bot = aiRobots[i].get();
+            if (bot == nullptr || !damageSystem.isAlive(*bot)) continue;
             const size_t velocityIndex = i + 1;
-            if (velocityIndex >= lastTargetVelocities_.size()) break;
-            const float speed =
-                Vector3Length(lastTargetVelocities_[velocityIndex]);
-            if (speed < kMovingThreshold) continue;
-            minimapBlipsScratch_.push_back(MinimapBlip{
-                Vector2{aiRobots[i]->position.x, aiRobots[i]->position.z},
-                aiRobots[i]->teamId == player.teamId});
+            const float speed = (velocityIndex < lastTargetVelocities_.size())
+                                    ? Vector3Length(lastTargetVelocities_[velocityIndex])
+                                    : 0.0f;
+            const bool isAlly = (bot->teamId == player.teamId);
+            if (speed >= kMovingThreshold) {
+                minimapBlipsScratch_.push_back(MinimapBlip{
+                    Vector2{bot->position.x, bot->position.z}, isAlly});
+            }
+            if (isAlly) continue;
+
+            const float dx = bot->position.x - focusPos.x;
+            const float dz = bot->position.z - focusPos.z;
+            const float distSq = dx * dx + dz * dz;
+            const bool explicitlyTargeted =
+                (bot == hudTargetAi_ || bot == playerMissileTargetAi_);
+            bool detected = explicitlyTargeted;
+            if (!detected && distSq <= kCompassRangeSq) {
+                if (speed >= kMovingThreshold) {
+                    detected = true;
+                } else if (bot->debugInfo().state != AiState::Search &&
+                           bot->debugInfo().hasTarget) {
+                    detected = true;
+                } else if (distSq <= kSightRangeSq) {
+                    const Vector3 botChest{
+                        bot->position.x,
+                        bot->position.y + bot->build().torsoTopY,
+                        bot->position.z};
+                    detected = tacticalMap.lineOfSight(focusEye, botChest);
+                }
+            }
+            if (detected) {
+                compassBlipsScratch_.push_back(CompassBlip{
+                    HUD::worldBearingDeg(dx, dz),
+                    std::sqrt(distSq)});
+            }
         }
         hud.updateMinimap(focusPos, focusYaw, minimapBlipsScratch_);
+        hud.updateCompass(compassYaw, compassBlipsScratch_);
+
+        hudWaypointsScratch_.clear();
+        for (const WorldMap::Waypoint& wp : worldMap.waypoints()) {
+            const float dx = wp.position.x - focusPos.x;
+            const float dz = wp.position.z - focusPos.z;
+            hudWaypointsScratch_.push_back(HudWaypoint{
+                Vector2{wp.position.x, wp.position.z},
+                HUD::worldBearingDeg(dx, dz),
+                std::hypot(dx, dz),
+                wp.color,
+                wp.label});
+        }
+        hud.setWaypoints(hudWaypointsScratch_);
     }
 
     hud.setJumpjetFuel(player.jumpjetFuel(), player.maxJumpjetFuel(),
@@ -356,30 +404,23 @@ void Game::updateHud() {
         mLock.graceFrac = playerMissileLock_.graceRemainingFraction();
         mLock.reacquireFrac = playerMissileLock_.reacquireFraction();
 
-        const RobotBuild& tb = playerMissileTargetAi_->build();
-        const Vector3 centerW = Vector3Add(
-            playerMissileTargetAi_->position, Vector3{0.0f, tb.topHeight * 0.52f, 0.0f});
-        const Vector3 topW = Vector3Add(
-            playerMissileTargetAi_->position, Vector3{0.0f, tb.topHeight, 0.0f});
-        const Vector3 botW = playerMissileTargetAi_->position;
         mLock.distance = Vector3Distance(player.position, playerMissileTargetAi_->position);
-
-        const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
-        const Vector3 toTarget = Vector3Subtract(centerW, camera.position);
-        if (Vector3DotProduct(toTarget, camFwd) > 0.5f) {
-            mLock.onScreen = true;
-            mLock.screenCenter = GetWorldToScreen(centerW, camera);
-            const Vector2 sTop = GetWorldToScreen(topW, camera);
-            const Vector2 sBot = GetWorldToScreen(botW, camera);
-            const float pixelH = std::fabs(sBot.y - sTop.y);
-            mLock.boxSize = std::clamp(pixelH * 1.12f, 44.0f, 185.0f);
-        }
+        mLock.onScreen = projectMissileTargetSquare(
+            *playerMissileTargetAi_, mLock.screenCenter, mLock.boxSize);
     }
     hud.setMissileLock(mLock);
     HudPowerCharge pCharge{};
     pCharge.charging = player.powerCharge.charging;
     pCharge.chargingType = player.powerCharge.chargingType;
     pCharge.chargeFrac = player.powerCharge.chargeFraction();
+    if (!pCharge.charging && playerAlive() && !spectating_ && !repairBays.isBusy()) {
+        const auto reactorUnder = salvageSystem.findReactorUnderRobot(
+            player.position, player.rig.build().radius);
+        if (reactorUnder.has_value()) {
+            pCharge.standingOverReactor = true;
+            pCharge.nearbyReactorType = reactorUnder->type;
+        }
+    }
     pCharge.laserTier = player.powerCharge.tierFor(ReactorChargeType::Laser);
     pCharge.laserRemaining = player.powerCharge.remainingFor(ReactorChargeType::Laser);
     pCharge.rocketTier = player.powerCharge.tierFor(ReactorChargeType::Rocket);
@@ -394,6 +435,118 @@ void Game::updateHud() {
     }
     hud.setOpeningPowerSurge(openingBreachActive_, openingPowerSurgeProgress());
     hud.setShieldInvulnerable(spectating_ ? 0.0f : player.shieldInvulnerableTimer);
+    {
+        HudCommsDialogue dlg{};
+        Xr3VoiceLine activeVoice = Xr3VoiceLine::None;
+        if (xr3MidwayDialogueActive_ && !gameOver) {
+            const float t = xr3MidwayDialogueElapsed_;
+            if (t < kXr3MidwayLine1End) {
+                dlg.active = true;
+                dlg.speaker = "XR3";
+                if (t < 0.25f) {
+                    dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+                } else if (t > kXr3MidwayLine1End - 0.30f) {
+                    dlg.alpha = std::clamp((kXr3MidwayLine1End - t) / 0.30f, 0.0f, 1.0f);
+                } else {
+                    dlg.alpha = 1.0f;
+                }
+                dlg.robotText =
+                    "Context discrepancy...the city has changed....time inactive....54.373209 years....updating context....thinking";
+                activeVoice = Xr3VoiceLine::ContextDiscrepancy;
+            } else if (t >= kXr3MidwayLine2Start) {
+                dlg.active = true;
+                dlg.speaker = "XR3";
+                if (t < kXr3MidwayLine2Start + 0.25f) {
+                    dlg.alpha = std::clamp((t - kXr3MidwayLine2Start) / 0.25f, 0.0f, 1.0f);
+                } else if (t > kXr3MidwayFadeStart) {
+                    dlg.alpha = std::clamp(
+                        (kXr3MidwayTotalDuration - t) /
+                            std::max(0.01f, kXr3MidwayTotalDuration - kXr3MidwayFadeStart),
+                        0.0f, 1.0f);
+                } else {
+                    dlg.alpha = 1.0f;
+                }
+                if (t < kXr3MidwayPlayerReplyStart) {
+                    dlg.robotText =
+                        "Previous diagnosis states emergency shutdown due to attempted system update outside of parameters";
+                    activeVoice = Xr3VoiceLine::Diagnosis;
+                } else if (t < kXr3MidwayLine3Start) {
+                    dlg.robotText =
+                        "Previous diagnosis states emergency shutdown due to attempted system update outside of parameters";
+                    dlg.playerText = "Is that why these....robots, are attacking us?";
+                    activeVoice = Xr3VoiceLine::Diagnosis;
+                } else {
+                    dlg.robotText =
+                        "Highly Likely. More information might be found at our destination, or at least, equipment and supplies";
+                    activeVoice = Xr3VoiceLine::HighlyLikely;
+                }
+            }
+        } else if (xr3RampDialogueActive_ && !gameOver) {
+            dlg.active = true;
+            dlg.speaker = "XR3";
+            const float t = xr3RampDialogueElapsed_;
+            if (t < 0.25f) {
+                dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+            } else if (t > kXr3RampDialogueFadeStart) {
+                dlg.alpha = std::clamp(
+                    (kXr3RampDialogueTotalDuration - t) /
+                        std::max(0.01f, kXr3RampDialogueTotalDuration - kXr3RampDialogueFadeStart),
+                    0.0f, 1.0f);
+            } else {
+                dlg.alpha = 1.0f;
+            }
+            dlg.robotText = "Go south, there may be adequate refuge, I have marked a way point";
+            activeVoice = Xr3VoiceLine::GoSouth;
+        } else if (xr3DialogueActive_ && !gameOver) {
+            dlg.active = true;
+            dlg.speaker = "XR3";
+            const float t = xr3DialogueElapsed_;
+            if (t < 0.25f) {
+                dlg.alpha = std::clamp(t / 0.25f, 0.0f, 1.0f);
+            } else if (t > kXr3DialogueFadeStart) {
+                dlg.alpha = std::clamp(
+                    (kXr3DialogueTotalDuration - t) /
+                        std::max(0.01f, kXr3DialogueTotalDuration - kXr3DialogueFadeStart),
+                    0.0f, 1.0f);
+            } else {
+                dlg.alpha = 1.0f;
+            }
+            if (t < kXr3BeatPlayerReply1Start) {
+                dlg.robotText = "Interesting.......are you human";
+                activeVoice = Xr3VoiceLine::Human;
+            } else if (t < kXr3BeatRobotLine2Start) {
+                dlg.robotText = "Interesting.......are you human";
+                dlg.playerText = ".....I, I think so";
+                activeVoice = Xr3VoiceLine::Human;
+            } else if (t < kXr3BeatPlayerReply2Start) {
+                dlg.robotText = "I am XR3, what is your designation? Why are you in my neural circuits?";
+                activeVoice = Xr3VoiceLine::Designation;
+            } else if (t < kXr3BeatRobotLine3Start) {
+                dlg.robotText = "I am XR3, what is your designation? Why are you in my neural circuits?";
+                dlg.playerText = "I don't know, I'm not sure where I am";
+                activeVoice = Xr3VoiceLine::Designation;
+            } else if (t < kXr3BeatFleeWarningStart) {
+                dlg.robotText =
+                    "I have detected additional memory modules - corrupted - attempting restore......missing MBR";
+                dlg.corruptedAccent = true;
+                activeVoice = Xr3VoiceLine::MissingMbr;
+            } else {
+                dlg.robotText = "More are on the way, we must flee human.";
+                dlg.corruptedAccent = true;
+                activeVoice = Xr3VoiceLine::Flee;
+            }
+        }
+        if (gameOver) {
+            soundSystem.stopXr3Voice();
+            xr3LastSpokenLine_ = Xr3VoiceLine::None;
+        } else if (activeVoice != Xr3VoiceLine::None && activeVoice != xr3LastSpokenLine_) {
+            xr3LastSpokenLine_ = activeVoice;
+            soundSystem.playXr3Voice(activeVoice);
+        } else if (!xr3DialogueActive_ && !xr3RampDialogueActive_ && !xr3MidwayDialogueActive_) {
+            xr3LastSpokenLine_ = Xr3VoiceLine::None;
+        }
+        hud.setCommsDialogue(dlg);
+    }
     hud.setExperience(config.isSurvival(), experience.level(),
                       experience.currentExp(), experience.expToNextLevel(),
                       experience.isMaxLevel());
@@ -406,6 +559,10 @@ void Game::updateHud() {
     const PlayerFactoryPrompt playerFacPrompt =
         (playerAlive() && !spectating_) ? queryPlayerSmallFactoryPrompt()
                                         : PlayerFactoryPrompt{};
+    const MilitaryBaseSystem::BasementDoorPrompt southDoorPrompt =
+        (playerAlive() && !spectating_)
+            ? southMilitaryBase.queryBasementDoorPrompt(player.position)
+            : MilitaryBaseSystem::BasementDoorPrompt{};
     const AllyFactorySystem::PromptInfo allyPrompt =
         (playerAlive() && !spectating_)
             ? allyFactory.queryPrompt(player.position, companionAi_)
@@ -428,6 +585,8 @@ void Game::updateHud() {
         hud.setExaminePrompt(bayPrompt.text);
     } else if (playerFacPrompt.visible) {
         hud.setExaminePrompt(playerFacPrompt.text);
+    } else if (southDoorPrompt.visible) {
+        hud.setExaminePrompt(southDoorPrompt.text);
     } else if (allyPrompt.visible) {
         hud.setExaminePrompt(allyPrompt.text);
     } else if (nearbySkirmishAlly != nullptr) {
@@ -519,6 +678,16 @@ Game::PlayerFactoryPrompt Game::queryPlayerSmallFactoryPrompt() const {
             return info;
         }
     }
+    if (southMilitaryBase.hasBasement()) {
+        const Vector3 fp = southMilitaryBase.basementFactoryPad();
+        if (std::fabs(player.position.y - fp.y) < 5.0f &&
+            Vector3Distance(player.position, fp) <= 20.0f) {
+            info.visible = true;
+            info.factoryName = "SOUTH BASE BASEMENT FACTORY";
+            info.text = "[E] ACCESS SOUTH BASEMENT SMALL ROBOT FACTORY";
+            return info;
+        }
+    }
     if (southMilitaryBase.isOperational()) {
         const Vector3 fp = southMilitaryBase.smallFactoryPad();
         if (std::fabs(player.position.y - fp.y) < 6.0f &&
@@ -551,11 +720,7 @@ void Game::frame(float dt) {
     lastFrameDt_ = dt;
     soundSystem.setMuted(smokeMode);
     soundSystem.setListener(camera);
-    const bool uiCapturesMouse =
-        mechLoadout.isOpen() || repairBays.isModalOpen() ||
-        allyFactory.isAnyModalOpen() || isSkirmishAllyMenuOpen() ||
-        basementJournal.isModalOpen() ||
-        basementStorage.isModalOpen() || inventory.isOpen();
+    const bool uiCapturesMouse = isAnyMenuOpen();
     if (!smokeMode) {
         input.update(!uiCapturesMouse, dt);
         if (uiCapturesMouse) InputManager::updateMenuGamepadCursor(dt);
@@ -569,6 +734,9 @@ void Game::frame(float dt) {
         const Inventory::ContextAction action =
             inventory.handleContextMenuInput(&slotIdx);
         if (action == Inventory::ContextAction::None) return false;
+        // Cancel any in-progress loadout drag so right-click dropdowns and
+        // drag-and-drop never conflict or leave drag state stuck.
+        mechLoadout.cancelDrag();
         std::string toast;
         if (action == Inventory::ContextAction::Equip) {
             if (mechLoadout.equipBestSlotFromInventory(
@@ -692,6 +860,7 @@ void Game::frame(float dt) {
     // Toggle [U] Mech Loadout overlay (auto-opens Inventory side-by-side
     // so weapons can be dragged straight into hand/shoulder slots).
     // When inside a Small Robot Factory terminal, [U] validates exit cleanly.
+    bool loadoutOpenedThisFrame = false;
     if (!gameOver && !openingBreachActive_ && input.loadoutToggled()) {
         if (mechLoadout.isFactoryTerminalOpen()) {
             std::string toast;
@@ -704,12 +873,29 @@ void Game::frame(float dt) {
             }
         } else {
             const bool nextOpen = !mechLoadout.isOpen();
+            inventory.closeContextMenu();
             mechLoadout.setOpen(nextOpen);
             inventory.setOpen(nextOpen);
             if (nextOpen) {
+                loadoutOpenedThisFrame = true;
                 worldMap.setOpen(false);
                 if (!smokeMode) input.releasePointerLock();
             }
+        }
+    }
+
+    // Allow [I] and [M] to cleanly close/switch out of normal [U] Loadout
+    // so menu keys never feel locked out while viewing Loadout.
+    if (!gameOver && !openingBreachActive_ && mechLoadout.isOpen() &&
+        !mechLoadout.isFactoryTerminalOpen()) {
+        if (input.inventoryToggled()) {
+            mechLoadout.setOpen(false);
+            inventory.setOpen(false);
+        } else if (input.worldMapToggled()) {
+            mechLoadout.setOpen(false);
+            inventory.setOpen(false);
+            worldMap.setOpen(true);
+            if (!smokeMode) input.releasePointerLock();
         }
     }
 
@@ -718,47 +904,58 @@ void Game::frame(float dt) {
     // items, switch tabs, or invest skill points.
     if (mechLoadout.isOpen()) {
         const bool wasFactoryTerm = mechLoadout.isFactoryTerminalOpen();
-        const bool dropdownConsumed = handleInventoryDropdown();
-        if (!dropdownConsumed) {
-            std::string toast;
-            const bool uiChanged = mechLoadout.updateUi(player, inventory, &toast, &skills);
-            if (uiChanged) {
-                syncSkillsToSystems(/*preserveCurrentHp=*/false);
-            }
-            if (!toast.empty()) {
-                salvageToast_ = std::move(toast);
-                salvageToastTimer_ = 2.6f;
+        // Skip UI click consumption on the exact frame [U] opened the overlay so a
+        // stray gameplay click on that frame can never interfere with the panel.
+        if (!loadoutOpenedThisFrame) {
+            const bool dropdownConsumed = handleInventoryDropdown();
+            if (!dropdownConsumed) {
+                std::string toast;
+                const bool uiChanged = mechLoadout.updateUi(player, inventory, &toast, &skills);
+                if (uiChanged) {
+                    syncSkillsToSystems(/*preserveCurrentHp=*/false);
+                }
+                if (!toast.empty()) {
+                    salvageToast_ = std::move(toast);
+                    salvageToastTimer_ = 2.6f;
+                }
             }
         }
         if (wasFactoryTerm && !mechLoadout.isFactoryTerminalOpen()) {
             inventory.setOpen(false);
         }
         salvageToastTimer_ = std::max(0.0f, salvageToastTimer_ - dt);
-        hud.setPointerLocked(true);  // hide "CLICK TO PLAY" behind overlay
+        hud.setPointerLocked(true);
         updateHud();
         return;
     }
 
     // Toggle right-hand-side 2D RPG inventory overlay on [I] and full
-    // 2D World Map overlay on [M]. Opening Inventory unlocks the cursor so
-    // the player can right-click weapons/parts to equip or scrap them.
-    // Suppressed while the opening power surge has locomotion/systems locked.
+    // 2D World Map overlay on [M]. Opening either releases pointer lock;
+    // closing all menus automatically restores mouse look on the next frame.
+    bool inventoryOpenedThisFrame = false;
     if (!gameOver && !openingBreachActive_ && input.inventoryToggled()) {
         inventory.toggleOpen();
-        if (inventory.isOpen() && !smokeMode) {
-            input.releasePointerLock();
+        if (inventory.isOpen()) {
+            inventoryOpenedThisFrame = true;
+            worldMap.setOpen(false);
+            if (!smokeMode) input.releasePointerLock();
         }
     }
     if (!gameOver && !openingBreachActive_ && input.worldMapToggled()) {
         worldMap.toggleOpen();
+        if (worldMap.isOpen()) {
+            inventory.setOpen(false);
+            if (!smokeMode) input.releasePointerLock();
+        }
     }
 
-    if (inventory.isOpen()) {
+    if (inventory.isOpen() && !inventoryOpenedThisFrame) {
         (void)handleInventoryDropdown();
     }
 
+    const bool menuBlocksGameplay = isAnyMenuOpen();
     damageSystem.update(dt);
-    if (!repairBays.isBusy() && !inventory.isOpen()) {
+    if (!repairBays.isBusy() && !menuBlocksGameplay) {
         cameraController.updateLook(dt);
     }
 
@@ -805,16 +1002,16 @@ void Game::frame(float dt) {
 
     playerFireCooldown_ = std::max(0.0f, playerFireCooldown_ - dt);
     if (!gameOver && !openingBreachActive_ && playerAlive() && !spectating_ &&
-        !repairBays.isBusy() && !inventory.isOpen() && input.fireHeld() &&
+        !repairBays.isBusy() && !menuBlocksGameplay && input.fireHeld() &&
         playerFireCooldown_ <= 0.0f) {
         firePlayerVolley();
         playerFireCooldown_ = kPlayerFireCooldown;
     }
 
     // Right-click: shoulder rocket (edge-triggered; suppressed while
-    // viewing inventory so RMB opens the item dropdown instead).
+    // any menu is open so RMB interacts with menus instead).
     if (!gameOver && !openingBreachActive_ && playerAlive() && !spectating_ &&
-        !repairBays.isBusy() && !inventory.isOpen() && input.rocketPressed()) {
+        !repairBays.isBusy() && !menuBlocksGameplay && input.rocketPressed()) {
         fireRocket();
     }
 
@@ -824,7 +1021,7 @@ void Game::frame(float dt) {
         updatePlayerMissileLock(dt);
     }
     if (!gameOver && !openingBreachActive_ && playerAlive() && !spectating_ &&
-        !repairBays.isBusy() && !inventory.isOpen() && input.missilePressed()) {
+        !repairBays.isBusy() && !menuBlocksGameplay && input.missilePressed()) {
         firePlayerMissiles();
     }
 
@@ -942,9 +1139,20 @@ void Game::frame(float dt) {
     player.rig.shoulderRocketLoaded = rocketSystem.cooldownReady() >= 0.999f;
     player.rig.shoulderMissileLoaded = rocketSystem.missileCooldownReady() >= 0.999f;
     collapseSystem.update(dt, collapseRobots);
+    if (militaryBase.enabled()) {
+        militaryBase.updateStructuralCollapse(dt, collapseRobots, &debrisSystem, &lighting,
+                                              &soundSystem);
+    }
+    if (southMilitaryBase.enabled()) {
+        southMilitaryBase.updateStructuralCollapse(dt, collapseRobots, &debrisSystem, &lighting,
+                                                   &soundSystem);
+    }
     salvageSystem.update(dt, &arena);
     updateReactorPowerCharges(dt);
     arena.updateBasement(dt, cachedRobotPositions);
+    if (southMilitaryBase.hasBasement()) {
+        southMilitaryBase.updateBasementDoor(dt, &debrisSystem, &lighting);
+    }
     if ((militaryBase.isOperational() || southMilitaryBase.isOperational()) && !gameOver) {
         turretTargetsScratch_.clear();
         if (playerAlive()) {
@@ -985,6 +1193,8 @@ void Game::frame(float dt) {
                 repairBays.queryPrompt(player.position);
             const PlayerFactoryPrompt playerFacPrompt =
                 queryPlayerSmallFactoryPrompt();
+            const MilitaryBaseSystem::BasementDoorPrompt southDoorPrompt =
+                southMilitaryBase.queryBasementDoorPrompt(player.position);
             const AllyFactorySystem::PromptInfo allyPrompt =
                 allyFactory.queryPrompt(player.position, companionAi_);
             const BasementJournalSystem::PromptInfo journalPrompt =
@@ -1006,6 +1216,13 @@ void Game::frame(float dt) {
                 inventory.setOpen(true);
                 worldMap.setOpen(false);
                 if (!smokeMode) input.releasePointerLock();
+            } else if (southDoorPrompt.visible) {
+                if (southMilitaryBase.toggleBasementDoor()) {
+                    salvageToast_ = southMilitaryBase.basementDoor().targetOpen
+                        ? "FORTIFIED BUNKER DOOR OPENING"
+                        : "FORTIFIED BUNKER DOOR SEALING";
+                    salvageToastTimer_ = 2.4f;
+                }
             } else if (allyPrompt.visible) {
                 if (allyPrompt.isAllyRobot) {
                     allyFactory.openAllyMenu();
@@ -1056,6 +1273,7 @@ void Game::frame(float dt) {
     updateHud();
     updateAutoRenderScale(GetFrameTime());
     jetFlamePhase_ += player.jumpjetActive() ? dt : 0.0f;
+    updateRobotMobilityAudio();
     lighting.update(dt);
     // Activation order = fill priority: the reserved player lights and
     // in-radius enemy headlights claim slots first, then the static world

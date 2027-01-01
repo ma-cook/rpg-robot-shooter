@@ -347,13 +347,14 @@ bool runAiPanicSmokeTests() {
             (fin == IntroCutsceneAction::Finished);
         cut.unload();
 
-        // In-game opening power surge & basement door breach.
+        // In-game opening power surge, basement corner warning lights & door breach.
         Game breachGame(MatchConfig::survival(kMaxSurvivalAiRobots, StarterMech::SR2));
         breachGame.smokeMode = true;
         breachGame.beginOpeningBreachSequence();
         const Vector3 startPos = breachGame.player.position;
         const bool startsLocked = breachGame.openingPowerSurgeActive() &&
                                   !breachGame.arena.basementDoorsDestroyed();
+        const bool warnOffInitially = !breachGame.basementWarningLightsActive();
 
         // Step past the 0.65s door blast while holding forward input.
         int shotsDuringSurge = 0;
@@ -368,6 +369,29 @@ bool runAiPanicSmokeTests() {
             breachGame.arena.basementDoorsDestroyed() &&
             breachGame.arena.basementGateOpenFrac() >= 0.99f &&
             breachGame.debrisSystem.chunkCount() >= 10;
+        const bool warnOnAfterBlast = breachGame.basementWarningLightsActive();
+        const bool alarmAudioLoaded =
+            breachGame.soundSystem.frameCount(WeaponSound::BasementAlarm) > 0u;
+        const uint64_t alarmPlaysOnBlast =
+            breachGame.soundSystem.playCount(WeaponSound::BasementAlarm);
+        // Capture basement corner warning lights strobing after door explosion!
+        {
+            const BasementSpec& b = breachGame.arena.basement();
+            const Vector3 savedCamPos = breachGame.camera.position;
+            const Vector3 savedCamTgt = breachGame.camera.target;
+            breachGame.cameraController.firstPerson = false;
+            breachGame.camera.position = Vector3{0.0f, b.floorY + 10.0f, 35.0f};
+            breachGame.camera.target = Vector3{-82.0f, b.ceilingY - 3.0f, -88.0f};
+            breachGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+            breachGame.updateBasementWarningLights(0.25f);
+            breachGame.lighting.update(kSmokeDelta);
+            breachGame.draw();
+            breachGame.draw();
+            TakeScreenshot("smoke-basement-warning-lights.png");
+            breachGame.cameraController.firstPerson = true;
+            breachGame.camera.position = savedCamPos;
+            breachGame.camera.target = savedCamTgt;
+        }
 
         const auto& breachers = breachGame.openingBreachRobots();
         bool singleFileSpawn = false;
@@ -441,6 +465,364 @@ bool runAiPanicSmokeTests() {
         }
         breachGame.input.setMoveState(false, false, false, false);
 
+        // Verify post-breach XR3 cyberpunk portrait & 5-beat neural-link dialogue
+        // triggers ONLY once BOTH breaching SR2 robots have been defeated!
+        bool xr3DialogueOk = false;
+        if (breachers[0] != nullptr && breachers[1] != nullptr) {
+            breachGame.hud.setPointerLocked(true);
+            // Kill first attacker only -> dialogue must NOT start yet.
+            breachGame.damageSystem.applyDamage(*breachers[0], 99999.0f,
+                                                breachers[0]->position, RobotPart::Torso, true);
+            breachGame.updateOpeningBreachSequence(kSmokeDelta);
+            breachGame.updateHud();
+            const bool notTriggeredAfterOne =
+                !breachGame.xr3DialogueTriggered() && !breachGame.hud.commsDialogue().active;
+
+            // Kill second attacker -> XR3 dialogue begins & basement warning lights STOP!
+            breachGame.damageSystem.applyDamage(*breachers[1], 99999.0f,
+                                                breachers[1]->position, RobotPart::Torso, true);
+            breachGame.updateOpeningBreachSequence(0.35f);
+            breachGame.updateHud();
+            const bool warnOffAfterKill = !breachGame.basementWarningLightsActive();
+            const uint64_t alarmPlaysWhenQuiet =
+                breachGame.soundSystem.playCount(WeaponSound::BasementAlarm);
+            const auto d0 = breachGame.hud.commsDialogue();
+            const bool beat0Ok =
+                d0.active &&
+                std::strcmp(d0.robotText, "Interesting.......are you human") == 0 &&
+                std::strcmp(d0.playerText, "") == 0;
+
+            // Advance past 1.0s -> player reply appears centered 1/3 up from HUD bottom!
+            breachGame.updateOpeningBreachSequence(1.15f);  // t = 1.50s
+            breachGame.updateHud();
+            const auto d1 = breachGame.hud.commsDialogue();
+            const bool beat1Ok =
+                d1.active &&
+                std::strcmp(d1.robotText, "Interesting.......are you human") == 0 &&
+                std::strcmp(d1.playerText, ".....I, I think so") == 0;
+            breachGame.draw();
+            breachGame.draw();
+            TakeScreenshot("smoke-xr3-dialogue-1.png");
+
+            // Beat 2: XR3 introduces itself & asks why player is in its neural circuits.
+            breachGame.updateOpeningBreachSequence(4.0f);  // t = 5.50s
+            breachGame.updateHud();
+            const auto d2 = breachGame.hud.commsDialogue();
+            const bool beat2Ok =
+                d2.active &&
+                std::strcmp(d2.robotText,
+                            "I am XR3, what is your designation? Why are you in my neural circuits?") == 0 &&
+                std::strcmp(d2.playerText, "") == 0;
+
+            // Beat 3: Player replies "I don't know, I'm not sure where I am".
+            breachGame.updateOpeningBreachSequence(5.0f);  // t = 10.50s
+            breachGame.updateHud();
+            const auto d3 = breachGame.hud.commsDialogue();
+            const bool beat3Ok =
+                d3.active &&
+                std::strcmp(d3.playerText, "I don't know, I'm not sure where I am") == 0;
+
+            // Beat 4: XR3 detects corrupted memory modules / missing MBR (alarm still OFF).
+            breachGame.updateOpeningBreachSequence(4.5f);  // t = 15.00s
+            breachGame.updateHud();
+            const auto d4 = breachGame.hud.commsDialogue();
+            const bool beat4Ok =
+                d4.active && d4.corruptedAccent && !breachGame.basementWarningLightsActive() &&
+                std::strcmp(d4.robotText,
+                            "I have detected additional memory modules - corrupted - attempting restore......missing MBR") == 0 &&
+                std::strcmp(d4.playerText, "") == 0;
+            breachGame.draw();
+            breachGame.draw();
+            TakeScreenshot("smoke-xr3-dialogue-final.png");
+
+            // Beat 5: After missing MBR -> basement warning lights START AGAIN +
+            // XR3 says "More are on the way, we must flee human."!
+            const uint64_t alarmPlaysBeforeRestart =
+                breachGame.soundSystem.playCount(WeaponSound::BasementAlarm);
+            breachGame.updateOpeningBreachSequence(4.5f);  // t = 19.50s
+            breachGame.updateOpeningBreachSequence(0.10f); // let alarm pulse trigger
+            breachGame.updateHud();
+            const auto d5 = breachGame.hud.commsDialogue();
+            const bool warnRestarted = breachGame.basementWarningLightsActive();
+            const bool alarmAudioOk =
+                alarmAudioLoaded &&
+                (alarmPlaysOnBlast >= 1u) &&
+                (alarmPlaysBeforeRestart == alarmPlaysWhenQuiet) &&
+                (breachGame.soundSystem.playCount(WeaponSound::BasementAlarm) >
+                 alarmPlaysBeforeRestart);
+            const bool beat5Ok =
+                d5.active && d5.corruptedAccent && warnRestarted && alarmAudioOk &&
+                std::strcmp(d5.robotText, "More are on the way, we must flee human.") == 0 &&
+                std::strcmp(d5.playerText, "") == 0;
+
+            // Completes and fades away cleanly past total duration.
+            breachGame.updateOpeningBreachSequence(6.0f);  // t = 25.50s
+            breachGame.updateHud();
+            const bool finishesCleanly =
+                !breachGame.xr3DialogueActive() && !breachGame.hud.commsDialogue().active;
+
+            // Verify 2 Medium guards start 100u further East & West of their firing posts
+            // and wait motionless while player is still inside the basement hall, then
+            // march into their original firing posts when the player walks through the
+            // basement doorway onto the ramp, and stay rooted there firing at the player!
+            const BasementSpec& b = breachGame.arena.basement();
+            const Vector3 rampTopPos{b.rampX, 0.0f, b.rampTopZ - 6.0f};
+            const auto guards = breachGame.rampTopGuards();
+            const auto guardPosts = breachGame.rampGuardPostPositions();
+            bool guardsStart100uFurtherOk = false;
+            bool guardsMobilizeOnDoorwayOk = false;
+            if (guards[0] != nullptr && guards[1] != nullptr) {
+                const Vector3 g0Start = guards[0]->position;
+                const Vector3 g1Start = guards[1]->position;
+                // Must start ~100u further East (-X) and West (+X) than their firing posts
+                // and NOT mobilize while player is still inside the basement hall!
+                guardsStart100uFurtherOk =
+                    !breachGame.rampGuardsMobilized() &&
+                    !guards[0]->isMovingToStationaryPost() &&
+                    !guards[1]->isMovingToStationaryPost() &&
+                    (guardPosts[0].x - g0Start.x) >= 85.0f &&
+                    (g1Start.x - guardPosts[1].x) >= 85.0f;
+
+                // Walk player through South basement doorway onto the ramp -> guards start marching!
+                const Vector3 doorwayRampPos{
+                    b.rampX, breachGame.arena.basementRampY(b.rampBottomZ - 8.0f),
+                    b.rampBottomZ - 8.0f};
+                breachGame.player.position = doorwayRampPos;
+                breachGame.player.rig.position = doorwayRampPos;
+                breachGame.updateOpeningBreachSequence(kSmokeDelta);
+                const bool mobilized =
+                    breachGame.rampGuardsMobilized() &&
+                    guards[0]->isMovingToStationaryPost() &&
+                    guards[1]->isMovingToStationaryPost();
+
+                // Simulate player climbing ramp while both Medium guards (~7 u/s) march 100u
+                // along surface streets into their original firing posts!
+                breachGame.player.shield = breachGame.player.maxShield;
+                breachGame.player.shieldInvulnerableTimer = 40.0f;
+                for (int f = 0; f < 1800 &&
+                                (guards[0]->isMovingToStationaryPost() ||
+                                 guards[1]->isMovingToStationaryPost());
+                     ++f) {
+                    breachGame.frame(kSmokeDelta);
+                }
+                const float g0ToPost = Vector3Distance(guards[0]->position, guardPosts[0]);
+                const float g1ToPost = Vector3Distance(guards[1]->position, guardPosts[1]);
+                guardsMobilizeOnDoorwayOk =
+                    mobilized &&
+                    !guards[0]->isMovingToStationaryPost() &&
+                    !guards[1]->isMovingToStationaryPost() &&
+                    g0ToPost <= 4.5f && g1ToPost <= 4.5f;
+                TraceLog(LOG_INFO,
+                         "ramp-guards-march: start100=%d mob=%d toPost=(%.1f,%.1f) moving=(%d,%d)",
+                         guardsStart100uFurtherOk, mobilized, g0ToPost, g1ToPost,
+                         guards[0]->isMovingToStationaryPost(),
+                         guards[1]->isMovingToStationaryPost());
+            }
+
+            // Top-of-ramp trigger: player reaches top of South basement ramp ->
+            // XR3 says "Go south, there may be adequate refuge, I have marked a way point",
+            // yellow waypoint appears on World Map (M) at South Robot Base front gates,
+            // and the 2 stationed Medium guards (East & West) fire without moving/following!
+            breachGame.player.position = rampTopPos;
+            breachGame.player.rig.position = rampTopPos;
+            breachGame.player.yaw = PI;
+            breachGame.player.rig.yaw = PI;
+            breachGame.cameraController.yaw = PI;
+            breachGame.cameraController.pitch = -0.02f;
+            breachGame.cameraController.syncTransformAndAim();
+            breachGame.updateOpeningBreachSequence(0.35f);
+            breachGame.updateHud();
+            const auto dRamp = breachGame.hud.commsDialogue();
+            const bool rampDialogueOk =
+                dRamp.active &&
+                std::strcmp(dRamp.robotText,
+                            "Go south, there may be adequate refuge, I have marked a way point") == 0;
+            breachGame.draw();
+            breachGame.draw();
+            TakeScreenshot("smoke-xr3-ramp-dialogue.png");
+
+            // Check yellow waypoint on main World Map (M) at South Robot Base front gate.
+            const MilitaryBaseSpec& smb = breachGame.cityLayout.southMilitaryBase;
+            const Vector3 expectedGate{smb.center.x, 0.0f, smb.center.z + smb.halfZ};
+            const bool waypointOk =
+                breachGame.worldMap.hasWaypoint() &&
+                Vector3Distance(breachGame.worldMap.waypointPosition(), expectedGate) < 1.0f;
+            breachGame.worldMap.setOpen(true);
+            breachGame.draw();
+            breachGame.draw();
+            TakeScreenshot("smoke-xr3-south-waypoint-map.png");
+            breachGame.worldMap.setOpen(false);
+
+            // Check both Medium guards are at their East/West firing posts within laser range,
+            // fire at the player, and NEVER move or follow even as player retreats South!
+            bool guardsSpawnOk = false;
+            bool guardsFireAndStayOk = false;
+            if (guards[0] != nullptr && guards[1] != nullptr) {
+                const Vector3 g0Post = guards[0]->position;
+                const Vector3 g1Post = guards[1]->position;
+                const float d0Ramp = Vector3Distance(g0Post, rampTopPos);
+                const float d1Ramp = Vector3Distance(g1Post, rampTopPos);
+                guardsSpawnOk =
+                    guardsStart100uFurtherOk && guardsMobilizeOnDoorwayOk &&
+                    guards[0]->build().robotClass == RobotClass::Heavy &&
+                    guards[1]->build().robotClass == RobotClass::Heavy &&
+                    guards[0]->isStationaryGuard() && guards[1]->isStationaryGuard() &&
+                    g0Post.x < b.rampX - 20.0f && g1Post.x > b.rampX + 20.0f &&
+                    d0Ramp <= guards[0]->build().weaponRange &&
+                    d1Ramp <= guards[1]->build().weaponRange;
+
+                int guardShots = 0;
+                for (int gi = 0; gi < 2; ++gi) {
+                    guards[gi]->onFire([&](const LaserShot&) { ++guardShots; });
+                }
+                // Let them aim & fire while player stands at ramp top, then moves South!
+                breachGame.player.shield = breachGame.player.maxShield;
+                breachGame.player.shieldInvulnerableTimer = 10.0f;
+                for (int f = 0; f < 180; ++f) {
+                    if (f == 100) {
+                        // Move player 35u South to verify guards do NOT follow!
+                        breachGame.player.position = Vector3{rampTopPos.x, 0.0f, rampTopPos.z - 35.0f};
+                        breachGame.player.rig.position = breachGame.player.position;
+                    }
+                    breachGame.frame(kSmokeDelta);
+                }
+                const float g0Moved = Vector3Distance(guards[0]->position, g0Post);
+                const float g1Moved = Vector3Distance(guards[1]->position, g1Post);
+                guardsFireAndStayOk = (guardShots >= 2) && (g0Moved < 0.15f) && (g1Moved < 0.15f);
+            }
+
+            // Verify [U] Loadout open/close, [I] Inventory right-click equip & close,
+            // and [M] World Map all report isAnyMenuOpen() accurately and never lock out
+            // camera controls or menu toggles once closed.
+            bool menuFocusRecoveryOk = false;
+            {
+                breachGame.inventory.addItem(ItemId::LaserRifle, 1.0f);
+                // 1. Press [U] -> Loadout + Inventory open cleanly, and hovering over
+                //    equipped Missile Pod (5-line tooltip!) must NOT crash or close Loadout!
+                breachGame.input.setLoadoutToggleState(true);
+                breachGame.frame(kSmokeDelta);
+                breachGame.input.setLoadoutToggleState(false);
+                breachGame.frame(kSmokeDelta);
+                breachGame.mechLoadout.setForcedHoverSlot(
+                    static_cast<int>(MechLoadout::Slot::LeftShoulder));
+                breachGame.draw();
+                breachGame.mechLoadout.setForcedHoverSlot(-1);
+                const bool uOpened =
+                    breachGame.mechLoadout.isOpen() && breachGame.inventory.isOpen() &&
+                    breachGame.isAnyMenuOpen();
+
+                // 1b. Field [U] Loadout right-click weapon equip works for ALL weapons
+                //     (pistols, 2nd pistol -> offhand, 2H rifle, T2 missile -> upgrades missile slot,
+                //     T2 rocket -> upgrades rocket slot), while body & internal parts stay factory-only!
+                breachGame.inventory.clear();
+                breachGame.inventory.addItem(ItemId::LaserPistolT2, 0.4f);
+                breachGame.inventory.addItem(ItemId::LaserPistolT2, 0.4f);
+                breachGame.inventory.addItem(ItemId::ShoulderMissilePodT2, 1.0f);
+                breachGame.inventory.addItem(ItemId::ShoulderRocketPodT2, 1.0f);
+                breachGame.inventory.addItem(ItemId::LaserRifleT2, 0.8f);
+                breachGame.inventory.addItem(ItemId::PartDashSR2T2, 1.0f);
+                breachGame.inventory.addItem(ItemId::PartHeadT2, 1.0f);
+                auto findSlotOf = [&](ItemId id) -> int {
+                    for (int si = 0; si < Inventory::kSlotCount; ++si) {
+                        if (breachGame.inventory.slots()[static_cast<size_t>(si)].id == id &&
+                            !breachGame.inventory.slots()[static_cast<size_t>(si)].isContinuation()) {
+                            return si;
+                        }
+                    }
+                    return -1;
+                };
+                const bool eqP1 = breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::LaserPistolT2), breachGame.inventory, breachGame.player, nullptr, false);
+                const bool eqP2 = breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::LaserPistolT2), breachGame.inventory, breachGame.player, nullptr, false);
+                const bool dualT2PistolsOk =
+                    eqP1 && eqP2 &&
+                    breachGame.mechLoadout.rightHand() == ItemId::LaserPistolT2 &&
+                    breachGame.mechLoadout.leftHand() == ItemId::LaserPistolT2;
+                const bool eqMslT2 = breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::ShoulderMissilePodT2), breachGame.inventory, breachGame.player, nullptr, false);
+                const bool eqRktT2 = breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::ShoulderRocketPodT2), breachGame.inventory, breachGame.player, nullptr, false);
+                const bool shouldersT2Ok =
+                    eqMslT2 && eqRktT2 &&
+                    breachGame.mechLoadout.leftShoulder() == ItemId::ShoulderMissilePodT2 &&
+                    breachGame.mechLoadout.rightShoulder() == ItemId::ShoulderRocketPodT2;
+                const bool eqRifleT2 = breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::LaserRifleT2), breachGame.inventory, breachGame.player, nullptr, false);
+                const bool dashBlockedInField = !breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::PartDashSR2T2), breachGame.inventory, breachGame.player, nullptr, false);
+                const bool headBlockedInField = !breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::PartHeadT2), breachGame.inventory, breachGame.player, nullptr, false);
+                // Also verify a multi-slot body part (Arm = 4 slots) is blocked in field mode.
+                breachGame.inventory.clear();
+                breachGame.inventory.addItem(ItemId::PartArmT2, 4.0f);
+                const bool armBlockedInField = !breachGame.mechLoadout.equipBestSlotFromInventory(
+                    findSlotOf(ItemId::PartArmT2), breachGame.inventory, breachGame.player, nullptr, false);
+                // Hover the newly equipped T2 Missile Pod too -> must stay open cleanly!
+                breachGame.mechLoadout.setForcedHoverSlot(
+                    static_cast<int>(MechLoadout::Slot::LeftShoulder));
+                breachGame.draw();
+                breachGame.mechLoadout.setForcedHoverSlot(-1);
+                const bool fieldWeaponEquipOk =
+                    dualT2PistolsOk && shouldersT2Ok && eqRifleT2 &&
+                    dashBlockedInField && headBlockedInField && armBlockedInField &&
+                    breachGame.mechLoadout.isOpen();
+
+                // 2. Press [U] again -> both close cleanly -> !isAnyMenuOpen() (mouse look active!).
+                breachGame.input.setLoadoutToggleState(true);
+                breachGame.frame(kSmokeDelta);
+                breachGame.input.setLoadoutToggleState(false);
+                const bool uClosed =
+                    !breachGame.mechLoadout.isOpen() && !breachGame.inventory.isOpen() &&
+                    !breachGame.isAnyMenuOpen();
+                // 3. Press [I], open context menu on rifle, equip it, then press [I] -> cleanly returns to gameplay!
+                breachGame.inventory.clear();
+                breachGame.inventory.addItem(ItemId::LaserRifle, 0.8f);
+                breachGame.input.setInventoryToggleState(true);
+                breachGame.frame(kSmokeDelta);
+                breachGame.input.setInventoryToggleState(false);
+                const int rifleSlot = findSlotOf(ItemId::LaserRifle);
+                const bool ctxOpened =
+                    rifleSlot >= 0 &&
+                    breachGame.inventory.openContextMenu(rifleSlot, Vector2{800.0f, 300.0f});
+                const bool equipped =
+                    rifleSlot >= 0 &&
+                    breachGame.mechLoadout.equipBestSlotFromInventory(
+                        rifleSlot, breachGame.inventory, breachGame.player, nullptr, false);
+                breachGame.inventory.closeContextMenu();
+                breachGame.input.setInventoryToggleState(true);
+                breachGame.frame(kSmokeDelta);
+                breachGame.input.setInventoryToggleState(false);
+                const bool invClosed =
+                    !breachGame.inventory.isOpen() && !breachGame.isAnyMenuOpen();
+                // 4. Press [M] -> World Map locks camera controls while open, releases on [M].
+                breachGame.input.setWorldMapToggleState(true);
+                breachGame.frame(kSmokeDelta);
+                breachGame.input.setWorldMapToggleState(false);
+                const bool mapLocks = breachGame.worldMap.isOpen() && breachGame.isAnyMenuOpen();
+                breachGame.input.setWorldMapToggleState(true);
+                breachGame.frame(kSmokeDelta);
+                breachGame.input.setWorldMapToggleState(false);
+                const bool mapUnlocks = !breachGame.worldMap.isOpen() && !breachGame.isAnyMenuOpen();
+                menuFocusRecoveryOk =
+                    uOpened && fieldWeaponEquipOk && uClosed && ctxOpened &&
+                    equipped && invClosed && mapLocks && mapUnlocks;
+            }
+
+            const bool warningLightsLifecycleOk =
+                warnOffInitially && warnOnAfterBlast && warnOffAfterKill && warnRestarted;
+            xr3DialogueOk = notTriggeredAfterOne && beat0Ok && beat1Ok &&
+                            beat2Ok && beat3Ok && beat4Ok && beat5Ok && finishesCleanly &&
+                            warningLightsLifecycleOk && rampDialogueOk && waypointOk &&
+                            guardsSpawnOk && guardsFireAndStayOk && menuFocusRecoveryOk;
+            TraceLog(LOG_INFO,
+                     "xr3-dialogue-smoke: warn=%d(0:%d/b:%d/k:%d/r:%d/sfx:%d) beats=%d%d%d%d%d%d end=%d ramp=%d wp=%d guards=%d/%d menuLock=%d ok=%d",
+                     warningLightsLifecycleOk, warnOffInitially, warnOnAfterBlast,
+                     warnOffAfterKill, warnRestarted, alarmAudioOk, beat0Ok, beat1Ok, beat2Ok,
+                     beat3Ok, beat4Ok, beat5Ok, finishesCleanly, rampDialogueOk,
+                     waypointOk, guardsSpawnOk, guardsFireAndStayOk, menuFocusRecoveryOk, xr3DialogueOk);
+        }
+
         // Verify 0.5s missile lock-on time.
         Damageable mTarget;
         MissileLockTracker mTr;
@@ -456,7 +838,7 @@ bool runAiPanicSmokeTests() {
             startsLocked && lockedAt1s && doorsBlewn && singleFileSpawn &&
             stillLocked && (shotsDuringSurge == 0) && fannedOutOk &&
             unlockedAndMoved && invulnBlocksWeapons && expiresCleanly &&
-            detectedAndAttacking && missileHalfSecOk;
+            detectedAndAttacking && xr3DialogueOk && missileHalfSecOk;
         TraceLog(LOG_INFO,
                  "opening-breach-smoke: cut=%d(clean=%d corr=%d dual=%d prox=%d) "
                  "game=%d(lock=%d/%d doors=%d sf=%d fan=%d noEarlyFire=%d move=%d invuln=%d/%d atk=%d msl05=%d)",
@@ -548,14 +930,1422 @@ bool runAiPanicSmokeTests() {
                  torsoHits, limbHits, aiScatterOk);
     }
 
+    // 10. Top HUD compass bar & detected-enemy red-dot bearing check.
+    bool compassHudOk = false;
+    {
+        const bool cardinalsOk =
+            std::fabs(HUD::worldBearingDeg(0.0f, 10.0f) - 0.0f) < 0.01f &&     // +Z = N (0)
+            std::fabs(HUD::worldBearingDeg(-10.0f, 0.0f) - 90.0f) < 0.01f &&   // -X = E (90)
+            std::fabs(HUD::worldBearingDeg(0.0f, -10.0f) - 180.0f) < 0.01f &&  // -Z = S (180)
+            std::fabs(HUD::worldBearingDeg(10.0f, 0.0f) - 270.0f) < 0.01f;     // +X = W (270)
+        const bool relRightOk =
+            std::fabs(HUD::relativeCompassDeg(90.0f, 0.0f) - 90.0f) < 0.01f &&
+            std::fabs(HUD::relativeCompassDeg(270.0f, 0.0f) - (-90.0f)) < 0.01f &&
+            std::fabs(HUD::relativeCompassDeg(10.0f, 350.0f) - 20.0f) < 0.01f;
+
+        Game cGame(MatchConfig::duel());
+        cGame.smokeMode = true;
+        cGame.player.position = Vector3{0.0f, 0.0f, 0.0f};
+        cGame.player.rig.position = cGame.player.position;
+        cGame.player.yaw = 0.0f;  // facing North (+Z)
+        cGame.cameraController.yaw = 0.0f;
+        cGame.cameraController.pitch = 0.0f;
+        cGame.cameraController.firstPerson = true;
+        cGame.cameraController.syncTransformAndAim();
+
+        // Place enemy #0 to the NE (45 deg right of North) at ~42u in clear view,
+        // and park other enemies far away (> 350u) and stationary so they are NOT detected.
+        if (!cGame.aiRobots.empty()) {
+            cGame.aiRobots[0]->position = Vector3{-30.0f, 0.0f, 30.0f};
+            cGame.aiRobots[0]->rig.position = cGame.aiRobots[0]->position;
+            for (size_t i = 1; i < cGame.aiRobots.size(); ++i) {
+                cGame.aiRobots[i]->position = Vector3{0.0f, 0.0f, -420.0f};
+                cGame.aiRobots[i]->rig.position = cGame.aiRobots[i]->position;
+            }
+            cGame.lastTargetVelocities_.assign(cGame.aiRobots.size() + 1, Vector3{});
+            cGame.lastTargetVelocities_[1] = Vector3{3.0f, 0.0f, 0.0f};  // enemy #0 moving
+        }
+        cGame.updateHud();
+        const auto& blips = cGame.hud.compassEnemies();
+        const bool enemyDotOk =
+            blips.size() == 1 &&
+            std::fabs(blips[0].bearingDeg - 45.0f) < 1.0f &&
+            std::fabs(cGame.hud.compassHeadingDeg() - 0.0f) < 0.5f;
+        cGame.draw();
+        cGame.draw();
+        TakeScreenshot("smoke-compass-hud.png");
+
+        compassHudOk = cardinalsOk && relRightOk && enemyDotOk;
+        TraceLog(LOG_INFO,
+                 "compass-hud-smoke: cardinals=%d rel=%d blips=%zu bearing=%.1f heading=%.1f ok=%d",
+                 cardinalsOk, relRightOk, blips.size(),
+                 blips.empty() ? -1.0f : blips[0].bearingDeg,
+                 cGame.hud.compassHeadingDeg(), compassHudOk);
+    }
+
+    // 11. Torso-destroyed ejected reactor visibility, identical glow scale to
+    //     head-destroyed reactor, basement-floor safety (never teleports through
+    //     ceiling), and side-by-side visual screenshot capture.
+    bool ejectedReactorOk = false;
+    {
+        Game rGame(MatchConfig::survival());
+        rGame.smokeMode = true;
+        // Place player on a clear basement floor facing two SR2 enemies side-by-side:
+        // Left enemy (-5, -24, 24) dies via HeadDestroyed (cracked torso reactor);
+        // Right enemy (+5, -24, 24) dies via TorsoExploded (flung ejected reactor).
+        const float fy = rGame.arena.basement().floorY;
+        rGame.player.position = Vector3{0.0f, fy, 42.0f};
+        rGame.player.rig.position = rGame.player.position;
+        rGame.player.yaw = PI;
+        rGame.cameraController.yaw = PI;
+        rGame.cameraController.pitch = -0.18f;
+        rGame.cameraController.firstPerson = true;
+        rGame.cameraController.syncTransformAndAim();
+
+        AIRobot* headBot = rGame.aiRobots.size() >= 2 ? rGame.aiRobots[0].get() : nullptr;
+        AIRobot* torsoBot = rGame.aiRobots.size() >= 2 ? rGame.aiRobots[1].get() : nullptr;
+        bool spawnedEjected = false;
+        bool flewInArc = false;
+        bool stayedInBasement = false;
+        bool matchedGlowScale = false;
+        bool crouchChargeWorks = false;
+
+        if (headBot != nullptr && torsoBot != nullptr) {
+            headBot->position = Vector3{-6.0f, fy, 18.0f};
+            headBot->rig.position = headBot->position;
+            headBot->yaw = PI;
+            headBot->rig.yaw = PI;
+            torsoBot->position = Vector3{6.0f, fy, 18.0f};
+            torsoBot->rig.position = torsoBot->position;
+            torsoBot->yaw = PI;
+            torsoBot->rig.yaw = PI;
+
+            // Kill left bot via Head, right bot via Torso.
+            rGame.damageSystem.applyDamage(
+                *headBot, headBot->shield + headBot->parts[static_cast<int>(RobotPart::Head)].max + 50.0f,
+                headBot->rig.headCenterWorld(), RobotPart::Head, true);
+            rGame.damageSystem.applyDamage(
+                *torsoBot, torsoBot->shield + torsoBot->parts[static_cast<int>(RobotPart::Torso)].max + 50.0f,
+                torsoBot->position, RobotPart::Torso, true);
+
+            // Force vivid contrasting colors (Green vs Orange) for clear inspection.
+            const auto& pcsInit = rGame.salvageSystem.pieces();
+            size_t headIdx = SIZE_MAX;
+            size_t ejIdx = SIZE_MAX;
+            for (size_t i = 0; i < pcsInit.size(); ++i) {
+                if (pcsInit[i].kind == SalvageSystem::PieceKind::FallenBody) headIdx = i;
+                if (pcsInit[i].kind == SalvageSystem::PieceKind::EjectedReactor) ejIdx = i;
+            }
+            spawnedEjected = (headIdx != SIZE_MAX && ejIdx != SIZE_MAX);
+            if (spawnedEjected) {
+                rGame.salvageSystem.setWreckReactorType(pcsInit[headIdx].wreckIndex, ReactorChargeType::Laser);
+                rGame.salvageSystem.setWreckReactorType(pcsInit[ejIdx].wreckIndex, ReactorChargeType::Rocket);
+                matchedGlowScale =
+                    std::fabs(pcsInit[headIdx].glowScale - pcsInit[ejIdx].glowScale) < 0.05f &&
+                    pcsInit[ejIdx].glowScale >= 1.0f;
+                const float startY = pcsInit[ejIdx].position.y;
+                float peakY = startY;
+                for (int f = 0; f < 210; ++f) {
+                    rGame.salvageSystem.update(kSmokeDelta, &rGame.arena);
+                    peakY = std::max(peakY, rGame.salvageSystem.pieces()[ejIdx].position.y);
+                }
+                const auto& headFinal = rGame.salvageSystem.pieces()[headIdx];
+                const auto& ejFinal = rGame.salvageSystem.pieces()[ejIdx];
+                flewInArc = (peakY > startY + 0.8f);
+                stayedInBasement =
+                    ejFinal.settled &&
+                    ejFinal.position.y >= fy &&
+                    ejFinal.position.y <= fy + 2.0f;
+
+                // Confirm standing upright over the settled ejected reactor shows the
+                // "PRESS C TO ABSORB POWER CHARGE" bottom-HUD prompt, and stepping away clears it.
+                const Vector3 overReactorPos{ejFinal.position.x, fy, ejFinal.position.z};
+                const auto spot = rGame.salvageSystem.findReactorUnderRobot(
+                    overReactorPos, rGame.player.rig.build().radius);
+                rGame.player.position = overReactorPos;
+                rGame.player.rig.position = overReactorPos;
+                rGame.hud.setPointerLocked(true);
+                rGame.updateHud();
+                const bool promptShownOverReactor =
+                    rGame.hud.powerCharge().standingOverReactor &&
+                    !rGame.hud.powerCharge().charging &&
+                    rGame.hud.powerCharge().nearbyReactorType == ReactorChargeType::Rocket;
+                rGame.camera.position = Vector3{ejFinal.position.x, fy + 6.5f, ejFinal.position.z + 10.0f};
+                rGame.camera.target = Vector3{ejFinal.position.x, fy + 0.6f, ejFinal.position.z};
+                rGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+                rGame.updateHeadlights();
+                rGame.draw();
+                rGame.draw();
+                TakeScreenshot("smoke-reactor-absorb-prompt.png");
+
+                // Frame camera directly on both settled reactors side-by-side (player stepped away -> prompt cleared)!
+                const Vector3 headPos = rGame.salvageSystem.reactorWorldPos(headFinal);
+                const Vector3 mid = Vector3Scale(Vector3Add(headPos, ejFinal.position), 0.5f);
+                rGame.player.position = Vector3{mid.x, fy, mid.z + 18.0f};
+                rGame.player.rig.position = rGame.player.position;
+                rGame.camera.position = Vector3{mid.x, fy + 8.5f, mid.z + 18.0f};
+                rGame.camera.target = Vector3{mid.x, fy + 0.8f, mid.z};
+                rGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+                rGame.updateHeadlights();
+                rGame.updateHud();
+                const bool promptClearedAway = !rGame.hud.powerCharge().standingOverReactor;
+                crouchChargeWorks = spot.has_value() && spot->type == ReactorChargeType::Rocket &&
+                                    promptShownOverReactor && promptClearedAway;
+                rGame.draw();
+                rGame.draw();
+                TakeScreenshot("smoke-ejected-reactor.png");
+            }
+        }
+        ejectedReactorOk =
+            spawnedEjected && flewInArc && stayedInBasement &&
+            matchedGlowScale && crouchChargeWorks;
+        TraceLog(LOG_INFO,
+                 "ejected-reactor-smoke: spawned=%d arc=%d basement=%d glowMatch=%d charge=%d ok=%d",
+                 spawnedEjected, flewInArc, stayedInBasement,
+                 matchedGlowScale, crouchChargeWorks, ejectedReactorOk);
+    }
+
+    // 10. Tier 2 SR1 & SR2 Robot Parts (+30% over Tier 1), Tier 2 Internal Parts (+30%),
+    //     9 Landmark Tier-2 Supply Shipping Containers (3 South Base, 3 Central Tower, 3 North Base)
+    //     each holding Steel + Tier 2 Weapon + 1-2 Tier 2 Robot Parts, and 1.0t Steel in every
+    //     Basement Storage Vault container!
+    bool tier2Parts30PctOk = false;
+    bool landmarkCratesOk = false;
+    bool basementSteelOk = false;
+    bool crateSaveLoadOk = false;
+    {
+        const auto nearEq = [](float a, float b) { return std::fabs(a - b) < 0.08f; };
+        // Verify SR2 T2 parts = +30% over SR2 T1, SR1 T2 parts = +30% over SR1 T1,
+        // and T2 internal parts (Reactor, JumpJets, DashSR2, DashSR1) = +30% / -30% cost.
+        const auto chk30 = [&](ItemId t1, ItemId t2) {
+            const ItemDef& d1 = Inventory::itemDef(t1);
+            const ItemDef& d2 = Inventory::itemDef(t2);
+            return d1.tier == 1 && d2.tier == 2 && d1.isMechPart && d2.isMechPart &&
+                   Inventory::tier2Counterpart(t1) == t2 &&
+                   nearEq(d2.weaponDamage, d1.weaponDamage * 1.30f);
+        };
+        const bool defs30 =
+            chk30(ItemId::PartHead, ItemId::PartHeadT2) &&
+            chk30(ItemId::PartTorso, ItemId::PartTorsoT2) &&
+            chk30(ItemId::PartArm, ItemId::PartArmT2) &&
+            chk30(ItemId::PartLeg, ItemId::PartLegT2) &&
+            chk30(ItemId::PartHeadSR1, ItemId::PartHeadSR1T2) &&
+            chk30(ItemId::PartTorsoSR1, ItemId::PartTorsoSR1T2) &&
+            chk30(ItemId::PartArmSR1, ItemId::PartArmSR1T2) &&
+            chk30(ItemId::PartLegSR1, ItemId::PartLegSR1T2) &&
+            chk30(ItemId::PartReactor, ItemId::PartReactorT2) &&
+            nearEq(Inventory::itemDef(ItemId::PartReactorT2).weaponEnergyUse,
+                   Inventory::itemDef(ItemId::PartReactor).weaponEnergyUse * 1.30f) &&
+            chk30(ItemId::PartJumpJets, ItemId::PartJumpJetsT2) &&
+            nearEq(Inventory::itemDef(ItemId::PartJumpJetsT2).weaponEnergyUse,
+                   Inventory::itemDef(ItemId::PartJumpJets).weaponEnergyUse * 1.30f) &&
+            chk30(ItemId::PartJumpJetsSR1, ItemId::PartJumpJetsSR1T2) &&
+            nearEq(Inventory::itemDef(ItemId::PartJumpJetsSR1T2).weaponEnergyUse,
+                   Inventory::itemDef(ItemId::PartJumpJetsSR1).weaponEnergyUse * 1.30f) &&
+            nearEq(dashPartSpecSR2T2().speedUnitsPerSec, dashPartSpecSR2().speedUnitsPerSec * 1.30f) &&
+            nearEq(dashPartSpecSR2T2().maxDistanceUnits, dashPartSpecSR2().maxDistanceUnits * 1.30f) &&
+            nearEq(dashPartSpecSR2T2().energyCost, dashPartSpecSR2().energyCost * 0.70f) &&
+            nearEq(dashPartSpecSR1T2().speedUnitsPerSec, dashPartSpecSR1().speedUnitsPerSec * 1.30f) &&
+            nearEq(dashPartSpecSR1T2().maxDistanceUnits, dashPartSpecSR1().maxDistanceUnits * 1.30f) &&
+            nearEq(dashPartSpecSR1T2().energyCost, dashPartSpecSR1().energyCost * 0.70f);
+
+        // Verify equipping full SR1 Tier 2 parts on an SR1 player yields exact +30% stats!
+        Game sr1Game(MatchConfig::survival(4, StarterMech::SR1));
+        sr1Game.smokeMode = true;
+        const float bHead = sr1Game.player.parts[static_cast<int>(RobotPart::Head)].max;
+        const float bTorso = sr1Game.player.parts[static_cast<int>(RobotPart::Torso)].max;
+        const float bArmL = sr1Game.player.parts[static_cast<int>(RobotPart::ArmL)].max;
+        const float bLegL = sr1Game.player.parts[static_cast<int>(RobotPart::LegL)].max;
+        const float bShield = sr1Game.player.maxShield;
+        const float bEnergy = sr1Game.player.maxEnergy;
+        const float bFuel = sr1Game.player.maxJumpjetFuel();
+        const float bDashSpd = sr1Game.player.dashPart().speedUnitsPerSec;
+        const float bDashCost = sr1Game.player.dashPart().energyCost;
+        const std::array<ItemId, 9> sr1T2Parts{
+            ItemId::PartHeadSR1T2, ItemId::PartTorsoSR1T2,
+            ItemId::PartArmSR1T2, ItemId::PartArmSR1T2,
+            ItemId::PartLegSR1T2, ItemId::PartLegSR1T2,
+            ItemId::PartReactorT2, ItemId::PartJumpJetsSR1T2,
+            ItemId::PartDashSR1T2,
+        };
+        sr1Game.mechLoadout.restoreChassisAndInternalParts(sr1T2Parts);
+        sr1Game.mechLoadout.syncToRobot(sr1Game.player);
+        const bool sr1Equip30 =
+            nearEq(sr1Game.player.parts[static_cast<int>(RobotPart::Head)].max, bHead * 1.30f) &&
+            nearEq(sr1Game.player.parts[static_cast<int>(RobotPart::Torso)].max, bTorso * 1.30f) &&
+            nearEq(sr1Game.player.parts[static_cast<int>(RobotPart::ArmL)].max, bArmL * 1.30f) &&
+            nearEq(sr1Game.player.parts[static_cast<int>(RobotPart::LegL)].max, bLegL * 1.30f) &&
+            nearEq(sr1Game.player.maxShield, bShield * 1.30f) &&
+            nearEq(sr1Game.player.maxEnergy, bEnergy * 1.30f) &&
+            nearEq(sr1Game.player.maxJumpjetFuel(), bFuel * 1.30f) &&
+            nearEq(sr1Game.player.moveSpeedMultiplier(), 1.30f) &&
+            nearEq(sr1Game.player.dashPart().speedUnitsPerSec, bDashSpd * 1.30f) &&
+            nearEq(sr1Game.player.dashPart().energyCost, bDashCost * 0.70f);
+        tier2Parts30PctOk = defs30 && sr1Equip30;
+
+        // Verify all 8 Basement Storage Vault containers start with exact 1.0t of Steel!
+        basementSteelOk = (sr1Game.basementStorage.containerCount() == 8);
+        for (int i = 0; i < sr1Game.basementStorage.containerCount(); ++i) {
+            const Inventory& st = sr1Game.basementStorage.container(i).storage;
+            if (std::fabs(st.totalWeightOf(ItemId::Steel) - 1.0f) > 1e-3f) {
+                basementSteelOk = false;
+            }
+        }
+
+        // Verify 3 South Base, 3 Central Tower, and 3 North Base Tier-2 supply crates!
+        const int nSouth = sr1Game.shippingContainers.zoneLootableCount(
+            ShippingContainerSystem::LootZone::SouthBase);
+        const int nTower = sr1Game.shippingContainers.zoneLootableCount(
+            ShippingContainerSystem::LootZone::CentralTower);
+        const int nNorth = sr1Game.shippingContainers.zoneLootableCount(
+            ShippingContainerSystem::LootZone::NorthBase);
+        const int nFac = sr1Game.shippingContainers.factoryLootableCount();
+        bool allCratesValid = (nSouth == 3 && nTower == 3 && nNorth == 3 && nFac == 3 &&
+                               sr1Game.shippingContainers.lootableCount() == 12);
+        Vector3 towerCratePos{};
+        float towerCrateYaw = 0.0f;
+        for (const auto& c : sr1Game.shippingContainers.containers()) {
+            if (!c.isLootable) continue;
+            if (c.lootZone == ShippingContainerSystem::LootZone::WeaponsFactory) continue;
+            if (c.opened || c.steelRemainingTons < 0.49f || c.weaponTaken) {
+                allCratesValid = false;
+            }
+            const ItemDef& wd = Inventory::itemDef(c.weaponItem);
+            if (!wd.isWeapon || wd.tier < 2) allCratesValid = false;
+            if (c.extraLoot.size() < 1u || c.extraLoot.size() > 2u) {
+                allCratesValid = false;
+            }
+            for (const auto& e : c.extraLoot) {
+                const ItemDef& pd = Inventory::itemDef(e.id);
+                if (e.taken || !pd.isMechPart || pd.tier < 2) allCratesValid = false;
+            }
+            if (c.lootZone == ShippingContainerSystem::LootZone::CentralTower &&
+                towerCratePos.x == 0.0f && towerCratePos.z == 0.0f) {
+                towerCratePos = c.position;
+                towerCrateYaw = c.yaw;
+            }
+        }
+
+        // Open and loot the first Central Tower Tier-2 crate + capture screenshot!
+        sr1Game.inventory.clear();
+        const Vector3 frontDir{std::sin(towerCrateYaw), 0.0f, std::cos(towerCrateYaw)};
+        const Vector3 approachPos = Vector3Add(towerCratePos, Vector3Scale(frontDir, 9.5f));
+        std::string lootMsg;
+        const bool lootedCrate = sr1Game.shippingContainers.tryInteract(
+            approachPos, sr1Game.inventory, &lootMsg, &sr1Game.lighting);
+        sr1Game.shippingContainers.update(1.5f);
+        const bool gotLootItems =
+            lootedCrate &&
+            sr1Game.inventory.totalWeightOf(ItemId::Steel) >= 0.49f &&
+            sr1Game.inventory.usedSlotCount() >= 2;
+        landmarkCratesOk = allCratesValid && gotLootItems;
+
+        // Capture visual screenshot of the opened Central Tower Tier-2 crate!
+        sr1Game.player.position = Vector3Add(towerCratePos, Vector3Scale(frontDir, 12.5f));
+        sr1Game.player.rig.position = sr1Game.player.position;
+        sr1Game.camera.position = Vector3{sr1Game.player.position.x, 4.2f, sr1Game.player.position.z};
+        sr1Game.camera.target = Vector3{towerCratePos.x, 2.2f, towerCratePos.z};
+        sr1Game.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+        sr1Game.updateHeadlights();
+        sr1Game.updateHud();
+        sr1Game.draw();
+        sr1Game.draw();
+        TakeScreenshot("smoke-t2-crates.png");
+
+        // Capture detailed visual snapshots of the main basement hall & all upgraded side rooms
+        // (before creating the nested save/load Game instance so lighting UBOs stay bound!).
+        {
+            const BasementSpec& bs = sr1Game.cityLayout.basement;
+            const float fy = bs.floorY;
+            sr1Game.cameraController.firstPerson = true;
+            sr1Game.hud.setPointerLocked(true);
+            auto snapBasementView = [&](const Vector3& pos, float yaw, float pitch, const char* outFile) {
+                sr1Game.player.position = pos;
+                sr1Game.player.rig.position = pos;
+                sr1Game.player.yaw = yaw;
+                sr1Game.player.rig.yaw = yaw;
+                sr1Game.cameraController.yaw = yaw;
+                sr1Game.cameraController.pitch = pitch;
+                sr1Game.cameraController.syncTransformAndAim();
+                sr1Game.lighting.update(kSmokeDelta);
+                sr1Game.refreshFixtureLights(sr1Game.camera.position);
+                sr1Game.updateHeadlights();
+                sr1Game.updateHud();
+                sr1Game.draw();
+                sr1Game.draw();
+                TakeScreenshot(outFile);
+            };
+            // 1. Main hall looking South toward detailed blast gatehouse, pillars & HVAC ducts
+            snapBasementView(Vector3{0.0f, fy, -48.0f}, PI, -0.04f, "smoke-basement-detail-hall.png");
+            // 2. North Player Factory room showing crane rails, workstation desk & gantry
+            snapBasementView(Vector3{0.0f, fy, 156.0f}, 0.0f, -0.05f, "smoke-basement-detail-factory.png");
+            // 3. West Storage Vault looking West toward racks, overhead crane & back manifest wall
+            snapBasementView(Vector3{-104.0f, fy, bs.storageDoorCenterZ}, -PI * 0.5f, -0.05f,
+                             "smoke-basement-detail-storage.png");
+            // 4. East Command Room looking East toward floor tactical grid, server racks & monitors
+            snapBasementView(Vector3{104.0f, fy, bs.commandDoorCenterZ}, PI * 0.5f, -0.05f,
+                             "smoke-basement-detail-command.png");
+            // 5. South-East Medium Construction Bay looking East toward catwalk ladders & crane
+            snapBasementView(Vector3{104.0f, fy, bs.mediumDoorCenterZ}, PI * 0.5f, -0.05f,
+                             "smoke-basement-detail-medium.png");
+
+            // 6-9. East Weapons Factory upgraded production halls & annex rooms!
+            snapBasementView(Vector3{-234.0f, 0.0f, -64.0f}, PI * 0.88f, -0.04f,
+                             "smoke-wf-detail-handgun-hall.png");
+            snapBasementView(Vector3{-272.0f, WeaponsFactorySystem::kFloorHeight, -104.0f},
+                             -PI * 0.5f, -0.05f, "smoke-wf-detail-handgun-room.png");
+            snapBasementView(Vector3{-234.0f, 0.0f, 46.0f}, -PI * 0.14f, -0.04f,
+                             "smoke-wf-detail-rifle-hall.png");
+            snapBasementView(Vector3{-334.0f, 0.0f, -18.0f}, PI * 0.86f, -0.04f,
+                             "smoke-wf-detail-rocket-hall.png");
+
+            // 10-13. North Robot Base upgraded gatehouse, HQ interior, Large Factory & Power Station!
+            snapBasementView(Vector3{0.0f, 0.0f, 326.0f}, 0.0f, 0.14f,
+                             "smoke-base-detail-gate.png");
+            snapBasementView(Vector3{-44.0f, MilitaryBaseSystem::kHqFloorHeight, 434.0f},
+                             0.20f, -0.06f, "smoke-base-detail-hq.png");
+            snapBasementView(Vector3{26.0f, 0.0f, 518.0f}, PI * 0.5f, 0.06f,
+                             "smoke-base-detail-large-fac.png");
+            snapBasementView(Vector3{-62.0f, 0.0f, 492.0f}, -PI * 0.36f, 0.10f,
+                             "smoke-base-detail-power.png");
+        }
+
+        // Verify South Robot Base East & West cratered flanks + half-destroyed buildings,
+        // crater traversal, terrain raycast, and capture visual inspection screenshots!
+        bool southFlankCratersOk = false;
+        bool southFlankRuinsOk = false;
+        bool southFlankTraverseRayOk = false;
+        {
+            const CityLayout& cl = sr1Game.cityLayout;
+            const MilitaryBaseSpec& smb = cl.southMilitaryBase;
+            const float southEdge = -cl.arenaSize * 0.5f;  // -600
+            const float baseHalfX = smb.halfX;             // 160
+
+            int eastCraters = 0, westCraters = 0;
+            int eastLarge = 0, westLarge = 0;
+            bool baseClear = true;
+            const CraterSpec* sampleEast = nullptr;
+            const CraterSpec* sampleWest = nullptr;
+            for (const CraterSpec& c : cl.craters) {
+                if (c.position.z >= southEdge) continue;
+                const float rim = c.radius * 1.28f;
+                if (c.position.x + rim > -baseHalfX && c.position.x - rim < baseHalfX) {
+                    baseClear = false;
+                }
+                if (c.position.x < -baseHalfX) {
+                    ++eastCraters;
+                    if (c.depth >= 15.0f) {
+                        ++eastLarge;
+                        if (sampleEast == nullptr) sampleEast = &c;
+                    }
+                } else if (c.position.x > baseHalfX) {
+                    ++westCraters;
+                    if (c.depth >= 15.0f) {
+                        ++westLarge;
+                        if (sampleWest == nullptr) sampleWest = &c;
+                    }
+                }
+            }
+            // Confirm South Base interior stays completely flat at y = 0.
+            const float baseCenterY = sr1Game.arena.terrainGroundHeight(smb.center);
+            southFlankCratersOk = baseClear && std::fabs(baseCenterY) < 0.05f &&
+                                  eastCraters >= 12 && westCraters >= 8 &&
+                                  eastLarge >= 3 && westLarge >= 2;
+
+            int eastRuins = 0, westRuins = 0;
+            int eastHalfDestroyed = 0, westHalfDestroyed = 0;
+            bool ruinsClearOfBase = true;
+            for (const BuildingSpec& b : cl.buildings) {
+                if (b.position.z >= southEdge) continue;
+                if (std::fabs(b.position.x) < baseHalfX + 8.0f) ruinsClearOfBase = false;
+                const bool damaged = (b.decay == BuildingDecay::TopHalfLost ||
+                                      b.decay == BuildingDecay::TopFloorLost ||
+                                      b.decay == BuildingDecay::TotalRuin);
+                if (b.position.x < -baseHalfX) {
+                    ++eastRuins;
+                    if (damaged) ++eastHalfDestroyed;
+                } else if (b.position.x > baseHalfX) {
+                    ++westRuins;
+                    if (damaged) ++westHalfDestroyed;
+                }
+            }
+            southFlankRuinsOk = ruinsClearOfBase &&
+                                eastRuins >= 16 && eastHalfDestroyed == eastRuins &&
+                                westRuins >= 10 && westHalfDestroyed == westRuins;
+
+            // Verify walking + terrain raycast on BOTH an East-flank crater and West-flank crater.
+            auto checkCrater = [&](const CraterSpec* c) -> bool {
+                if (c == nullptr) return false;
+                const float bottomY = sr1Game.arena.terrainGroundHeight(c->position);
+                const float rimY = sr1Game.arena.terrainGroundHeight(
+                    Vector3{c->position.x + c->radius * 1.04f, 0.0f, c->position.z});
+                float rayT = 0.0f;
+                const bool rayHit = sr1Game.arena.rayHitTerrain(
+                    Ray{Vector3{c->position.x, 12.0f, c->position.z},
+                        Vector3{0.0f, -1.0f, 0.0f}},
+                    60.0f, rayT);
+                return bottomY <= -(c->depth - 0.6f) && rimY > 0.4f &&
+                       rayHit && std::fabs(rayT - (12.0f - bottomY)) < 1.5f;
+            };
+            southFlankTraverseRayOk = checkCrater(sampleEast) && checkCrater(sampleWest);
+
+            // Capture illuminated visual inspection screenshots of East flank, West flank, & World Map.
+            sr1Game.cameraController.firstPerson = false;
+            sr1Game.worldMap.setOpen(false);
+            auto snapFlank = [&](const Vector3& camPos, const Vector3& tgt, const char* file) {
+                sr1Game.player.position = Vector3{camPos.x, std::max(0.0f, sr1Game.arena.terrainGroundHeight(camPos)), camPos.z};
+                sr1Game.player.rig.position = sr1Game.player.position;
+                sr1Game.camera.position = camPos;
+                sr1Game.camera.target = tgt;
+                sr1Game.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+                sr1Game.camera.fovy = 62.0f;
+                const Vector3 midPt = Vector3Lerp(camPos, tgt, 0.50f);
+                const int keyLid = sr1Game.lighting.registerPointLight(
+                    Vector3{midPt.x, 78.0f, midPt.z}, Vector3{0.92f, 0.94f, 1.0f},
+                    28.0f, 380.0f, false, 0, false);
+                sr1Game.lighting.update(kSmokeDelta);
+                sr1Game.draw();
+                sr1Game.draw();
+                TakeScreenshot(file);
+                if (keyLid >= 0) sr1Game.lighting.unregisterPointLight(keyLid);
+            };
+            // East flank of South Robot Base (looking across large craters & half-destroyed ruins toward base).
+            snapFlank(Vector3{-445.0f, 52.0f, -632.0f}, Vector3{-270.0f, 2.0f, -750.0f},
+                      "smoke-south-flank-east.png");
+            // West flank of South Robot Base (looking across large craters & half-destroyed ruins toward base).
+            snapFlank(Vector3{415.0f, 58.0f, -622.0f}, Vector3{265.0f, 2.0f, -765.0f},
+                      "smoke-south-flank-west.png");
+            // Full World Map showing South Base flanked East & West by craters and ruins.
+            for (float wz = -860.0f; wz <= 900.0f; wz += 180.0f) {
+                for (float wx = -1160.0f; wx <= 560.0f; wx += 180.0f) {
+                    sr1Game.worldMap.revealAround(Vector3{wx, 0.0f, wz});
+                }
+            }
+            sr1Game.worldMap.setOpen(true);
+            sr1Game.draw();
+            sr1Game.draw();
+            TakeScreenshot("smoke-south-flanks-worldmap.png");
+            sr1Game.worldMap.setOpen(false);
+
+            TraceLog(LOG_INFO,
+                     "south-base-flanks-craters-smoke: craters=%d(E=%d/W=%d) ruins=%d(E=%d/W=%d) traverseRay=%d",
+                     southFlankCratersOk, eastCraters, westCraters,
+                     southFlankRuinsOk, eastRuins, westRuins, southFlankTraverseRayOk);
+            landmarkCratesOk = landmarkCratesOk && southFlankCratersOk &&
+                               southFlankRuinsOk && southFlankTraverseRayOk;
+        }
+
+        // Verify Save/Load preserves randomized T2 container loot & basement 1t Steel!
+        const std::string t2SaveDir = "saves_t2_crates_smoke";
+        const GameSaveData snap = sr1Game.captureSaveData();
+        GameSaveData reloaded{};
+        if (SaveSystem::saveToSlot(0, snap, t2SaveDir) &&
+            SaveSystem::loadFromSlot(0, reloaded, t2SaveDir)) {
+            Game loadedG(reloaded.config);
+            loadedG.smokeMode = true;
+            loadedG.applySaveData(reloaded);
+            const auto stBefore = sr1Game.shippingContainers.captureLootStates();
+            const auto stAfter = loadedG.shippingContainers.captureLootStates();
+            bool statesMatch = (stBefore.size() == 12 && stAfter.size() == 12);
+            for (size_t i = 0; i < stBefore.size() && statesMatch; ++i) {
+                if (stBefore[i].opened != stAfter[i].opened ||
+                    std::fabs(stBefore[i].steelRemainingTons - stAfter[i].steelRemainingTons) > 1e-3f ||
+                    stBefore[i].weaponItem != stAfter[i].weaponItem ||
+                    stBefore[i].weaponTaken != stAfter[i].weaponTaken ||
+                    stBefore[i].extraLoot != stAfter[i].extraLoot) {
+                    statesMatch = false;
+                }
+            }
+            const bool steelRestored =
+                std::fabs(loadedG.basementStorage.container(0).storage.totalWeightOf(ItemId::Steel) - 1.0f) < 1e-3f;
+            crateSaveLoadOk = statesMatch && steelRestored;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(t2SaveDir, ec);
+        TraceLog(LOG_INFO,
+                 "tier2-parts-crates-smoke: parts30=%d crates=%d(%d/%d/%d) basementSteel=%d saveLoad=%d",
+                 tier2Parts30PctOk, landmarkCratesOk, nSouth, nTower, nNorth,
+                 basementSteelOk, crateSaveLoadOk);
+    }
+
+    // 13. Rifle laser projectile speed (+30% = 234 u/s vs 180 u/s handgun) and
+    //     missile lock-on area matching the exact enemy targeting square size.
+    bool rifleSpeed30PctOk = false;
+    bool missileLockBoxOk = false;
+    {
+        // 13a. Rifle bolt speed (234 u/s) vs Handgun bolt speed (180 u/s).
+        const bool constsOk =
+            std::fabs(LaserSystem::kBoltSpeed - 180.0f) < 0.01f &&
+            std::fabs(LaserSystem::kRifleBoltSpeed - 234.0f) < 0.01f &&
+            std::fabs(LaserSystem::boltSpeedFor(LaserWeaponKind::Handgun) - 180.0f) < 0.01f &&
+            std::fabs(LaserSystem::boltSpeedFor(LaserWeaponKind::Gatling) - 180.0f) < 0.01f &&
+            std::fabs(LaserSystem::boltSpeedFor(LaserWeaponKind::Rifle) - 234.0f) < 0.01f;
+
+        DamageSystem lsDs;
+        Arena lsArena(500.0f);
+        LaserSystem ls(lsDs, &lsArena);
+        // Fire a 220u rifle shot: at 234 u/s it arrives at ~0.940s (alive at 0.90s, gone by 0.98s).
+        ls.fire(LaserShot{Vector3{0.0f, 6.0f, 0.0f}, Vector3{}, Vector3{0.0f, 6.0f, 220.0f},
+                          nullptr, true, false, Vector3{}, Vector3{}, false, false,
+                          220.0f, 8.0f, 0.0f, LaserWeaponKind::Rifle});
+        ls.update(0.90f);
+        const bool rifleAliveAt090 = (ls.boltCount() == 1);
+        ls.update(0.08f);
+        const bool rifleDoneAt098 = (ls.boltCount() == 0);
+
+        // Fire a 220u handgun shot: at 180 u/s it arrives at ~1.222s (alive at 1.15s, gone by 1.26s).
+        ls.fire(LaserShot{Vector3{0.0f, 6.0f, 0.0f}, Vector3{}, Vector3{0.0f, 6.0f, 220.0f},
+                          nullptr, true, false, Vector3{}, Vector3{}, false, false,
+                          220.0f, 5.0f, 0.0f, LaserWeaponKind::Handgun});
+        ls.update(1.15f);
+        const bool hgAliveAt115 = (ls.boltCount() == 1);
+        ls.update(0.11f);
+        const bool hgDoneAt126 = (ls.boltCount() == 0);
+
+        // Also confirm physical projectile rifle bolt (fireProjectile) travels at 234 u/s.
+        ls.fireProjectile(LaserShot{Vector3{0.0f, 6.0f, 0.0f}, Vector3{},
+                                    Vector3{0.0f, 6.0f, 220.0f}, nullptr, true, false,
+                                    Vector3{}, Vector3{}, false, false,
+                                    220.0f, 8.0f, 0.0f, LaserWeaponKind::Rifle});
+        ls.update(0.90f);
+        const bool projAliveAt090 = (ls.boltCount() == 1);
+        ls.update(0.08f);
+        const bool projDoneAt098 = (ls.boltCount() == 0);
+
+        rifleSpeed30PctOk = constsOk && rifleAliveAt090 && rifleDoneAt098 &&
+                            hgAliveAt115 && hgDoneAt126 && projAliveAt090 && projDoneAt098;
+
+        // 13b. Missile lock-on zone equals the projected red targeting square.
+        Game mlGame(MatchConfig::duel());
+        mlGame.smokeMode = true;
+        if (!mlGame.aiRobots.empty()) {
+            for (size_t i = 1; i < mlGame.aiRobots.size(); ++i) {
+                mlGame.aiRobots[i]->position = Vector3{0.0f, 0.0f, -520.0f};
+                mlGame.aiRobots[i]->rig.position = mlGame.aiRobots[i]->position;
+            }
+            AIRobot* tgt = mlGame.aiRobots[0].get();
+            // Clear elevated sky lane at 60u so the targeting square is well above min clamp.
+            mlGame.player.position = Vector3{0.0f, 120.0f, -30.0f};
+            mlGame.player.rig.position = mlGame.player.position;
+            mlGame.player.yaw = 0.0f;
+            mlGame.player.rig.yaw = 0.0f;
+            mlGame.player.rig.pelvisYaw = 0.0f;
+            tgt->position = Vector3{0.0f, 120.0f, 30.0f};
+            tgt->rig.position = tgt->position;
+            mlGame.cameraController.firstPerson = true;
+            mlGame.cameraController.yaw = 0.0f;
+            mlGame.cameraController.pitch = 0.0f;
+            mlGame.cameraController.syncTransformAndAim();
+
+            Vector2 center0{};
+            float boxSize0 = 0.0f;
+            const bool projected0 = mlGame.projectMissileTargetSquare(*tgt, center0, boxSize0);
+            const float reticleX = static_cast<float>(GetScreenWidth()) * 0.5f;
+
+            // Sweep yaw left until the target's square center is ~40% of boxSize
+            // (inside the halfBox = 50% edge): must acquire lock!
+            float insideYaw = 0.0f;
+            bool foundInside = false;
+            for (float y = 0.005f; y < 0.35f; y += 0.002f) {
+                mlGame.cameraController.yaw = y;
+                mlGame.cameraController.syncTransformAndAim();
+                Vector2 c{};
+                float bs = 0.0f;
+                if (mlGame.projectMissileTargetSquare(*tgt, c, bs)) {
+                    const float frac = std::fabs(c.x - reticleX) / (bs * 0.5f);
+                    if (frac >= 0.72f && frac <= 0.90f) {
+                        insideYaw = y;
+                        foundInside = true;
+                        break;
+                    }
+                }
+            }
+            bool lockedInsideEdge = false;
+            if (foundInside) {
+                mlGame.cameraController.yaw = insideYaw;
+                mlGame.cameraController.syncTransformAndAim();
+                mlGame.playerMissileLock_.reset();
+                for (int f = 0; f < 40; ++f) {
+                    mlGame.updatePlayerMissileLock(kSmokeDelta);
+                }
+                lockedInsideEdge = mlGame.playerMissileLock().isLocked();
+            }
+
+            // Sweep yaw further until the target's square center is ~125% of halfBox
+            // (just outside the targeting square edge): must NOT acquire lock!
+            float outsideYaw = 0.0f;
+            bool foundOutside = false;
+            for (float y = insideYaw; y < 0.50f; y += 0.002f) {
+                mlGame.cameraController.yaw = y;
+                mlGame.cameraController.syncTransformAndAim();
+                Vector2 c{};
+                float bs = 0.0f;
+                if (mlGame.projectMissileTargetSquare(*tgt, c, bs)) {
+                    const float frac = std::fabs(c.x - reticleX) / (bs * 0.5f);
+                    if (frac >= 1.12f && frac <= 1.35f) {
+                        outsideYaw = y;
+                        foundOutside = true;
+                        break;
+                    }
+                }
+            }
+            bool blockedOutsideEdge = false;
+            if (foundOutside) {
+                mlGame.cameraController.yaw = outsideYaw;
+                mlGame.cameraController.syncTransformAndAim();
+                mlGame.playerMissileLock_.reset();
+                for (int f = 0; f < 40; ++f) {
+                    mlGame.updatePlayerMissileLock(kSmokeDelta);
+                }
+                blockedOutsideEdge = !mlGame.playerMissileLock().isActive();
+            }
+
+            missileLockBoxOk = projected0 && boxSize0 >= 44.0f &&
+                               foundInside && lockedInsideEdge &&
+                               foundOutside && blockedOutsideEdge;
+            TraceLog(LOG_INFO,
+                     "rifle-speed-missile-box-smoke: rifleSpeed=%d boxProj=%d(sz=%.1f) inside=%d outside=%d ok=%d",
+                     rifleSpeed30PctOk, projected0, boxSize0,
+                     lockedInsideEdge, blockedOutsideEdge,
+                     (rifleSpeed30PctOk && missileLockBoxOk));
+        }
+    }
+
+    // 14. South Robot Base Small Basement Level + Small Robot Factory + Inactive SR1 Robot.
+    bool southBaseBasementOk = false;
+    {
+        Game sbGame(MatchConfig::survival(4, StarterMech::SR2));
+        sbGame.smokeMode = true;
+        sbGame.openingBreachActive_ = false;
+
+        const bool hasSouthB = sbGame.southMilitaryBase.hasBasement();
+        const bool northNoB = !sbGame.militaryBase.hasBasement();
+        const auto& sb = sbGame.southMilitaryBase.basement();
+
+        // Ramp & chamber ground/ceiling elevation checks.
+        const float yTop = sbGame.arena.basementGroundHeight(
+            Vector3{sb.rampX, 0.0f, sb.rampTopZ}, 0.0f, 0.5f, nullptr);
+        const float yMid = sbGame.arena.basementGroundHeight(
+            Vector3{sb.rampX, -6.5f, (sb.rampTopZ + sb.rampBottomZ) * 0.5f},
+            -6.5f, 0.5f, nullptr);
+        const float yBot = sbGame.arena.basementGroundHeight(
+            Vector3{sb.rampX, sb.floorY, sb.rampBottomZ}, sb.floorY, 0.5f, nullptr);
+        const float yHall = sbGame.arena.basementGroundHeight(
+            Vector3{sb.rampX, sb.floorY, sb.factoryPos.z + 14.0f}, sb.floorY, 0.5f, nullptr);
+        const float ceilHall = sbGame.arena.basementCeilingAbove(
+            Vector3{sb.rampX, sb.floorY, sb.factoryPos.z + 14.0f}, sb.floorY + 2.0f);
+        const float ceilRamp = sbGame.arena.basementCeilingAbove(
+            Vector3{sb.rampX, -5.0f, (sb.rampTopZ + sb.rampBottomZ) * 0.5f}, -3.0f);
+        const bool elevOk =
+            std::fabs(yTop - 0.0f) < 0.05f &&
+            std::fabs(yMid - sb.floorY * 0.5f) < 0.15f &&
+            std::fabs(yBot - sb.floorY) < 0.05f &&
+            std::fabs(yHall - sb.floorY) < 0.05f &&
+            std::fabs(ceilHall - sb.ceilingY) < 0.05f &&
+            ceilRamp > 100.0f;
+
+        // Capture visual screenshot looking down the ramp at the destroyable debris pile!
+        sbGame.player.position = Vector3{sb.rampX, 0.0f, sb.rampTopZ + 3.0f};
+        sbGame.player.rig.position = sbGame.player.position;
+        sbGame.player.yaw = PI;  // facing South (-Z) down the ramp
+        sbGame.cameraController.yaw = PI;
+        sbGame.cameraController.pitch = -0.24f;
+        sbGame.cameraController.firstPerson = true;
+        sbGame.cameraController.syncTransformAndAim();
+        sbGame.lighting.update(kSmokeDelta);
+        sbGame.draw();
+        sbGame.draw();
+        TakeScreenshot("smoke-south-basement-ramp-debris.png");
+
+        // 1) Verify the destroyable debris pile along the ramp exists and blocks walking down.
+        const int initialRampDebris = sbGame.southMilitaryBase.aliveBasementRampDebrisCount();
+        sbGame.input.setMoveState(true, false, false, false);
+        for (int f = 0; f < 180; ++f) {
+            sbGame.player.update(kSmokeDelta, sbGame.input, PI,
+                                 Vector3{sb.rampX, sb.floorY, sb.factoryPos.z});
+        }
+        sbGame.input.setMoveState(false, false, false, false);
+        const bool blockedByDebrisOk =
+            (initialRampDebris >= 15) &&
+            (sbGame.player.position.z > sb.rampBottomZ + 12.0f);
+
+        // 2) Destroy the ramp debris pile via DamageSystem and verify the ramp clears!
+        for (int pieceIdx : sbGame.southMilitaryBase.basementRampDebrisPieces()) {
+            if (pieceIdx >= 0 &&
+                static_cast<size_t>(pieceIdx) < sbGame.southMilitaryBase.destructiblePieces().size()) {
+                auto& dp = sbGame.southMilitaryBase.destructiblePieces()[static_cast<size_t>(pieceIdx)];
+                if (dp && dp->health > 0.0f) {
+                    sbGame.damageSystem.applyDamage(*dp, dp->maxHealth + 25.0f, dp->center);
+                }
+            }
+        }
+        const bool rampDebrisDestroyedOk =
+            (sbGame.southMilitaryBase.aliveBasementRampDebrisCount() == 0);
+
+        // 3) Walk down the now-clear ramp and verify the closed fortified door at the
+        //    bottom blocks entry into the chamber until opened or breached!
+        sbGame.input.setMoveState(true, false, false, false);
+        for (int f = 0; f < 240; ++f) {
+            sbGame.player.update(kSmokeDelta, sbGame.input, PI,
+                                 Vector3{sb.rampX, sb.floorY, sb.factoryPos.z});
+        }
+        sbGame.input.setMoveState(false, false, false, false);
+        const bool blockedByClosedDoorOk =
+            sbGame.southMilitaryBase.basementDoor().enabled &&
+            !sbGame.southMilitaryBase.isBasementDoorPassable() &&
+            sbGame.player.position.z > sb.rampBottomZ &&
+            sbGame.player.position.z < sb.rampBottomZ + 8.0f;
+
+        // Capture screenshot looking straight at the closed fortified bunker door at the bottom of the ramp!
+        sbGame.camera.position = Vector3{sb.rampX, sb.floorY + 5.6f, sb.rampBottomZ + 14.5f};
+        sbGame.camera.target = Vector3{sb.rampX, sb.floorY + 4.4f, sb.rampBottomZ};
+        sbGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+        sbGame.camera.fovy = 64.0f;
+        sbGame.lighting.update(kSmokeDelta);
+        sbGame.draw();
+        sbGame.draw();
+        TakeScreenshot("smoke-south-basement-fortified-door.png");
+
+        // 4) Interact with [E] prompt to slide the fortified door open, then walk into the chamber.
+        const auto doorPrompt =
+            sbGame.southMilitaryBase.queryBasementDoorPrompt(sbGame.player.position);
+        const bool doorToggled = sbGame.southMilitaryBase.toggleBasementDoor();
+        for (int f = 0; f < 90; ++f) {
+            sbGame.southMilitaryBase.updateBasementDoor(
+                kSmokeDelta, &sbGame.debrisSystem, &sbGame.lighting);
+        }
+        const bool doorOpenedOk =
+            doorPrompt.visible && doorToggled &&
+            sbGame.southMilitaryBase.basementDoorOpenFrac() >= 0.95f &&
+            sbGame.southMilitaryBase.isBasementDoorPassable();
+
+        sbGame.input.setMoveState(true, false, false, false);
+        for (int f = 0; f < 160; ++f) {
+            sbGame.player.update(kSmokeDelta, sbGame.input, PI,
+                                 Vector3{sb.rampX, sb.floorY, sb.factoryPos.z});
+            if (sbGame.player.position.z < sb.rampBottomZ - 14.0f) break;
+        }
+        sbGame.input.setMoveState(false, false, false, false);
+        const bool walkedDownOk =
+            sbGame.player.position.z < sb.rampBottomZ - 10.0f &&
+            std::fabs(sbGame.player.position.y - sb.floorY) < 0.25f;
+
+        // 5) Also verify the fortified door leaves can be breached by weapon damage while sealed.
+        sbGame.southMilitaryBase.toggleBasementDoor();
+        for (int f = 0; f < 90; ++f) {
+            sbGame.southMilitaryBase.updateBasementDoor(
+                kSmokeDelta, &sbGame.debrisSystem, &sbGame.lighting);
+        }
+        const int leftLeaf = sbGame.southMilitaryBase.basementDoor().leftPieceIndex;
+        const int rightLeaf = sbGame.southMilitaryBase.basementDoor().rightPieceIndex;
+        if (leftLeaf >= 0 && rightLeaf >= 0) {
+            auto& lp = sbGame.southMilitaryBase.destructiblePieces()[static_cast<size_t>(leftLeaf)];
+            auto& rp = sbGame.southMilitaryBase.destructiblePieces()[static_cast<size_t>(rightLeaf)];
+            if (lp) sbGame.damageSystem.applyDamage(*lp, lp->maxHealth + 25.0f, lp->center);
+            if (rp) sbGame.damageSystem.applyDamage(*rp, rp->maxHealth + 25.0f, rp->center);
+            sbGame.southMilitaryBase.updateBasementDoor(
+                kSmokeDelta, &sbGame.debrisSystem, &sbGame.lighting);
+        }
+        const bool doorBreachDestructOk =
+            !sbGame.southMilitaryBase.basementDoor().targetOpen &&
+            sbGame.southMilitaryBase.isBasementDoorPassable();
+
+        // Small Robot Factory terminal prompt + Inactive SR1 robot rig verification.
+        sbGame.player.position = Vector3{sb.factoryPos.x - 4.0f, sb.floorY, sb.factoryPos.z + 11.0f};
+        sbGame.player.rig.position = sbGame.player.position;
+        const auto facPrompt = sbGame.queryPlayerSmallFactoryPrompt();
+        const RobotRig* sr1Rig = sbGame.southMilitaryBase.basementInactiveSr1Rig();
+        const bool sr1Ok =
+            sr1Rig != nullptr &&
+            sr1Rig->visible &&
+            sr1Rig->build().robotClass == RobotClass::ScoutSR1 &&
+            std::fabs(sr1Rig->position.y - sb.sr1Pos.y) < 0.05f &&
+            Vector3Distance(sr1Rig->position, sb.factoryPos) < 1.0f &&
+            !sr1Rig->hasShoulderRocket(true) && !sr1Rig->hasShoulderRocket(false) &&
+            !sr1Rig->hasAnyShoulderMissile();
+
+        // Capture visual screenshot inside the South Base basement looking at the
+        // Small Robot Factory and the inactive SR1 robot.
+        sbGame.camera.position = Vector3{sb.factoryPos.x + 8.5f, sb.floorY + 5.8f, sb.factoryPos.z + 15.5f};
+        sbGame.camera.target = Vector3{sb.factoryPos.x - 1.5f, sb.floorY + 3.0f, sb.factoryPos.z};
+        sbGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+        sbGame.camera.fovy = 64.0f;
+        sbGame.lighting.update(kSmokeDelta);
+        sbGame.draw();
+        sbGame.draw();
+        TakeScreenshot("smoke-south-basement-sr1-factory.png");
+
+        southBaseBasementOk = hasSouthB && northNoB && elevOk &&
+                              blockedByDebrisOk && rampDebrisDestroyedOk &&
+                              blockedByClosedDoorOk && doorOpenedOk &&
+                              walkedDownOk && doorBreachDestructOk &&
+                              facPrompt.visible && sr1Ok;
+        TraceLog(LOG_INFO,
+                 "south-base-basement-smoke: hasB=%d elev=%d debrisBlk=%d(%d) debrisClr=%d doorBlk=%d doorOpen=%d walked=%d doorBreach=%d prompt=%d sr1=%d ok=%d",
+                 hasSouthB, elevOk, blockedByDebrisOk, initialRampDebris,
+                 rampDebrisDestroyedOk, blockedByClosedDoorOk, doorOpenedOk,
+                 walkedDownOk, doorBreachDestructOk, facPrompt.visible, sr1Ok,
+                 southBaseBasementOk);
+    }
+
+    // 15. Waypoints added to WorldMap appear on both the Minimap and Top HUD Compass.
+    bool waypointHudSyncOk = false;
+    {
+        Game wpGame(MatchConfig::survival(4, StarterMech::SR2));
+        wpGame.smokeMode = true;
+        wpGame.openingBreachActive_ = false;
+        wpGame.player.position = Vector3{0.0f, 0.0f, 0.0f};
+        wpGame.player.rig.position = wpGame.player.position;
+        wpGame.player.yaw = PI;  // facing South (-Z, heading = 180 deg)
+        wpGame.cameraController.yaw = PI;
+        wpGame.cameraController.pitch = 0.0f;
+        wpGame.cameraController.firstPerson = true;
+        wpGame.cameraController.syncTransformAndAim();
+
+        // Add two waypoints:
+        //  1) Far South Base Gate (610u South -> bearing 180 deg, rim-pinned on minimap, centered on compass)
+        //  2) Nearby SE objective (110u SE -> bearing 135 deg, inside 225u minimap disc & left on compass)
+        const MilitaryBaseSpec& smb = wpGame.cityLayout.southMilitaryBase;
+        const Vector3 southGate{smb.center.x, 0.0f, smb.center.z + smb.halfZ};
+        const Vector3 nearbySe{-78.0f, 0.0f, -78.0f};
+        wpGame.worldMap.setWaypoint(southGate, "SOUTH BASE GATE");
+        wpGame.worldMap.addWaypoint(nearbySe, "NEARBY WAYPOINT");
+        wpGame.updateHud();
+
+        const auto& hudWps = wpGame.hud.waypoints();
+        const bool twoSynced =
+            wpGame.worldMap.waypoints().size() == 2 && hudWps.size() == 2 &&
+            std::fabs(hudWps[0].bearingDeg - 180.0f) < 0.5f &&
+            std::fabs(hudWps[0].distance - 610.0f) < 2.0f &&
+            std::fabs(hudWps[1].bearingDeg - 135.0f) < 1.0f &&
+            hudWps[1].distance < HUD::kMinimapRange;
+
+        wpGame.lighting.update(kSmokeDelta);
+        wpGame.draw();
+        wpGame.draw();
+        TakeScreenshot("smoke-waypoints-minimap-compass.png");
+
+        // Clearing waypoints clears both WorldMap and HUD minimap/compass markers.
+        wpGame.worldMap.clearWaypoints();
+        wpGame.updateHud();
+        const bool clearedOk = !wpGame.worldMap.hasWaypoint() && wpGame.hud.waypoints().empty();
+
+        // 15b. Halfway-to-first-waypoint XR3 context-discrepancy dialogue sequence!
+        // Simulate ramp exit setting the first waypoint, verify silent before halfway,
+        // trigger at halfway, check 4s display -> 2s silent gap -> diagnosis -> +2s
+        // player reply -> XR3 final response -> clean completion.
+        wpGame.soundSystem.setMuted(true);
+        wpGame.soundSystem.resetPlayCounts();
+        wpGame.xr3DialogueTriggered_ = true;
+        wpGame.xr3RampDialogueTriggered_ = false;
+        wpGame.xr3MidwayDialogueTriggered_ = false;
+        const BasementSpec& bm = wpGame.arena.basement();
+        wpGame.player.position = Vector3{bm.rampX, 0.0f, bm.rampTopZ};
+        wpGame.updateOpeningBreachSequence(kSmokeDelta);
+        wpGame.updateHud();
+        const bool rampSetWp = wpGame.xr3RampDialogueTriggered() && wpGame.worldMap.hasWaypoint() &&
+                               wpGame.soundSystem.xr3VoicePlayCount(Xr3VoiceLine::GoSouth) == 1u;
+
+        // Still well before halfway (25% of the way South) -> must NOT trigger yet.
+        const Vector3 qtrPos = Vector3Lerp(wpGame.player.position, southGate, 0.25f);
+        wpGame.player.position = Vector3{qtrPos.x, 0.0f, qtrPos.z};
+        wpGame.updateOpeningBreachSequence(kSmokeDelta);
+        const bool silentBeforeHalf = !wpGame.xr3MidwayDialogueTriggered();
+
+        // Cross halfway (52% of the way South) -> triggers Beat 1 immediately!
+        const Vector3 midPos = Vector3Lerp(Vector3{bm.rampX, 0.0f, bm.rampTopZ}, southGate, 0.52f);
+        wpGame.player.position = Vector3{midPos.x, 0.0f, midPos.z};
+        wpGame.updateOpeningBreachSequence(0.5f);
+        wpGame.updateHud();
+        const auto d1 = wpGame.hud.commsDialogue();
+        const bool beat1Ok =
+            wpGame.xr3MidwayDialogueTriggered() && wpGame.xr3MidwayDialogueActive() &&
+            d1.active &&
+            std::strstr(d1.robotText, "54.373209 years") != nullptr &&
+            d1.playerText[0] == '\0' &&
+            wpGame.soundSystem.xr3VoicePlayCount(Xr3VoiceLine::ContextDiscrepancy) == 1u;
+        // Capture HUD screenshot of Beat 1 to verify card height & clean wrapping!
+        wpGame.draw();
+        wpGame.draw();
+        TakeScreenshot("smoke-xr3-midway-dialogue.png");
+
+        // Advance to t = 4.5s (past 4.0s disappear, inside the 2s silent gap -> hidden!).
+        wpGame.updateOpeningBreachSequence(4.0f);
+        wpGame.updateHud();
+        const bool pauseHiddenOk = !wpGame.hud.commsDialogue().active;
+
+        // Advance to t = 6.5s (2s later -> XR3 diagnosis line).
+        wpGame.updateOpeningBreachSequence(2.0f);
+        wpGame.updateHud();
+        const auto d2 = wpGame.hud.commsDialogue();
+        const bool beat2Ok =
+            d2.active &&
+            std::strstr(d2.robotText, "Previous diagnosis states emergency shutdown") != nullptr &&
+            d2.playerText[0] == '\0' &&
+            wpGame.soundSystem.xr3VoicePlayCount(Xr3VoiceLine::Diagnosis) == 1u;
+
+        // Advance to t = 8.5s (2s later -> Player asks "Is that why these....robots, are attacking us?").
+        wpGame.updateOpeningBreachSequence(2.0f);
+        wpGame.updateHud();
+        const auto d3 = wpGame.hud.commsDialogue();
+        const bool beat3Ok =
+            d3.active &&
+            std::strstr(d3.playerText, "Is that why these....robots, are attacking us?") != nullptr &&
+            wpGame.soundSystem.xr3VoicePlayCount(Xr3VoiceLine::Diagnosis) == 1u;
+
+        // Advance to t = 12.5s -> XR3 final reply ("Highly Likely. More information...").
+        wpGame.updateOpeningBreachSequence(4.0f);
+        wpGame.updateHud();
+        const auto d4 = wpGame.hud.commsDialogue();
+        const bool beat4Ok =
+            d4.active &&
+            std::strstr(d4.robotText, "Highly Likely. More information might be found") != nullptr &&
+            d4.playerText[0] == '\0' &&
+            wpGame.soundSystem.xr3VoicePlayCount(Xr3VoiceLine::HighlyLikely) == 1u;
+
+        // Advance past total duration -> ends cleanly.
+        wpGame.updateOpeningBreachSequence(7.0f);
+        wpGame.updateHud();
+        const bool endedOk = !wpGame.xr3MidwayDialogueActive() && !wpGame.hud.commsDialogue().active;
+        const bool xr3VoicesLoadedOk = wpGame.soundSystem.allXr3VoicesLoaded();
+
+        const bool midwayDialogueOk =
+            xr3VoicesLoadedOk && rampSetWp && silentBeforeHalf && beat1Ok && pauseHiddenOk &&
+            beat2Ok && beat3Ok && beat4Ok && endedOk;
+
+        waypointHudSyncOk = twoSynced && clearedOk && midwayDialogueOk;
+        TraceLog(LOG_INFO,
+                 "waypoint-hud-smoke: synced=%d(n=%zu) cleared=%d midway=%d(voices=%d ramp=%d pre=%d b1=%d gap=%d b2=%d b3=%d b4=%d end=%d) ok=%d",
+                 twoSynced, hudWps.size(), clearedOk, midwayDialogueOk,
+                 xr3VoicesLoadedOk, rampSetWp, silentBeforeHalf, beat1Ok, pauseHiddenOk,
+                 beat2Ok, beat3Ok, beat4Ok, endedOk, waypointHudSyncOk);
+    }
+
+    // 16. North Base functional Repair Bay, South Base broken Repair Bay, and
+    //     destructible walls & building pieces on both Robot Bases & Central Building!
+    bool baseRepairBaysOk = false;
+    bool centralLaserDestructOk = false;
+    bool robotBasesDestructOk = false;
+    {
+        Game dGame(MatchConfig::survival(4, StarterMech::SR2));
+        dGame.smokeMode = true;
+        dGame.openingBreachActive_ = false;
+
+        // 16a. Verify North Base functional Repair Bay & South Base broken Repair Bay.
+        const auto& bays = dGame.repairBays.bays();
+        int northBaseBayIdx = -1;
+        int southBaseBayIdx = -1;
+        for (size_t i = 0; i < bays.size(); ++i) {
+            if (bays[i].position.z > 300.0f) northBaseBayIdx = static_cast<int>(i);
+            if (bays[i].position.z < -500.0f) southBaseBayIdx = static_cast<int>(i);
+        }
+        baseRepairBaysOk =
+            northBaseBayIdx >= 0 && southBaseBayIdx >= 0 &&
+            !bays[static_cast<size_t>(northBaseBayIdx)].damaged &&
+            bays[static_cast<size_t>(southBaseBayIdx)].damaged &&
+            dGame.militaryBase.inBaseBoundsXZ(
+                bays[static_cast<size_t>(northBaseBayIdx)].position.x,
+                bays[static_cast<size_t>(northBaseBayIdx)].position.z) &&
+            dGame.southMilitaryBase.inBaseBoundsXZ(
+                bays[static_cast<size_t>(southBaseBayIdx)].position.x,
+                bays[static_cast<size_t>(southBaseBayIdx)].position.z);
+
+        // Capture visual screenshots of the North Base functional bay & South Base broken bay.
+        if (northBaseBayIdx >= 0) {
+            const auto& nb = bays[static_cast<size_t>(northBaseBayIdx)];
+            dGame.camera.position = Vector3{nb.position.x - 16.0f, 5.2f, nb.position.z - 12.0f};
+            dGame.camera.target = Vector3{nb.position.x, 3.2f, nb.position.z};
+            dGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+            dGame.camera.fovy = 64.0f;
+            dGame.lighting.update(kSmokeDelta);
+            dGame.draw();
+            dGame.draw();
+            TakeScreenshot("smoke-north-base-repair-bay.png");
+        }
+        if (southBaseBayIdx >= 0) {
+            const auto& sb = bays[static_cast<size_t>(southBaseBayIdx)];
+            const int keyL = dGame.lighting.registerPointLight(
+                Vector3{sb.position.x - 14.0f, 12.0f, sb.position.z + 12.0f},
+                Vector3{0.88f, 0.90f, 0.96f}, 8.0f, 48.0f, false, 0, false);
+            dGame.camera.position = Vector3{sb.position.x - 16.0f, 5.2f, sb.position.z + 12.0f};
+            dGame.camera.target = Vector3{sb.position.x, 3.2f, sb.position.z};
+            dGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+            dGame.camera.fovy = 64.0f;
+            dGame.lighting.update(kSmokeDelta);
+            dGame.draw();
+            dGame.draw();
+            TakeScreenshot("smoke-south-base-repair-bay.png");
+            if (keyL >= 0) dGame.lighting.unregisterPointLight(keyL);
+        }
+
+        // 16b. Shooting Central Building wall through LaserSystem::fire actually damages
+        //      and destroys the wall (no rayHitBasement tie-break wiping out trace.entity!).
+        BuildingPiece* ctWall = nullptr;
+        for (const auto& p : dGame.centralTower.destructiblePieces()) {
+            if (p && p->type == PieceType::WallPanel && p->floorIndex == 0 &&
+                p->center.z < -68.0f && p->center.y > 1.0f && p->center.y < 10.0f) {
+                ctWall = p.get();
+                break;
+            }
+        }
+        if (ctWall != nullptr) {
+            const Vector3 muzzle{ctWall->center.x, ctWall->center.y, ctWall->center.z - 22.0f};
+            const float hpBefore = ctWall->health;
+            for (int s = 0; s < 30 && ctWall->health > 0.0f; ++s) {
+                dGame.laserSystem.fire(LaserShot{
+                    muzzle, Vector3{}, ctWall->center, nullptr, true, false,
+                    Vector3{}, Vector3{}, false, false, 200.0f, 12.0f, 0.0f,
+                    LaserWeaponKind::Rifle});
+            }
+            const bool ctDamagedAndDestroyed = (ctWall->health <= 0.0f) && (hpBefore > 0.0f);
+            float rayT = 50.0f;
+            const bool ctRayPassesGap =
+                !dGame.centralTower.rayHit(Ray{muzzle, Vector3{0.0f, 0.0f, 1.0f}}, 24.0f, rayT);
+            centralLaserDestructOk = ctDamagedAndDestroyed && ctRayPassesGap;
+        }
+
+        // 16c. North & South Robot Bases have modular destructible wall/building pieces:
+        //      shooting a North Base perimeter wall via LaserSystem destroys it and opens
+        //      a real passable collision + raycast gap; South Base walls also break!
+        const size_t northPieces = dGame.militaryBase.destructiblePieces().size();
+        const size_t southPieces = dGame.southMilitaryBase.destructiblePieces().size();
+        BuildingPiece* northPerimWall = nullptr;
+        for (const auto& p : dGame.militaryBase.destructiblePieces()) {
+            if (p && p->type == PieceType::WallPanel &&
+                std::fabs(p->center.z - 358.0f) < 4.0f &&
+                p->center.x > 40.0f && p->center.x < 120.0f &&
+                p->center.y < 10.0f) {
+                northPerimWall = p.get();
+                break;
+            }
+        }
+        BuildingPiece* southWall = nullptr;
+        for (const auto& p : dGame.southMilitaryBase.destructiblePieces()) {
+            if (p && p->type == PieceType::WallPanel &&
+                p->center.y > 0.5f && p->center.y < 12.0f) {
+                southWall = p.get();
+                break;
+            }
+        }
+        bool northBreachOk = false;
+        if (northPerimWall != nullptr) {
+            const Vector3 wallPos = northPerimWall->center;
+            const bool blockedBefore = dGame.militaryBase.isBlockedXZ(
+                Vector3{wallPos.x, 0.0f, wallPos.z}, 0.9f, 0.0f, 6.0f);
+            const Vector3 muzzle{wallPos.x, wallPos.y, wallPos.z - 22.0f};
+            for (int s = 0; s < 35 && northPerimWall->health > 0.0f; ++s) {
+                dGame.laserSystem.fire(LaserShot{
+                    muzzle, Vector3{}, wallPos, nullptr, true, false,
+                    Vector3{}, Vector3{}, false, false, 200.0f, 12.0f, 0.0f,
+                    LaserWeaponKind::Rifle});
+            }
+            const bool destroyed = (northPerimWall->health <= 0.0f);
+            const bool openAfter = !dGame.militaryBase.isBlockedXZ(
+                Vector3{wallPos.x, 0.0f, wallPos.z}, 0.9f, 0.0f, 6.0f);
+            float rayT = 50.0f;
+            const bool rayClear = !dGame.militaryBase.rayHit(
+                Ray{muzzle, Vector3{0.0f, 0.0f, 1.0f}}, 26.0f, rayT);
+            northBreachOk = blockedBefore && destroyed && openAfter && rayClear;
+
+            // Capture screenshot showing the freshly blasted perimeter wall breach!
+            dGame.camera.position = Vector3{wallPos.x - 12.0f, 7.5f, wallPos.z - 28.0f};
+            dGame.camera.target = Vector3{wallPos.x, 5.5f, wallPos.z};
+            dGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+            dGame.camera.fovy = 64.0f;
+            dGame.lighting.update(kSmokeDelta);
+            dGame.draw();
+            dGame.draw();
+            TakeScreenshot("smoke-base-wall-breach.png");
+        }
+        bool southWallDestroyed = false;
+        if (southWall != nullptr) {
+            dGame.damageSystem.applyDamage(*southWall, southWall->maxHealth + 20.0f,
+                                           southWall->center);
+            southWallDestroyed = (southWall->health <= 0.0f);
+        }
+        // 16d. Gravity collapse of unsupported Robot Base wall coping AND fortified
+        //      gatehouse overhead lintels when supporting pieces beneath are destroyed!
+        bool wallCopingFellOk = false;
+        bool gateOverheadFellOk = false;
+        {
+            // Step structural collapse after the North Base perimeter wall breach above:
+            // the armored coping piece (y = 14..15.6) directly above the breached wall
+            // must automatically fall to the ground!
+            const float breachX = (northPerimWall != nullptr) ? northPerimWall->center.x : 60.0f;
+            const float breachZ = (northPerimWall != nullptr) ? northPerimWall->center.z : 358.0f;
+            BuildingPiece* copingAbove = nullptr;
+            for (const auto& p : dGame.militaryBase.destructiblePieces()) {
+                if (p && p->health > 0.0f &&
+                    p->center.y > 13.8f && p->center.y < 16.5f &&
+                    std::fabs(p->center.x - breachX) < 3.0f &&
+                    std::fabs(p->center.z - breachZ) < 3.5f) {
+                    copingAbove = p.get();
+                    break;
+                }
+            }
+            const std::vector<CollapseSystem::RobotTarget> noRobots;
+            for (int f = 0; f < 150; ++f) {
+                dGame.militaryBase.updateStructuralCollapse(
+                    kSmokeDelta, noRobots, &dGame.debrisSystem, &dGame.lighting);
+            }
+            wallCopingFellOk =
+                copingAbove != nullptr &&
+                copingAbove->state == PieceState::Fallen &&
+                copingAbove->center.y < 2.2f;
+
+            // Now destroy the Front-East Gate Guard Tower (at x = -15.5, z = 358) supporting
+            // the Front Fortified Gate overhead lintel (y = 18.5..23.7): both the upper tower
+            // shaft and the overhead gate lintel must cascade and fall to the ground!
+            BuildingPiece* gateOverhead = nullptr;
+            for (const auto& p : dGame.militaryBase.destructiblePieces()) {
+                if (p && p->health > 0.0f && p->state == PieceState::Standing &&
+                    p->center.y > 19.0f && p->center.y < 23.0f &&
+                    p->center.x > -11.5f && p->center.x < 0.0f &&
+                    std::fabs(p->center.z - 358.0f) < 4.5f) {
+                    gateOverhead = p.get();
+                    break;
+                }
+            }
+            for (const auto& p : dGame.militaryBase.destructiblePieces()) {
+                if (p && p->health > 0.0f && p->center.y < 11.5f &&
+                    std::fabs(p->center.x - (-15.5f)) < 6.5f &&
+                    std::fabs(p->center.z - 358.0f) < 6.5f) {
+                    dGame.damageSystem.applyDamage(*p, p->maxHealth + 20.0f, p->center);
+                }
+            }
+            for (int f = 0; f < 180; ++f) {
+                dGame.militaryBase.updateStructuralCollapse(
+                    kSmokeDelta, noRobots, &dGame.debrisSystem, &dGame.lighting);
+            }
+            gateOverheadFellOk =
+                gateOverhead != nullptr &&
+                gateOverhead->state == PieceState::Fallen &&
+                gateOverhead->center.y < 4.0f;
+
+            // Re-capture wall breach screenshot AFTER coping collapsed to the ground, plus
+            // a screenshot of the collapsed Fortified Gate overhead rubble on the ground!
+            if (northPerimWall != nullptr) {
+                const Vector3 wp = northPerimWall->center;
+                dGame.camera.position = Vector3{wp.x - 12.0f, 7.5f, wp.z - 28.0f};
+                dGame.camera.target = Vector3{wp.x, 4.0f, wp.z};
+                dGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+                dGame.camera.fovy = 64.0f;
+                dGame.lighting.update(kSmokeDelta);
+                dGame.draw();
+                dGame.draw();
+                TakeScreenshot("smoke-base-wall-breach.png");
+            }
+            dGame.camera.position = Vector3{-12.0f, 9.5f, 322.0f};
+            dGame.camera.target = Vector3{-6.0f, 5.5f, 358.0f};
+            dGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+            dGame.camera.fovy = 64.0f;
+            dGame.lighting.update(kSmokeDelta);
+            dGame.draw();
+            dGame.draw();
+            TakeScreenshot("smoke-base-gate-collapse.png");
+        }
+
+        robotBasesDestructOk =
+            (northPieces >= 180) && (southPieces >= 150) &&
+            northBreachOk && southWallDestroyed &&
+            wallCopingFellOk && gateOverheadFellOk;
+
+        TraceLog(LOG_INFO,
+                 "base-repair-destruct-smoke: bays=%d ctLaser=%d northPieces=%zu southPieces=%zu northBreach=%d southWall=%d copingFall=%d gateFall=%d ok=%d",
+                 baseRepairBaysOk, centralLaserDestructOk, northPieces, southPieces,
+                 northBreachOk, southWallDestroyed, wallCopingFellOk, gateOverheadFellOk,
+                 (baseRepairBaysOk && centralLaserDestructOk && robotBasesDestructOk));
+    }
+
+    // 17. Smooth runtime GPU loading & deferred VAO unloading verification:
+    //     - All lazy GPU assets prewarmed during match loading (sky/orb/cone,
+    //       salvage meshes, HUD minimap/hit-glow/XR3 portrait, WorldMap fog
+    //       texture, Loadout portraits, and every city chunk Near+Mid LOD).
+    //     - Shared frame mesh bake budget caps normal uploads at 1/frame and
+    //       critical destruction uploads at 2/frame.
+    //     - Obsolete static VAOs queue into the deferred unload queue and drain
+    //       smoothly at <= 2 VAOs/frame instead of stalling mid-frame, and flush
+    //       to 0 cleanly on match teardown.
+    //     - Detached city chunk buildings never reattach/thrash VAOs in combat.
+    bool smoothVramStreamingOk = false;
+    bool mobilityAndBuildingAudioOk = false;
+    {
+        bool prewarmOk = false;
+        bool budgetOk = false;
+        bool deferredDrainOk = false;
+        bool noReattachChurnOk = false;
+        bool teardownFlushedOk = false;
+        bool audioClipsOk = false;
+        bool jumpjetAudioOk = false;
+        bool dashAudioOk = false;
+        bool pieceAudioOk = false;
+        bool collapseAudioOk = false;
+
+        {
+            Game vGame(MatchConfig::survival(4, StarterMech::SR2));
+            vGame.smokeMode = true;
+            vGame.openingBreachActive_ = false;
+            vGame.soundSystem.setMuted(true);
+
+            prewarmOk = vGame.lighting.effectsAssetsReady() &&
+                        vGame.salvageSystem.drawCachesReady() &&
+                        vGame.hud.resourcesReady() &&
+                        vGame.worldMap.fogTextureReady() &&
+                        vGame.mechLoadout.portraitsReady() &&
+                        vGame.cityChunks.allChunksPrewarmed();
+
+            // Shared per-frame mesh bake budget check (1 normal, up to 2 critical).
+            beginFrameMeshBakeBudget();
+            const bool n1 = tryConsumeFrameMeshBakeBudget(false);
+            const bool n2 = tryConsumeFrameMeshBakeBudget(false);
+            const bool c2 = tryConsumeFrameMeshBakeBudget(true);
+            const bool c3 = tryConsumeFrameMeshBakeBudget(true);
+            budgetOk = n1 && !n2 && c2 && !c3 && (frameMeshBakesConsumed() == 2);
+
+            // Destroy a wall piece on a visible city building and verify its
+            // chunk detaches, queues obsolete VAOs for amortized deferred unload,
+            // drains cleanly over subsequent draw frames, and has 0 steady churn.
+            vGame.camera.position = Vector3{60.0f, 12.0f, 60.0f};
+            vGame.camera.target = Vector3{100.0f, 8.0f, 100.0f};
+            vGame.camera.up = Vector3{0.0f, 1.0f, 0.0f};
+            vGame.camera.fovy = 64.0f;
+            vGame.draw();
+
+            vGame.soundSystem.resetPlayCounts();
+            audioClipsOk =
+                vGame.soundSystem.isReady() &&
+                vGame.soundSystem.frameCount(WeaponSound::Jumpjet) > 0u &&
+                vGame.soundSystem.frameCount(WeaponSound::Dash) > 0u &&
+                vGame.soundSystem.frameCount(WeaponSound::BuildingDestroyed) > 0u &&
+                vGame.soundSystem.frameCount(WeaponSound::BuildingPieceDestroyed) > 0u;
+
+            // Verify continuous jumpjet audio starts on activation and stops on release.
+            const uintptr_t pKey = reinterpret_cast<uintptr_t>(&vGame.player);
+            vGame.player.position = Vector3{60.0f, 0.0f, 60.0f};
+            vGame.input.setJumpState(true, true);
+            vGame.player.update(kSmokeDelta, vGame.input, 0.0f, Vector3{60.0f, 0.0f, 80.0f});
+            vGame.input.setJumpState(false, false);
+            vGame.player.update(kSmokeDelta, vGame.input, 0.0f, Vector3{60.0f, 0.0f, 80.0f});
+            vGame.input.setJumpState(true, true);  // airborne press -> ignite jumpjets
+            vGame.player.update(kSmokeDelta, vGame.input, 0.0f, Vector3{60.0f, 0.0f, 80.0f});
+            vGame.updateRobotMobilityAudio();
+            const bool jetStarted =
+                vGame.player.jumpjetActive() &&
+                vGame.soundSystem.isThrusterSoundActive(WeaponSound::Jumpjet, pKey) &&
+                vGame.soundSystem.playCount(WeaponSound::Jumpjet) >= 1u;
+            vGame.input.setJumpState(false, false);
+            vGame.player.update(kSmokeDelta, vGame.input, 0.0f, Vector3{60.0f, 0.0f, 80.0f});
+            vGame.updateRobotMobilityAudio();
+            const bool jetStopped =
+                !vGame.player.jumpjetActive() &&
+                !vGame.soundSystem.isThrusterSoundActive(WeaponSound::Jumpjet, pKey);
+            jumpjetAudioOk = jetStarted && jetStopped;
+
+            // Verify continuous dash audio starts on dash ignition and stops when dash ends.
+            vGame.player.position = Vector3{60.0f, 0.0f, 60.0f};
+            vGame.input.setMoveState(true, false, false, false);
+            vGame.input.setDashState(true);
+            vGame.player.update(kSmokeDelta, vGame.input, 0.0f, Vector3{60.0f, 0.0f, 80.0f});
+            vGame.updateRobotMobilityAudio();
+            const bool dashStarted =
+                vGame.player.dashing() &&
+                vGame.soundSystem.isThrusterSoundActive(WeaponSound::Dash, pKey) &&
+                vGame.soundSystem.playCount(WeaponSound::Dash) >= 1u;
+            vGame.input.setDashState(false);
+            vGame.input.setMoveState(false, false, false, false);
+            vGame.player.update(kSmokeDelta, vGame.input, 0.0f, Vector3{60.0f, 0.0f, 80.0f});
+            vGame.updateRobotMobilityAudio();
+            const bool dashStopped =
+                !vGame.player.dashing() &&
+                !vGame.soundSystem.isThrusterSoundActive(WeaponSound::Dash, pKey);
+            dashAudioOk = dashStarted && dashStopped;
+
+            size_t targetIdx = vGame.buildings.size();
+            for (size_t i = 0; i < vGame.buildings.size(); ++i) {
+                const Building& b = vGame.buildings[i];
+                if (b.pieces.empty() || b.floors < 2) continue;
+                const float d = Vector3Distance(vGame.camera.position, b.origin);
+                if (d > 25.0f && d < 120.0f) {
+                    targetIdx = i;
+                    break;
+                }
+            }
+            if (targetIdx < vGame.buildings.size()) {
+                BuildingPiece* samplePiece = nullptr;
+                for (auto& p : vGame.buildings[targetIdx].pieces) {
+                    if (p && p->health > 0.0f && p->type == PieceType::WallPanel) {
+                        samplePiece = p.get();
+                        vGame.damageSystem.applyDamage(*p, p->maxHealth + 10.0f, p->center);
+                        break;
+                    }
+                }
+                pieceAudioOk =
+                    (vGame.soundSystem.playCount(WeaponSound::BuildingPieceDestroyed) >= 1u);
+
+                vGame.camera.target = vGame.buildings[targetIdx].origin;
+                // Pump a few frames and verify deferred queue drains gradually (never huge dump)
+                // and reaches 0 within a short steady-state window.
+                size_t peakPending = 0;
+                for (int f = 0; f < 40; ++f) {
+                    vGame.draw();
+                    peakPending = std::max(peakPending, pendingDeferredMeshUnloadCount());
+                }
+                const bool detached = vGame.cityChunks.isBuildingDetached(targetIdx);
+                const size_t pendingAfterDrain = pendingDeferredMeshUnloadCount();
+                deferredDrainOk = (pendingAfterDrain == 0);
+
+                const int bakesBefore = vGame.cityChunks.totalChunkBakes();
+                for (int f = 0; f < 25; ++f) {
+                    vGame.draw();
+                }
+                noReattachChurnOk = detached &&
+                                    vGame.cityChunks.isBuildingDetached(targetIdx) &&
+                                    (vGame.cityChunks.totalChunkBakes() == bakesBefore);
+
+                // Collapse the building and verify building_collapse.ogg triggers!
+                const uint64_t collapseBefore =
+                    vGame.soundSystem.playCount(WeaponSound::BuildingDestroyed);
+                if (samplePiece != nullptr) {
+                    vGame.collapseSystem.collapseBuildingForPiece(samplePiece);
+                }
+                collapseAudioOk =
+                    (vGame.soundSystem.playCount(WeaponSound::BuildingDestroyed) > collapseBefore);
+            }
+        }
+        // Game::~Game() must flush every deferred VAO handle cleanly.
+        teardownFlushedOk = (pendingDeferredMeshUnloadCount() == 0);
+
+        smoothVramStreamingOk = prewarmOk && budgetOk && deferredDrainOk &&
+                                noReattachChurnOk && teardownFlushedOk;
+        mobilityAndBuildingAudioOk =
+            audioClipsOk && jumpjetAudioOk && dashAudioOk && pieceAudioOk && collapseAudioOk;
+        TraceLog(LOG_INFO,
+                 "smooth-vram-streaming-smoke: prewarm=%d budget=%d deferredDrain=%d noChurn=%d teardown=%d ok=%d",
+                 prewarmOk, budgetOk, deferredDrainOk, noReattachChurnOk,
+                 teardownFlushedOk, smoothVramStreamingOk);
+        TraceLog(LOG_INFO,
+                 "mobility-building-audio-smoke: clips=%d jumpjet=%d dash=%d piece=%d collapse=%d ok=%d",
+                 audioClipsOk, jumpjetAudioOk, dashAudioOk, pieceAudioOk,
+                 collapseAudioOk, mobilityAndBuildingAudioOk);
+    }
+
     const bool passed =
         modeGateOk && chanceAndTriggerOk && crouchStillOk &&
         attackNearbyAiOk && duration20sOk && limbDropBoostOk && shadowCacheOk &&
-        introBreachCutsceneOk && openingBreachGameplayOk && aiScatterOk;
+        introBreachCutsceneOk && openingBreachGameplayOk && aiScatterOk &&
+        compassHudOk && ejectedReactorOk && tier2Parts30PctOk &&
+        landmarkCratesOk && basementSteelOk && crateSaveLoadOk &&
+        rifleSpeed30PctOk && missileLockBoxOk && southBaseBasementOk &&
+        waypointHudSyncOk && baseRepairBaysOk && centralLaserDestructOk &&
+        robotBasesDestructOk && smoothVramStreamingOk && mobilityAndBuildingAudioOk;
     TraceLog(LOG_INFO,
-             "ai-panic-smoke: modeGate=%d chance=%d crouchStill=%d attackAi=%d duration20s=%d shadowCache=%d openingBreach=%d/%d aiScatter=%d passed=%d",
+             "ai-panic-smoke: modeGate=%d chance=%d crouchStill=%d attackAi=%d duration20s=%d shadowCache=%d openingBreach=%d/%d aiScatter=%d compass=%d reactor=%d t2Crates=%d rifleMslBox=%d southBaseB=%d wpHud=%d baseBaysDestruct=%d smoothVram=%d mobBldAudio=%d passed=%d",
              modeGateOk, chanceAndTriggerOk, crouchStillOk, attackNearbyAiOk,
              duration20sOk, shadowCacheOk, introBreachCutsceneOk, openingBreachGameplayOk,
-             aiScatterOk, passed);
+             aiScatterOk, compassHudOk, ejectedReactorOk,
+             (tier2Parts30PctOk && landmarkCratesOk && basementSteelOk && crateSaveLoadOk),
+             (rifleSpeed30PctOk && missileLockBoxOk), southBaseBasementOk,
+             waypointHudSyncOk, (baseRepairBaysOk && centralLaserDestructOk && robotBasesDestructOk),
+             smoothVramStreamingOk, mobilityAndBuildingAudioOk, passed);
     return passed;
 }
