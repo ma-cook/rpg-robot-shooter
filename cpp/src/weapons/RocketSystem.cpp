@@ -526,8 +526,8 @@ void RocketSystem::explode(const Vector3& point, Damageable* direct,
                                    : Vector3{1.0f, 0.48f, 0.12f};
         lighting_->registerPointLight(
             point, lightCol,
-            isArtillery ? 22.0f : 14.0f,
-            isArtillery ? 26.0f : 15.0f,
+            isArtillery ? 22.0f : 16.0f,
+            isArtillery ? 30.0f : 22.0f,
             false, 0, false, kExplosionDuration * 0.9f);
     }
     if (sound_ != nullptr) {

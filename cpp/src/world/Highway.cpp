@@ -976,7 +976,24 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
         const float spurW = spur.width;
         const float spurHalfW = spurW * 0.5f;
         const float collapsedLen = std::clamp(spur.collapsedEndLength, 18.0f, totalLen * 0.45f);
-        const float intactEnd = std::max(ringOuterHalfW + 12.0f, totalLen - collapsedLen);
+        const bool isCanyonBridge = spur.crossesNorthCanyon && uz > 0.1f;
+        const float dSouthRim = isCanyonBridge
+                                    ? std::clamp((spur.canyonSouthRimZ - spur.start.z) / uz,
+                                                 ringOuterHalfW + 32.0f, totalLen - 48.0f)
+                                    : totalLen;
+        const float dNorthRim = isCanyonBridge
+                                    ? std::clamp((spur.canyonNorthRimZ - spur.start.z) / uz,
+                                                 dSouthRim + 48.0f, totalLen - 18.0f)
+                                    : totalLen;
+        const float canyonSpan = std::max(1.0f, dNorthRim - dSouthRim);
+        // Two dramatic missing bridge spans across the deep canyon chasm!
+        const float gap1A = dSouthRim + canyonSpan * 0.22f;
+        const float gap1B = dSouthRim + canyonSpan * 0.43f;
+        const float gap2A = dSouthRim + canyonSpan * 0.65f;
+        const float gap2B = dSouthRim + canyonSpan * 0.85f;
+        const float intactEnd = isCanyonBridge
+                                    ? (totalLen - 4.0f)
+                                    : std::max(ringOuterHalfW + 12.0f, totalLen - collapsedLen);
         const float flareDist = ringOuterHalfW + spur.flareRadius;
 
         const auto spurPt = [&](float distAlong, float lateralX, float y) {
@@ -994,8 +1011,13 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
             boundsMax.x = std::max(boundsMax.x, ep.x + spurW + 16.0f);
             boundsMax.z = std::max(boundsMax.z, ep.z + spurW + 16.0f);
         }
+        if (isCanyonBridge) {
+            boundsMin.y = std::min(boundsMin.y, spur.canyonFloorY - 2.0f);
+            boundsMax.y = std::max(boundsMax.y, spec.deckTop + 48.0f);
+        }
 
-        // 1. Intact elevated highway segments from oval centerline to collapsed break point.
+        // 1. Intact elevated highway segments from oval centerline to collapsed break point
+        //    (or across the half-destroyed canyon bridge with missing spans to the mountain tunnel!).
         const float startOff = 2.0f;  // overlap slightly into oval centerline for flush deck seam
         const float intactSpan = intactEnd - startOff;
         const int segs = std::max(4, static_cast<int>(std::round(intactSpan / 16.0f)));
@@ -1003,26 +1025,52 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
 
         for (int i = 0; i < segs; ++i) {
             const float dMid = startOff + (static_cast<float>(i) + 0.5f) * segLen;
-            const float spanL = segLen + kDeckOverlap;
-            const bool insideRing = dMid < ringOuterHalfW + 1.0f;
-            const bool inCurvedFlare = dMid < flareDist + segLen * 0.25f;
+            const float dSeg0 = dMid - segLen * 0.5f;
+            const float dSeg1 = dMid + segLen * 0.5f;
+            // Leave genuine open vertical drops across BOTH missing canyon bridge spans!
+            if (isCanyonBridge &&
+                ((dMid >= gap1A && dMid <= gap1B) || (dMid >= gap2A && dMid <= gap2B))) {
+                continue;
+            }
+            // Trim segments immediately bordering a missing span so broken edges sit crisp.
+            float trim0 = dSeg0;
+            float trim1 = dSeg1;
+            if (isCanyonBridge) {
+                if (trim0 < gap1A && trim1 > gap1A) trim1 = gap1A;
+                if (trim0 < gap1B && trim1 > gap1B) trim0 = gap1B;
+                if (trim0 < gap2A && trim1 > gap2A) trim1 = gap2A;
+                if (trim0 < gap2B && trim1 > gap2B) trim0 = gap2B;
+            }
+            const float effLen = trim1 - trim0;
+            if (effLen < 2.5f) continue;
+            const float effMid = (trim0 + trim1) * 0.5f;
+            const float spanL = effLen + (isCanyonBridge && (trim1 == gap1A || trim0 == gap1B ||
+                                                             trim1 == gap2A || trim0 == gap2B)
+                                              ? 0.05f
+                                              : kDeckOverlap);
+            const bool insideRing = effMid < ringOuterHalfW + 1.0f;
+            const bool inCurvedFlare = effMid < flareDist + segLen * 0.25f;
+            const bool inCanyonSpan = isCanyonBridge &&
+                                      effMid >= dSouthRim - 2.0f &&
+                                      effMid <= dNorthRim + 2.0f;
+            const bool nearTunnelMouth = isCanyonBridge && effMid > totalLen - 22.0f;
 
             const int deckIdx = static_cast<int>(building.pieces.size());
             addBuildingPiece(building, damageSystem, PieceType::HighwayDeck, -1,
-                             spurPt(dMid, 0.0f, deckYSpur),
+                             spurPt(effMid, 0.0f, deckYSpur),
                              Vector3{spurW, spec.deckThickness, spanL}, spurYaw,
                              pieceColor(PieceType::HighwayDeck));
 
             // Center Jersey median barrier + twin yellow lines (past ring merge).
-            if (!insideRing && dMid > ringOuterHalfW + 8.0f) {
+            if (!insideRing && effMid > ringOuterHalfW + 8.0f && !nearTunnelMouth) {
                 building.visualDecors.push_back(VisualDecor{
-                    deckIdx, spurPt(dMid, 0.0f, spec.deckTop + 0.44f),
+                    deckIdx, spurPt(effMid, 0.0f, spec.deckTop + 0.44f),
                     Vector3{0.95f, 0.88f, spanL}, spurYaw, 0.0f, 0.0f,
                     colMedianConcrete, SurfaceKind::Concrete, false,
                     LightingSystem::kFaceNoBottom, DecorShape::Box, 0.52f});
                 if ((i & 1) == 0) {
                     building.visualDecors.push_back(VisualDecor{
-                        deckIdx, spurPt(dMid, 0.0f, spec.deckTop + 0.92f),
+                        deckIdx, spurPt(effMid, 0.0f, spec.deckTop + 0.92f),
                         Vector3{0.24f, 0.14f, 0.48f}, spurYaw, 0.0f, 0.0f,
                         colAmberStud, SurfaceKind::Default, true,
                         LightingSystem::kFaceNoBottom});
@@ -1031,115 +1079,143 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
             for (const float sSide : {-1.0f, 1.0f}) {
                 if (!insideRing) {
                     building.visualDecors.push_back(VisualDecor{
-                        deckIdx, spurPt(dMid, sSide * 0.88f, spec.deckTop + 0.025f),
+                        deckIdx, spurPt(effMid, sSide * 0.88f, spec.deckTop + 0.025f),
                         Vector3{0.20f, 0.03f, spanL}, spurYaw, 0.0f, 0.0f,
                         colYellowLine, SurfaceKind::Default, false,
                         LightingSystem::kFaceNoBottom});
                     building.visualDecors.push_back(VisualDecor{
-                        deckIdx, spurPt(dMid, sSide * (spurHalfW * 0.50f), spec.deckTop + 0.025f),
-                        Vector3{0.20f, 0.03f, segLen * 0.48f}, spurYaw, 0.0f, 0.0f,
+                        deckIdx, spurPt(effMid, sSide * (spurHalfW * 0.50f), spec.deckTop + 0.025f),
+                        Vector3{0.20f, 0.03f, effLen * 0.48f}, spurYaw, 0.0f, 0.0f,
                         colWhiteLine, SurfaceKind::Default, false,
                         LightingSystem::kFaceNoBottom});
                     building.visualDecors.push_back(VisualDecor{
-                        deckIdx, spurPt(dMid, sSide * (spurHalfW - spec.railThickness - 0.55f),
+                        deckIdx, spurPt(effMid, sSide * (spurHalfW - spec.railThickness - 0.55f),
                                         spec.deckTop + 0.025f),
                         Vector3{0.22f, 0.03f, spanL}, spurYaw, 0.0f, 0.0f,
                         colWhiteLine, SurfaceKind::Default, false,
                         LightingSystem::kFaceNoBottom});
                 }
-                // Under-deck structural steel box girders.
+                // Under-deck structural steel box girders (deeper bridge stiffening trusses over canyon!).
+                const float girderH = inCanyonSpan ? 1.85f : 0.84f;
                 building.visualDecors.push_back(VisualDecor{
-                    deckIdx, spurPt(dMid, sSide * (spurHalfW * 0.64f), deckBottom - 0.42f),
-                    Vector3{0.82f, 0.84f, spanL}, spurYaw, 0.0f, 0.0f,
+                    deckIdx, spurPt(effMid, sSide * (spurHalfW * 0.68f), deckBottom - girderH * 0.5f),
+                    Vector3{inCanyonSpan ? 1.15f : 0.82f, girderH, spanL}, spurYaw, 0.0f, 0.0f,
                     colSteelGirder, SurfaceKind::Metal, false,
                     LightingSystem::kFaceAll});
+                if (inCanyonSpan) {
+                    // Exterior side steel Warren-truss upper chord & diagonal web struts!
+                    // Unparented (-1) so they rise freely above the flat deck piece without
+                    // triggering BuildingFactory's floor-ruin parent-height clip.
+                    building.visualDecors.push_back(VisualDecor{
+                        -1, spurPt(effMid, sSide * (spurHalfW + 0.35f), spec.deckTop + 2.75f),
+                        Vector3{0.52f, 0.50f, spanL}, spurYaw, 0.0f, 0.0f,
+                        colSteelGirder, SurfaceKind::Metal, false,
+                        LightingSystem::kFaceAll});
+                    for (const float diagS : {-1.0f, 1.0f}) {
+                        building.visualDecors.push_back(VisualDecor{
+                            -1,
+                            spurPt(effMid + diagS * (effLen * 0.24f),
+                                   sSide * (spurHalfW + 0.35f), spec.deckTop + 1.40f),
+                            Vector3{0.38f, 3.25f, 0.40f}, spurYaw, diagS * 0.58f, 0.0f,
+                            colGuardSteel, SurfaceKind::Metal, false,
+                            LightingSystem::kFaceAll});
+                    }
+                }
             }
             building.visualDecors.push_back(VisualDecor{
-                deckIdx, spurPt(dMid, 0.0f, deckBottom - 0.30f),
-                Vector3{spurW - 1.4f, 0.56f, 0.72f}, spurYaw, 0.0f, 0.0f,
+                deckIdx, spurPt(effMid, 0.0f, deckBottom - (inCanyonSpan ? 1.25f : 0.30f)),
+                Vector3{spurW - 1.2f, inCanyonSpan ? 0.85f : 0.56f, 0.85f}, spurYaw, 0.0f, 0.0f,
                 colSteelGirder, SurfaceKind::Metal, false,
                 LightingSystem::kFaceAll});
 
             // Outer crash parapets + steel guardrails (skipped inside the oval merge
-            // flare where smooth sweeping Bezier parapets join the oval ring!).
+            // flare and selectively blown out on one side of the surviving mid-canyon island!).
             if (!inCurvedFlare) {
                 for (const float sSide : {-1.0f, 1.0f}) {
+                    const bool blownRail =
+                        inCanyonSpan && effMid > gap1B && effMid < gap2A &&
+                        ((i % 2 == 0 && sSide > 0.0f) || (i % 3 == 0 && sSide < 0.0f));
+                    if (blownRail) continue;
                     const float railLat = sSide * (spurHalfW - spec.railThickness * 0.5f);
                     const int railIdx = static_cast<int>(building.pieces.size());
                     addBuildingPiece(building, damageSystem, PieceType::HighwayRail, -1,
-                                     spurPt(dMid, railLat, spec.deckTop + spec.railHeight * 0.5f),
+                                     spurPt(effMid, railLat, spec.deckTop + spec.railHeight * 0.5f),
                                      Vector3{spec.railThickness, spec.railHeight, spanL}, spurYaw,
                                      pieceColor(PieceType::HighwayRail));
                     building.visualDecors.push_back(VisualDecor{
-                        railIdx, spurPt(dMid, railLat, spec.deckTop + spec.railHeight + 0.24f),
+                        railIdx, spurPt(effMid, railLat, spec.deckTop + spec.railHeight + 0.24f),
                         Vector3{0.26f, 0.20f, spanL}, spurYaw, 0.0f, 0.0f,
                         colGuardSteel, SurfaceKind::Metal, false,
                         LightingSystem::kFaceAll});
                 }
             }
 
-            // Median highway lamp standards every 5 segments (keep clear of raised railway Z).
-            const Vector3 segWorld = spurPt(dMid, 0.0f, 0.0f);
+            // Median highway lamp standards every 5 segments (keep clear of raised railway & canyon).
+            const Vector3 segWorld = spurPt(effMid, 0.0f, 0.0f);
             const bool nearRailway =
                 (std::fabs(segWorld.z + 265.0f) < 22.0f) ||
                 (std::fabs(segWorld.z + 188.0f) < 22.0f);
-            if (!inCurvedFlare && !nearRailway && dMid < intactEnd - 14.0f && (i % 5 == 3)) {
+            if (!inCurvedFlare && !inCanyonSpan && !nearRailway && !nearTunnelMouth &&
+                effMid < intactEnd - 14.0f && (i % 5 == 3)) {
                 const float poleH = 6.0f;
                 building.visualDecors.push_back(VisualDecor{
-                    deckIdx, spurPt(dMid, 0.0f, spec.deckTop + 0.85f + poleH * 0.5f),
+                    deckIdx, spurPt(effMid, 0.0f, spec.deckTop + 0.85f + poleH * 0.5f),
                     Vector3{0.34f, poleH, 0.34f}, spurYaw, 0.0f, 0.0f,
                     colGuardSteel, SurfaceKind::Metal, false,
                     LightingSystem::kFaceNoBottom, DecorShape::RoundColumn});
                 building.visualDecors.push_back(VisualDecor{
-                    deckIdx, spurPt(dMid, 0.0f, spec.deckTop + 0.85f + poleH),
+                    deckIdx, spurPt(effMid, 0.0f, spec.deckTop + 0.85f + poleH),
                     Vector3{5.2f, 0.24f, 0.28f}, spurYaw, 0.0f, 0.0f,
                     colGuardSteel, SurfaceKind::Metal, false,
                     LightingSystem::kFaceAll});
                 for (const float armS : {-2.3f, 2.3f}) {
                     building.visualDecors.push_back(VisualDecor{
-                        deckIdx, spurPt(dMid, armS, spec.deckTop + 0.72f + poleH),
+                        deckIdx, spurPt(effMid, armS, spec.deckTop + 0.72f + poleH),
                         Vector3{0.90f, 0.16f, 0.52f}, spurYaw, 0.0f, 0.0f,
                         colLampGlow, SurfaceKind::Default, true,
                         LightingSystem::kFaceAll});
                 }
             }
 
-            // Breakable overhead steel sign gantry every 10 segments (clear of railway & ends).
-            if (!inCurvedFlare && !nearRailway && dMid > flareDist + 24.0f &&
-                dMid < intactEnd - 22.0f && (i % 10 == 6)) {
+            // Breakable overhead steel sign gantry every 10 segments (clear of railway, canyon & ends).
+            if (!inCurvedFlare && !inCanyonSpan && !nearRailway && !nearTunnelMouth &&
+                effMid > flareDist + 24.0f && effMid < intactEnd - 22.0f && (i % 10 == 6)) {
                 const float gH = 6.5f;
                 const float postLat = spurHalfW + 0.35f;
                 for (const float sSide : {-1.0f, 1.0f}) {
                     addBreakableSignPiece(
-                        spurPt(dMid, sSide * postLat, spec.deckTop + gH * 0.5f),
+                        spurPt(effMid, sSide * postLat, spec.deckTop + gH * 0.5f),
                         Vector3{0.75f, gH, 0.75f}, spurYaw, colSteelGirder, 22.0f);
                 }
                 addBreakableSignPiece(
-                    spurPt(dMid, 0.0f, spec.deckTop + gH - 0.35f),
+                    spurPt(effMid, 0.0f, spec.deckTop + gH - 0.35f),
                     Vector3{spurW + 1.4f, 0.42f, 0.65f}, spurYaw, colSteelGirder, 18.0f);
                 addBreakableSignPiece(
-                    spurPt(dMid, 0.0f, spec.deckTop + gH - 1.55f),
+                    spurPt(effMid, 0.0f, spec.deckTop + gH - 1.55f),
                     Vector3{spurW + 1.4f, 0.38f, 0.65f}, spurYaw, colSteelGirder, 18.0f);
                 for (const float sx : {-spurHalfW * 0.46f, spurHalfW * 0.46f}) {
                     const int signIdx = addBreakableSignPiece(
-                        spurPt(dMid, sx, spec.deckTop + gH - 1.15f),
+                        spurPt(effMid, sx, spec.deckTop + gH - 1.15f),
                         Vector3{5.6f, 2.15f, 0.40f}, spurYaw, colSignGreen, 16.0f);
                     building.visualDecors.push_back(VisualDecor{
-                        signIdx, spurPt(dMid + 0.24f, sx, spec.deckTop + gH - 1.15f),
+                        signIdx, spurPt(effMid + 0.24f, sx, spec.deckTop + gH - 1.15f),
                         Vector3{4.8f, 0.34f, 0.08f}, spurYaw, 0.0f, 0.0f,
                         colSignGlow, SurfaceKind::Default, true,
                         LightingSystem::kFaceAll});
                     building.visualDecors.push_back(VisualDecor{
-                        signIdx, spurPt(dMid - 0.24f, sx, spec.deckTop + gH - 1.15f),
+                        signIdx, spurPt(effMid - 0.24f, sx, spec.deckTop + gH - 1.15f),
                         Vector3{4.8f, 0.34f, 0.08f}, spurYaw, 0.0f, 0.0f,
                         colSignGlow, SurfaceKind::Default, true,
                         LightingSystem::kFaceAll});
                 }
             }
 
-            // Road-clearing straddle portal piers every 2 segments along the spur:
-            // twin flanking columns strictly verified clear of EVERY road underneath!
-            if (dMid >= flareDist + 4.0f && dMid <= intactEnd - 6.0f && (i % 2 == 0)) {
+            // Road-clearing straddle portal piers every 2 segments along the spur
+            // (skipped over the deep canyon abyss where dedicated canyon piers & pylons sit!).
+            const bool insideCanyonPierZone =
+                isCanyonBridge && effMid >= dSouthRim - 8.0f && effMid <= dNorthRim + 8.0f;
+            if (!insideCanyonPierZone && !nearTunnelMouth &&
+                effMid >= flareDist + 4.0f && effMid <= intactEnd - 6.0f && (i % 2 == 0)) {
                 const bool hasRoadLayout =
                     (roads != nullptr && !roads->empty()) ||
                     (circularRoad != nullptr && circularRoad->enabled);
@@ -1151,8 +1227,11 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
 
                 bool placedSpurBent = false;
                 for (int di = 0; di < maxDN && !placedSpurBent; ++di) {
-                    const float candD = dMid + dNudges[di];
+                    const float candD = effMid + dNudges[di];
                     if (candD < flareDist + 2.0f || candD > intactEnd - 4.0f) continue;
+                    if (isCanyonBridge && candD >= dSouthRim - 8.0f && candD <= dNorthRim + 8.0f) {
+                        continue;
+                    }
                     for (int li = 0; li < maxLO && !placedSpurBent; ++li) {
                         const float lat = latOffs[li];
                         const Vector3 legA = spurPt(candD, -lat, 0.0f);
@@ -1295,68 +1374,283 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
             }
         }
 
-        // 3. Collapsed Broken Highway Section Where the Spur Meets the Map Edge!
+        // 3. Terminal Section:
+        //    - SE & SW spurs: collapsed broken highway plunging to the ground at the map edge.
+        //    - NW & NE spurs (`isCanyonBridge`): monumental half-destroyed cable-stayed canyon
+        //      bridge pylons, broken girders & dangling cables at BOTH missing spans, sunken
+        //      bridge wreckage on the -42u canyon floor, and collapsed tunnel-mouth debris!
         const uint32_t endSeed = 0xC011A0u + static_cast<uint32_t>(sIdx) * 0x137u;
-        // Snapped steel I-beam stubs protruding from the broken deck edge.
-        for (const float gx : {-spurHalfW * 0.65f, -spurHalfW * 0.22f,
-                                spurHalfW * 0.22f,  spurHalfW * 0.65f}) {
-            const float stubLen = randFromSeed(endSeed ^ static_cast<uint32_t>(gx * 17.0f + 100.0f),
-                                               4.0f, 8.2f);
-            BuildingPiece* girder = addBuildingPiece(
+        if (isCanyonBridge) {
+            const float floorY = spur.canyonFloorY;  // -42.0
+            const float pierDropH = deckBottom - floorY;
+            const Color colBridgeCyan{68, 224, 255, 255};
+            const Color colBridgeBeacon{255, 62, 46, 255};
+
+            // (a) Heavy concrete canyon-rim abutment piers at South & North rims plunging to -42u,
+            //     topped by solid steel bridgehead gateway monuments & glowing amber beacons.
+            for (const float abD : {dSouthRim + 2.5f, dNorthRim - 2.5f}) {
+                for (const float sSide : {-1.0f, 1.0f}) {
+                    addBuildingPiece(
+                        building, damageSystem, PieceType::Pillar, -1,
+                        spurPt(abD, sSide * (spurHalfW - 1.5f), floorY + pierDropH * 0.5f),
+                        Vector3{4.6f, pierDropH, 7.6f}, spurYaw, colPierConcrete);
+                    BuildingPiece* gateTower = addBuildingPiece(
+                        building, damageSystem, PieceType::Pillar, -1,
+                        spurPt(abD, sSide * (spurHalfW + 1.4f), spec.deckTop + 5.8f),
+                        Vector3{2.8f, 11.6f, 3.4f}, spurYaw, colSteelGirder);
+                    gateTower->surfaceOverride = SurfaceKind::Metal;
+                    gateTower->taper = 0.74f;
+                    building.visualDecors.push_back(VisualDecor{
+                        -1, spurPt(abD, sSide * (spurHalfW + 1.4f), spec.deckTop + 12.1f),
+                        Vector3{2.1f, 0.72f, 2.8f}, spurYaw, 0.0f, 0.0f,
+                        colAmberStud, SurfaceKind::Default, true,
+                        LightingSystem::kFaceAll});
+                }
+            }
+
+            // (b) Twin Towering Cable-Stayed Canyon Bridge Pylons (Pylon 0 intact by Missing
+            //     Span #1; Pylon 1 battle-scarred & half-destroyed overlooking Missing Span #2!).
+            const float pylonDs[2] = {gap1A - 3.2f, gap2A - 3.2f};
+            for (int pi = 0; pi < 2; ++pi) {
+                const float pD = pylonDs[pi];
+                const bool scarred = (pi == 1);
+                const float spireH = scarred ? 38.0f : 44.0f;
+                for (const float sSide : {-1.0f, 1.0f}) {
+                    const float pLat = sSide * (spurHalfW + 1.65f);
+                    // Deep stepped concrete foundation pier plunging to the -42u canyon floor.
+                    addBuildingPiece(
+                        building, damageSystem, PieceType::Pillar, -1,
+                        spurPt(pD, pLat, floorY + pierDropH * 0.5f),
+                        Vector3{4.4f, pierDropH, 6.0f}, spurYaw, colPierConcrete);
+                    // Solid towering dark-steel beveled bridge spire rising above deckTop (9.6u).
+                    const float thisH = (scarred && sSide > 0.0f) ? (spireH - 8.5f) : spireH;
+                    BuildingPiece* spire = addBuildingPiece(
+                        building, damageSystem, PieceType::Pillar, -1,
+                        spurPt(pD, pLat, spec.deckTop + thisH * 0.5f),
+                        Vector3{3.6f, thisH, 4.8f}, spurYaw, colSteelGirder);
+                    spire->surfaceOverride = SurfaceKind::Metal;
+                    spire->taper = 0.60f;
+                    // Vertical glowing structural lighting spine along the inner pylon face.
+                    building.visualDecors.push_back(VisualDecor{
+                        -1, spurPt(pD, pLat - sSide * 1.45f, spec.deckTop + thisH * 0.48f),
+                        Vector3{0.34f, thisH * 0.68f, 0.86f}, spurYaw, 0.0f, 0.0f,
+                        scarred ? colAmberStud : colBridgeCyan, SurfaceKind::Default, true,
+                        LightingSystem::kFaceAll});
+                    // Peak crimson aviation warning beacon (intact spires only).
+                    if (!scarred || sSide < 0.0f) {
+                        building.visualDecors.push_back(VisualDecor{
+                            -1, spurPt(pD, pLat, spec.deckTop + thisH + 1.1f),
+                            Vector3{1.45f, 1.65f, 1.45f}, spurYaw, 0.0f, 0.0f,
+                            colBridgeBeacon, SurfaceKind::Default, true,
+                            LightingSystem::kFaceAll});
+                    }
+                }
+                // Overhead cross-portal truss beams tying the twin spires (upper beam cracked &
+                // tilted sharply on the battle-scarred second pylon!).
+                building.visualDecors.push_back(VisualDecor{
+                    -1, spurPt(pD, 0.0f, spec.deckTop + 21.5f),
+                    Vector3{(spurHalfW + 1.65f) * 2.0f + 1.8f, 3.0f, 3.4f}, spurYaw,
+                    0.0f, 0.0f, colSteelGirder, SurfaceKind::Metal, false,
+                    LightingSystem::kFaceAll, DecorShape::Box, 0.86f});
+                building.visualDecors.push_back(VisualDecor{
+                    -1, spurPt(pD, scarred ? -1.6f : 0.0f, spec.deckTop + 35.5f),
+                    Vector3{(spurHalfW + 1.65f) * 2.0f * (scarred ? 0.84f : 1.0f) + 1.6f,
+                            2.8f, 3.2f},
+                    spurYaw, 0.0f, scarred ? 0.24f : 0.0f, colSteelGirder, SurfaceKind::Metal,
+                    false, LightingSystem::kFaceAll, DecorShape::Box, 0.86f});
+
+                // Fanned steel stay-cables:
+                //   - South (-1) side of each pylon anchors cleanly onto the surviving deck span!
+                //   - North (+1) side faces a MISSING SPAN -> snapped, sagging steel cables dangling
+                //     down into the canyon chasm!
+                for (int c = 1; c <= 4; ++c) {
+                    const float anchorY = spec.deckTop + 18.5f + static_cast<float>(c) * 4.6f;
+                    // Intact South stay-cable anchoring surviving bridge deck
+                    const float deckD = pD - static_cast<float>(c) * 7.8f;
+                    const float fwdD = pD - deckD;
+                    const float fwdY = anchorY - (spec.deckTop + 1.2f);
+                    const float cLen = std::hypot(fwdD, fwdY);
+                    const float cPitch = -std::atan2(fwdY, fwdD);
+                    for (const float sSide : {-1.0f, 1.0f}) {
+                        if (scarred && sSide > 0.0f && c == 4) continue;
+                        building.visualDecors.push_back(VisualDecor{
+                            -1,
+                            spurPt((pD + deckD) * 0.5f, sSide * (spurHalfW + 0.55f),
+                                   (anchorY + spec.deckTop + 1.2f) * 0.5f),
+                            Vector3{0.34f, 0.34f, cLen}, spurYaw, cPitch, 0.0f,
+                            colGuardSteel, SurfaceKind::Metal, false,
+                            LightingSystem::kFaceAll});
+                    }
+                    // Snapped dangling cable stub hanging steeply downward over the missing span!
+                    if (c <= 3) {
+                        const float dangleLen = 12.0f + static_cast<float>(c) * 4.2f;
+                        const float dPitch = 1.22f + static_cast<float>(c) * 0.06f;
+                        const float dOffD = std::cos(dPitch) * (dangleLen * 0.5f);
+                        const float dOffY = -std::sin(dPitch) * (dangleLen * 0.5f);
+                        for (const float sSide : {-1.0f, 1.0f}) {
+                            if (scarred && sSide > 0.0f && c == 3) continue;
+                            building.visualDecors.push_back(VisualDecor{
+                                -1,
+                                spurPt(pD + dOffD, sSide * (spurHalfW + 0.55f), anchorY + dOffY),
+                                Vector3{0.32f, 0.32f, dangleLen}, spurYaw, dPitch, 0.0f,
+                                colGuardSteel, SurfaceKind::Metal, false,
+                                LightingSystem::kFaceAll});
+                        }
+                    }
+                }
+            }
+
+            // (c) Jagged Break Edges, Hanging Collapsed Bridge Slabs, & Canyon-Floor Wreckage
+            //     for BOTH Missing Bridge Spans!
+            const float gaps[2][2] = {{gap1A, gap1B}, {gap2A, gap2B}};
+            for (int gi = 0; gi < 2; ++gi) {
+                const float gA = gaps[gi][0];
+                const float gB = gaps[gi][1];
+                const float gMid = (gA + gB) * 0.5f;
+                const uint32_t gSeed = endSeed ^ (0x5A00u + static_cast<uint32_t>(gi) * 0x211u);
+
+                // Protruding snapped steel I-beams + glowing amber hazard edge markers at BOTH lips!
+                for (int edge = 0; edge < 2; ++edge) {
+                    const float edgeD = (edge == 0) ? gA : gB;
+                    const float dirSign = (edge == 0) ? 1.0f : -1.0f;
+                    for (const float gx : {-spurHalfW * 0.68f, -spurHalfW * 0.22f,
+                                            spurHalfW * 0.22f,  spurHalfW * 0.68f}) {
+                        const float stubLen = randFromSeed(
+                            gSeed ^ static_cast<uint32_t>((edge * 31 + static_cast<int>(gx * 13.0f)) + 200),
+                            4.5f, 9.2f);
+                        BuildingPiece* girder = addBuildingPiece(
+                            building, damageSystem, PieceType::Rubble, -1,
+                            spurPt(edgeD + dirSign * stubLen * 0.44f, gx, deckBottom - 0.65f),
+                            Vector3{0.78f, 0.76f, stubLen}, spurYaw, colSteelGirder);
+                        girder->fallPitch = dirSign * 0.24f;
+                        girder->surfaceOverride = SurfaceKind::Metal;
+                    }
+                    for (const float sideS : {-1.0f, 1.0f}) {
+                        building.visualDecors.push_back(VisualDecor{
+                            -1, spurPt(edgeD - dirSign * 1.1f, sideS * (spurHalfW - 0.6f),
+                                       spec.deckTop + 1.8f),
+                            Vector3{0.65f, 0.65f, 0.65f}, spurYaw, 0.0f, 0.0f,
+                            colAmberStud, SurfaceKind::Default, true,
+                            LightingSystem::kFaceAll});
+                    }
+                }
+
+                // Massive fractured hanging roadway slab plunging down from one broken lip!
+                const bool hangFromSouth = (gi == 0);
+                const float hangLen = 15.5f;
+                const float hangPitch = hangFromSouth ? 0.56f : -0.56f;
+                const float hangEdge = hangFromSouth ? gA : gB;
+                const float hangDir = hangFromSouth ? 1.0f : -1.0f;
+                const float hangMidD = hangEdge + hangDir * (std::cos(0.56f) * hangLen * 0.46f);
+                const float hangY = spec.deckTop - std::sin(0.56f) * (hangLen * 0.50f) - 0.45f;
+                BuildingPiece* hangSlab = addBuildingPiece(
+                    building, damageSystem, PieceType::Rubble, -1,
+                    spurPt(hangMidD, hangFromSouth ? -0.4f : 0.4f, hangY),
+                    Vector3{spurW * 0.92f, spec.deckThickness, hangLen},
+                    spurYaw + (hangFromSouth ? 0.05f : -0.05f),
+                    pieceColor(PieceType::HighwayDeck));
+                hangSlab->fallPitch = hangPitch;
+                hangSlab->fallRoll = hangFromSouth ? -0.10f : 0.10f;
+                hangSlab->surfaceOverride = SurfaceKind::Asphalt;
+
+                // Fallen shattered bridge deck slabs & concrete rubble resting on the -42u canyon floor!
+                for (int cs = 0; cs < 2; ++cs) {
+                    const float cOffD = (cs == 0) ? -7.5f : 8.0f;
+                    const float cLat = (cs == 0) ? -2.8f : 3.2f;
+                    const float cPitch = (cs == 0) ? 0.28f : -0.22f;
+                    BuildingPiece* fallenSlab = addBuildingPiece(
+                        building, damageSystem, PieceType::Rubble, -1,
+                        spurPt(gMid + cOffD, cLat, floorY + 2.2f),
+                        Vector3{spurW * 0.84f, spec.deckThickness, 14.5f},
+                        spurYaw + (cs == 0 ? 0.18f : -0.24f),
+                        pieceColor(PieceType::HighwayDeck));
+                    fallenSlab->fallPitch = cPitch;
+                    fallenSlab->fallRoll = (cs == 0) ? 0.14f : -0.16f;
+                    fallenSlab->surfaceOverride = SurfaceKind::Asphalt;
+                }
+                const Vector3 floorRubble = spurPt(gMid, 0.0f, floorY);
+                addRubbleMound(building, damageSystem, gSeed + 99u,
+                               floorRubble, floorY, 8.8f, 8.8f, 4.2f,
+                               kGapPileChunks + 4, -1);
+            }
+
+            // (d) Collapsed rockfall & pitched broken highway concrete slabs spilling onto
+            //     the elevated deck right at the blocked mountain tunnel entrance!
+            for (int ts = 0; ts < 2; ++ts) {
+                const float td = totalLen - (ts == 0 ? 11.5f : 6.2f);
+                const float tLat = (ts == 0) ? -3.4f : 3.6f;
+                BuildingPiece* tSlab = addBuildingPiece(
+                    building, damageSystem, PieceType::Rubble, -1,
+                    spurPt(td, tLat, spec.deckTop + 1.25f),
+                    Vector3{7.2f, 1.4f, 6.4f}, spurYaw + (ts == 0 ? 0.22f : -0.18f),
+                    colPierConcrete);
+                tSlab->fallPitch = (ts == 0) ? 0.36f : -0.30f;
+                tSlab->fallRoll = (ts == 0) ? -0.14f : 0.16f;
+                tSlab->surfaceOverride = SurfaceKind::Concrete;
+            }
+        } else {
+            // Standard SE / SW map-edge collapsed highway end!
+            // Snapped steel I-beam stubs protruding from the broken deck edge.
+            for (const float gx : {-spurHalfW * 0.65f, -spurHalfW * 0.22f,
+                                    spurHalfW * 0.22f,  spurHalfW * 0.65f}) {
+                const float stubLen = randFromSeed(endSeed ^ static_cast<uint32_t>(gx * 17.0f + 100.0f),
+                                                   4.0f, 8.2f);
+                BuildingPiece* girder = addBuildingPiece(
+                    building, damageSystem, PieceType::Rubble, -1,
+                    spurPt(intactEnd + stubLen * 0.42f, gx, deckBottom - 0.55f),
+                    Vector3{0.75f, 0.72f, stubLen}, spurYaw, colSteelGirder);
+                girder->fallPitch = 0.18f;
+                girder->surfaceOverride = SurfaceKind::Metal;
+            }
+
+            // First collapsed fractured highway deck slab plunging down off the snapped end.
+            const float slab1Len = std::min(16.0f, collapsedLen * 0.50f);
+            const float slab1Pitch = 0.42f;  // ~24 deg downward plunge from snapped deck edge
+            const float slab1MidD = intactEnd + slab1Len * 0.44f;
+            const float slab1Y = spec.deckTop - std::sin(slab1Pitch) * (slab1Len * 0.50f) - 0.45f;
+            BuildingPiece* slab1 = addBuildingPiece(
                 building, damageSystem, PieceType::Rubble, -1,
-                spurPt(intactEnd + stubLen * 0.42f, gx, deckBottom - 0.55f),
-                Vector3{0.75f, 0.72f, stubLen}, spurYaw, colSteelGirder);
-            girder->fallPitch = 0.18f;
-            girder->surfaceOverride = SurfaceKind::Metal;
-        }
+                spurPt(slab1MidD, -0.35f, slab1Y),
+                Vector3{spurW * 0.94f, spec.deckThickness, slab1Len},
+                spurYaw + 0.04f, pieceColor(PieceType::HighwayDeck));
+            slab1->fallPitch = slab1Pitch;
+            slab1->fallRoll = -0.07f;
+            slab1->surfaceOverride = SurfaceKind::Asphalt;
 
-        // First collapsed fractured highway deck slab plunging down off the snapped end.
-        const float slab1Len = std::min(16.0f, collapsedLen * 0.50f);
-        const float slab1Pitch = 0.42f;  // ~24 deg downward plunge from snapped deck edge
-        const float slab1MidD = intactEnd + slab1Len * 0.44f;
-        const float slab1Y = spec.deckTop - std::sin(slab1Pitch) * (slab1Len * 0.50f) - 0.45f;
-        BuildingPiece* slab1 = addBuildingPiece(
-            building, damageSystem, PieceType::Rubble, -1,
-            spurPt(slab1MidD, -0.35f, slab1Y),
-            Vector3{spurW * 0.94f, spec.deckThickness, slab1Len},
-            spurYaw + 0.04f, pieceColor(PieceType::HighwayDeck));
-        slab1->fallPitch = slab1Pitch;
-        slab1->fallRoll = -0.07f;
-        slab1->surfaceOverride = SurfaceKind::Asphalt;
-
-        // Second shattered highway deck slab lying low & grounded on the rubble at the map edge.
-        const float slab2Len = std::min(14.0f, collapsedLen * 0.44f);
-        const float slab2Pitch = 0.20f;  // low collapsed slab resting solidly into ground rubble
-        const float slab2MidD = std::min(totalLen - 5.5f, intactEnd + slab1Len + slab2Len * 0.34f);
-        const float slab2Y = std::sin(slab2Pitch) * (slab2Len * 0.45f) + 0.55f;
-        BuildingPiece* slab2 = addBuildingPiece(
-            building, damageSystem, PieceType::Rubble, -1,
-            spurPt(slab2MidD, 0.55f, slab2Y),
-            Vector3{spurW * 0.88f, spec.deckThickness, slab2Len},
-            spurYaw - 0.06f, pieceColor(PieceType::HighwayDeck));
-        slab2->fallPitch = slab2Pitch;
-        slab2->fallRoll = 0.09f;
-        slab2->surfaceOverride = SurfaceKind::Asphalt;
-
-        // Fallen concrete Jersey barrier & parapet chunks tumbled on the ground beside the collapse.
-        for (const float rSide : {-1.0f, 1.0f}) {
-            BuildingPiece* railChunk = addBuildingPiece(
+            // Second shattered highway deck slab lying low & grounded on the rubble at the map edge.
+            const float slab2Len = std::min(14.0f, collapsedLen * 0.44f);
+            const float slab2Pitch = 0.20f;  // low collapsed slab resting solidly into ground rubble
+            const float slab2MidD = std::min(totalLen - 5.5f, intactEnd + slab1Len + slab2Len * 0.34f);
+            const float slab2Y = std::sin(slab2Pitch) * (slab2Len * 0.45f) + 0.55f;
+            BuildingPiece* slab2 = addBuildingPiece(
                 building, damageSystem, PieceType::Rubble, -1,
-                spurPt(slab1MidD + 4.5f, rSide * (spurHalfW * 0.72f), 0.75f),
-                Vector3{0.85f, 1.0f, 9.5f}, spurYaw + rSide * 0.22f,
-                pieceColor(PieceType::HighwayRail));
-            railChunk->fallPitch = 0.10f;
-            railChunk->fallRoll = rSide * 0.65f;
-        }
+                spurPt(slab2MidD, 0.55f, slab2Y),
+                Vector3{spurW * 0.88f, spec.deckThickness, slab2Len},
+                spurYaw - 0.06f, pieceColor(PieceType::HighwayDeck));
+            slab2->fallPitch = slab2Pitch;
+            slab2->fallRoll = 0.09f;
+            slab2->surfaceOverride = SurfaceKind::Asphalt;
 
-        // Ground rubble mounds beneath the collapsed highway end (kept off any road).
-        for (int rp = 0; rp < 2; ++rp) {
-            const float dR = std::min(totalLen - 5.0f, intactEnd + 7.5f + static_cast<float>(rp) * 12.5f);
-            const Vector3 rPos = spurPt(dR, (rp == 0 ? -2.2f : 2.2f), 0.0f);
-            if (!isOnAnyRoad(rPos.x, rPos.z, 5.0f)) {
-                addRubbleMound(building, damageSystem, endSeed + static_cast<uint32_t>(rp) * 59u,
-                               Vector3{rPos.x, 0.0f, rPos.z}, 0.0f, 6.2f, 6.2f, 2.6f,
-                               kGapPileChunks + 2, -1);
+            // Fallen concrete Jersey barrier & parapet chunks tumbled on the ground beside the collapse.
+            for (const float rSide : {-1.0f, 1.0f}) {
+                BuildingPiece* railChunk = addBuildingPiece(
+                    building, damageSystem, PieceType::Rubble, -1,
+                    spurPt(slab1MidD + 4.5f, rSide * (spurHalfW * 0.72f), 0.75f),
+                    Vector3{0.85f, 1.0f, 9.5f}, spurYaw + rSide * 0.22f,
+                    pieceColor(PieceType::HighwayRail));
+                railChunk->fallPitch = 0.10f;
+                railChunk->fallRoll = rSide * 0.65f;
+            }
+
+            // Ground rubble mounds beneath the collapsed highway end (kept off any road).
+            for (int rp = 0; rp < 2; ++rp) {
+                const float dR = std::min(totalLen - 5.0f, intactEnd + 7.5f + static_cast<float>(rp) * 12.5f);
+                const Vector3 rPos = spurPt(dR, (rp == 0 ? -2.2f : 2.2f), 0.0f);
+                if (!isOnAnyRoad(rPos.x, rPos.z, 5.0f)) {
+                    addRubbleMound(building, damageSystem, endSeed + static_cast<uint32_t>(rp) * 59u,
+                                   Vector3{rPos.x, 0.0f, rPos.z}, 0.0f, 6.2f, 6.2f, 2.6f,
+                                   kGapPileChunks + 2, -1);
+                }
             }
         }
     }

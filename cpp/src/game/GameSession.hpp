@@ -430,6 +430,7 @@ struct Game {
     };
     std::vector<RankedFixtureRef> fixtureCandidatesScratch_;
     std::vector<int> basementLightIds_;
+    std::array<int, 6> commandRoomLightIds_{-1, -1, -1, -1, -1, -1};
     float fixtureRefreshTimer_ = 0.0f;
 
     /** Buildings spatially bucketed (100u cells) for O(local) front-to-back visibility. */
@@ -765,6 +766,26 @@ struct Game {
      * damage for 60s) and 60s buff countdowns for both the player and AI robots.
      */
     void updateReactorPowerCharges(float dt);
+
+    /**
+     * Solid robot-vs-robot collision separation (robots never walk through each
+     * other) plus directional dash-ram impacts:
+     *   - Behind: victim stumbles forwards, takes damage across all body parts.
+     *   - Front : victim stumbles backwards, takes damage across all body parts.
+     *   - Side  : victim stumbles away from hit side, takes damage on struck-side
+     *             arm & leg only.
+     * Total dash-ram damage (kDashRamTotalDamage = 24) stays strictly below
+     * rocket direct explosion damage (RocketSystem::kDirectDamage = 30).
+     */
+    static constexpr float kDashRamTotalDamage = 24.0f;
+    static constexpr float kDashRamCooldownSec = 0.65f;
+    struct DashRamCooldown {
+        const Damageable* attacker = nullptr;
+        const Damageable* victim = nullptr;
+        float timer = 0.0f;
+    };
+    std::vector<DashRamCooldown> dashRamCooldowns_;
+    void resolveRobotCollisionsAndDashRams(float dt);
 
     // --- Opening New-Game Power Surge & Basement Door Breach Sequence --------
     static constexpr float kOpeningPowerSurgeDuration = 6.5f;

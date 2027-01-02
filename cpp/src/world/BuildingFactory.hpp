@@ -162,6 +162,17 @@ struct PropSpec {
     unsigned int seed = 0;
 };
 
+/** Elevated architectural sky bridge spanning between two skyscrapers directly
+ *  flanking the North or South 4-lane highways (destructible, baked into static VBO). */
+struct SkyBridgeSpec {
+    Vector3 start{};        // deck bottom-center anchor at first building wall
+    Vector3 end{};          // deck bottom-center anchor at opposite building wall
+    float width = 7.4f;     // cross-section width perpendicular to span
+    float height = 4.2f;    // enclosed glazed truss height
+    bool damaged = false;   // partial battle damage (missing glazing / scorched frame)
+    unsigned int seed = 0;
+};
+
 /** One damageable building piece. */
 struct BuildingPiece : Damageable {
     PieceType type = PieceType::Pillar;
@@ -303,6 +314,11 @@ struct BuildingSpec {
     /** Optional large banked pile of collapsed debris piled up against one side of
      *  the building up to this height in storeys (0 = none; 1.0..3.0 = 1st..3rd floor). */
     float wallDebrisHeightFloors = 0.0f;
+    /** Optional catastrophic sideways lean (radians about world Z: negative leans +X,
+     *  positive leans -X) pivoting all storeys at/above `leanHingeFloor` across the
+     *  4-lane highway to rest against a skyscraper on the opposite side. */
+    float leanRoll = 0.0f;
+    int leanHingeFloor = 4;
 };
 
 /** One destructible building: origin + its pieces. */
@@ -478,6 +494,13 @@ void createBuildingsRangeParallel(const std::vector<BuildingSpec>& specs,
  * static render cache for cheap drawing.
  */
 Building makePropsBuilding(const std::vector<PropSpec>& props, DamageSystem& damageSystem);
+
+/**
+ * Build all elevated architectural sky bridges spanning between opposing
+ * highway skyscrapers as a single destructible Building with static VBO caching.
+ */
+Building makeSkyBridgesBuilding(const std::vector<SkyBridgeSpec>& bridges,
+                                DamageSystem& damageSystem);
 
 /** Local-space footprint polygon for a shape variant (x/z, CCW, origin-centered). */
 std::vector<Vector2> buildingFootprintLocal(BuildingShape shape, int variant);

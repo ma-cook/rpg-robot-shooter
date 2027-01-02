@@ -464,12 +464,20 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
     const float minX = -halfX - eastExtension_;
     const float maxX = halfX + westExtension_;
     const float spanX = maxX - minX;
-    // Band A: Rocky foothill spurs (z ~ 830..865, h = 42..76u), leaving tunnel forecourt clear.
+    // Band A: Rocky foothill spurs (z ~ 830..865, h = 42..76u), leaving tunnel forecourts clear.
     const int bandACount = std::max(24, static_cast<int>(std::ceil(spanX / 50.0f)));
     for (int i = 0; i < bandACount; ++i) {
         const float px = minX + 25.0f + static_cast<float>(i) * 50.0f;
         if (px > maxX - 12.0f) break;
-        if (std::fabs(px) < tHalfW + 24.0f) continue;  // tunnel massif handled cleanly below
+        if (std::fabs(px) < tHalfW + 24.0f) continue;  // central tunnel massif handled cleanly below
+        bool nearHighwayTunnel = false;
+        for (const auto& ht : spec_.highwayTunnels) {
+            if (std::fabs(px - ht.portalPos.x) < ht.halfWidth + 28.0f) {
+                nearHighwayTunnel = true;
+                break;
+            }
+        }
+        if (nearHighwayTunnel) continue;
         const uint32_t s = 0xA100u + static_cast<uint32_t>(i) * 313u;
         const float h = randRange(s ^ 1u, 44.0f, 78.0f);
         const float w = randRange(s ^ 2u, 62.0f, 88.0f);
@@ -649,6 +657,147 @@ void NorthFrontierSystem::buildMountainRangeAndBlockedTunnel(LightingSystem* lig
             6.2f, 135.0f, false, 0, true);
         if (lid3 >= 0) lightIds_.push_back(lid3);
     }
+
+    // 4. ELEVATED BLOCKED-OFF MOUNTAIN TUNNEL PORTALS FOR THE NORTH RAISED
+    //    HIGHWAY CANYON BRIDGES (NW & NE diagonal spurs entering the mountains!):
+    for (const auto& ht : spec_.highwayTunnels) {
+        const float yaw = ht.yaw;
+        const float cosY = std::cos(yaw);
+        const float sinY = std::sin(yaw);
+        // Local +Z advances into mountain bore, local +X points right (matches Highway.cpp spurPt!).
+        const float fwdX = sinY;
+        const float fwdZ = cosY;
+        const float rightX = cosY;
+        const float rightZ = -sinY;
+        const float baseY = ht.portalPos.y;
+        const float hw = ht.halfWidth;
+        const float th = ht.height;
+
+        const auto tunPt = [&](float lx, float ly, float lz) {
+            return Vector3{
+                ht.portalPos.x + rightX * lx + fwdX * lz,
+                baseY + ly,
+                ht.portalPos.z + rightZ * lx + fwdZ * lz,
+            };
+        };
+
+        // Dedicated towering rocky massif rising directly behind & above this tunnel bore,
+        // plus flanking sheer cliff walls framing the angled rock cut!
+        addVis(tunPt(0.0f, 64.0f - baseY, 44.0f), Vector3{128.0f, 132.0f, 92.0f},
+               kMountainMid, SurfaceKind::Concrete, yaw, 0.0f, 0.0f, 0.16f);
+        addVis(tunPt(0.0f, 118.0f - baseY, 48.0f), Vector3{46.0f, 46.0f, 42.0f},
+               kMountainPeak, SurfaceKind::Concrete, yaw + 0.12f, 0.0f, 0.0f, 0.10f);
+        for (const float side : {-1.0f, 1.0f}) {
+            addVis(tunPt(side * (hw + 24.0f), 32.0f - baseY, 16.0f),
+                   Vector3{40.0f, 66.0f, 46.0f}, kMountainBase, SurfaceKind::Concrete,
+                   yaw + side * 0.14f, 0.0f, 0.0f, 0.30f);
+        }
+
+        // Solid concrete substructure abutment anchoring the elevated tunnel portal to bedrock (y=0).
+        if (baseY > 0.5f) {
+            addVis(tunPt(0.0f, -baseY * 0.5f, 6.0f),
+                   Vector3{hw * 2.0f + 16.0f, baseY + 0.4f, 20.0f},
+                   kTunnelConcrete, SurfaceKind::Concrete, yaw, 0.0f, 0.0f, 0.94f);
+        }
+
+        // Flanking heavy chamfered concrete portal buttresses, angled wing walls & bore lining.
+        for (const float side : {-1.0f, 1.0f}) {
+            addVis(tunPt(side * (hw + 3.0f), th * 0.56f, 4.0f),
+                   Vector3{6.0f, th * 1.12f, 14.0f}, kTunnelConcrete, SurfaceKind::Concrete,
+                   yaw, 0.0f, 0.0f, 0.86f);
+            addVis(tunPt(side * (hw + 7.2f), 7.2f, -3.4f),
+                   Vector3{6.8f, 14.4f, 8.2f}, kTunnelConcrete, SurfaceKind::Concrete,
+                   yaw + side * 0.30f, 0.0f, 0.0f, 0.72f);
+            addVis(tunPt(side * (hw + 0.8f), th * 0.5f, 13.5f),
+                   Vector3{2.2f, th, 22.0f}, kTunnelConcrete, SurfaceKind::Concrete, yaw);
+        }
+
+        // Overhead concrete portal brow, vaulted steel lintel, yellow chevron & crimson SEALED bar.
+        addVis(tunPt(0.0f, th + 3.6f, 6.0f),
+               Vector3{hw * 2.0f + 13.0f, 7.2f, 18.0f}, kTunnelConcrete,
+               SurfaceKind::Concrete, yaw, 0.0f, 0.0f, 0.90f);
+        addVis(tunPt(0.0f, th + 0.7f, -2.5f),
+               Vector3{hw * 2.0f + 7.6f, 2.1f, 1.8f}, kBridgeSteel,
+               SurfaceKind::Metal, yaw);
+        addVis(tunPt(0.0f, th + 2.2f, -3.0f),
+               Vector3{hw * 1.88f, 0.85f, 0.36f}, kHazardYellow, SurfaceKind::Default, yaw);
+        addVis(tunPt(0.0f, th + 4.0f, -3.0f),
+               Vector3{hw * 1.48f, 0.92f, 0.42f}, kCrimsonGlow, SurfaceKind::Default,
+               yaw, 0.0f, 0.0f, 1.0f, /*emissive=*/true);
+        warningBeacons_.push_back(tunPt(-hw * 0.74f, th + 4.0f, -3.2f));
+        warningBeacons_.push_back(tunPt( hw * 0.74f, th + 4.0f, -3.2f));
+
+        // Massive sealed ribbed armored steel blast bulkhead doors sealing the bore!
+        addVis(tunPt(0.0f, th * 0.5f, 9.0f),
+               Vector3{hw * 2.0f + 0.8f, th, 2.8f}, kBlastDoorSteel, SurfaceKind::Metal, yaw);
+        for (const float rx : {-7.0f, -2.3f, 2.3f, 7.0f}) {
+            addVis(tunPt(rx, th * 0.5f, 7.4f), Vector3{1.05f, th - 1.2f, 0.8f},
+                   kBridgeArmor, SurfaceKind::Metal, yaw);
+        }
+        addVis(tunPt(0.0f, th * 0.54f, 7.1f),
+               Vector3{hw * 1.78f, 1.35f, 0.9f}, kHazardYellow, SurfaceKind::Metal, yaw);
+        addVis(tunPt(0.0f, th * 0.72f, 7.0f),
+               Vector3{hw * 1.28f, 0.72f, 0.4f}, kCrimsonGlow, SurfaceKind::Default,
+               yaw, 0.0f, 0.0f, 1.0f, true);
+
+        // Collapsed rockfall boulder heap & shattered concrete sealing the tunnel mouth!
+        struct TunBoulder { float lx, ly, lz, sx, sy, sz, dyaw, pitch, taper; bool conc; };
+        const TunBoulder rocks[] = {
+            { 0.0f, 4.4f,  3.0f, 10.8f, 9.0f, 8.4f,  0.22f,  0.08f, 0.45f, false},
+            {-6.8f, 3.6f,  2.2f,  8.8f, 7.4f, 7.2f, -0.34f, -0.05f, 0.52f, false},
+            { 6.8f, 3.9f,  2.6f,  9.2f, 7.8f, 7.4f,  0.40f,  0.10f, 0.48f, false},
+            {-3.4f, 2.3f, -0.9f,  7.2f, 4.8f, 6.0f,  0.52f,  0.14f, 0.55f, false},
+            { 4.0f, 2.5f, -1.1f,  7.6f, 5.0f, 5.8f, -0.46f, -0.12f, 0.50f, false},
+            { 0.2f, 8.0f,  4.4f,  8.4f, 5.8f, 6.4f,  0.18f,  0.06f, 0.36f, false},
+            {-7.6f, 1.7f, -2.8f,  5.2f, 3.6f, 4.4f,  0.30f,  0.12f, 0.60f, true},
+            { 7.4f, 1.8f, -2.6f,  5.4f, 3.8f, 4.6f, -0.26f, -0.16f, 0.58f, true},
+            { 0.0f, 1.6f, -3.8f,  6.4f, 3.2f, 4.2f,  0.10f,  0.22f, 0.72f, true},
+        };
+        for (const TunBoulder& rb : rocks) {
+            addVis(tunPt(rb.lx, rb.ly, rb.lz), Vector3{rb.sx, rb.sy, rb.sz},
+                   rb.conc ? kTunnelConcrete : kRockBoulder, SurfaceKind::Concrete,
+                   yaw + rb.dyaw, rb.pitch, 0.0f, rb.taper);
+        }
+
+        // Concrete Jersey roadblock barriers + flashing warning stanchions on the deck!
+        for (const float bx : {-7.6f, -2.5f, 2.5f, 7.6f}) {
+            const float byaw = yaw + ((bx < 0.0f) ? 0.14f : -0.14f);
+            addVis(tunPt(bx, 1.15f, -7.8f), Vector3{4.4f, 2.3f, 1.30f},
+                   kBridgeConcrete, SurfaceKind::Concrete, byaw, 0.0f, 0.0f, 0.65f);
+            addVis(tunPt(bx, 2.38f, -7.8f), Vector3{4.0f, 0.26f, 0.92f},
+                   kHazardYellow, SurfaceKind::Default, byaw);
+        }
+        for (const float lx : {-10.2f, 10.2f}) {
+            addVis(tunPt(lx, 2.9f, -8.2f), Vector3{0.60f, 5.8f, 0.60f},
+                   kBridgeSteel, SurfaceKind::Metal, yaw);
+            addVis(tunPt(lx, 6.1f, -8.2f), Vector3{0.82f, 0.62f, 0.82f},
+                   kCrimsonGlow, SurfaceKind::Default, yaw, 0.0f, 0.0f, 1.0f, true);
+            warningBeacons_.push_back(tunPt(lx, 6.1f, -8.2f));
+        }
+
+        // Solid rotated OBB collision volume sealing the elevated tunnel bore & rockfall!
+        const Vector3 blockC = tunPt(0.0f, th * 0.5f, 4.0f);
+        solids_.push_back(SolidBox{
+            Vector3{blockC.x - (hw + 4.0f), baseY - 0.5f, blockC.z - 12.5f},
+            Vector3{blockC.x + (hw + 4.0f), baseY + th + 6.0f, blockC.z + 12.5f},
+            /*blocksNav=*/true, /*walkableTop=*/false, /*ceilingBlock=*/false, yaw});
+
+        // Dramatic tunnel portal warning floodlights + canyon bridge pylon illumination!
+        if (lighting != nullptr) {
+            const int hl1 = lighting->registerPointLight(
+                tunPt(0.0f, 12.5f, -6.5f), Vector3{1.0f, 0.42f, 0.26f},
+                8.5f, 92.0f, false, 0, true);
+            if (hl1 >= 0) lightIds_.push_back(hl1);
+            const int hl2 = lighting->registerPointLight(
+                tunPt(0.0f, 34.0f, -155.0f), Vector3{0.74f, 0.90f, 1.0f},
+                9.5f, 155.0f, false, 0, true);
+            if (hl2 >= 0) lightIds_.push_back(hl2);
+            const int hl3 = lighting->registerPointLight(
+                tunPt(0.0f, 32.0f, -238.0f), Vector3{0.68f, 0.88f, 1.0f},
+                9.5f, 155.0f, false, 0, true);
+            if (hl3 >= 0) lightIds_.push_back(hl3);
+        }
+    }
 }
 
 void NorthFrontierSystem::ensureStaticCache() const {
@@ -791,10 +940,10 @@ void NorthFrontierSystem::collide(Vector3& pos, float radius, float bodyTop) con
         const Vector3 half{(sb.max.x - sb.min.x) * 0.5f, 0.0f,
                            (sb.max.z - sb.min.z) * 0.5f};
         if (sb.walkableTop &&
-            geom::pointNearObbXz(pos, 0.0f, center, half, 0.0f)) {
+            geom::pointNearObbXz(pos, 0.0f, center, half, sb.yaw)) {
             continue;
         }
-        geom::pushOutCircleObbXz(pos, radius, center, half, 0.0f);
+        geom::pushOutCircleObbXz(pos, radius, center, half, sb.yaw);
     }
 }
 
@@ -810,7 +959,7 @@ bool NorthFrontierSystem::isBlockedXZ(const Vector3& pos, float radius,
                              (sb.min.z + sb.max.z) * 0.5f};
         const Vector3 half{(sb.max.x - sb.min.x) * 0.5f, 0.0f,
                            (sb.max.z - sb.min.z) * 0.5f};
-        if (geom::pointNearObbXz(pos, radius, center, half, 0.0f)) return true;
+        if (geom::pointNearObbXz(pos, radius, center, half, sb.yaw)) return true;
     }
     return false;
 }
@@ -843,13 +992,22 @@ bool NorthFrontierSystem::rayHit(const Ray& ray, float maxDistance,
     Vector3 bestN{0.0f, 1.0f, 0.0f};
     for (const SolidBox& sb : solids_) {
         const BoundingBox box{sb.min, sb.max};
-        const float t = geom::rayAabb(ray.position, ray.direction, box, bestT);
+        float t = -1.0f;
+        if (std::fabs(sb.yaw) > 1e-4f) {
+            const Vector3 c = Vector3Scale(Vector3Add(sb.min, sb.max), 0.5f);
+            const Vector3 h = Vector3Scale(Vector3Subtract(sb.max, sb.min), 0.5f);
+            t = geom::rayObb(ray.position, ray.direction, c, h, sb.yaw, 0.0f, bestT);
+        } else {
+            t = geom::rayAabb(ray.position, ray.direction, box, bestT);
+        }
         if (t >= 0.0f && t < bestT) {
             hit = true;
             bestT = t;
             if (normalOut != nullptr) {
                 const Vector3 pt = Vector3Add(ray.position, Vector3Scale(ray.direction, t));
-                bestN = aabbNormalAt(box, pt);
+                bestN = std::fabs(sb.yaw) > 1e-4f
+                            ? Vector3{-std::sin(sb.yaw), 0.0f, -std::cos(sb.yaw)}
+                            : aabbNormalAt(box, pt);
             }
         }
     }

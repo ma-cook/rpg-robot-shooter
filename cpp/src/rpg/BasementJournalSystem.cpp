@@ -112,9 +112,49 @@ void BasementJournalSystem::drawEffects(float timeSec) const {
     const float pulse = 0.68f + 0.32f * std::sin(timeSec * 3.4f);
 
     if (enabled_) {
-        // Subtle pulsing cyan holographic indicator above the main Command Console hood.
-        const Vector3 beacon{roomMaxX_ - 5.2f, floorY_ + 5.65f, consolePos_.z};
-        DrawSphere(beacon, 0.36f * pulse, Fade(kJournalCyan, 0.65f * pulse));
+        // Subtle animated holographic data projection hovering above the Journal Command Station.
+        const Vector3 beacon{roomMaxX_ - 4.55f, floorY_ + 7.25f, consolePos_.z};
+        DrawSphere(beacon, 0.30f * pulse, Fade(kJournalCyan, 0.58f * pulse));
+        DrawSphereWires(beacon, 0.72f + 0.08f * std::sin(timeSec * 2.2f), 6, 10,
+                        Fade(kJournalCyan, 0.34f * pulse));
+
+        // Rotating segmented holographic ring around the Journal core
+        constexpr int kSegs = 12;
+        const float ringR = 1.18f;
+        const float rot = timeSec * 0.95f;
+        for (int i = 0; i < kSegs; ++i) {
+            if (i % 3 == 2) continue;
+            const float a0 = rot + static_cast<float>(i) * (2.0f * PI / static_cast<float>(kSegs));
+            const float a1 = a0 + (2.0f * PI / static_cast<float>(kSegs)) * 0.78f;
+            const Vector3 p0{beacon.x + std::cos(a0) * ringR, beacon.y - 0.12f,
+                             beacon.z + std::sin(a0) * ringR};
+            const Vector3 p1{beacon.x + std::cos(a1) * ringR, beacon.y - 0.12f,
+                             beacon.z + std::sin(a1) * ringR};
+            DrawLine3D(p0, p1, Fade(kJournalCyan, 0.62f));
+        }
+
+        // Gentle vertical holographic scanlines gliding smoothly across the 3 East panoramic monitors
+        const float scrTilt = 0.14f;
+        const float cT = std::cos(scrTilt);
+        const float sT = std::sin(scrTilt);
+        const float crMidZ = (roomMinZ_ + roomMaxZ_) * 0.5f;
+        const float monZs[3] = {crMidZ - 24.0f, crMidZ, crMidZ + 24.0f};
+        const float monWs[3] = {16.4f, 20.4f, 16.4f};
+        const float monHs[3] = {6.0f, 7.2f, 6.0f};
+        const Color monCols[3] = {Color{46, 230, 182, 255}, kJournalCyan, kMediumAmber};
+        for (int m = 0; m < 3; ++m) {
+            const float phase = std::fmod(timeSec * (0.28f + 0.05f * static_cast<float>(m)) +
+                                              static_cast<float>(m) * 0.37f,
+                                          1.0f);
+            const float vY = (0.5f - phase) * monHs[m];
+            const float dOut = 0.62f;
+            const float my = floorY_ + ((m == 1) ? 10.65f : 10.55f);
+            const float sx = (roomMaxX_ - 2.25f) - dOut * cT - vY * sT;
+            const float sy = my - dOut * sT + vY * cT;
+            DrawLine3D(Vector3{sx, sy, monZs[m] - monWs[m] * 0.5f},
+                       Vector3{sx, sy, monZs[m] + monWs[m] * 0.5f},
+                       Fade(monCols[m], 0.42f));
+        }
     }
     if (hasMediumBay_) {
         // Subtle standby beacon above the empty Allied Medium Construction Building console.

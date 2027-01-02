@@ -455,10 +455,16 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         DrawRectangleRec(brRect, Color{78, 112, 134, 255});
         DrawRectangleLinesEx(brRect, 1.4f, Color{96, 228, 255, 240});
 
-        // Blocked-off northern tunnel portal marker.
+        // Blocked-off northern tunnel portal markers (central highway + NW/NE raised highways).
         const Vector2 tp = worldToMapPixel(0.0f, northFrontier_.tunnelPortalZ, mapRect);
         DrawRectangle(static_cast<int>(tp.x - 7.0f), static_cast<int>(tp.y - 4.0f),
                       14, 8, Color{220, 62, 48, 255});
+        for (const auto& ht : northFrontier_.highwayTunnels) {
+            const Vector2 htp = worldToMapPixel(ht.portalPos.x, ht.portalPos.z, mapRect);
+            DrawRectanglePro(Rectangle{htp.x, htp.y, 13.0f, 7.0f},
+                             Vector2{6.5f, 3.5f}, -ht.yaw * RAD2DEG,
+                             Color{220, 62, 48, 255});
+        }
     }
 
     // 2. Central underground basement footprint (+ South ramp & side rooms).
@@ -568,9 +574,17 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
         const Vector2 cc = worldToMapPixel(circularRoad_.center.x, circularRoad_.center.z, mapRect);
         const float rIn = std::max(1.0f, (circularRoad_.radius - circularRoad_.halfWidth) * scale);
         const float rOut = std::max(rIn + 2.0f, (circularRoad_.radius + circularRoad_.halfWidth) * scale);
-        DrawRing(cc, rIn, rOut, 0.0f, 360.0f, 40, kRoadAsphalt);
+        DrawRing(cc, rIn, rOut, 0.0f, 360.0f, 48, kRoadAsphalt);
         DrawCircleLines(static_cast<int>(cc.x), static_cast<int>(cc.y),
                         circularRoad_.radius * scale, kRoadStripe);
+        if (circularRoad_.halfWidth >= 9.0f) {
+            DrawCircleLines(static_cast<int>(cc.x), static_cast<int>(cc.y),
+                            (circularRoad_.radius - circularRoad_.halfWidth * 0.5f) * scale,
+                            Fade(kRoadStripe, 0.55f));
+            DrawCircleLines(static_cast<int>(cc.x), static_cast<int>(cc.y),
+                            (circularRoad_.radius + circularRoad_.halfWidth * 0.5f) * scale,
+                            Fade(kRoadStripe, 0.55f));
+        }
     }
 
     // 4. Raised oval highway loop (segment lines).
@@ -599,26 +613,52 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
             DrawLineEx(hE, hW, bPx + 1.4f, kHighwayRail);
             DrawLineEx(hE, hW, bPx, kHighwayDeck);
         }
-        // Outward diagonal corner highway extensions (NW, NE, SE, SW) + collapsed ends.
+        // Outward diagonal corner highway extensions (NW, NE, SE, SW):
+        //   - NW & NE cross the North Canyon on half-destroyed bridges (2 visible missing
+        //     span breaks) and terminate at blocked-off mountain tunnels!
+        //   - SE & SW terminate in collapsed map-edge highway drops.
         for (const HighwaySpurSpec& spur : highway_.spurs) {
             const float dx = spur.end.x - spur.start.x;
             const float dz = spur.end.z - spur.start.z;
             const float len = std::hypot(dx, dz);
             if (len < 10.0f) continue;
-            const float intactFrac = std::clamp(1.0f - spur.collapsedEndLength / len, 0.2f, 0.98f);
-            const float midX = spur.start.x + dx * intactFrac;
-            const float midZ = spur.start.z + dz * intactFrac;
-            const Vector2 pStart = worldToMapPixel(spur.start.x, spur.start.z, mapRect);
-            const Vector2 pBreak = worldToMapPixel(midX, midZ, mapRect);
-            const Vector2 pEnd = worldToMapPixel(spur.end.x, spur.end.z, mapRect);
             const float sPx = std::max(2.2f, spur.width * scale);
-            DrawLineEx(pStart, pBreak, sPx + 1.4f, kHighwayRail);
-            DrawLineEx(pStart, pBreak, sPx, kHighwayDeck);
-            // Dashed / darkened collapsed highway section at the map edge.
-            const Vector2 pMidColl = Vector2Lerp(pBreak, pEnd, 0.45f);
-            DrawLineEx(pBreak, pMidColl, sPx * 0.85f, Color{112, 92, 78, 220});
-            DrawLineEx(Vector2Lerp(pBreak, pEnd, 0.62f), pEnd, sPx * 0.72f,
-                       Color{96, 78, 68, 195});
+            if (spur.crossesNorthCanyon && dz > 10.0f) {
+                const float uz = dz / len;
+                const float dSouth = (spur.canyonSouthRimZ - spur.start.z) / uz;
+                const float dNorth = (spur.canyonNorthRimZ - spur.start.z) / uz;
+                const float cSpan = std::max(1.0f, dNorth - dSouth);
+                const float segs[3][2] = {
+                    {0.0f, (dSouth + cSpan * 0.22f) / len},
+                    {(dSouth + cSpan * 0.43f) / len, (dSouth + cSpan * 0.65f) / len},
+                    {(dSouth + cSpan * 0.85f) / len, 1.0f},
+                };
+                for (int si = 0; si < 3; ++si) {
+                    const float t0 = std::clamp(segs[si][0], 0.0f, 1.0f);
+                    const float t1 = std::clamp(segs[si][1], 0.0f, 1.0f);
+                    if (t1 <= t0 + 0.005f) continue;
+                    const Vector2 pa = worldToMapPixel(spur.start.x + dx * t0,
+                                                       spur.start.z + dz * t0, mapRect);
+                    const Vector2 pb = worldToMapPixel(spur.start.x + dx * t1,
+                                                       spur.start.z + dz * t1, mapRect);
+                    DrawLineEx(pa, pb, sPx + 1.4f, kHighwayRail);
+                    DrawLineEx(pa, pb, sPx, si == 1 ? Color{112, 138, 156, 240} : kHighwayDeck);
+                }
+            } else {
+                const float intactFrac = std::clamp(1.0f - spur.collapsedEndLength / len, 0.2f, 0.98f);
+                const float midX = spur.start.x + dx * intactFrac;
+                const float midZ = spur.start.z + dz * intactFrac;
+                const Vector2 pStart = worldToMapPixel(spur.start.x, spur.start.z, mapRect);
+                const Vector2 pBreak = worldToMapPixel(midX, midZ, mapRect);
+                const Vector2 pEnd = worldToMapPixel(spur.end.x, spur.end.z, mapRect);
+                DrawLineEx(pStart, pBreak, sPx + 1.4f, kHighwayRail);
+                DrawLineEx(pStart, pBreak, sPx, kHighwayDeck);
+                // Dashed / darkened collapsed highway section at the map edge.
+                const Vector2 pMidColl = Vector2Lerp(pBreak, pEnd, 0.45f);
+                DrawLineEx(pBreak, pMidColl, sPx * 0.85f, Color{112, 92, 78, 220});
+                DrawLineEx(Vector2Lerp(pBreak, pEnd, 0.62f), pEnd, sPx * 0.72f,
+                           Color{96, 78, 68, 195});
+            }
         }
         // Curved highway on/off ramps.
         for (const HighwayRampSpec& ramp : highway_.ramps) {

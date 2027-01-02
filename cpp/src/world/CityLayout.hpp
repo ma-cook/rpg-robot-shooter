@@ -40,12 +40,12 @@ struct CraterSpec {
     float rimHeight = 1.6f;   // Smooth raised blast lip around the perimeter
 };
 
-/** Circular central ring road encircling the central landmark building. */
+/** Circular 4-lane central roundabout encircling the central landmark building. */
 struct CircularRoadSpec {
     bool enabled = false;
     Vector3 center{0.0f, 0.0f, 0.0f};
-    float radius = 48.0f;         // centerline radius around (0, 0)
-    float halfWidth = 6.5f;       // 13u roadway width (r in [41.5, 54.5])
+    float radius = 89.5f;         // centerline radius around (0, 0)
+    float halfWidth = 10.0f;      // 20u 4-lane roundabout width (r in [79.5, 99.5])
 };
 
 /**
@@ -207,6 +207,13 @@ struct HighwaySpurSpec {
     float flareRadius = 26.0f;
     /** Length of the collapsed broken highway terminal section at the map edge. */
     float collapsedEndLength = 34.0f;
+    /** True when this north-heading spur bridges the North Frontier canyon via a
+     *  half-destroyed suspension/truss bridge with missing spans and enters a
+     *  blocked mountain tunnel portal at `end`. */
+    bool crossesNorthCanyon = false;
+    float canyonSouthRimZ = 632.0f;
+    float canyonNorthRimZ = 768.0f;
+    float canyonFloorY = -42.0f;
 };
 
 /** Oval 4-lane raised highway specification. */
@@ -277,6 +284,15 @@ struct NorthFrontierSpec {
     float tunnelPortalZ = 828.0f;  // blocked mountain tunnel portal at x=0
     float tunnelHalfWidth = 12.0f;
     float tunnelHeight = 18.0f;
+    /** Elevated blocked-off mountain tunnels terminating the north-heading raised
+     *  highway canyon bridges (NW & NE diagonal spurs). */
+    struct MountainTunnelSpec {
+        Vector3 portalPos{};
+        float yaw = 0.0f;          // bore axis direction (+Z = 0, NW = +PI/4, NE = -PI/4)
+        float halfWidth = 11.5f;
+        float height = 16.5f;
+    };
+    std::vector<MountainTunnelSpec> highwayTunnels;
 };
 
 /** Walk-through robot repair bay placement (surface or underground basement). */
@@ -348,6 +364,7 @@ struct CityLayout {
     float westExtension = 0.0f;
 
     std::vector<BuildingSpec> buildings;
+    std::vector<SkyBridgeSpec> skyBridges;
     std::vector<CityRoad> roads;
     /** Smooth circular central plaza ring road around the central building. */
     CircularRoadSpec circularRoad;

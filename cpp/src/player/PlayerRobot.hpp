@@ -253,6 +253,13 @@ public:
     [[nodiscard]] float dashSpeedScale() const;
     /** Ignition direction while dashing, zero otherwise (effects/nav hooks). */
     [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
+    /** Immediately end an active dash (e.g. on slamming into another robot). */
+    void cancelDash();
+    /** Apply directional stagger/stumble impulse & upper-body lurch from a dash impact. */
+    void applyDashStumble(const Vector3& worldDir, float speed, float duration,
+                          float localPitchRad, float localRollRad);
+    [[nodiscard]] bool isStumbling() const { return stumbleTimer_ > 0.0f; }
+    [[nodiscard]] Vector3 stumbleVelocity() const { return stumbleVel_; }
     [[nodiscard]] float dashFuel() const { return dashFuel_; }
     [[nodiscard]] float maxDashFuel() const { return maxDashFuel_; }
     [[nodiscard]] bool dashRegenerating() const {
@@ -323,4 +330,11 @@ private:
     float dashFuel_ = kDashFuelMax;
     float maxDashFuel_ = kDashFuelMax;
     float dashRegenTimer_ = 0.0f;
+
+    // Dash-ram stumble state (push impulse + directional upper-body stagger lean).
+    Vector3 stumbleVel_{};
+    float stumbleTimer_ = 0.0f;
+    float stumbleDuration_ = 0.55f;
+    float stumbleLocalPitch_ = 0.0f;
+    float stumbleLocalRoll_ = 0.0f;
 };

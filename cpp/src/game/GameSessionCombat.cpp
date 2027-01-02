@@ -113,6 +113,50 @@ void Game::refreshFixtureLights(const Vector3& cameraPos) {
                     /*managed=*/true, /*lifetime=*/0.0f, /*reserved=*/false);
             }
         }
+
+        // Dedicated cool-cyan / teal / amber monitor-alcove & console-desk bounce lights
+        // inside the Command & Monitor Room (active only when underground near the room).
+        if (cityLayout.basement.hasCommandSideRoom) {
+            const BasementSpec& b = cityLayout.basement;
+            const float crMidX = (b.commandRoomMinX + b.commandRoomMaxX) * 0.5f;
+            const float crMidZ = (b.commandRoomMinZ + b.commandRoomMaxZ) * 0.5f;
+            const float cdx = cameraPos.x - crMidX;
+            const float cdz = cameraPos.z - crMidZ;
+            const bool allowCmdLights = underground && (cdx * cdx + cdz * cdz <= 115.0f * 115.0f);
+            struct CmdLightSpec { Vector3 pos; Vector3 tint; float intensity; float radius; };
+            const CmdLightSpec specs[6] = {
+                // Center East panoramic display cyan screen wash
+                {Vector3{b.commandRoomMaxX - 11.0f, b.floorY + 10.2f, crMidZ},
+                 Vector3{0.34f, 0.84f, 1.0f}, 3.6f, 38.0f},
+                // Journal Command Station console task light (highlights sloped keys & dials)
+                {Vector3{b.commandRoomMaxX - 7.5f, b.floorY + 6.2f, crMidZ},
+                 Vector3{0.48f, 0.92f, 1.0f}, 2.4f, 20.0f},
+                // South monitor alcove teal/cyan wash
+                {Vector3{crMidX, b.floorY + 9.6f, b.commandRoomMinZ + 11.5f},
+                 Vector3{0.32f, 0.90f, 0.82f}, 2.9f, 34.0f},
+                // North monitor alcove cyan/amber wash
+                {Vector3{crMidX, b.floorY + 9.6f, b.commandRoomMaxZ - 11.5f},
+                 Vector3{0.46f, 0.84f, 0.96f}, 2.9f, 34.0f},
+                // West SW corner mainframe server rack warm-amber accent wash
+                {Vector3{b.commandRoomMinX + 9.5f, b.floorY + 8.6f, b.commandRoomMinZ + 12.5f},
+                 Vector3{0.92f, 0.72f, 0.42f}, 2.2f, 26.0f},
+                // West NW corner mainframe server rack warm-amber accent wash
+                {Vector3{b.commandRoomMinX + 9.5f, b.floorY + 8.6f, b.commandRoomMaxZ - 12.5f},
+                 Vector3{0.92f, 0.72f, 0.42f}, 2.2f, 26.0f},
+            };
+            for (size_t i = 0; i < commandRoomLightIds_.size(); ++i) {
+                int& id = commandRoomLightIds_[i];
+                if (id >= 0 && !allowCmdLights) {
+                    lighting.unregisterPointLight(id);
+                    id = -1;
+                } else if (id < 0 && allowCmdLights) {
+                    id = lighting.registerPointLight(
+                        specs[i].pos, specs[i].tint, specs[i].intensity, specs[i].radius,
+                        /*flickers=*/false, 0, /*managed=*/true, /*lifetime=*/0.0f,
+                        /*reserved=*/false);
+                }
+            }
+        }
     }
 }
 
@@ -2144,6 +2188,7 @@ void Game::beginOpeningBreachSequence() {
     xr3SouthBasementDialogueTriggered_ = false;
     xr3SouthBasementDialogueActive_ = false;
     xr3SouthBasementDialogueElapsed_ = 0.0f;
+    dashRamCooldowns_.clear();
     rampGuardsSpawned_ = false;
     rampGuardsMobilized_ = false;
     rampTopGuards_ = {nullptr, nullptr};
@@ -2942,4 +2987,286 @@ void Game::spawnRampTopMediumGuards() {
         rampTopGuards_[static_cast<size_t>(s)] = rawPtr;
     }
 }
+
+void Game::resolveRobotCollisionsAndDashRams(float dt) {
+    // 1. Tick down per-pair dash-ram cooldowns so a single dash impacts once.
+    for (size_t i = dashRamCooldowns_.size(); i-- > 0;) {
+        dashRamCooldowns_[i].timer -= dt;
+        if (dashRamCooldowns_[i].timer <= 0.0f) {
+            dashRamCooldowns_[i] = dashRamCooldowns_.back();
+            dashRamCooldowns_.pop_back();
+        }
+    }
+
+    struct RobotBody {
+        Damageable* entity = nullptr;
+        PlayerRobot* playerPtr = nullptr;
+        AIRobot* aiPtr = nullptr;
+        Vector3* pos = nullptr;
+        RobotRig* rig = nullptr;
+        float radius = kRobotRadius;
+        float topHeight = 6.0f;
+        float yaw = 0.0f;
+        float mass = 1.0f;
+        bool dashing = false;
+        Vector3 dashDir{};
+        int teamId = kNeutralTeam;
+    };
+
+    auto classMass = [](RobotClass cls) -> float {
+        switch (cls) {
+            case RobotClass::ScoutSR1:  return 0.85f;
+            case RobotClass::Standard:  return 1.00f;
+            case RobotClass::SmallSR3:  return 1.25f;
+            case RobotClass::MediumMR1: return 1.45f;
+            case RobotClass::Heavy:     return 1.75f;
+            case RobotClass::MediumMR3: return 2.15f;
+            case RobotClass::Large:     return 3.60f;
+            case RobotClass::Titan:     return 9.00f;
+        }
+        return 1.0f;
+    };
+
+    std::vector<RobotBody> bodies;
+    bodies.reserve(aiRobots.size() + 1);
+    if (playerAlive()) {
+        const RobotBuild& pb = player.rig.build();
+        bodies.push_back(RobotBody{
+            &player, &player, nullptr, &player.position, &player.rig,
+            pb.radius, pb.topHeight, player.yaw, classMass(pb.robotClass),
+            player.dashing(), player.dashDirection(), player.teamId});
+    }
+    for (const auto& botPtr : aiRobots) {
+        if (!botPtr || !damageSystem.isAlive(*botPtr)) continue;
+        const RobotBuild& ab = botPtr->build();
+        bodies.push_back(RobotBody{
+            botPtr.get(), nullptr, botPtr.get(), &botPtr->position, &botPtr->rig,
+            ab.radius, ab.topHeight, botPtr->yaw, classMass(ab.robotClass),
+            botPtr->dashing(), botPtr->dashDirection(), botPtr->teamId});
+    }
+    if (bodies.size() < 2) return;
+
+    auto onCooldown = [&](const Damageable* atk, const Damageable* vic) -> bool {
+        for (const auto& cd : dashRamCooldowns_) {
+            if (cd.attacker == atk && cd.victim == vic) return true;
+        }
+        return false;
+    };
+
+    auto applyDashImpact = [&](RobotBody& atk, RobotBody& vic) {
+        if (!damageSystem.isAlive(*atk.entity) || !damageSystem.isAlive(*vic.entity)) return;
+        if (onCooldown(atk.entity, vic.entity)) return;
+        // Skip friendly-fire damage between teammates (still separated below).
+        const bool hostile = (atk.teamId < 0 || vic.teamId < 0 || atk.teamId != vic.teamId);
+        if (!hostile) return;
+
+        // Classify impact side in the victim's facing frame (+Z forward, -X = ArmL/LegL, +X = ArmR/LegR).
+        const float sinV = std::sin(vic.yaw);
+        const float cosV = std::cos(vic.yaw);
+        const Vector3 vicFwd{sinV, 0.0f, cosV};
+        const Vector3 vicPlusX{cosV, 0.0f, -sinV};  // ArmR / LegR local +X axis
+        const Vector3 rel = Vector3Subtract(*atk.pos, *vic.pos);
+        const float localZ = rel.x * vicFwd.x + rel.z * vicFwd.z;
+        const float localX = rel.x * vicPlusX.x + rel.z * vicPlusX.z;
+
+        Vector3 stumbleDir{};
+        float stumblePitch = 0.0f;
+        float stumbleRoll = 0.0f;
+        RobotPart hitParts[6]{};
+        int hitPartCount = 0;
+
+        if (std::fabs(localZ) >= std::fabs(localX)) {
+            if (localZ < 0.0f) {
+                // Dashed into from BEHIND -> stumble FORWARDS, damage ALL body parts.
+                stumbleDir = vicFwd;
+                stumblePitch = 0.38f;   // upper torso lurches forward (+Z)
+            } else {
+                // Dashed into from FRONT -> stumble BACKWARDS, damage ALL body parts.
+                stumbleDir = Vector3Negate(vicFwd);
+                stumblePitch = -0.38f;  // upper torso lurches backward (-Z)
+            }
+            hitParts[0] = RobotPart::Torso;
+            hitParts[1] = RobotPart::Head;
+            hitParts[2] = RobotPart::ArmL;
+            hitParts[3] = RobotPart::ArmR;
+            hitParts[4] = RobotPart::LegL;
+            hitParts[5] = RobotPart::LegR;
+            hitPartCount = 6;
+        } else {
+            if (localX < 0.0f) {
+                // Hit from ArmL/LegL side (-X) -> stumble opposite (+X), damage ArmL & LegL only.
+                stumbleDir = vicPlusX;
+                stumbleRoll = -0.36f;
+                hitParts[0] = RobotPart::ArmL;
+                hitParts[1] = RobotPart::LegL;
+                hitPartCount = 2;
+            } else {
+                // Hit from ArmR/LegR side (+X) -> stumble opposite (-X), damage ArmR & LegR only.
+                stumbleDir = Vector3Negate(vicPlusX);
+                stumbleRoll = 0.36f;
+                hitParts[0] = RobotPart::ArmR;
+                hitParts[1] = RobotPart::LegR;
+                hitPartCount = 2;
+            }
+        }
+
+        const Vector3 hitPt{
+            (atk.pos->x + vic.pos->x) * 0.5f,
+            std::max(atk.pos->y, vic.pos->y) + std::min(atk.topHeight, vic.topHeight) * 0.55f,
+            (atk.pos->z + vic.pos->z) * 0.5f};
+
+        // Apply total dash-ram damage strictly below RocketSystem::kDirectDamage (24 < 30).
+        // Shields absorb first; any remaining hull damage splits evenly across the struck parts.
+        constexpr float kTotalDmg = kDashRamTotalDamage;
+        float shieldDrain = 0.0f;
+        if (vic.entity->shield > 0.0f) {
+            shieldDrain = std::min(vic.entity->shield, kTotalDmg);
+            vic.entity->shield -= shieldDrain;
+            vic.entity->shieldRechargeTimer = 0.0f;
+            vic.entity->lastDamageWasWeaponFire = false;
+            vic.entity->takeShieldDamage(shieldDrain, hitPt);
+        }
+        const float hullRemaining = kTotalDmg - shieldDrain;
+        if (hullRemaining > 1e-4f && hitPartCount > 0) {
+            // Count intact parts among the struck set so side-hits only damage intact limbs on that side.
+            const PartVitals* vicParts =
+                vic.playerPtr ? vic.playerPtr->parts : (vic.aiPtr ? vic.aiPtr->parts : nullptr);
+            int aliveTargetCount = 0;
+            for (int k = 0; k < hitPartCount; ++k) {
+                if (vicParts == nullptr || !vicParts[static_cast<int>(hitParts[k])].destroyed) {
+                    ++aliveTargetCount;
+                }
+            }
+            if (aliveTargetCount > 0) {
+                const float perPart = hullRemaining / static_cast<float>(aliveTargetCount);
+                for (int k = 0; k < hitPartCount; ++k) {
+                    if (!damageSystem.isAlive(*vic.entity)) break;
+                    if (vicParts != nullptr &&
+                        vicParts[static_cast<int>(hitParts[k])].destroyed) {
+                        continue;
+                    }
+                    damageSystem.applyDamage(*vic.entity, perPart, hitPt, hitParts[k],
+                                             /*isWeaponFire=*/false);
+                }
+            }
+        } else if (shieldDrain > 0.0f) {
+            vic.entity->takeDamage(0.0f, hitPt);
+        }
+
+        // Trigger directional stumble on victim (scaled by mass ratio so larger mechs resist more).
+        const float massRatio = std::clamp(atk.mass / std::max(0.25f, vic.mass), 0.45f, 1.35f);
+        const float stumbleSpeed = 22.0f * massRatio;
+        const float stumbleDur = 0.58f;
+        const float leanScale = std::clamp(massRatio, 0.45f, 1.15f);
+        if (vic.playerPtr != nullptr) {
+            vic.playerPtr->applyDashStumble(stumbleDir, stumbleSpeed, stumbleDur,
+                                            stumblePitch * leanScale, stumbleRoll * leanScale);
+        } else if (vic.aiPtr != nullptr) {
+            vic.aiPtr->applyDashStumble(stumbleDir, stumbleSpeed, stumbleDur,
+                                        stumblePitch * leanScale, stumbleRoll * leanScale);
+            vic.aiPtr->notifyAttackedBy(atk.entity, *atk.pos);
+        }
+
+        // Stop attacker's dash cleanly on impact so it slams into the victim instead of passing through.
+        if (atk.playerPtr != nullptr) {
+            atk.playerPtr->cancelDash();
+        } else if (atk.aiPtr != nullptr) {
+            atk.aiPtr->cancelDash();
+        }
+        atk.dashing = false;
+        vic.dashing = false;
+
+        // Impact sparks, brief point-light flash & heavy metallic crash SFX.
+        debrisSystem.spawnBurst(hitPt, 0.35f, 5, PieceType::Count);
+        lighting.registerPointLight(hitPt, Vector3{1.0f, 0.72f, 0.35f},
+                                    5.0f, 14.0f, false, 0, false, 0.14f);
+        soundSystem.playWeapon(WeaponSound::RifleRobotHit, hitPt,
+                               atk.playerPtr != nullptr || vic.playerPtr != nullptr);
+
+        dashRamCooldowns_.push_back(DashRamCooldown{atk.entity, vic.entity, kDashRamCooldownSec});
+    };
+
+    // 2. Detect dash-ram impacts before position separation pushes bodies apart.
+    for (size_t i = 0; i < bodies.size(); ++i) {
+        for (size_t j = i + 1; j < bodies.size(); ++j) {
+            RobotBody& a = bodies[i];
+            RobotBody& b = bodies[j];
+            if (!a.dashing && !b.dashing) continue;
+            if (a.pos->y >= b.pos->y + b.topHeight - 0.15f ||
+                b.pos->y >= a.pos->y + a.topHeight - 0.15f) {
+                continue;
+            }
+            const float dx = b.pos->x - a.pos->x;
+            const float dz = b.pos->z - a.pos->z;
+            const float distSq = dx * dx + dz * dz;
+            const float contactDist = a.radius + b.radius + 0.22f;
+            if (distSq > contactDist * contactDist) continue;
+            const float dist = std::sqrt(std::max(distSq, 1e-8f));
+            const float nx = dx / dist;
+            const float nz = dz / dist;
+
+            const bool aRamsB = a.dashing && (a.dashDir.x * nx + a.dashDir.z * nz > 0.20f);
+            const bool bRamsA = b.dashing && (b.dashDir.x * (-nx) + b.dashDir.z * (-nz) > 0.20f);
+            if (aRamsB) applyDashImpact(a, b);
+            if (bRamsA) applyDashImpact(b, a);
+        }
+    }
+
+    // 3. Hard 2-pass iterative cylinder-vs-cylinder separation so robots NEVER walk
+    //    or clip through each other (Player <-> AI and AI <-> AI).
+    bool playerMoved = false;
+    for (int iter = 0; iter < 2; ++iter) {
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            for (size_t j = i + 1; j < bodies.size(); ++j) {
+                RobotBody& a = bodies[i];
+                RobotBody& b = bodies[j];
+                if (!damageSystem.isAlive(*a.entity) || !damageSystem.isAlive(*b.entity)) continue;
+                if (a.pos->y >= b.pos->y + b.topHeight - 0.15f ||
+                    b.pos->y >= a.pos->y + a.topHeight - 0.15f) {
+                    continue;
+                }
+                const float dx = b.pos->x - a.pos->x;
+                const float dz = b.pos->z - a.pos->z;
+                const float minDist = a.radius + b.radius;
+                const float distSq = dx * dx + dz * dz;
+                if (distSq >= minDist * minDist) continue;
+
+                float nx = 1.0f;
+                float nz = 0.0f;
+                float dist = 0.0f;
+                if (distSq > 1e-6f) {
+                    dist = std::sqrt(distSq);
+                    nx = dx / dist;
+                    nz = dz / dist;
+                }
+                const float overlap = (minDist - dist) + 0.01f;
+                const float invA = 1.0f / std::max(0.25f, a.mass);
+                const float invB = 1.0f / std::max(0.25f, b.mass);
+                const float sumInv = invA + invB;
+                const float pushA = overlap * (invA / sumInv);
+                const float pushB = overlap * (invB / sumInv);
+
+                a.pos->x -= nx * pushA;
+                a.pos->z -= nz * pushA;
+                b.pos->x += nx * pushB;
+                b.pos->z += nz * pushB;
+
+                (void)arena.collide(*a.pos, a.radius, a.topHeight);
+                repairBays.collide(*a.pos, a.radius, a.topHeight);
+                (void)arena.collide(*b.pos, b.radius, b.topHeight);
+                repairBays.collide(*b.pos, b.radius, b.topHeight);
+
+                a.rig->position = *a.pos;
+                b.rig->position = *b.pos;
+                if (a.playerPtr != nullptr || b.playerPtr != nullptr) {
+                    playerMoved = true;
+                }
+            }
+        }
+    }
+    if (playerMoved && !spectating_) {
+        cameraController.syncTransformAndAim();
+    }
+}
+
 

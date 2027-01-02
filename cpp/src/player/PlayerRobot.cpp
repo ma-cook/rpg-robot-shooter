@@ -99,7 +99,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
         dashRegenTimer_ =
             ((maxDashFuel_ - dashFuel_) / std::max(0.01f, maxDashFuel_)) * kDashCooldown;
     }
-    if (input.dashPressed() && !dashing_ && canDash() &&
+    if (input.dashPressed() && !dashing_ && !isStumbling() && canDash() &&
         dashFuel_ + 1e-4f >= dashPart_.energyCost) {
         const float mx = input.moveX();
         const float mz = input.moveZ();
@@ -151,7 +151,35 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     float pelvisTurnStep = 0.0f;
     float intendedSpeed = 0.0f;
     bool walkingBackward = false;
-    if (dashing_) {
+    const bool stumblingNow = stumbleTimer_ > 0.0f;
+    if (stumblingNow) {
+        stumbleTimer_ = std::max(0.0f, stumbleTimer_ - dt);
+        dashing_ = false;
+        turningAround_ = false;
+        position.x += stumbleVel_.x * dt;
+        position.z += stumbleVel_.z * dt;
+        const float damp = std::exp(-4.0f * dt);
+        stumbleVel_.x *= damp;
+        stumbleVel_.z *= damp;
+        intendedSpeed = std::hypot(stumbleVel_.x, stumbleVel_.z);
+        const float u = 1.0f - (stumbleTimer_ / std::max(0.05f, stumbleDuration_));
+        const float env = std::sin(PI * std::pow(std::clamp(u, 0.0f, 1.0f), 0.65f));
+        rig.stumblePitch = stumbleLocalPitch_ * env;
+        rig.stumbleRoll = stumbleLocalRoll_ * env;
+        if (stumbleTimer_ <= 0.0f) {
+            stumbleVel_ = Vector3{};
+            rig.stumblePitch = 0.0f;
+            rig.stumbleRoll = 0.0f;
+        }
+    } else if (std::fabs(rig.stumblePitch) > 1e-4f || std::fabs(rig.stumbleRoll) > 1e-4f) {
+        const float decay = std::exp(-14.0f * dt);
+        rig.stumblePitch *= decay;
+        rig.stumbleRoll *= decay;
+    }
+
+    if (stumblingNow) {
+        // Voluntary locomotion suppressed while staggering from a dash impact.
+    } else if (dashing_) {
         // Dash movement governed by equipped Dash Part (speed, max distance,
         // energy cost; Leg Circuits scales it; one or both destroyed legs dash
         // at half speed), bypassing crouch/aim walk modifiers.
@@ -243,7 +271,7 @@ void PlayerRobot::update(float dt, const InputManager& input, float aimYaw,
     // Ground-height gate: ramp sides and deck rails wall off moves that would
     // need to climb more than kMaxStepUp; retrying the axes separately keeps
     // the robot sliding along the wall instead of stopping dead.
-    if ((dashing_ || moving) && (highway_ != nullptr || arena_ != nullptr)) {
+    if ((stumblingNow || dashing_ || moving) && (highway_ != nullptr || arena_ != nullptr)) {
         const auto walled = [&](float x, float z) {
             bool blocked = false;
             if (highway_ != nullptr) {
@@ -809,6 +837,32 @@ float PlayerRobot::speedScale() const {
 float PlayerRobot::dashSpeedScale() const {
     const float walkScale = speedScale();
     return (walkScale > 0.0f) ? walkScale : robotMove::kNoLegDashSpeedScale;
+}
+
+void PlayerRobot::cancelDash() {
+    if (!dashing_) return;
+    dashing_ = false;
+    dashDistTraveled_ = 0.0f;
+    dashEnergySpent_ = 0.0f;
+    dashRegenTimer_ =
+        ((maxDashFuel_ - dashFuel_) / std::max(0.01f, maxDashFuel_)) * kDashCooldown;
+}
+
+void PlayerRobot::applyDashStumble(const Vector3& worldDir, float speed, float duration,
+                                   float localPitchRad, float localRollRad) {
+    cancelDash();
+    const float len = std::hypot(worldDir.x, worldDir.z);
+    if (len > 1e-4f) {
+        stumbleVel_ = Vector3{(worldDir.x / len) * speed, 0.0f, (worldDir.z / len) * speed};
+    } else {
+        stumbleVel_ = Vector3{};
+    }
+    stumbleDuration_ = std::max(0.15f, duration);
+    stumbleTimer_ = stumbleDuration_;
+    stumbleLocalPitch_ = localPitchRad;
+    stumbleLocalRoll_ = localRollRad;
+    rig.stumblePitch = localPitchRad * 0.65f;
+    rig.stumbleRoll = localRollRad * 0.65f;
 }
 
 float PlayerRobot::totalPartsHealth() const {

@@ -720,6 +720,9 @@ public:
     float swaggerBob = 0.0f;      // vertical offset (units, negative = dip)
     float swaggerAimYaw = 0.0f;   // aim-sway yaw (rad) for the camera/reticle
     float swaggerAimPitch = 0.0f; // aim-sway pitch (rad) for the camera/reticle
+    /** Impact stumble upper-body pitch (+X = lurch forward, -X = lurch back) & roll. */
+    float stumblePitch = 0.0f;
+    float stumbleRoll = 0.0f;
 
     // Destroyed limbs (index 0 = left/-X right-visual, 1 = right/+X left-visual).
     bool armDestroyed[2] = {false, false};

@@ -253,7 +253,8 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 }
             }
             player.setHighway(&highway);
-            propsBuildings.reserve(cityLayout.props.size());
+            propsBuildings.reserve(cityLayout.props.size() +
+                                   (cityLayout.skyBridges.empty() ? 0u : 1u));
             loadCursor_ = 0;
             loadStage_ = 4;
             if (!withinBudget()) return false;
@@ -266,6 +267,11 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                     arena.addBuildingPieces(propsBuildings.back().pieces, damageSystem);
                 }
                 if (!withinBudget()) return false;
+            }
+            if (!cityLayout.skyBridges.empty()) {
+                propsBuildings.push_back(
+                    makeSkyBridgesBuilding(cityLayout.skyBridges, damageSystem));
+                arena.addBuildingPieces(propsBuildings.back().pieces, damageSystem);
             }
             loadCursor_ = 0;
             loadStage_ = 5;

@@ -1157,6 +1157,8 @@ void Game::frame(float dt) {
             }
             if (gameOver) break;
         }
+        // Solid robot-vs-robot collision separation + directional dash-ram combat.
+        resolveRobotCollisionsAndDashRams(dt);
         if (companionAi_ != nullptr && companionAi_->hasReachedFactoryHome()) {
             dockCompanionAllyToFactory();
             salvageToast_ = "ALLY SR2 DOCKED AT FACTORY - READY FOR PART CHANGES";

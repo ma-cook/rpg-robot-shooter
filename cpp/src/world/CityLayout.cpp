@@ -105,8 +105,8 @@ CircularRoadSpec makeCentralCircularRoadSpec() {
     CircularRoadSpec c;
     c.enabled = true;
     c.center = Vector3{0.0f, 0.0f, 0.0f};
-    c.radius = 88.0f;      // r in [81.0, 95.0] encircling expanded 60x144 Central Complex
-    c.halfWidth = 7.0f;
+    c.radius = 89.5f;      // 4-lane roundabout (r in [79.5, 99.5]) encircling Central Complex
+    c.halfWidth = 10.0f;   // 20u full 4-lane circular carriageway (clears South ramp at z=-100)
     return c;
 }
 
@@ -464,33 +464,43 @@ void buildRoads(CityLayout& layout, bool withCentralPlaza) {
     };
 
     if (withCentralPlaza) {
-        // Larger circular ring road (r = 88u, halfW = 7u -> [81..95]) encircling
-        // the expanded 60x144 Central Complex + 4 cardinal avenues (N/E/S/W).
-        // South (-Z) avenue splits cleanly into East & West bypass lanes around
-        // the shifted South basement ramp trench (z in [-166, -100], x in [-8.5, +8.5]).
+        // 4-lane central roundabout (r = 89.5u, halfW = 10.0u -> [79.5..99.5])
+        // encircling the expanded Central Complex + 4-lane North/South highways,
+        // East/West avenues, and connecting side roads.
+        // South (-Z) 4-lane highway splits into twin 2-lane bypasses around the
+        // South basement ramp trench (z in [-166, -100], x in [-8.5, +8.5]).
         layout.circularRoad = makeCentralCircularRoadSpec();
-        addX(0.0f, 8.0f, -kHalf, -88.0f);       // East cardinal avenue
-        addX(0.0f, 8.0f, 88.0f, kHalf);         // West cardinal avenue
-        addZ(0.0f, 8.0f, 88.0f, kHalf);         // North cardinal avenue
-        addZ(-15.8f, 4.4f, -176.0f, -88.0f);    // East bypass lane alongside South ramp
-        addZ( 15.8f, 4.4f, -176.0f, -88.0f);    // West bypass lane alongside South ramp
-        addX(-174.0f, 5.5f, -20.2f, 20.2f);     // South merge connector past ramp mouth
+        addX(0.0f, 8.0f, -kHalf, -89.5f);       // East cardinal avenue
+        addX(0.0f, 8.0f, 89.5f, kHalf);         // West cardinal avenue
+        addZ(0.0f, 12.0f, 89.5f, kHalf);        // North 4-lane highway
+        addZ(-16.2f, 5.5f, -174.0f, -89.5f);    // East 2-lane bypass alongside South ramp
+        addZ( 16.2f, 5.5f, -174.0f, -89.5f);    // West 2-lane bypass alongside South ramp
+        addX(-172.0f, 6.5f, -21.7f, 21.7f);     // South merge apron past ramp mouth
         addZ(0.0f, 8.5f, -174.0f, -166.0f);     // Paved entry apron flush with South ramp mouth
-        addZ(0.0f, 8.0f, -kHalf, -174.0f);      // South cardinal avenue continuing past split
+        addZ(0.0f, 12.0f, -kHalf, -172.0f);     // South 4-lane highway continuing past split
+        // Side-road connectors tying the 4-lane roundabout into surrounding blocks.
+        addZ(-48.0f, 4.8f,  75.5f, 146.0f);
+        addZ( 48.0f, 4.8f,  75.5f, 146.0f);
+        addZ(-48.0f, 4.8f, -146.0f, -75.5f);
+        addZ( 48.0f, 4.8f, -146.0f, -75.5f);
+        addX(-48.0f, 4.8f, -210.0f, -75.5f);
+        addX(-48.0f, 4.8f,   75.5f, 210.0f);
+        addX( 48.0f, 4.8f, -210.0f, -75.5f);
+        addX( 48.0f, 4.8f,   75.5f, 210.0f);
     } else {
         // Standard cross avenues (used for tiled outer survival districts).
         addX(0.0f, 8.0f, -kHalf, kHalf);
         addZ(0.0f, 8.0f, -kHalf, kHalf);
     }
 
-    // Team spawn avenues & inner district ring (shifted outward around larger central ring).
+    // Team spawn avenues & inner district ring (shifted outward around 4-lane roundabout).
     if (withCentralPlaza) {
-        addX(-146.0f, 6.0f, -kHalf, -20.0f);
-        addX(-146.0f, 6.0f,  20.0f, kHalf);
+        addX(-146.0f, 6.0f, -kHalf, -21.5f);
+        addX(-146.0f, 6.0f,  21.5f, kHalf);
         addX( 146.0f, 6.0f, -kHalf, kHalf);
-        addX(-108.0f, 6.0f, -214.0f, -20.0f);
-        addX(-108.0f, 6.0f,  20.0f,  214.0f);
-        addX( 108.0f, 6.0f, -214.0f, 214.0f);
+        addX(-114.0f, 6.0f, -214.0f, -21.5f);
+        addX(-114.0f, 6.0f,  21.5f,  214.0f);
+        addX( 114.0f, 6.0f, -214.0f, 214.0f);
         addZ(-210.0f, 6.0f, -146.0f, 146.0f);
         addZ( 210.0f, 6.0f, -146.0f, 146.0f);
     } else {
@@ -1336,9 +1346,9 @@ BasementSpec makeCentralBasementSpec() {
 std::vector<RepairBaySpec> makeCityRepairBays(const BasementSpec& basement,
                                               bool initiallyDamaged) {
     return {
-        RepairBaySpec{Vector3{26.0f, 0.0f, 128.0f}, PI * 0.5f, initiallyDamaged,
+        RepairBaySpec{Vector3{34.0f, 0.0f, 128.0f}, PI * 0.5f, initiallyDamaged,
                       "North Repair Bay"},
-        RepairBaySpec{Vector3{32.0f, 0.0f, -130.0f}, PI * 0.5f, initiallyDamaged,
+        RepairBaySpec{Vector3{34.0f, 0.0f, -130.0f}, PI * 0.5f, initiallyDamaged,
                       "South Repair Bay"},
         // Basement Repair Bay starts fully repaired and operational for the player.
         RepairBaySpec{Vector3{-76.0f, basement.floorY, -36.0f}, 0.0f, /*initiallyDamaged=*/false,
@@ -1451,7 +1461,8 @@ void assignBuildingWallDebrisPiles(std::vector<BuildingSpec>& buildings) {
     // between the 1st and 3rd floor (1.0 .. 3.0 floors).
     int eligibleCount = 0;
     for (BuildingSpec& b : buildings) {
-        if (b.isLandmark || b.decay == BuildingDecay::TotalRuin) {
+        if (b.isLandmark || b.decay == BuildingDecay::TotalRuin ||
+            std::fabs(b.leanRoll) > 0.01f) {
             b.wallDebrisHeightFloors = 0.0f;
             continue;
         }
@@ -1584,25 +1595,6 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         ramp.arcLength *= 2.0f;
         ramp.segments *= 2;
     }
-    // Extend all 4 diagonal corner spurs (NW, NE, SE, SW) all the way to the
-    // outer edges of the expanded survival/skirmish map (East Wasteland edge,
-    // West Wasteland edge, South plateau wall, and North Canyon cliff rim).
-    layout.highway.spurs = makeCornerHighwaySpurs(
-        layout.highway,
-        -layout.arenaSize * 0.5f - layout.eastExtension + 6.0f,
-         layout.arenaSize * 0.5f + layout.westExtension - 6.0f,
-        -layout.arenaSize * 0.5f - layout.southExtension + 6.0f,
-         620.0f);  // right at North Frontier canyon south cliff rim (632)
-
-    layout.railway.enabled = true;
-    layout.railway.z = -265.0f;
-    layout.railway.xMin = -layout.arenaSize * 0.5f - layout.eastExtension + 2.0f;
-    layout.railway.xMax = layout.arenaSize * 0.5f + layout.westExtension - 2.0f;
-    layout.railway.deckTop = 22.8f;
-    layout.railway.deckBottom = 20.4f;
-    layout.railway.width = 14.0f;
-    layout.railway.pierSpacing = 48.0f;
-
     layout.northFrontier.enabled = true;
     layout.northFrontier.southRimZ = 632.0f;
     layout.northFrontier.northRimZ = 768.0f;
@@ -1614,6 +1606,41 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     layout.northFrontier.tunnelPortalZ = 828.0f;
     layout.northFrontier.tunnelHalfWidth = 12.0f;
     layout.northFrontier.tunnelHeight = 18.0f;
+
+    // Extend all 4 diagonal corner spurs (NW, NE, SE, SW):
+    //   - SE & SW run to the outer map boundary walls with collapsed ends.
+    //   - NW & NE extend NORTH across the deep North Frontier canyon via
+    //     half-destroyed cable-stayed bridges with missing spans and continue
+    //     into blocked-off mountain tunnels at z = tunnelPortalZ (828)!
+    layout.highway.spurs = makeCornerHighwaySpurs(
+        layout.highway,
+        -layout.arenaSize * 0.5f - layout.eastExtension + 6.0f,
+         layout.arenaSize * 0.5f + layout.westExtension - 6.0f,
+        -layout.arenaSize * 0.5f - layout.southExtension + 6.0f,
+         layout.northFrontier.tunnelPortalZ);
+    for (HighwaySpurSpec& s : layout.highway.spurs) {
+        if (s.dirZ > 0.1f) {
+            s.crossesNorthCanyon = true;
+            s.canyonSouthRimZ = layout.northFrontier.southRimZ;
+            s.canyonNorthRimZ = layout.northFrontier.northRimZ;
+            s.canyonFloorY = layout.northFrontier.canyonFloorY;
+            NorthFrontierSpec::MountainTunnelSpec mt{};
+            mt.portalPos = Vector3{s.end.x, layout.highway.deckTop, s.end.z};
+            mt.yaw = std::atan2(s.dirX, s.dirZ);
+            mt.halfWidth = s.width * 0.5f + 1.5f;
+            mt.height = 16.5f;
+            layout.northFrontier.highwayTunnels.push_back(mt);
+        }
+    }
+
+    layout.railway.enabled = true;
+    layout.railway.z = -265.0f;
+    layout.railway.xMin = -layout.arenaSize * 0.5f - layout.eastExtension + 2.0f;
+    layout.railway.xMax = layout.arenaSize * 0.5f + layout.westExtension - 2.0f;
+    layout.railway.deckTop = 22.8f;
+    layout.railway.deckBottom = 20.4f;
+    layout.railway.width = 14.0f;
+    layout.railway.pierSpacing = 48.0f;
 
     // 2. Build base quadrant template (without central landmark — only ONE
     //    colossal 10-story tower stands at the true center (0, 0) of the map).
@@ -1635,8 +1662,9 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         addBlock(district, outerCenters[b][0], outerCenters[b][1], 4 + b, distIdx);
     }
 
-    // 3. Larger circular ring road (r = 88u, [81..95]) around the expanded Central Complex
-    //    + 4 cardinal N/E/S/W avenues + split bypass lanes around the shifted SOUTH basement ramp (z in [-166, -100]).
+    // 3. 4-lane central roundabout (r = 89.5u, halfW = 10u -> [79.5..99.5]) around
+    //    the expanded Central Complex + 4-lane North & South Highways (halfW = 12u, 24u wide)
+    //    + East/West avenues + twin 2-lane bypasses around the South basement ramp (z in [-166, -100]).
     layout.circularRoad = makeCentralCircularRoadSpec();
     const auto addRoad = [&](float cx, float cz, float hx, float hz) {
         CityRoad r;
@@ -1645,16 +1673,18 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
         r.yaw = 0.0f;
         layout.roads.push_back(r);
     };
-    addRoad(0.0f,   344.0f, 8.0f, 256.0f);  // North cardinal avenue (+88 .. +600)
-    addRoad(-344.0f,  0.0f, 256.0f, 8.0f);  // East cardinal avenue  (-88 .. -600)
-    addRoad( 344.0f,  0.0f, 256.0f, 8.0f);  // West cardinal avenue  (+88 .. +600)
-    // Split South (-Z) cardinal avenue cleanly into East & West bypass lanes around
-    // the shifted South basement ramp trench (z in [-166, -100], x in [-8.5, +8.5]).
-    addRoad(-15.8f, -132.0f, 4.4f, 44.0f);  // East bypass lane alongside South ramp (-176..-88)
-    addRoad( 15.8f, -132.0f, 4.4f, 44.0f);  // West bypass lane alongside South ramp (-176..-88)
-    addRoad(  0.0f, -174.0f, 20.2f, 5.5f);  // South merge connector past ramp mouth
+    addRoad(0.0f,   344.5f, 12.0f, 255.5f); // North 4-lane highway (+89 .. +600)
+    addRoad(-344.5f,  0.0f, 255.5f, 8.0f);  // East cardinal avenue  (-89 .. -600)
+    addRoad( 344.5f,  0.0f, 255.5f, 8.0f);  // West cardinal avenue  (+89 .. +600)
+    // Split South (-Z) 4-lane highway into twin 2-lane bypasses around the South
+    // basement ramp trench (z in [-166, -100], x in [-8.5, +8.5]).
+    addRoad(-16.2f, -131.5f, 5.5f, 42.5f);  // East 2-lane bypass alongside South ramp (-174..-89)
+    addRoad( 16.2f, -131.5f, 5.5f, 42.5f);  // West 2-lane bypass alongside South ramp (-174..-89)
+    addRoad(  0.0f, -172.0f, 21.7f, 6.5f);  // South merge connector past ramp mouth
     addRoad(  0.0f, -170.0f, 8.5f, 4.0f);   // Paved entry apron flush with ramp mouth (-174..-166)
-    addRoad(  0.0f, -387.0f, 8.0f, 213.0f); // South avenue continuing from z=-174 to -600
+    addRoad(  0.0f, -386.0f, 12.0f, 214.0f);// South 4-lane highway from z=-172 to -600
+    // Cross-street bridging the South highway skyscraper blocks at z = -502.
+    addRoad(  0.0f, -502.0f, 86.0f, 6.0f);
 
     for (const float offsetZ : {-300.0f, 300.0f}) {
         for (const float offsetX : {-300.0f, 300.0f}) {
@@ -1663,7 +1693,7 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
                 const float wx = road.center.x + offsetX;
                 const float wz = road.center.z + offsetZ;
                 if (road.half.x > 100.0f && std::fabs(wz) < 12.0f) continue;
-                if (road.half.z > 100.0f && std::fabs(wx) < 12.0f) continue;
+                if (road.half.z > 100.0f && std::fabs(wx) < 16.0f) continue;
                 road.center = Vector3Add(road.center, offset);
                 // Trim east-west cross streets cleanly at the widened bypass lanes
                 // around the shifted South basement ramp island [-12.0..+12.0] x [-180..-88].
@@ -1671,30 +1701,32 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
                     road.center.z - road.half.z < -88.0f) {
                     float xMin = road.center.x - road.half.x;
                     float xMax = road.center.x + road.half.x;
-                    if (offsetX < 0.0f && xMax > -11.4f) {
-                        xMax = -11.4f;
-                    } else if (offsetX > 0.0f && xMin < 11.4f) {
-                        xMin = 11.4f;
+                    if (offsetX < 0.0f && xMax > -10.7f) {
+                        xMax = -10.7f;
+                    } else if (offsetX > 0.0f && xMin < 10.7f) {
+                        xMin = 10.7f;
                     }
                     if (xMax - xMin < 2.0f) continue;
                     road.center.x = (xMin + xMax) * 0.5f;
                     road.half.x = (xMax - xMin) * 0.5f;
                 }
-                // Trim any quadrant cross street that would poke inside the enlarged circular ring road (r <= 95).
-                if (std::fabs(road.center.x) < 96.0f && road.half.z > road.half.x) {
+                // Trim quadrant side streets flush into the 4-lane central roundabout
+                // centerline (r = 89.5u) so side roads (x = +/-48, z = +/-48) connect cleanly!
+                const float rConn = layout.circularRoad.radius;
+                if (std::fabs(road.center.x) < rConn - 2.0f && road.half.z > road.half.x) {
                     float zMin = road.center.z - road.half.z;
                     float zMax = road.center.z + road.half.z;
-                    const float ringCut = std::sqrt(std::max(0.0f, 96.0f * 96.0f - road.center.x * road.center.x));
+                    const float ringCut = std::sqrt(std::max(0.0f, rConn * rConn - road.center.x * road.center.x));
                     if (offsetZ < 0.0f && zMax > -ringCut) zMax = -ringCut;
                     if (offsetZ > 0.0f && zMin <  ringCut) zMin =  ringCut;
                     if (zMax - zMin < 2.0f) continue;
                     road.center.z = (zMin + zMax) * 0.5f;
                     road.half.z = (zMax - zMin) * 0.5f;
                 }
-                if (std::fabs(road.center.z) < 96.0f && road.half.x > road.half.z) {
+                if (std::fabs(road.center.z) < rConn - 2.0f && road.half.x > road.half.z) {
                     float xMin = road.center.x - road.half.x;
                     float xMax = road.center.x + road.half.x;
-                    const float ringCut = std::sqrt(std::max(0.0f, 96.0f * 96.0f - road.center.z * road.center.z));
+                    const float ringCut = std::sqrt(std::max(0.0f, rConn * rConn - road.center.z * road.center.z));
                     if (offsetX < 0.0f && xMax > -ringCut) xMax = -ringCut;
                     if (offsetX > 0.0f && xMin <  ringCut) xMin =  ringCut;
                     if (xMax - xMin < 2.0f) continue;
@@ -1737,12 +1769,228 @@ CityLayout makeSurvivalCityLayout(bool southBaseRuined) {
     int infillIdx = static_cast<int>(layout.buildings.size());
     addInfillBuildings(layout, infillIdx, layout.highway, 0xB913u, 140);
 
-    // 6b. Make buildings around the enlarged central circular plaza futuristic
+    // 6b. Make buildings around the 4-lane central roundabout futuristic
     //     half-destroyed sleek skyscrapers (<= 14 floors) and fill mid-map pockets!
     styleAndPopulateCentralSkyscrapers(layout, infillIdx, layout.highway, 0xF823u,
                                        245.0f, 26);
     addMidMapFuturisticRuins(layout, infillIdx, layout.highway, 0xF899u,
                              235.0f, 320.0f, 16);
+
+    // 6c. Redesigned North & South 4-Lane Highway Skyscraper Corridors:
+    //     - Dense blocks of 8-20 story intact & half-destroyed general buildings
+    //       (kFloorHeight = 3.0u) flanking BOTH the North (+118..+290) and South
+    //       (-576..-204) 4-lane highways (front-row x = +/-25.5 & 2nd-row x = +/-65)
+    //     - Elevated architectural sky bridges spanning across the 4-lane highways
+    //       between opposing front-row skyscrapers
+    //     - One half-destroyed 20-story skyscraper on the South highway (z = -458)
+    //       and one on the North highway (z = +238) leaning dramatically across all
+    //       4 lanes and resting flush against a 20-story skyscraper on the opposite side!
+    {
+        // Clear random earlier buildings inside the dedicated North & South highway
+        // skyscraper block footprints so the curated urban blocks align cleanly
+        // without overlaps (keeping the Central Roundabout & Repair Bays untouched).
+        const auto inHighwaySkyscraperStrip = [](float x, float z) {
+            if (std::fabs(x) > 78.0f) return false;
+            const bool inNorthStrip = (z >= 114.0f && z <= 296.0f);
+            const bool inSouthUpper = (z >= -244.0f && z <= -198.0f);
+            const bool inSouthMain  = (z >= -584.0f && z <= -350.0f);
+            return inNorthStrip || inSouthUpper || inSouthMain;
+        };
+        layout.buildings.erase(
+            std::remove_if(layout.buildings.begin(), layout.buildings.end(),
+                           [&](const BuildingSpec& b) {
+                               if (b.isLandmark) return false;
+                               return inHighwaySkyscraperStrip(b.position.x, b.position.z);
+                           }),
+            layout.buildings.end());
+
+        int corrSeedIdx = 0;
+        const auto placeCorridorTower = [&](float x, float z, int floors, BuildingDecay decay,
+                                            BuildingStyle style, BuildingShape shape,
+                                            float scaleX, float scaleZ, float yaw,
+                                            float leanRoll = 0.0f, int leanHinge = 4) -> bool {
+            BuildingSpec spec;
+            spec.position = Vector3{x, 0.0f, z};
+            spec.yaw = yaw;
+            spec.shape = shape;
+            spec.variant = corrSeedIdx & 3;
+            spec.seed = 71000 + corrSeedIdx * 977;
+            spec.decay = decay;
+            spec.style = style;
+            spec.floorsOverride = floors;
+            spec.footprintScaleX = scaleX;
+            spec.footprintScaleZ = scaleZ;
+            spec.floorHeight = kFloorHeight;  // exact general building floor height (3.0u)
+            spec.leanRoll = leanRoll;
+            spec.leanHingeFloor = leanHinge;
+            ++corrSeedIdx;
+
+            if (buildingOverlapsHighway(spec, layout.highway, 3.2f)) return false;
+            if (layout.railway.enabled &&
+                buildingIntersectsRaisedRailway(spec, layout.railway, 3.2f)) {
+                return false;
+            }
+            if (buildingOverlapsRoads(spec, layout.roads, 2.4f, &layout.circularRoad)) {
+                return false;
+            }
+            if (buildingOverlapsOthers(spec, layout.buildings, 2.2f)) return false;
+            layout.buildings.push_back(spec);
+            return true;
+        };
+
+        const auto addBridgeAcross = [&](float z, int floorLevel, float width, bool damaged,
+                                         unsigned int seed) {
+            SkyBridgeSpec br;
+            const float deckY = 0.6f + static_cast<float>(floorLevel) * kFloorHeight;
+            br.start = Vector3{-18.4f, deckY, z};
+            br.end   = Vector3{ 18.4f, deckY, z};
+            br.width = width;
+            br.height = 4.2f;
+            br.damaged = damaged;
+            br.seed = seed;
+            layout.skyBridges.push_back(br);
+        };
+
+        struct RowSpec {
+            float z;
+            int eastFloors;
+            BuildingDecay eastDecay;
+            int westFloors;
+            BuildingDecay westDecay;
+            int eastBackFloors;
+            BuildingDecay eastBackDecay;
+            int westBackFloors;
+            BuildingDecay westBackDecay;
+            bool skipWestFront;
+        };
+
+        // --- NORTH 4-LANE HIGHWAY SKYSCRAPER BLOCKS (z in [+130 .. +268]) ---
+        // Leaning pair sits at z = +238 (West 20F half-destroyed tower leaning -X
+        // across all 4 lanes up against the East 20F intact skyscraper!).
+        const RowSpec northRows[] = {
+            // Block 1 (between 4-lane roundabout and z=+190 cross-avenue)
+            {130.0f, 12, BuildingDecay::Weathered,    0, BuildingDecay::None,
+                     14, BuildingDecay::TopFloorLost, 10, BuildingDecay::Weathered, true},  // West slot keeps North Repair Bay clear
+            {151.0f, 15, BuildingDecay::Weathered,   16, BuildingDecay::TopFloorLost,
+                     11, BuildingDecay::Weathered,   17, BuildingDecay::TopHalfLost, false},
+            {173.0f, 10, BuildingDecay::TopFloorLost, 13, BuildingDecay::Weathered,
+                     18, BuildingDecay::Weathered,    9, BuildingDecay::Weathered, false},
+            // Block 2 (between z=+190 cross-avenue and Oval Raised Highway at z=+300/+320)
+            {212.0f, 17, BuildingDecay::Weathered,   15, BuildingDecay::Weathered,
+                     14, BuildingDecay::TopFloorLost, 12, BuildingDecay::Weathered, false},
+            // z = +238 handled explicitly below as the iconic North Leaning Tower pair!
+            {268.0f, 14, BuildingDecay::TopFloorLost, 12, BuildingDecay::Weathered,
+                     19, BuildingDecay::Weathered,   16, BuildingDecay::TopHalfLost, false},
+        };
+
+        // --- SOUTH 4-LANE HIGHWAY SKYSCRAPER BLOCKS (z in [-572 .. -212]) ---
+        // Leaning pair sits at z = -458 (East 20F half-destroyed tower leaning +X
+        // across all 4 lanes up against the West 20F intact skyscraper!).
+        const RowSpec southRows[] = {
+            // Block 1 (between South basement ramp merge z=-172 & Raised Railway z=-265)
+            {-212.0f, 13, BuildingDecay::Weathered,   15, BuildingDecay::TopFloorLost,
+                      11, BuildingDecay::Weathered,   16, BuildingDecay::TopHalfLost, false},
+            {-234.0f, 10, BuildingDecay::TopFloorLost, 12, BuildingDecay::Weathered,
+                      14, BuildingDecay::Weathered,    9, BuildingDecay::Weathered, false},
+            // Block 2 (between Oval Raised Highway z=-320 & cross-avenue z=-410)
+            {-362.0f, 16, BuildingDecay::Weathered,   14, BuildingDecay::TopFloorLost,
+                      12, BuildingDecay::Weathered,   18, BuildingDecay::Weathered, false},
+            {-388.0f, 18, BuildingDecay::Weathered,   17, BuildingDecay::Weathered,
+                      15, BuildingDecay::TopFloorLost, 13, BuildingDecay::Weathered, false},
+            // Block 3 (between cross-avenue z=-410 & cross-avenue z=-502)
+            {-432.0f, 12, BuildingDecay::TopFloorLost, 15, BuildingDecay::Weathered,
+                      19, BuildingDecay::Weathered,   11, BuildingDecay::Weathered, false},
+            // z = -458 handled explicitly below as the iconic South Leaning Tower pair!
+            {-484.0f, 16, BuildingDecay::TopFloorLost, 11, BuildingDecay::Weathered,
+                      13, BuildingDecay::Weathered,   17, BuildingDecay::TopHalfLost, false},
+            // Block 4 (between cross-avenue z=-502 & South Base Front Gate apron z=-585)
+            {-524.0f, 15, BuildingDecay::Weathered,   18, BuildingDecay::TopFloorLost,
+                      12, BuildingDecay::Weathered,   14, BuildingDecay::Weathered, false},
+            {-550.0f, 13, BuildingDecay::TopFloorLost, 16, BuildingDecay::Weathered,
+                      20, BuildingDecay::Weathered,   10, BuildingDecay::Weathered, false},
+            {-572.0f,  8, BuildingDecay::Weathered,   10, BuildingDecay::TopFloorLost,
+                      11, BuildingDecay::Weathered,    9, BuildingDecay::Weathered, false},
+        };
+
+        const auto styleForIdx = [](int idx) {
+            const int m = idx % 3;
+            return (m == 0) ? BuildingStyle::Futuristic
+                            : ((m == 1) ? BuildingStyle::Hybrid : BuildingStyle::Classic);
+        };
+        const auto shapeForIdx = [](int idx) {
+            const int m = idx % 4;
+            if (m == 0) return BuildingShape::Square;
+            if (m == 1) return BuildingShape::Octagon;
+            if (m == 2) return BuildingShape::HalfSquareHalfOctagon;
+            return BuildingShape::Square;
+        };
+
+        const auto emitRow = [&](const RowSpec& r, int idx) {
+            const float sx = 1.12f + static_cast<float>(idx % 3) * 0.06f;
+            const float sz = 1.10f + static_cast<float>((idx + 1) % 3) * 0.06f;
+            // Front-row towers directly flanking the 4-lane highway (x = +/-25.5)
+            placeCorridorTower(-25.5f, r.z, r.eastFloors, r.eastDecay,
+                               styleForIdx(idx), shapeForIdx(idx), sx, sz, 0.0f);
+            if (!r.skipWestFront && r.westFloors > 0) {
+                placeCorridorTower(25.5f, r.z, r.westFloors, r.westDecay,
+                                   styleForIdx(idx + 1), shapeForIdx(idx + 2), sx, sz, 0.0f);
+            }
+            // Second-row block towers across the +/-48 side avenues (x = +/-65.5)
+            placeCorridorTower(-65.5f, r.z, r.eastBackFloors, r.eastBackDecay,
+                               styleForIdx(idx + 2), shapeForIdx(idx + 1), 1.15f, 1.12f, 0.0f);
+            placeCorridorTower(65.5f, r.z, r.westBackFloors, r.westBackDecay,
+                               styleForIdx(idx + 1), shapeForIdx(idx + 3), 1.15f, 1.12f, 0.0f);
+        };
+
+        int rowCounter = 0;
+        for (const RowSpec& r : northRows) emitRow(r, rowCounter++);
+        for (const RowSpec& r : southRows) emitRow(r, rowCounter++);
+
+        // --- ICONIC NORTH HIGHWAY LEANING SKYSCRAPER PAIR (z = +238) ---
+        // West 20-story half-destroyed skyscraper leans -X (leanRoll = +0.876 rad)
+        // across all 4 lanes of the North Highway and rests flush against the
+        // towering 20-story East intact skyscraper!
+        placeCorridorTower(-25.5f, 238.0f, 20, BuildingDecay::Weathered,
+                           BuildingStyle::Futuristic, BuildingShape::Square,
+                           1.25f, 1.25f, 0.0f, 0.0f, 4);
+        placeCorridorTower( 25.0f, 238.0f, 20, BuildingDecay::TopFloorLost,
+                           BuildingStyle::Hybrid, BuildingShape::Square,
+                           1.15f, 1.15f, 0.0f, +0.876f, 4);
+        placeCorridorTower(-65.5f, 238.0f, 16, BuildingDecay::TopHalfLost,
+                           BuildingStyle::Classic, BuildingShape::Octagon, 1.15f, 1.15f, 0.0f);
+        placeCorridorTower( 65.5f, 238.0f, 15, BuildingDecay::Weathered,
+                           BuildingStyle::Futuristic, BuildingShape::Square, 1.15f, 1.15f, 0.0f);
+
+        // --- ICONIC SOUTH HIGHWAY LEANING SKYSCRAPER PAIR (z = -458) ---
+        // East 20-story half-destroyed skyscraper leans +X (leanRoll = -0.876 rad)
+        // across all 4 lanes of the South Highway and rests flush against the
+        // towering 20-story West intact skyscraper!
+        placeCorridorTower(-25.0f, -458.0f, 20, BuildingDecay::TopFloorLost,
+                           BuildingStyle::Hybrid, BuildingShape::Square,
+                           1.15f, 1.15f, 0.0f, -0.876f, 4);
+        placeCorridorTower( 25.5f, -458.0f, 20, BuildingDecay::Weathered,
+                           BuildingStyle::Futuristic, BuildingShape::Square,
+                           1.25f, 1.25f, 0.0f, 0.0f, 4);
+        placeCorridorTower(-65.5f, -458.0f, 14, BuildingDecay::Weathered,
+                           BuildingStyle::Futuristic, BuildingShape::Square, 1.15f, 1.15f, 0.0f);
+        placeCorridorTower( 65.5f, -458.0f, 18, BuildingDecay::TopHalfLost,
+                           BuildingStyle::Classic, BuildingShape::Octagon, 1.15f, 1.15f, 0.0f);
+
+        // --- ARCHITECTURAL SKY BRIDGES CONNECTING OPPOSING HIGHWAY SKYSCRAPERS ---
+        // North 4-lane highway sky bridges (all >= 24u high, clearing Small/Medium/Large mechs!)
+        addBridgeAcross( 151.0f,  8, 7.6f, false, 0x5B01u);  // Floor 8 (y = 24.6u)
+        addBridgeAcross( 212.0f, 11, 8.2f, false, 0x5B02u);  // Floor 11 (y = 33.6u)
+        addBridgeAcross( 268.0f,  8, 7.2f, true,  0x5B03u);  // Floor 8 (y = 24.6u, battle-damaged)
+
+        // South 4-lane highway sky bridges (including a double-decker pair at z = -388!)
+        addBridgeAcross(-212.0f,  8, 7.6f, false, 0x5B04u);  // Floor 8 (y = 24.6u)
+        addBridgeAcross(-388.0f, 10, 8.2f, false, 0x5B05u);  // Floor 10 (y = 30.6u)
+        addBridgeAcross(-388.0f, 14, 7.0f, false, 0x5B06u);  // Floor 14 (y = 42.6u, upper twin span!)
+        addBridgeAcross(-432.0f,  8, 7.2f, true,  0x5B07u);  // Floor 8 (y = 24.6u, battle-damaged)
+        addBridgeAcross(-524.0f,  9, 7.8f, false, 0x5B08u);  // Floor 9 (y = 27.6u)
+
+        infillIdx = static_cast<int>(layout.buildings.size());
+    }
 
     // 7. Smooth brownish sand dunes (before props, which avoid hills).
     layout.hills = buildHills(layout.roads, layout.buildings, layout.arenaSize,

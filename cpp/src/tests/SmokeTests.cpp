@@ -7302,7 +7302,7 @@ bool runCombatSmokeTests() {
             cg.cityLayout.circularRoad.radius + cg.cityLayout.circularRoad.halfWidth;
         for (size_t i = 0; i < cg.buildings.size(); ++i) {
             const Building& b = cg.buildings[i];
-            if (b.plannedFloors > 14) maxFloorsRespected = false;
+            if (b.plannedFloors > 20) maxFloorsRespected = false;
             const float r = std::hypot(b.origin.x, b.origin.z);
             if (r < ringOuterClear) ringClearOfBuildings = false;
             if (r >= 98.0f && r <= 255.0f && b.style == BuildingStyle::Futuristic &&

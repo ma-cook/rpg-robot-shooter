@@ -2791,6 +2791,512 @@ bool runAiPanicSmokeTests() {
         TraceLog(LOG_INFO,
                  "sr3-new-game-smoke: cfg=%d stats=%d weapons=%d saveLoad=%d ok=%d",
                  cfgOk, statsOk, weaponsOk, saveLoadOk, sr3NewGameOk);
+
+        // 20. Solid robot-vs-robot collision (no walking through each other) +
+        //     directional dash-ram stumble & sectional damage (< rocket explosion damage).
+        bool robotCollisionAndDashRamOk = false;
+        if (sr3Game.aiRobots.size() >= 2) {
+            sr3Game.openingBreachActive_ = false;
+            AIRobot* victim = sr3Game.aiRobots[0].get();
+            AIRobot* otherAi = sr3Game.aiRobots[1].get();
+            victim->setStationaryGuard(true);
+            otherAi->setStationaryGuard(true);
+
+            // Open center-road spot clear of buildings/pillars.
+            const Vector3 arenaSpot{0.0f, 0.0f, -150.0f};
+            const float minPairDist = sr3Game.player.rig.build().radius + victim->build().radius;
+
+            // (a) Player walking straight into victim cannot walk through it; overlapping AIs separate.
+            sr3Game.player.position = Vector3{arenaSpot.x, 0.0f, arenaSpot.z - minPairDist - 1.5f};
+            sr3Game.player.yaw = 0.0f;
+            sr3Game.player.rig.position = sr3Game.player.position;
+            victim->position = arenaSpot;
+            victim->yaw = 0.0f;
+            victim->rig.position = arenaSpot;
+            otherAi->position = Vector3{arenaSpot.x + 18.0f, 0.0f, arenaSpot.z};
+            otherAi->rig.position = otherAi->position;
+
+            sr3Game.input.setMoveState(true, false, false, false);
+            sr3Game.input.setDashState(false, false);
+            float minSeenWalkDist = 1e9f;
+            for (int f = 0; f < 45; ++f) {
+                sr3Game.player.update(kSmokeDelta, sr3Game.input, 0.0f,
+                                      Vector3{arenaSpot.x, 3.0f, arenaSpot.z + 20.0f});
+                sr3Game.resolveRobotCollisionsAndDashRams(kSmokeDelta);
+                const float d = std::hypot(sr3Game.player.position.x - victim->position.x,
+                                           sr3Game.player.position.z - victim->position.z);
+                minSeenWalkDist = std::min(minSeenWalkDist, d);
+            }
+            sr3Game.input.setMoveState(false, false, false, false);
+            const bool walkBlockedOk = (minSeenWalkDist >= minPairDist - 0.08f);
+
+            // Overlapping AI <-> AI immediately push apart.
+            const float aiMinDist = victim->build().radius + otherAi->build().radius;
+            otherAi->position = Vector3{victim->position.x + 0.5f, 0.0f, victim->position.z};
+            sr3Game.resolveRobotCollisionsAndDashRams(kSmokeDelta);
+            const float aiSepDist = std::hypot(victim->position.x - otherAi->position.x,
+                                               victim->position.z - otherAi->position.z);
+            const bool aiNoOverlapOk = (aiSepDist >= aiMinDist - 0.08f);
+            otherAi->position = Vector3{arenaSpot.x + 60.0f, 0.0f, arenaSpot.z};
+            otherAi->rig.position = otherAi->position;
+
+            // Helper to run one directional dash-ram test against a fresh shield-down victim facing +Z.
+            struct RamResult {
+                Vector3 victimDelta{};
+                float partLoss[static_cast<int>(RobotPart::Count)]{};
+                float totalLoss = 0.0f;
+                bool stumbled = false;
+                float peakPitch = 0.0f;
+                float peakRoll = 0.0f;
+            };
+            auto runDashRam = [&](const Vector3& atkStart, float aimYaw) -> RamResult {
+                RamResult res{};
+                sr3Game.dashRamCooldowns_.clear();
+                victim->position = arenaSpot;
+                victim->yaw = 0.0f;  // facing +Z
+                victim->rig.position = arenaSpot;
+                victim->rig.yaw = 0.0f;
+                victim->shield = 0.0f;
+                victim->health = victim->maxHealth;
+                for (int p = 0; p < static_cast<int>(RobotPart::Count); ++p) {
+                    victim->parts[p].health = victim->parts[p].max;
+                    victim->parts[p].destroyed = false;
+                }
+                sr3Game.player.position = atkStart;
+                sr3Game.player.yaw = aimYaw;
+                sr3Game.player.rig.position = atkStart;
+                sr3Game.player.rig.yaw = aimYaw;
+                sr3Game.player.restoreMobilityFuel(sr3Game.player.maxJumpjetFuel(),
+                                                   sr3Game.player.maxDashFuel());
+                sr3Game.player.cancelDash();
+
+                float hpBefore[static_cast<int>(RobotPart::Count)]{};
+                for (int p = 0; p < static_cast<int>(RobotPart::Count); ++p) {
+                    hpBefore[p] = victim->parts[p].health;
+                }
+
+                sr3Game.input.setMoveState(true, false, false, false);
+                for (int f = 0; f < 34; ++f) {
+                    sr3Game.input.setDashState(f == 0, f < 16);
+                    sr3Game.player.update(kSmokeDelta, sr3Game.input, aimYaw,
+                                          Vector3{arenaSpot.x, 3.0f, arenaSpot.z});
+                    std::vector<AiTargetSnapshot> emptyTargets;
+                    victim->update(kSmokeDelta, emptyTargets);
+                    sr3Game.resolveRobotCollisionsAndDashRams(kSmokeDelta);
+                    if (victim->isStumbling()) res.stumbled = true;
+                    if (std::fabs(victim->rig.stumblePitch) > std::fabs(res.peakPitch)) {
+                        res.peakPitch = victim->rig.stumblePitch;
+                    }
+                    if (std::fabs(victim->rig.stumbleRoll) > std::fabs(res.peakRoll)) {
+                        res.peakRoll = victim->rig.stumbleRoll;
+                    }
+                }
+                sr3Game.input.setMoveState(false, false, false, false);
+                sr3Game.input.setDashState(false, false);
+
+                res.victimDelta = Vector3Subtract(victim->position, arenaSpot);
+                for (int p = 0; p < static_cast<int>(RobotPart::Count); ++p) {
+                    res.partLoss[p] = std::max(0.0f, hpBefore[p] - victim->parts[p].health);
+                    res.totalLoss += res.partLoss[p];
+                }
+                return res;
+            };
+
+            const float startGap = minPairDist + 2.8f;
+            // (b) Dash from BEHIND (-Z dashing +Z) -> stumble FORWARDS (+Z), ALL 6 parts damaged, < rocket dmg.
+            const RamResult backHit = runDashRam(
+                Vector3{arenaSpot.x, 0.0f, arenaSpot.z - startGap}, 0.0f);
+            bool backAll6 = true;
+            for (int p = 0; p < static_cast<int>(RobotPart::Count); ++p) {
+                if (backHit.partLoss[p] <= 0.5f) backAll6 = false;
+            }
+            const bool backOk = backHit.stumbled && backHit.victimDelta.z > 1.2f &&
+                                backHit.peakPitch > 0.08f && backAll6 &&
+                                backHit.totalLoss > 0.0f &&
+                                backHit.totalLoss < RocketSystem::kDirectDamage;
+
+            // (c) Dash from FRONT (+Z dashing -Z) -> stumble BACKWARDS (-Z), ALL 6 parts damaged, < rocket dmg.
+            const RamResult frontHit = runDashRam(
+                Vector3{arenaSpot.x, 0.0f, arenaSpot.z + startGap}, PI);
+            bool frontAll6 = true;
+            for (int p = 0; p < static_cast<int>(RobotPart::Count); ++p) {
+                if (frontHit.partLoss[p] <= 0.5f) frontAll6 = false;
+            }
+            const bool frontOk = frontHit.stumbled && frontHit.victimDelta.z < -1.2f &&
+                                 frontHit.peakPitch < -0.08f && frontAll6 &&
+                                 frontHit.totalLoss > 0.0f &&
+                                 frontHit.totalLoss < RocketSystem::kDirectDamage;
+
+            // (d) Dash from ArmL/LegL side (-X dashing +X) -> stumble +X, ONLY ArmL & LegL damaged.
+            const RamResult leftHit = runDashRam(
+                Vector3{arenaSpot.x - startGap, 0.0f, arenaSpot.z}, PI * 0.5f);
+            const bool leftSideOk =
+                leftHit.stumbled && leftHit.victimDelta.x > 1.2f &&
+                leftHit.peakRoll < -0.08f &&
+                leftHit.partLoss[static_cast<int>(RobotPart::ArmL)] > 1.0f &&
+                leftHit.partLoss[static_cast<int>(RobotPart::LegL)] > 1.0f &&
+                leftHit.partLoss[static_cast<int>(RobotPart::Torso)] < 1e-4f &&
+                leftHit.partLoss[static_cast<int>(RobotPart::Head)] < 1e-4f &&
+                leftHit.partLoss[static_cast<int>(RobotPart::ArmR)] < 1e-4f &&
+                leftHit.partLoss[static_cast<int>(RobotPart::LegR)] < 1e-4f &&
+                leftHit.totalLoss > 0.0f &&
+                leftHit.totalLoss < RocketSystem::kDirectDamage;
+
+            // (e) Dash from ArmR/LegR side (+X dashing -X) -> stumble -X, ONLY ArmR & LegR damaged.
+            const RamResult rightHit = runDashRam(
+                Vector3{arenaSpot.x + startGap, 0.0f, arenaSpot.z}, -PI * 0.5f);
+            const bool rightSideOk =
+                rightHit.stumbled && rightHit.victimDelta.x < -1.2f &&
+                rightHit.peakRoll > 0.08f &&
+                rightHit.partLoss[static_cast<int>(RobotPart::ArmR)] > 1.0f &&
+                rightHit.partLoss[static_cast<int>(RobotPart::LegR)] > 1.0f &&
+                rightHit.partLoss[static_cast<int>(RobotPart::Torso)] < 1e-4f &&
+                rightHit.partLoss[static_cast<int>(RobotPart::Head)] < 1e-4f &&
+                rightHit.partLoss[static_cast<int>(RobotPart::ArmL)] < 1e-4f &&
+                rightHit.partLoss[static_cast<int>(RobotPart::LegL)] < 1e-4f &&
+                rightHit.totalLoss > 0.0f &&
+                rightHit.totalLoss < RocketSystem::kDirectDamage;
+
+            robotCollisionAndDashRamOk =
+                walkBlockedOk && aiNoOverlapOk && backOk && frontOk &&
+                leftSideOk && rightSideOk;
+            TraceLog(LOG_INFO,
+                     "robot-collision-dash-ram-smoke: walk=%d aiSep=%d back=%d(dz=%.2f,dmg=%.1f) front=%d(dz=%.2f,dmg=%.1f) left=%d(dx=%.2f,dmg=%.1f) right=%d(dx=%.2f,dmg=%.1f) ok=%d",
+                     walkBlockedOk, aiNoOverlapOk,
+                     backOk, backHit.victimDelta.z, backHit.totalLoss,
+                     frontOk, frontHit.victimDelta.z, frontHit.totalLoss,
+                     leftSideOk, leftHit.victimDelta.x, leftHit.totalLoss,
+                     rightSideOk, rightHit.victimDelta.x, rightHit.totalLoss,
+                     robotCollisionAndDashRamOk);
+        }
+        sr3NewGameOk = sr3NewGameOk && robotCollisionAndDashRamOk;
+
+        // Detailed Basement Command & Monitor Room visual & console prompt verification.
+        {
+            const BasementSpec& b = sr3Game.cityLayout.basement;
+            if (b.enabled && b.hasCommandSideRoom) {
+                sr3Game.player.position = Vector3{108.0f, b.floorY, b.commandDoorCenterZ};
+                sr3Game.player.yaw = PI * 0.5f;
+                sr3Game.player.rig.position = sr3Game.player.position;
+                sr3Game.player.rig.yaw = sr3Game.player.yaw;
+                sr3Game.cameraController.firstPerson = true;
+                sr3Game.cameraController.yaw = PI * 0.5f;
+                sr3Game.cameraController.pitch = 0.04f;
+                sr3Game.cameraController.syncTransformAndAim();
+                sr3Game.frame(kSmokeDelta);
+                sr3Game.draw();
+                sr3Game.draw();
+                TakeScreenshot("smoke-basement-command-room.png");
+
+                // Closer angled view showcasing sloped control panels, backlit keys, faders & panoramic monitors.
+                sr3Game.player.position = Vector3{142.0f, b.floorY, b.commandDoorCenterZ - 14.0f};
+                sr3Game.player.yaw = PI * 0.34f;
+                sr3Game.player.rig.position = sr3Game.player.position;
+                sr3Game.player.rig.yaw = sr3Game.player.yaw;
+                sr3Game.cameraController.yaw = PI * 0.34f;
+                sr3Game.cameraController.pitch = -0.14f;
+                sr3Game.cameraController.syncTransformAndAim();
+                sr3Game.frame(kSmokeDelta);
+                sr3Game.draw();
+                sr3Game.draw();
+                TakeScreenshot("smoke-basement-command-closeup.png");
+            }
+        }
+
+        // 4-Lane Roundabout, North/South 4-Lane Highway Skyscraper Corridors (8-20F),
+        // Sky Bridges, and Leaning Half-Destroyed 20-Story Skyscrapers verification.
+        {
+            const CityLayout& cl = sr3Game.cityLayout;
+            const bool roundaboutOk =
+                cl.circularRoad.enabled &&
+                cl.circularRoad.halfWidth >= 9.5f &&
+                cl.circularRoad.radius >= 88.0f;
+            int southCorrCount = 0, northCorrCount = 0;
+            int southLeaning = 0, northLeaning = 0;
+            bool ringClear = true;
+            const float ringOut = cl.circularRoad.radius + cl.circularRoad.halfWidth;
+            for (const BuildingSpec& bs : cl.buildings) {
+                const float r = std::hypot(bs.position.x, bs.position.z);
+                if (r < ringOut) ringClear = false;
+                if (std::fabs(bs.position.x) <= 72.0f && bs.floorsOverride >= 8 &&
+                    bs.floorsOverride <= 20) {
+                    if (bs.position.z <= -200.0f && bs.position.z >= -580.0f) {
+                        ++southCorrCount;
+                        if (std::fabs(bs.leanRoll) > 0.5f) ++southLeaning;
+                    } else if (bs.position.z >= 120.0f && bs.position.z <= 290.0f) {
+                        ++northCorrCount;
+                        if (std::fabs(bs.leanRoll) > 0.5f) ++northLeaning;
+                    }
+                }
+            }
+            const bool skyBridgesOk = cl.skyBridges.size() >= 6;
+            // Confirm Large robot (14.8u tall) walks cleanly beneath both South & North
+            // leaning skyscrapers & sky bridges along x = 0!
+            Vector3 probeS{0.0f, 0.0f, -458.0f};
+            (void)sr3Game.arena.collide(probeS, 2.5f, 14.8f);
+            Vector3 probeN{0.0f, 0.0f, 238.0f};
+            (void)sr3Game.arena.collide(probeN, 2.5f, 14.8f);
+            const bool underpassClearOk =
+                std::fabs(probeS.x) < 0.25f && std::fabs(probeN.x) < 0.25f;
+
+            const bool highwayCorridorsOk =
+                roundaboutOk && ringClear && southCorrCount >= 24 && northCorrCount >= 16 &&
+                southLeaning >= 1 && northLeaning >= 1 && skyBridgesOk && underpassClearOk;
+            TraceLog(LOG_INFO,
+                     "highway-corridors-smoke: roundabout=%d ringClear=%d southBlds=%d(lean=%d) northBlds=%d(lean=%d) bridges=%zu underpass=%d ok=%d",
+                     roundaboutOk, ringClear, southCorrCount, southLeaning,
+                     northCorrCount, northLeaning, cl.skyBridges.size(),
+                     underpassClearOk, highwayCorridorsOk);
+            sr3NewGameOk = sr3NewGameOk && highwayCorridorsOk;
+
+            // Visual captures (bright daylight point fills so architecture reads crisply)
+            sr3Game.lighting.registerPointLight(
+                Vector3{0.0f, 110.0f, -430.0f}, Vector3{0.92f, 0.94f, 1.0f},
+                14.0f, 460.0f, false, 0, true);
+            sr3Game.lighting.registerPointLight(
+                Vector3{0.0f, 110.0f, 220.0f}, Vector3{0.92f, 0.94f, 1.0f},
+                14.0f, 460.0f, false, 0, true);
+            sr3Game.lighting.registerPointLight(
+                Vector3{80.0f, 120.0f, -90.0f}, Vector3{0.92f, 0.94f, 1.0f},
+                14.0f, 460.0f, false, 0, true);
+            sr3Game.lighting.update(kSmokeDelta);
+
+            // 1. South 4-lane highway looking south down skyscraper canyon, sky bridges & leaning tower
+            sr3Game.cameraController.firstPerson = false;
+            sr3Game.camera.position = Vector3{0.0f, 14.0f, -352.0f};
+            sr3Game.camera.target   = Vector3{0.0f, 24.0f, -475.0f};
+            sr3Game.draw();
+            sr3Game.draw();
+            TakeScreenshot("smoke-south-highway-corridor.png");
+
+            // 2. North 4-lane highway looking north down skyscraper canyon, sky bridges & leaning tower
+            sr3Game.camera.position = Vector3{0.0f, 14.0f, 134.0f};
+            sr3Game.camera.target   = Vector3{0.0f, 24.0f, 248.0f};
+            sr3Game.draw();
+            sr3Game.draw();
+            TakeScreenshot("smoke-north-highway-corridor.png");
+
+            // 3. Elevated view of the 4-lane Central Roundabout & connecting N/S highways + side roads
+            sr3Game.camera.position = Vector3{125.0f, 118.0f, -135.0f};
+            sr3Game.camera.target   = Vector3{0.0f, 8.0f, 10.0f};
+            sr3Game.draw();
+            sr3Game.draw();
+            TakeScreenshot("smoke-roundabout-4lane.png");
+
+            // 4. Close-up Front & Rear Lineup of Detailed SR1, SR2, and SR3 Robots!
+            {
+                const float lineY = sr3Game.cityLayout.basement.floorY;
+                const float lineZ = 18.0f;
+                const Vector3 pSr1{-6.4f, lineY, lineZ};
+                const Vector3 pSr2{ 0.0f, lineY, lineZ};
+                const Vector3 pSr3{ 6.8f, lineY, lineZ};
+
+                RobotRig rigSr1(scoutSR1Build());
+                RobotRig rigSr2(standardBuild());
+                RobotRig rigSr3(smallSR3Build());
+                RobotRig* rigs[3] = {&rigSr1, &rigSr2, &rigSr3};
+                const Vector3 pos[3] = {pSr1, pSr2, pSr3};
+                for (int i = 0; i < 3; ++i) {
+                    rigs[i]->setShader(sr3Game.lighting.getShader());
+                    rigs[i]->setMetalTexture(sr3Game.lighting.robotMetalTexture(),
+                                             &sr3Game.lighting.robotMetalNormalTexture());
+                    rigs[i]->setWeaponTexture(sr3Game.lighting.weaponMetalTexture(),
+                                              &sr3Game.lighting.weaponMetalNormalTexture());
+                    rigs[i]->setVisorColor(i == 0 ? Color{255, 198, 72, 255}
+                                                  : (i == 1 ? Color{72, 224, 255, 255}
+                                                            : Color{255, 96, 68, 255}));
+                    rigs[i]->position = pos[i];
+                    rigs[i]->yaw = 0.0f;
+                    rigs[i]->pelvisYaw = 0.0f;
+                    rigs[i]->aimArms(0.04f, 0.35f);
+                }
+                const int kl1 = sr3Game.lighting.registerPointLight(
+                    Vector3{0.0f, lineY + 10.5f, lineZ + 11.5f},
+                    Vector3{0.96f, 0.97f, 1.0f}, 9.5f, 44.0f, false, 0, true);
+                const int kl2 = sr3Game.lighting.registerPointLight(
+                    Vector3{-9.0f, lineY + 7.5f, lineZ - 11.0f},
+                    Vector3{0.90f, 0.94f, 1.0f}, 8.5f, 44.0f, false, 0, true);
+                const int kl3 = sr3Game.lighting.registerPointLight(
+                    Vector3{9.0f, lineY + 7.5f, lineZ - 11.0f},
+                    Vector3{0.96f, 0.92f, 0.88f}, 8.5f, 44.0f, false, 0, true);
+                sr3Game.lighting.update(kSmokeDelta);
+
+                const auto renderLineup = [&](const Vector3& camPos, const Vector3& camTgt,
+                                              const char* outPng) {
+                    Camera3D lCam{};
+                    lCam.position = camPos;
+                    lCam.target = camTgt;
+                    lCam.up = Vector3{0.0f, 1.0f, 0.0f};
+                    lCam.fovy = 38.0f;
+                    lCam.projection = CAMERA_PERSPECTIVE;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        BeginDrawing();
+                        ClearBackground(Color{10, 14, 21, 255});
+                        BeginMode3D(lCam);
+                        sr3Game.lighting.beginLighting(lCam, nullptr,
+                                                       GetScreenWidth(), GetScreenHeight(), false);
+                        sr3Game.lighting.bindRobotMetalMaterial(0.84f, 0.28f, true);
+                        for (int i = 0; i < 3; ++i) {
+                            rigs[i]->draw(RigLod::Full);
+                        }
+                        sr3Game.lighting.clearNormalMap();
+                        sr3Game.lighting.endLighting();
+                        EndMode3D();
+                        DrawText("SR1 RECON", 330, 36, 22, Color{244, 184, 72, 255});
+                        DrawText("SR2 STANDARD", 865, 36, 22, Color{84, 206, 255, 255});
+                        DrawText("SR3 HEAVY SIEGE", 1385, 36, 22, Color{248, 114, 76, 255});
+                        EndDrawing();
+                    }
+                    TakeScreenshot(outPng);
+                };
+
+                renderLineup(Vector3{0.4f, lineY + 4.2f, lineZ + 18.8f},
+                             Vector3{0.2f, lineY + 3.4f, lineZ},
+                             "smoke-sr1-sr2-sr3-front.png");
+                renderLineup(Vector3{0.4f, lineY + 4.6f, lineZ - 18.8f},
+                             Vector3{0.2f, lineY + 3.4f, lineZ},
+                             "smoke-sr1-sr2-sr3-back.png");
+
+                if (kl1 >= 0) sr3Game.lighting.unregisterPointLight(kl1);
+                if (kl2 >= 0) sr3Game.lighting.unregisterPointLight(kl2);
+                if (kl3 >= 0) sr3Game.lighting.unregisterPointLight(kl3);
+            }
+
+            // 5. North Raised Highway Half-Destroyed Canyon Bridges & Blocked Mountain Tunnels!
+            {
+                const CityLayout& cl = sr3Game.cityLayout;
+                const NorthFrontierSpec& nf = cl.northFrontier;
+                int canyonSpurs = 0;
+                bool decksAndGapsOk = true;
+                bool tunnelsBlockedOk = (nf.highwayTunnels.size() == 2);
+                for (const HighwaySpurSpec& sp : cl.highway.spurs) {
+                    if (!sp.crossesNorthCanyon) continue;
+                    ++canyonSpurs;
+                    const float dx = sp.end.x - sp.start.x;
+                    const float dz = sp.end.z - sp.start.z;
+                    const float len = std::hypot(dx, dz);
+                    const float ux = dx / len;
+                    const float uz = dz / len;
+                    const float dSouth = (sp.canyonSouthRimZ - sp.start.z) / uz;
+                    const float dNorth = (sp.canyonNorthRimZ - sp.start.z) / uz;
+                    const float cSpan = dNorth - dSouth;
+                    const auto sampleAt = [&](float d) {
+                        return Vector3{sp.start.x + ux * d, 9.6f, sp.start.z + uz * d};
+                    };
+                    // Surviving deck spans: South approach, Mid-canyon island, North approach.
+                    const float hSouth = sr3Game.highway.groundHeight(sampleAt(dSouth + cSpan * 0.10f), 9.6f, 0.5f);
+                    const float hMid   = sr3Game.highway.groundHeight(sampleAt(dSouth + cSpan * 0.54f), 9.6f, 0.5f);
+                    const float hNorth = sr3Game.highway.groundHeight(sampleAt(dNorth + 24.0f), 9.6f, 0.5f);
+                    // Missing spans: NO highway deck (groundHeight == 0 -> drops to -42u canyon floor!).
+                    const Vector3 g1Pos = sampleAt(dSouth + cSpan * 0.32f);
+                    const Vector3 g2Pos = sampleAt(dSouth + cSpan * 0.75f);
+                    const float hGap1 = sr3Game.highway.groundHeight(g1Pos, 9.6f, 0.5f);
+                    const float hGap2 = sr3Game.highway.groundHeight(g2Pos, 9.6f, 0.5f);
+                    const float drop1 = sr3Game.northFrontier.groundHeight(g1Pos, 9.6f, 0.5f);
+                    const float drop2 = sr3Game.northFrontier.groundHeight(g2Pos, 9.6f, 0.5f);
+                    if (std::fabs(hSouth - 9.6f) > 0.25f || std::fabs(hMid - 9.6f) > 0.25f ||
+                        std::fabs(hNorth - 9.6f) > 0.25f ||
+                        hGap1 > 0.1f || hGap2 > 0.1f ||
+                        drop1 > -38.0f || drop2 > -38.0f) {
+                        decksAndGapsOk = false;
+                    }
+                }
+                for (const auto& ht : nf.highwayTunnels) {
+                    const float fx = std::sin(ht.yaw), fz = std::cos(ht.yaw);
+                    Vector3 probe{ht.portalPos.x + fx * 2.0f, ht.portalPos.y + 1.0f,
+                                  ht.portalPos.z + fz * 2.0f};
+                    sr3Game.northFrontier.collide(probe, 2.0f, 7.0f);
+                    const float pushedDist =
+                        (probe.x - ht.portalPos.x) * fx + (probe.z - ht.portalPos.z) * fz;
+                    float rHit = 0.0f;
+                    const bool rayBlocked = sr3Game.northFrontier.rayHit(
+                        Ray{Vector3{ht.portalPos.x - fx * 28.0f, ht.portalPos.y + 4.0f,
+                                    ht.portalPos.z - fz * 28.0f},
+                            Vector3{fx, 0.0f, fz}},
+                        40.0f, rHit);
+                    if (pushedDist > -1.0f || !rayBlocked) tunnelsBlockedOk = false;
+                }
+                const bool canyonBridgesOk =
+                    (canyonSpurs == 2) && decksAndGapsOk && tunnelsBlockedOk;
+                TraceLog(LOG_INFO,
+                         "north-canyon-highway-bridges-smoke: spurs=%d decksAndGaps=%d tunnelsBlocked=%d ok=%d",
+                         canyonSpurs, decksAndGapsOk, tunnelsBlockedOk, canyonBridgesOk);
+                sr3NewGameOk = sr3NewGameOk && canyonBridgesOk;
+
+                // Move player above ground near NW canyon bridge so outdoor lighting is active,
+                // clear stale basement HUD prompt, and reveal both canyon bridges on World Map!
+                if (!nf.highwayTunnels.empty()) {
+                    const auto& nwTun = nf.highwayTunnels[0];
+                    const float fx = std::sin(nwTun.yaw), fz = std::cos(nwTun.yaw);
+                    const float rx = std::cos(nwTun.yaw), rz = -std::sin(nwTun.yaw);
+                    sr3Game.player.position = Vector3{
+                        nwTun.portalPos.x - fx * 255.0f, 9.6f,
+                        nwTun.portalPos.z - fz * 255.0f};
+                    sr3Game.player.rig.position = sr3Game.player.position;
+                    sr3Game.frame(kSmokeDelta);
+
+                    // Reveal both NW & NE raised highway spurs, canyon bridges, and mountain tunnels.
+                    for (const HighwaySpurSpec& sp : cl.highway.spurs) {
+                        for (int k = 0; k <= 6; ++k) {
+                            const float t = static_cast<float>(k) / 6.0f;
+                            sr3Game.worldMap.revealAround(Vector3{
+                                sp.start.x + (sp.end.x - sp.start.x) * t, 0.0f,
+                                sp.start.z + (sp.end.z - sp.start.z) * t});
+                        }
+                    }
+
+                    const int bl1 = sr3Game.lighting.registerPointLight(
+                        Vector3{nwTun.portalPos.x - fx * 205.0f + rx * 42.0f, 54.0f,
+                                nwTun.portalPos.z - fz * 205.0f + rz * 42.0f},
+                        Vector3{0.84f, 0.92f, 1.0f}, 24.0f, 260.0f, false, 0, true);
+                    const int bl2 = sr3Game.lighting.registerPointLight(
+                        Vector3{nwTun.portalPos.x - fx * 115.0f - rx * 32.0f, 50.0f,
+                                nwTun.portalPos.z - fz * 115.0f - rz * 32.0f},
+                        Vector3{0.96f, 0.90f, 0.84f}, 22.0f, 260.0f, false, 0, true);
+                    const int bl3 = sr3Game.lighting.registerPointLight(
+                        Vector3{nwTun.portalPos.x - fx * 28.0f, 34.0f,
+                                nwTun.portalPos.z - fz * 28.0f},
+                        Vector3{1.0f, 0.78f, 0.68f}, 18.0f, 180.0f, false, 0, true);
+                    sr3Game.lighting.update(kSmokeDelta);
+                    sr3Game.cameraController.firstPerson = false;
+
+                    // (a) Dramatic elevated 3/4 view of the NW half-destroyed canyon bridge,
+                    //     twin cable-stayed pylons, both missing spans & mountain tunnel beyond!
+                    sr3Game.camera.position = Vector3{
+                        nwTun.portalPos.x - fx * 285.0f + rx * 86.0f, 56.0f,
+                        nwTun.portalPos.z - fz * 285.0f + rz * 86.0f};
+                    sr3Game.camera.target = Vector3{
+                        nwTun.portalPos.x - fx * 125.0f, 22.0f,
+                        nwTun.portalPos.z - fz * 125.0f};
+                    sr3Game.draw();
+                    sr3Game.draw();
+                    TakeScreenshot("smoke-nw-canyon-bridge.png");
+
+                    // (b) Close-up on the elevated NW highway viaduct approaching the
+                    //     blocked-off mountain tunnel portal, blast doors & collapsed rockfall!
+                    sr3Game.camera.position = Vector3{
+                        nwTun.portalPos.x - fx * 48.0f + rx * 6.0f, 18.5f,
+                        nwTun.portalPos.z - fz * 48.0f + rz * 6.0f};
+                    sr3Game.camera.target = Vector3{
+                        nwTun.portalPos.x + fx * 6.0f, 16.5f,
+                        nwTun.portalPos.z + fz * 6.0f};
+                    sr3Game.draw();
+                    sr3Game.draw();
+                    TakeScreenshot("smoke-nw-mountain-tunnel.png");
+
+                    // (c) World Map showing BOTH NW & NE half-destroyed canyon bridges & tunnels!
+                    sr3Game.worldMap.setOpen(true);
+                    sr3Game.draw();
+                    sr3Game.draw();
+                    TakeScreenshot("smoke-world-map-canyon-bridges.png");
+                    sr3Game.worldMap.setOpen(false);
+
+                    if (bl1 >= 0) sr3Game.lighting.unregisterPointLight(bl1);
+                    if (bl2 >= 0) sr3Game.lighting.unregisterPointLight(bl2);
+                    if (bl3 >= 0) sr3Game.lighting.unregisterPointLight(bl3);
+                }
+            }
+        }
     }
 
     const bool passed =

@@ -153,7 +153,7 @@ public:
     /** Splash damage to every other entity inside the blast radius. */
     static constexpr float kSplashDamage = 10.0f;
     /** Blast radius (units). */
-    static constexpr float kSplashRadius = 7.0f;
+    static constexpr float kSplashRadius = 12.0f;
     /** Rockets deal +50% damage (1.5x) to building pieces (direct & splash). */
     static constexpr float kRocketBuildingDamageMult = 1.5f;
     /** Seconds between launches. */
@@ -180,7 +180,7 @@ public:
     static constexpr float kArtilleryGravity = 28.0f;
     static constexpr float kArtilleryDirectDamage = 45.0f;
     static constexpr float kArtillerySplashDamage = 22.0f;
-    static constexpr float kArtillerySplashRadius = 12.0f;
+    static constexpr float kArtillerySplashRadius = 16.0f;
     /** Artillery shells deal +100% damage (2.0x) to building pieces (direct & splash). */
     static constexpr float kArtilleryBuildingDamageMult = 2.0f;
     /** Shoulder-mounted 3-cell homing missile launcher tuning (500u range, 3-missile salvo). */

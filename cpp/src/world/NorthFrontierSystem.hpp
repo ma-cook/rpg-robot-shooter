@@ -33,6 +33,7 @@ public:
         bool blocksNav = true;
         bool walkableTop = false;
         bool ceilingBlock = false;
+        float yaw = 0.0f;
     };
 
     NorthFrontierSystem() = default;

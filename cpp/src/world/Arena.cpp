@@ -1157,9 +1157,12 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
                                   piece->type == PieceType::CarWreck ||
                                   piece->type == PieceType::Container ||
                                   piece->type == PieceType::Barrier;
+        const bool lowPillar =
+            piece->type == PieceType::Pillar &&
+            (piece->center.y - piece->half.y) < kRobotTopHeight - 0.05f;
         const bool standsOnGround = piece->type == PieceType::Foundation ||
                                     piece->type == PieceType::FoundationStep ||
-                                    piece->type == PieceType::Pillar ||
+                                    lowPillar ||
                                     propObstacle || groundRubble;
         // FloorPanels are elevated slabs: registered for support/underside
         // queries and side collision instead of acting as ground walls.
@@ -1196,8 +1199,13 @@ void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>&
         box.yaw = piece->yaw;
         box.cosYaw = std::cos(piece->yaw);
         box.sinYaw = std::sin(piece->yaw);
-        box.top = piece->center.y + piece->half.y;
-        box.bottom = piece->center.y - piece->half.y;
+        const float cp = std::fabs(std::cos(piece->fallPitch));
+        const float sp = std::fabs(std::sin(piece->fallPitch));
+        const float cr = std::fabs(std::cos(piece->fallRoll));
+        const float sr = std::fabs(std::sin(piece->fallRoll));
+        const float rotHalfY = sr * piece->half.x + cr * (cp * piece->half.y + sp * piece->half.z);
+        box.top = piece->center.y + rotHalfY;
+        box.bottom = piece->center.y - rotHalfY;
         box.navOnly = isRamp;
         box.floorSlab = isFloorSlab;
         box.walkableTop = isFloorSlab ||
@@ -2725,21 +2733,54 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                 const float length = (alongX ? road.half.x : road.half.z) * 2.0f;
                 const float halfW = alongX ? road.half.z : road.half.x;
 
-                // Flush dashed centerlines (outside intersections and ramp cutout).
+                // Flush lane markings (4-lane highway: double yellow median + dual
+                // dashed white lane dividers + outer shoulder edge lines; 2-lane road:
+                // classic dashed yellow centerline), cleanly skipped at intersections.
                 if (length >= 24.0f) {
                     const float markY = roadY + 0.008f;
+                    const Color whiteLane = ColorHex(0xd4dae2);
+                    const bool isFourLane = halfW >= 10.5f;
+                    const auto emitStripe = [&](float mx, float mz, float lenAlong,
+                                                float halfThick, Color col) {
+                        if (alongX) {
+                            appendTopQuad(SurfaceKind::Default, mx - lenAlong * 0.5f,
+                                          mx + lenAlong * 0.5f, mz - halfThick,
+                                          mz + halfThick, markY, col);
+                        } else {
+                            appendTopQuad(SurfaceKind::Default, mx - halfThick,
+                                          mx + halfThick, mz - lenAlong * 0.5f,
+                                          mz + lenAlong * 0.5f, markY, col);
+                        }
+                    };
                     for (float a = -length * 0.5f + 4.5f; a < length * 0.5f - 4.5f;
                          a += 7.0f) {
                         const float mx = alongX ? road.center.x + a : road.center.x;
                         const float mz = alongX ? road.center.z : road.center.z + a;
                         if (inOtherRoad(mx, mz, 2.2f, &road)) continue;
                         if (inBasementRampOpening(mx, mz, 2.0f)) continue;
-                        if (alongX) {
-                            appendTopQuad(SurfaceKind::Default, mx - 1.5f, mx + 1.5f,
-                                          mz - 0.14f, mz + 0.14f, markY, markColor);
+                        if (isFourLane) {
+                            // Double solid yellow center median lines
+                            for (const float cOff : {-0.34f, 0.34f}) {
+                                const float lx = alongX ? mx : mx + cOff;
+                                const float lz = alongX ? mz + cOff : mz;
+                                emitStripe(lx, lz, 7.05f, 0.12f, markColor);
+                            }
+                            // Dual dashed white lane separators (2 lanes each direction)
+                            const float laneOff = halfW * 0.5f;
+                            for (const float sgn : {-1.0f, 1.0f}) {
+                                const float lx = alongX ? mx : mx + sgn * laneOff;
+                                const float lz = alongX ? mz + sgn * laneOff : mz;
+                                emitStripe(lx, lz, 3.2f, 0.11f, whiteLane);
+                            }
+                            // Crisp outer shoulder edge lines
+                            const float edgeOff = halfW - 0.55f;
+                            for (const float sgn : {-1.0f, 1.0f}) {
+                                const float lx = alongX ? mx : mx + sgn * edgeOff;
+                                const float lz = alongX ? mz + sgn * edgeOff : mz;
+                                emitStripe(lx, lz, 7.05f, 0.10f, whiteLane);
+                            }
                         } else {
-                            appendTopQuad(SurfaceKind::Default, mx - 0.14f, mx + 0.14f,
-                                          mz - 1.5f, mz + 1.5f, markY, markColor);
+                            emitStripe(mx, mz, 3.0f, 0.14f, markColor);
                         }
                     }
                 }
@@ -2848,22 +2889,55 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                         aAcc.idx.push_back(v0); aAcc.idx.push_back(v2); aAcc.idx.push_back(v1);
                         aAcc.idx.push_back(v0); aAcc.idx.push_back(v3); aAcc.idx.push_back(v2);
                     }
-                    // Dashed circular centerline stripe.
+                    // 4-lane roundabout concentric lane dividers + inner/outer shoulder lines.
                     const float chordLen = 2.0f * PI * rMid / static_cast<float>(kRingSegs);
                     const float segYaw = std::atan2(c1 - c0, s1 - s0);
-                    if ((s & 1) == 0) {
+                    const Color whiteLane = ColorHex(0xd4dae2);
+                    if (circularRoad_.halfWidth >= 9.0f) {
+                        const float laneR[3] = {
+                            rIn + circularRoad_.halfWidth * 0.5f,
+                            rMid,
+                            rOut - circularRoad_.halfWidth * 0.5f};
+                        for (int li = 0; li < 3; ++li) {
+                            if ((s & 1) == 0) {
+                                const float lChord = 2.0f * PI * laneR[li] / static_cast<float>(kRingSegs);
+                                appendBox(SurfaceKind::Default,
+                                          Vector3{cx + std::cos(am) * laneR[li], ringY + 0.012f,
+                                                  cz + std::sin(am) * laneR[li]},
+                                          Vector3{li == 1 ? 0.24f : 0.20f, 0.02f, lChord * 0.58f},
+                                          li == 1 ? markColor : whiteLane, segYaw);
+                            }
+                        }
+                        // Solid inner & outer roundabout edge stripes (outer broken at road mouths)
+                        const float inEdgeR = rIn + 0.55f;
+                        const float inEdgeChord = 2.0f * PI * inEdgeR / static_cast<float>(kRingSegs);
+                        appendBox(SurfaceKind::Default,
+                                  Vector3{cx + std::cos(am) * inEdgeR, ringY + 0.012f,
+                                          cz + std::sin(am) * inEdgeR},
+                                  Vector3{0.18f, 0.02f, inEdgeChord + 0.12f}, whiteLane, segYaw);
+                        const float outEdgeR = rOut - 0.55f;
+                        const float oex = cx + std::cos(am) * outEdgeR;
+                        const float oez = cz + std::sin(am) * outEdgeR;
+                        if (!inOtherRoad(oex, oez, 1.4f, nullptr)) {
+                            const float outEdgeChord = 2.0f * PI * outEdgeR / static_cast<float>(kRingSegs);
+                            appendBox(SurfaceKind::Default,
+                                      Vector3{oex, ringY + 0.012f, oez},
+                                      Vector3{0.18f, 0.02f, outEdgeChord + 0.12f}, whiteLane, segYaw);
+                        }
+                    } else if ((s & 1) == 0) {
                         appendBox(SurfaceKind::Default,
                                   Vector3{cx + std::cos(am) * rMid, ringY + 0.01f,
                                           cz + std::sin(am) * rMid},
                                   Vector3{0.26f, 0.02f, chordLen * 0.56f}, markColor, segYaw);
                     }
                     // Inner concrete curb ring (continuous around the central plaza island).
-                    const float inCurbR = rIn - kSidewalkW * 0.45f;
+                    const float inCurbW = circularRoad_.halfWidth >= 9.0f ? 1.35f : (kSidewalkW * 0.9f);
+                    const float inCurbR = rIn - inCurbW * 0.5f;
                     const float inChord = 2.0f * PI * inCurbR / static_cast<float>(kRingSegs);
                     appendBox(SurfaceKind::Sidewalk,
                               Vector3{cx + std::cos(am) * inCurbR, kSidewalkH * 0.5f,
                                       cz + std::sin(am) * inCurbR},
-                              Vector3{kSidewalkW * 0.9f, kSidewalkH, inChord + 0.35f},
+                              Vector3{inCurbW, kSidewalkH, inChord + 0.35f},
                               sidewalkColor, segYaw, 0.92f);
                     // Outer concrete curb ring (open where N/E/S/W cardinal avenues meet the circle).
                     const float outCurbR = rOut + kSidewalkW * 0.45f;
@@ -3671,7 +3745,8 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
 
                 // =============================================================
                 // EAST COMMAND & MONITOR CONSOLE ROOM (Sloped Recessed Walls,
-                // Wall-Mounted Tactical Monitors, & Bottom Control Panels)
+                // Rich Tactical Wall Monitors, Detailed Operator Control Desks,
+                // Overhead Tactical Coffer, & Corner Mainframe Server Banks)
                 // =============================================================
                 if (basement_.hasCommandSideRoom) {
                     const float crMaxX = basement_.commandRoomMaxX;
@@ -3684,8 +3759,27 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     const float cd0 = basement_.commandDoorCenterZ - basement_.commandDoorHalfW;
                     const float cd1 = basement_.commandDoorCenterZ + basement_.commandDoorHalfW;
 
-                    // Room floor (dark armored tech deck), ceiling, walls, overhead canopy, & flush tactical floor grid!
-                    appendBTopQuad(SurfaceKind::IndustrialFloor, xMax, crMaxX, crMinZ, crMaxZ, fy, ColorHex(0x6e7884));
+                    const Color alcoveDark   = ColorHex(0x181f29);
+                    const Color slopeSteel   = ColorHex(0x4a5668);
+                    const Color armorTrim    = ColorHex(0x364150);
+                    const Color consoleBody  = ColorHex(0x283240);
+                    const Color consoleTop   = ColorHex(0x364354);
+                    const Color bezelDark    = ColorHex(0x121820);
+                    const Color chromeKnob   = ColorHex(0x8898aa);
+                    const Color scrCyan      = Color{48, 218, 252, 0};
+                    const Color scrTeal      = Color{46, 230, 182, 0};
+                    const Color scrAmber     = Color{250, 180, 60, 0};
+                    const Color scrRed       = Color{248, 72, 72, 0};
+                    const Color keyCyan      = Color{82, 234, 255, 0};
+                    const Color keyAmber     = Color{252, 192, 74, 0};
+                    const Color keyGreen     = Color{82, 242, 152, 0};
+                    const Color keyRed       = Color{246, 82, 78, 0};
+                    const Color scrBgCyan    = Color{10, 42, 54, 0};
+                    const Color scrBgTeal    = Color{10, 46, 40, 0};
+                    const Color scrBgAmber   = Color{48, 32, 10, 0};
+
+                    // --- 1. ROOM SHELL, STRUCTURAL BEAMS & OVERHEAD COMMAND COFFER ---
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, xMax, crMaxX, crMinZ, crMaxZ, fy, ColorHex(0x68727e));
                     appendBBottomQuad(SurfaceKind::Concrete, xMax, crMaxX, crMinZ, crMaxZ, cy, ceilCol);
                     appendBBox(SurfaceKind::IndustrialWall, Vector3{crMidX, wallMidY, crMinZ - 0.6f},
                                Vector3{crD + 1.2f, totalWallH, 1.2f}, wallCol);
@@ -3693,198 +3787,832 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                                Vector3{crD + 1.2f, totalWallH, 1.2f}, wallCol);
                     appendBBox(SurfaceKind::IndustrialWall, Vector3{crMaxX + 0.6f, wallMidY, crMidZ},
                                Vector3{1.2f, totalWallH, crW + 2.4f}, wallCol);
-                    for (const float bx : {xMax + 16.0f, crMidX, crMaxX - 16.0f}) {
-                        appendBBox(SurfaceKind::Metal, Vector3{bx, cy - 0.45f, crMidZ},
-                                   Vector3{1.3f, 0.9f, crW}, darkSteel);
+
+                    // Heavy ceiling girders + twin overhead cooling ducts & cable tray bridge
+                    for (const float bx : {xMax + 12.0f, crMidX - 10.0f, crMidX + 10.0f, crMaxX - 12.0f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{bx, cy - 0.48f, crMidZ},
+                                   Vector3{1.35f, 0.96f, crW}, darkSteel);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{bx, cy - 1.02f, crMidZ},
+                                   Vector3{0.78f, 0.16f, crW}, ribCol);
                     }
-                    // Overhead octagonal tactical light baffle canopy & cooling plenum above center floor
-                    appendBBox(SurfaceKind::Metal, Vector3{crMidX, cy - 1.45f, crMidZ},
-                               Vector3{20.0f, 1.1f, 24.0f}, darkSteel);
-                    appendBBox(SurfaceKind::Default, Vector3{crMidX, cy - 2.04f, crMidZ - 11.4f},
-                               Vector3{18.0f, 0.16f, 0.32f}, cyanGlow);
-                    appendBBox(SurfaceKind::Default, Vector3{crMidX, cy - 2.04f, crMidZ + 11.4f},
-                               Vector3{18.0f, 0.16f, 0.32f}, cyanGlow);
-                    // Flush illuminated floor tactical briefing grid + conduit channels to all 3 console banks
-                    appendBTopQuad(SurfaceKind::Metal, crMidX - 12.0f, crMidX + 12.0f,
-                                   crMidZ - 14.0f, crMidZ + 14.0f, fy + 0.018f, grateDark);
-                    appendBTopQuad(SurfaceKind::IndustrialFloor, crMidX - 10.6f, crMidX + 10.6f,
-                                   crMidZ - 12.6f, crMidZ + 12.6f, fy + 0.025f, ColorHex(0x465260));
-                    for (const float gz : {crMidZ - 12.6f, crMidZ + 12.2f}) {
-                        appendBTopQuad(SurfaceKind::Default, crMidX - 10.8f, crMidX + 10.8f,
-                                       gz, gz + 0.36f, fy + 0.035f, cyanGlow);
+                    for (const float ductZ : {crMidZ - 19.5f, crMidZ + 19.5f}) {
+                        appendBBox(SurfaceKind::Metal, Vector3{crMidX, cy - 1.45f, ductZ},
+                                   Vector3{crD - 10.0f, 1.15f, 2.2f}, pipeSteel);
+                        appendBBox(SurfaceKind::Metal, Vector3{crMidX, cy - 1.45f, ductZ + (ductZ > crMidZ ? -1.45f : 1.45f)},
+                                   Vector3{crD - 12.0f, 0.32f, 0.32f}, pipeCopper);
                     }
-                    for (const float gx : {crMidX - 10.8f, crMidX + 10.44f}) {
-                        appendBTopQuad(SurfaceKind::Default, gx, gx + 0.36f,
-                                       crMidZ - 12.6f, crMidZ + 12.6f, fy + 0.035f, cyanGlow);
+                    // Central multi-tier recessed overhead command coffer + louvered plenum + armored light bars
+                    appendBBox(SurfaceKind::Metal, Vector3{crMidX, cy - 1.15f, crMidZ},
+                               Vector3{24.0f, 0.95f, 28.0f}, armorTrim);
+                    appendBBox(SurfaceKind::Metal, Vector3{crMidX, cy - 1.65f, crMidZ},
+                               Vector3{19.6f, 0.42f, 23.6f}, bezelDark);
+                    for (int lv = -3; lv <= 3; ++lv) {
+                        appendBBox(SurfaceKind::FacadeTrim,
+                                   Vector3{crMidX + static_cast<float>(lv) * 2.5f, cy - 1.88f, crMidZ},
+                                   Vector3{0.34f, 0.24f, 22.0f}, slopeSteel);
                     }
-                    appendBTopQuad(SurfaceKind::Default, xMax + 1.0f, crMidX - 12.0f,
-                                   crMidZ - 0.25f, crMidZ + 0.25f, fy + 0.03f, cyanGlow);
-                    appendBTopQuad(SurfaceKind::Default, crMidX + 12.0f, crMaxX - 8.5f,
-                                   crMidZ - 0.25f, crMidZ + 0.25f, fy + 0.03f, cyanGlow);
-                    // Server rack mainframe towers tucked cleanly in the West corners flanking the entrance!
-                    for (const float szRack : {crMinZ + 11.5f, crMaxZ - 11.5f}) {
-                        appendBBox(SurfaceKind::Metal, Vector3{xMax + 3.2f, fy + 6.4f, szRack},
-                                   Vector3{3.6f, 12.8f, 9.5f}, darkSteel);
-                        appendBBox(SurfaceKind::FacadeTrim, Vector3{xMax + 3.2f, fy + 13.0f, szRack},
-                                   Vector3{4.0f, 0.55f, 10.0f}, ribCol);
-                        for (int led = 0; led < 4; ++led) {
-                            const float ly = fy + 3.0f + static_cast<float>(led) * 2.4f;
-                            appendBBox(SurfaceKind::Default, Vector3{xMax + 5.06f, ly, szRack},
-                                       Vector3{0.12f, 0.28f, 6.8f},
-                                       (led == 1) ? amberGlow : cyanGlow);
+                    addArmoredStrip(Vector3{crMidX, cy - 1.98f, crMidZ - 12.2f},
+                                    Vector3{21.0f, 0.24f, 0.42f}, cyanGlow, /*axis=*/0, 6);
+                    addArmoredStrip(Vector3{crMidX, cy - 1.98f, crMidZ + 12.2f},
+                                    Vector3{21.0f, 0.24f, 0.42f}, cyanGlow, /*axis=*/0, 6);
+                    addArmoredStrip(Vector3{crMidX - 10.6f, cy - 1.98f, crMidZ},
+                                    Vector3{0.42f, 0.24f, 21.0f}, scrTeal, /*axis=*/2, 6);
+                    addArmoredStrip(Vector3{crMidX + 10.6f, cy - 1.98f, crMidZ},
+                                    Vector3{0.42f, 0.24f, 21.0f}, scrTeal, /*axis=*/2, 6);
+
+                    // 2 Suspended Overhead Angled Tactical Drop-Down Displays (high above floor at cy - 4.4)
+                    for (const float dzSign : {-1.0f, 1.0f}) {
+                        const float dropX = crMidX + 8.5f;
+                        const float dropZ = crMidZ + dzSign * 14.5f;
+                        const float dropY = cy - 4.25f;
+                        for (const float sOff : {-4.2f, 4.2f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{dropX, cy - 2.35f, dropZ + sOff},
+                                       Vector3{0.36f, 2.7f, 0.36f}, darkSteel);
+                        }
+                        const float dTilt = 0.26f;
+                        const float dc = std::cos(dTilt), ds = std::sin(dTilt);
+                        appendBBox(SurfaceKind::Metal, Vector3{dropX, dropY, dropZ},
+                                   Vector3{0.55f, 2.55f, 10.8f}, bezelDark, 0.0f, 1.0f, 0.0f, dTilt);
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{dropX - 0.31f * dc, dropY - 0.31f * ds, dropZ},
+                                   Vector3{0.10f, 1.95f, 9.8f},
+                                   dzSign < 0.0f ? scrBgTeal : scrBgAmber, 0.0f, 1.0f, 0.0f, dTilt);
+                        const Color dAccent = dzSign < 0.0f ? scrTeal : scrAmber;
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{dropX - 0.37f * dc - 0.65f * ds, dropY - 0.37f * ds + 0.65f * dc, dropZ},
+                                   Vector3{0.08f, 0.24f, 8.8f}, dAccent, 0.0f, 1.0f, 0.0f, dTilt);
+                        for (int sb = -3; sb <= 3; ++sb) {
+                            const float bw = (sb == 0) ? 1.8f : 0.95f;
+                            const float bh = 0.32f + static_cast<float>((std::abs(sb * 2 + 1)) % 3) * 0.28f;
+                            const float bv = -0.35f;
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{dropX - 0.37f * dc - bv * ds,
+                                               dropY - 0.37f * ds + bv * dc,
+                                               dropZ + static_cast<float>(sb) * 1.25f},
+                                       Vector3{0.08f, bh, bw},
+                                       (sb == 3 && dzSign > 0.0f) ? scrRed : dAccent,
+                                       0.0f, 1.0f, 0.0f, dTilt);
                         }
                     }
 
-                    const Color alcoveDark  = ColorHex(0x1e2530);
-                    const Color slopeSteel  = ColorHex(0x465264);
-                    const Color consoleBody = ColorHex(0x2c3644);
-                    const Color consoleTop  = ColorHex(0x3a485a);
-                    const Color bezelDark   = ColorHex(0x141a22);
-                    const Color scrCyan     = Color{46, 212, 248, 0};   // emissive monitor glow
-                    const Color scrTeal     = Color{48, 224, 176, 0};   // emissive tactical screen
-                    const Color scrAmber    = Color{248, 178, 62, 0};   // emissive status telemetry
-                    const Color keyCyan     = Color{84, 232, 255, 0};
-                    const Color keyAmber    = Color{252, 190, 74, 0};
-                    const Color keyGreen    = Color{82, 242, 152, 0};
+                    // --- 2. MULTI-LAYER SUNKEN TACTICAL FLOOR DECK & SUB-FLOOR CONDUIT TRENCHES ---
+                    appendBTopQuad(SurfaceKind::Metal, crMidX - 14.2f, crMidX + 14.2f,
+                                   crMidZ - 16.4f, crMidZ + 16.4f, fy + 0.016f, grateDark);
+                    appendBTopQuad(SurfaceKind::IndustrialFloor, crMidX - 12.6f, crMidX + 12.6f,
+                                   crMidZ - 14.8f, crMidZ + 14.8f, fy + 0.024f, ColorHex(0x424e5c));
+                    // Subtle recessed cross-grate conduits under the central deck radiating to all 4 walls
+                    appendBTopQuad(SurfaceKind::Metal, xMax + 1.0f, crMaxX - 8.2f,
+                                   crMidZ - 1.35f, crMidZ + 1.35f, fy + 0.028f, grateDark);
+                    appendBTopQuad(SurfaceKind::Metal, crMidX - 1.35f, crMidX + 1.35f,
+                                   crMinZ + 8.2f, crMaxZ - 8.2f, fy + 0.028f, grateDark);
+                    // Twin copper + cyan optical data bus lines running inside the grated floor trenches
+                    for (const float cOff : {-0.52f, 0.52f}) {
+                        appendBTopQuad(SurfaceKind::Metal, xMax + 1.5f, crMaxX - 8.4f,
+                                       crMidZ + cOff - 0.14f, crMidZ + cOff + 0.14f, fy + 0.034f, pipeCopper);
+                        appendBTopQuad(SurfaceKind::Metal, crMidX + cOff - 0.14f, crMidX + cOff + 0.14f,
+                                       crMinZ + 8.4f, crMaxZ - 8.4f, fy + 0.034f, pipeCopper);
+                    }
+                    // Segmented illuminated optical data pulses along the center cable spines
+                    for (float dx = xMax + 4.0f; dx < crMaxX - 11.0f; dx += 5.2f) {
+                        appendBTopQuad(SurfaceKind::Default, dx, dx + 2.4f,
+                                       crMidZ - 0.11f, crMidZ + 0.11f, fy + 0.038f, cyanGlow);
+                    }
+                    for (float dz = crMinZ + 11.0f; dz < crMaxZ - 12.0f; dz += 5.6f) {
+                        appendBTopQuad(SurfaceKind::Default, crMidX - 0.11f, crMidX + 0.11f,
+                                       dz, dz + 2.4f, fy + 0.038f, scrTeal);
+                    }
+                    // Crisp L-shaped illuminated tactical deck corner brackets + central reticle ring
+                    for (const float sx : {-1.0f, 1.0f}) {
+                        for (const float sz : {-1.0f, 1.0f}) {
+                            const float cx0 = crMidX + sx * 12.6f;
+                            const float cz0 = crMidZ + sz * 14.8f;
+                            const float bx0 = sx > 0.0f ? cx0 - 4.2f : cx0;
+                            const float bx1 = sx > 0.0f ? cx0 : cx0 + 4.2f;
+                            const float bz0 = sz > 0.0f ? cz0 - 4.2f : cz0;
+                            const float bz1 = sz > 0.0f ? cz0 : cz0 + 4.2f;
+                            appendBTopQuad(SurfaceKind::Default, bx0, bx1,
+                                           cz0 - 0.16f, cz0 + 0.16f, fy + 0.040f, cyanGlow);
+                            appendBTopQuad(SurfaceKind::Default, cx0 - 0.16f, cx0 + 0.16f,
+                                           bz0, bz1, fy + 0.040f, cyanGlow);
+                        }
+                    }
+                    // Standing operator pad markers right in front of the East Journal Command Station
+                    appendBTopQuad(SurfaceKind::Metal, crMaxX - 13.8f, crMaxX - 8.4f,
+                                   crMidZ - 5.2f, crMidZ + 5.2f, fy + 0.022f, ColorHex(0x303a48));
+                    appendBTopQuad(SurfaceKind::Default, crMaxX - 13.8f, crMaxX - 13.45f,
+                                   crMidZ - 5.2f, crMidZ + 5.2f, fy + 0.036f, amberGlow);
+                    appendBTopQuad(SurfaceKind::Default, crMaxX - 13.8f, crMaxX - 8.4f,
+                                   crMidZ - 5.2f, crMidZ - 4.88f, fy + 0.036f, cyanGlow);
+                    appendBTopQuad(SurfaceKind::Default, crMaxX - 13.8f, crMaxX - 8.4f,
+                                   crMidZ + 4.88f, crMidZ + 5.2f, fy + 0.036f, cyanGlow);
 
-                    // --- EAST BACK WALL (x = crMaxX): 3 Sloped Recessed Monitor Bays + Full Control Desk ---
+                    // --- 3. WEST ENTRANCE INTERIOR BULKHEAD & DETAILED MAINFRAME SERVER TOWERS ---
+                    // Interior archway reinforcement frame + overhead status header + access terminal
+                    addArmoredStrip(Vector3{xMax + 0.52f, fy + 16.95f, crMidZ},
+                                    Vector3{0.20f, 0.42f, 18.0f}, cyanGlow, /*axis=*/2, 6);
+                    // Entry wall security keypad & status screen beside South jamb
+                    appendBBox(SurfaceKind::Metal, Vector3{xMax + 0.55f, fy + 5.4f, cd0 - 3.0f},
+                               Vector3{0.65f, 3.2f, 2.2f}, bezelDark);
+                    appendBBox(SurfaceKind::Default, Vector3{xMax + 0.90f, fy + 6.1f, cd0 - 3.0f},
+                               Vector3{0.08f, 1.15f, 1.55f}, scrTeal);
+                    for (int kp = 0; kp < 3; ++kp) {
+                        appendBBox(SurfaceKind::Default,
+                                   Vector3{xMax + 0.90f, fy + 4.55f + static_cast<float>(kp) * 0.34f, cd0 - 3.0f},
+                                   Vector3{0.08f, 0.16f, 1.35f}, kp == 2 ? keyAmber : keyCyan);
+                    }
+                    // Detailed twin-bay Mainframe Server Rack Towers in West NW & SW corners
+                    for (const float szRack : {crMinZ + 11.5f, crMaxZ - 11.5f}) {
+                        // Mainframe armored cabinet chassis + beveled base plinth + overhead cooling hood
+                        appendBBox(SurfaceKind::Metal, Vector3{xMax + 2.8f, fy + 7.2f, szRack},
+                                   Vector3{4.4f, 14.4f, 11.4f}, darkSteel);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{xMax + 2.8f, fy + 0.45f, szRack},
+                                   Vector3{4.8f, 0.9f, 11.8f}, armorTrim);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{xMax + 2.8f, fy + 14.7f, szRack},
+                                   Vector3{4.8f, 0.65f, 11.8f}, ribCol);
+                        // Twin vertical copper coolant risers climbing from top of server tower into ceiling
+                        for (const float pz : {-3.4f, 3.4f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{xMax + 2.6f, (fy + 15.0f + cy) * 0.5f, szRack + pz},
+                                       Vector3{0.42f, cy - (fy + 15.0f), 0.42f}, pipeCopper);
+                        }
+                        // Two distinct side-by-side server cabinet doors with 6 blade slots + micro-LED clusters
+                        for (const float bayOff : {-2.65f, 2.65f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{xMax + 5.02f, fy + 7.4f, szRack + bayOff},
+                                       Vector3{0.24f, 12.6f, 4.6f}, bezelDark);
+                            for (int blade = 0; blade < 6; ++blade) {
+                                const float by = fy + 2.1f + static_cast<float>(blade) * 2.05f;
+                                appendBBox(SurfaceKind::FacadeTrim, Vector3{xMax + 5.18f, by, szRack + bayOff},
+                                           Vector3{0.18f, 1.45f, 4.1f}, armorTrim);
+                                // Recessed vent slot + chrome drawer handle
+                                appendBBox(SurfaceKind::Metal, Vector3{xMax + 5.29f, by - 0.15f, szRack + bayOff - 0.45f},
+                                           Vector3{0.08f, 0.55f, 2.4f}, bezelDark);
+                                // 3 discrete micro status LEDs per blade unit
+                                for (int d = 0; d < 3; ++d) {
+                                    const Color ledCol = ((blade + d) % 5 == 0)
+                                                             ? keyAmber
+                                                             : ((blade == 4 && d == 2) ? keyRed : keyGreen);
+                                    appendBBox(SurfaceKind::Default,
+                                               Vector3{xMax + 5.31f, by + 0.35f, szRack + bayOff + 1.15f + static_cast<float>(d) * 0.32f},
+                                               Vector3{0.08f, 0.16f, 0.18f}, ledCol);
+                                }
+                            }
+                        }
+                    }
+
+                    // Angled NE & SE Corner Telemetry Relay Pillars behind console desk intersections
+                    for (const float cSign : {-1.0f, 1.0f}) {
+                        const float cz = (cSign > 0.0f) ? (crMaxZ - 3.6f) : (crMinZ + 3.6f);
+                        const float cYaw = (cSign > 0.0f) ? (PI * 0.25f) : (-PI * 0.25f);
+                        appendBBox(SurfaceKind::Metal, Vector3{crMaxX - 3.4f, fy + 10.6f, cz},
+                                   Vector3{3.2f, 21.2f, 5.2f}, darkSteel, cYaw);
+                        appendBBox(SurfaceKind::Metal, Vector3{crMaxX - 4.85f, fy + 10.6f, cz - cSign * 1.45f},
+                                   Vector3{0.45f, 5.4f, 4.4f}, bezelDark, cYaw);
+                        appendBBox(SurfaceKind::Default, Vector3{crMaxX - 5.05f, fy + 10.6f, cz - cSign * 1.65f},
+                                   Vector3{0.10f, 4.4f, 3.6f}, cSign > 0.0f ? scrBgAmber : scrBgTeal, cYaw);
+                        for (int ln = -2; ln <= 2; ++ln) {
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{crMaxX - 5.12f, fy + 10.6f + static_cast<float>(ln) * 0.72f,
+                                               cz - cSign * 1.72f},
+                                       Vector3{0.08f, 0.22f, 2.6f - static_cast<float>(std::abs(ln)) * 0.35f},
+                                       cSign > 0.0f ? scrAmber : scrTeal, cYaw);
+                        }
+                    }
+
+                    // --- 4. HELPER LAMBDAS FOR FLUSH TILTED SCREENS & SLOPED CONTROL DECKS ---
+                    const float scrTilt = 0.14f;
+                    const float scrCos = std::cos(scrTilt);
+                    const float scrSin = std::sin(scrTilt);
+
+                    // Flush East-wall screen emitter (faces -X, tilted gently downward by +scrTilt)
+                    const auto emitEastScr = [&](const Vector3& baseC, float uZ, float vY, float dOut,
+                                                 const Vector3& sz, SurfaceKind sk, Color col) {
+                        const Vector3 p{
+                            baseC.x - dOut * scrCos - vY * scrSin,
+                            baseC.y - dOut * scrSin + vY * scrCos,
+                            baseC.z + uZ};
+                        appendBBox(sk, p, sz, col, 0.0f, 1.0f, 0.0f, scrTilt);
+                    };
+
+                    // Flush North/South-wall screen emitter (faces inward*Z, tilted gently downward)
+                    const auto emitSideScr = [&](const Vector3& baseC, float inward,
+                                                 float uX, float vY, float dOut,
+                                                 const Vector3& sz, SurfaceKind sk, Color col) {
+                        const Vector3 p{
+                            baseC.x + uX,
+                            baseC.y + vY * scrCos - dOut * scrSin,
+                            baseC.z + inward * (vY * scrSin + dOut * scrCos)};
+                        appendBBox(sk, p, sz, col, 0.0f, 1.0f, inward * scrTilt, 0.0f);
+                    };
+
+                    // Detailed armored bezel + corner clamps + top sensor pod + mounting struts for East screen
+                    const auto buildEastBezel = [&](const Vector3& c, float mw, float mh, Color bgCol, Color accentCol) {
+                        // Rear twin hydraulic mounting struts connecting bezel to recessed alcove wall
+                        for (const float su : {-mw * 0.30f, mw * 0.30f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{c.x + 1.05f, c.y, c.z + su},
+                                       Vector3{1.8f, 1.05f, 1.05f}, armorTrim);
+                        }
+                        // Outer armored gunmetal frame + recessed dark screen glass
+                        emitEastScr(c, 0.0f, 0.0f, 0.0f, Vector3{0.84f, mh, mw}, SurfaceKind::Metal, bezelDark);
+                        emitEastScr(c, 0.0f, 0.0f, 0.44f, Vector3{0.10f, mh - 0.95f, mw - 1.15f},
+                                    SurfaceKind::Default, bgCol);
+                        // 4 proud corner clamp brackets + subtle inner UI border lines
+                        for (const float su : {-1.0f, 1.0f}) {
+                            for (const float sv : {-1.0f, 1.0f}) {
+                                emitEastScr(c, su * (mw * 0.5f - 0.45f), sv * (mh * 0.5f - 0.35f), 0.46f,
+                                            Vector3{0.26f, 0.78f, 0.98f}, SurfaceKind::FacadeTrim, slopeSteel);
+                            }
+                        }
+                        // Top camera / optical sensor pod + tiny status LED
+                        emitEastScr(c, 0.0f, mh * 0.5f + 0.20f, 0.25f, Vector3{0.55f, 0.44f, 2.2f},
+                                    SurfaceKind::Metal, armorTrim);
+                        emitEastScr(c, 0.55f, mh * 0.5f + 0.20f, 0.56f, Vector3{0.10f, 0.14f, 0.18f},
+                                    SurfaceKind::Default, keyRed);
+                        emitEastScr(c, -0.55f, mh * 0.5f + 0.20f, 0.56f, Vector3{0.10f, 0.14f, 0.18f},
+                                    SurfaceKind::Default, keyGreen);
+                        // Thin top header & bottom footer UI scan rules
+                        emitEastScr(c, 0.0f, mh * 0.40f, 0.54f, Vector3{0.08f, 0.16f, mw - 1.8f},
+                                    SurfaceKind::Default, accentCol);
+                        emitEastScr(c, 0.0f, -mh * 0.41f, 0.54f, Vector3{0.08f, 0.12f, mw - 1.8f},
+                                    SurfaceKind::Default, accentCol);
+                    };
+
+                    // Detailed armored bezel + corner clamps + top sensor pod for North/South screen
+                    const auto buildSideBezel = [&](const Vector3& c, float inward, float mw, float mh,
+                                                    Color bgCol, Color accentCol) {
+                        for (const float su : {-mw * 0.30f, mw * 0.30f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{c.x + su, c.y, c.z - inward * 1.05f},
+                                       Vector3{1.05f, 1.05f, 1.8f}, armorTrim);
+                        }
+                        emitSideScr(c, inward, 0.0f, 0.0f, 0.0f, Vector3{mw, mh, 0.84f},
+                                    SurfaceKind::Metal, bezelDark);
+                        emitSideScr(c, inward, 0.0f, 0.0f, 0.44f, Vector3{mw - 1.15f, mh - 0.95f, 0.10f},
+                                    SurfaceKind::Default, bgCol);
+                        for (const float su : {-1.0f, 1.0f}) {
+                            for (const float sv : {-1.0f, 1.0f}) {
+                                emitSideScr(c, inward, su * (mw * 0.5f - 0.45f), sv * (mh * 0.5f - 0.35f), 0.46f,
+                                            Vector3{0.98f, 0.78f, 0.26f}, SurfaceKind::FacadeTrim, slopeSteel);
+                            }
+                        }
+                        emitSideScr(c, inward, 0.0f, mh * 0.5f + 0.20f, 0.25f, Vector3{2.0f, 0.42f, 0.52f},
+                                    SurfaceKind::Metal, armorTrim);
+                        emitSideScr(c, inward, 0.45f, mh * 0.5f + 0.20f, 0.54f, Vector3{0.18f, 0.14f, 0.10f},
+                                    SurfaceKind::Default, keyGreen);
+                        emitSideScr(c, inward, 0.0f, mh * 0.40f, 0.54f, Vector3{mw - 1.8f, 0.15f, 0.08f},
+                                    SurfaceKind::Default, accentCol);
+                        emitSideScr(c, inward, 0.0f, -mh * 0.41f, 0.54f, Vector3{mw - 1.8f, 0.11f, 0.08f},
+                                    SurfaceKind::Default, accentCol);
+                    };
+
+                    // Sloped desk angle (FIXED so the top control surface faces UP & OUT toward the player!)
+                    const float deskAngle = 0.42f;
+                    const float dCos = std::cos(deskAngle);
+                    const float dSin = std::sin(deskAngle);
+
+                    // Flush East sloped control deck emitter:
+                    //   uZ along wall, vSlope in [-2.8 (front/room) .. +2.8 (back/wall)], hOut above deck center
+                    const auto emitEastDeck = [&](const Vector3& deckC, float uZ, float vSlope, float hOut,
+                                                  const Vector3& sz, SurfaceKind sk, Color col) {
+                        const Vector3 p{
+                            deckC.x + vSlope * dCos - hOut * dSin,
+                            deckC.y + vSlope * dSin + hOut * dCos,
+                            deckC.z + uZ};
+                        appendBBox(sk, p, sz, col, 0.0f, 1.0f, 0.0f, deskAngle);
+                    };
+
+                    // Flush North/South sloped control deck emitter
+                    const auto emitSideDeck = [&](const Vector3& deckC, float inward,
+                                                  float uX, float vSlope, float hOut,
+                                                  const Vector3& sz, SurfaceKind sk, Color col) {
+                        const Vector3 p{
+                            deckC.x + uX,
+                            deckC.y + vSlope * dSin + hOut * dCos,
+                            deckC.z - inward * (vSlope * dCos - hOut * dSin)};
+                        appendBBox(sk, p, sz, col, 0.0f, 1.0f, inward * deskAngle, 0.0f);
+                    };
+
+                    // Populate one rich operator workstation bay on the East sloped control desk
+                    const auto buildEastConsoleBay = [&](const Vector3& deckC, float zCenter,
+                                                         Color primaryCol, Color secondaryCol, int variant) {
+                        // Recessed dark workstation bezel frame + metallic side divider strip
+                        emitEastDeck(deckC, zCenter, 0.0f, 0.24f, Vector3{4.7f, 0.12f, 9.2f},
+                                     SurfaceKind::Metal, bezelDark);
+                        // Left: 3-row backlit tactile keyboard matrix (distinct spaced key strips)
+                        for (int row = 0; row < 3; ++row) {
+                            const float rv = -1.55f + static_cast<float>(row) * 0.62f;
+                            for (int seg = 0; seg < 4; ++seg) {
+                                const float su = zCenter - 3.65f + static_cast<float>(seg) * 0.96f;
+                                const Color kc = (row == 2 && seg == 3) ? keyAmber : primaryCol;
+                                emitEastDeck(deckC, su, rv, 0.34f, Vector3{0.34f, 0.12f, 0.72f},
+                                             SurfaceKind::Default, kc);
+                            }
+                        }
+                        // Center-upper: inset mini-CRT / touch telemetry display with header & 3 data bars
+                        emitEastDeck(deckC, zCenter + 0.55f, 0.75f, 0.32f, Vector3{2.1f, 0.10f, 3.5f},
+                                     SurfaceKind::Default,
+                                     variant % 2 == 0 ? scrBgCyan : scrBgTeal);
+                        emitEastDeck(deckC, zCenter + 0.55f, 1.48f, 0.39f, Vector3{0.18f, 0.08f, 3.0f},
+                                     SurfaceKind::Default, primaryCol);
+                        for (int mb = -1; mb <= 1; ++mb) {
+                            const float bw = 0.65f + static_cast<float>((mb + variant + 3) % 3) * 0.42f;
+                            emitEastDeck(deckC, zCenter + 0.55f + static_cast<float>(mb) * 0.95f,
+                                         0.45f, 0.39f, Vector3{bw, 0.08f, 0.52f},
+                                         SurfaceKind::Default, secondaryCol);
+                        }
+                        // Center-lower: tactile trackball dome + 2 rotary dial knobs
+                        emitEastDeck(deckC, zCenter + 0.25f, -1.25f, 0.36f, Vector3{0.72f, 0.22f, 0.72f},
+                                     SurfaceKind::Metal, chromeKnob);
+                        for (const float ku : {1.25f, 1.95f}) {
+                            emitEastDeck(deckC, zCenter + ku, -1.25f, 0.38f, Vector3{0.38f, 0.26f, 0.38f},
+                                         SurfaceKind::FacadeTrim, slopeSteel);
+                        }
+                        // Right: dual slotted throttle/fader rails + raised metallic slider handles + guarded switches
+                        for (int sl = 0; sl < 2; ++sl) {
+                            const float su = zCenter + 2.95f + static_cast<float>(sl) * 0.85f;
+                            emitEastDeck(deckC, su, 0.25f, 0.31f, Vector3{2.8f, 0.08f, 0.22f},
+                                         SurfaceKind::Metal, grateDark);
+                            const float handleV = (sl == 0) ? (0.65f - static_cast<float>(variant % 2) * 0.9f)
+                                                            : (-0.35f + static_cast<float>(variant % 2) * 0.85f);
+                            emitEastDeck(deckC, su, handleV, 0.42f, Vector3{0.34f, 0.24f, 0.56f},
+                                         SurfaceKind::Metal, sl == 0 ? chromeKnob : keyAmber);
+                        }
+                        // Front-right guarded emergency toggle switches (red + green status caps)
+                        emitEastDeck(deckC, zCenter + 2.95f, -1.55f, 0.38f, Vector3{0.36f, 0.20f, 0.42f},
+                                     SurfaceKind::Default, keyRed);
+                        emitEastDeck(deckC, zCenter + 3.75f, -1.55f, 0.38f, Vector3{0.36f, 0.20f, 0.42f},
+                                     SurfaceKind::Default, keyGreen);
+                    };
+
+                    // Populate one rich operator workstation bay on North/South sloped control desks
+                    const auto buildSideConsoleBay = [&](const Vector3& deckC, float inward, float xCenter,
+                                                         Color primaryCol, Color secondaryCol, int variant) {
+                        emitSideDeck(deckC, inward, xCenter, 0.0f, 0.24f, Vector3{9.0f, 0.12f, 4.7f},
+                                     SurfaceKind::Metal, bezelDark);
+                        // Left: 3-row backlit keypad matrix
+                        for (int row = 0; row < 3; ++row) {
+                            const float rv = -1.55f + static_cast<float>(row) * 0.62f;
+                            for (int seg = 0; seg < 4; ++seg) {
+                                const float su = xCenter - 3.55f + static_cast<float>(seg) * 0.94f;
+                                emitSideDeck(deckC, inward, su, rv, 0.34f, Vector3{0.70f, 0.12f, 0.34f},
+                                             SurfaceKind::Default, (row == 2 && seg == 3) ? keyAmber : primaryCol);
+                            }
+                        }
+                        // Center-upper: inset mini telemetry screen
+                        emitSideDeck(deckC, inward, xCenter + 0.55f, 0.75f, 0.32f, Vector3{3.4f, 0.10f, 2.05f},
+                                     SurfaceKind::Default, variant % 2 == 0 ? scrBgTeal : scrBgCyan);
+                        emitSideDeck(deckC, inward, xCenter + 0.55f, 1.46f, 0.39f, Vector3{2.9f, 0.08f, 0.18f},
+                                     SurfaceKind::Default, primaryCol);
+                        for (int mb = -1; mb <= 1; ++mb) {
+                            const float bw = 0.62f + static_cast<float>((mb + variant + 3) % 3) * 0.40f;
+                            emitSideDeck(deckC, inward, xCenter + 0.55f + static_cast<float>(mb) * 0.92f,
+                                         0.42f, 0.39f, Vector3{0.50f, 0.08f, bw},
+                                         SurfaceKind::Default, secondaryCol);
+                        }
+                        // Center-lower: trackball & dials
+                        emitSideDeck(deckC, inward, xCenter + 0.35f, -1.25f, 0.36f, Vector3{0.70f, 0.22f, 0.70f},
+                                     SurfaceKind::Metal, chromeKnob);
+                        emitSideDeck(deckC, inward, xCenter + 1.45f, -1.25f, 0.38f, Vector3{0.38f, 0.26f, 0.38f},
+                                     SurfaceKind::FacadeTrim, slopeSteel);
+                        // Right: dual fader rails + emergency switches
+                        for (int sl = 0; sl < 2; ++sl) {
+                            const float su = xCenter + 2.85f + static_cast<float>(sl) * 0.85f;
+                            emitSideDeck(deckC, inward, su, 0.25f, 0.31f, Vector3{0.22f, 0.08f, 2.75f},
+                                         SurfaceKind::Metal, grateDark);
+                            const float handleV = (sl == 0) ? 0.55f : -0.45f;
+                            emitSideDeck(deckC, inward, su, handleV, 0.42f, Vector3{0.54f, 0.24f, 0.34f},
+                                         SurfaceKind::Metal, sl == 0 ? chromeKnob : keyAmber);
+                        }
+                        emitSideDeck(deckC, inward, xCenter + 3.25f, -1.55f, 0.38f, Vector3{0.52f, 0.20f, 0.36f},
+                                     SurfaceKind::Default, keyRed);
+                    };
+
+                    // --- 5. EAST BACK WALL (x = crMaxX): 3 Sloped Recessed Monitor Bays + Full Control Desk ---
                     {
                         const float wallX = crMaxX;
-                        // Dark recessed monitor alcove backing plate along the East wall.
-                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 0.6f, fy + 10.0f, crMidZ},
-                                   Vector3{1.0f, 11.2f, crW - 8.0f}, alcoveDark);
-                        // Sloped upper overhanging wall fascia (angled ~26 deg inward toward ceiling!)
+                        // Dark recessed monitor alcove backing plate + horizontal service busbar pipes
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 0.6f, fy + 10.6f, crMidZ},
+                                   Vector3{1.0f, 12.2f, crW - 8.0f}, alcoveDark);
+                        for (const float py : {fy + 6.4f, fy + 14.8f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 1.25f, py, crMidZ},
+                                       Vector3{0.36f, 0.36f, crW - 10.0f}, pipeCopper);
+                        }
+                        // Sloped upper overhanging wall fascia (angled ~26 deg inward toward ceiling)
                         appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 3.6f, fy + 18.6f, crMidZ},
                                    Vector3{2.4f, 9.6f, crW - 2.0f}, slopeSteel, 0.0f, 1.0f, 0.0f, 0.48f);
+                        // Coffered structural strake ribs + recessed louver vents along sloped upper overhang
+                        for (int r = -3; r <= 3; ++r) {
+                            const float rz = crMidZ + static_cast<float>(r) * 10.8f;
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.55f, fy + 18.1f, rz},
+                                       Vector3{0.85f, 9.4f, 0.85f}, darkSteel, 0.0f, 1.0f, 0.0f, 0.48f);
+                        }
                         // Sloped lower wall soffit connecting control desk back up into recessed wall
                         appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 3.4f, fy + 4.9f, crMidZ},
                                    Vector3{2.0f, 3.4f, crW - 4.0f}, slopeSteel, 0.0f, 1.0f, 0.0f, -0.52f);
-                        // 4 vertical angled structural divider ribs creating 3 distinct recessed alcoves
+
+                        // 4 heavy vertical structural divider ribs with bolted flange caps, conduits & armored EmissivePanel lights
                         for (const float rz : {crMinZ + 4.5f, crMidZ - 13.0f, crMidZ + 13.0f, crMaxZ - 4.5f}) {
                             appendBBox(SurfaceKind::Metal, Vector3{wallX - 3.2f, fy + 11.6f, rz},
-                                       Vector3{6.4f, 22.8f, 2.2f}, slopeSteel);
-                            appendBBox(SurfaceKind::Default, Vector3{wallX - 6.45f, fy + 11.6f, rz},
-                                       Vector3{0.18f, 12.0f, 0.35f}, scrCyan);
+                                       Vector3{6.4f, 22.8f, 2.3f}, slopeSteel);
+                            appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 5.9f, fy + 11.6f, rz},
+                                       Vector3{1.15f, 22.4f, 1.55f}, darkSteel);
+                            // Side copper + steel conduit risers hugging each rib
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.8f, fy + 11.6f, rz - 1.28f},
+                                       Vector3{0.34f, 19.0f, 0.34f}, pipeSteel);
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.8f, fy + 11.6f, rz + 1.28f},
+                                       Vector3{0.28f, 19.0f, 0.28f}, pipeCopper);
+                            addArmoredStrip(Vector3{wallX - 6.54f, fy + 11.6f, rz},
+                                            Vector3{0.20f, 11.6f, 0.40f}, scrCyan, /*axis=*/1, 5);
                         }
 
-                        // 3 Large Recessed Panoramic Wall Monitors (angled gently downward toward operator)
+                        // Overhead auxiliary status ticker strips tucked below the sloped fascia above each East bay
                         const float monZs[3] = {crMidZ - 24.0f, crMidZ, crMidZ + 24.0f};
-                        const float monWs[3] = {18.0f, 22.0f, 18.0f};
-                        const Color monCols[3] = {scrTeal, scrCyan, scrAmber};
+                        const float monWs[3] = {18.2f, 22.2f, 18.2f};
                         for (int m = 0; m < 3; ++m) {
-                            const float mz = monZs[m];
-                            const float mw = monWs[m];
-                            const float mh = (m == 1) ? 8.6f : 7.4f;
-                            const float my = fy + 10.6f;
-                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 2.2f, my, mz},
-                                       Vector3{0.9f, mh, mw}, bezelDark, 0.0f, 1.0f, 0.0f, 0.14f);
-                            appendBBox(SurfaceKind::Default, Vector3{wallX - 2.68f, my, mz},
-                                       Vector3{0.16f, mh - 1.1f, mw - 1.4f},
-                                       Color{static_cast<unsigned char>(monCols[m].r / 4),
-                                             static_cast<unsigned char>(monCols[m].g / 4),
-                                             static_cast<unsigned char>(monCols[m].b / 4), 0},
-                                       0.0f, 1.0f, 0.0f, 0.14f);
-                            appendBBox(SurfaceKind::Default, Vector3{wallX - 2.82f, my + mh * 0.34f, mz},
-                                       Vector3{0.12f, 0.32f, mw - 2.4f}, monCols[m], 0.0f, 1.0f, 0.0f, 0.14f);
-                            appendBBox(SurfaceKind::Default, Vector3{wallX - 2.82f, my - mh * 0.34f, mz},
-                                       Vector3{0.12f, 0.24f, mw - 2.4f}, monCols[m], 0.0f, 1.0f, 0.0f, 0.14f);
-                            for (int b = -2; b <= 2; ++b) {
-                                const float barH = 1.2f + static_cast<float>((std::abs(b * 3 + m)) % 4) * 0.75f;
+                            const Vector3 tc{wallX - 3.35f, fy + 15.65f, monZs[m]};
+                            appendBBox(SurfaceKind::Metal, tc, Vector3{0.62f, 1.15f, monWs[m] - 2.0f},
+                                       bezelDark, 0.0f, 1.0f, 0.0f, 0.28f);
+                            const Color tCol = (m == 0) ? scrTeal : ((m == 1) ? scrCyan : scrAmber);
+                            for (int tk = -3; tk <= 3; ++tk) {
                                 appendBBox(SurfaceKind::Default,
-                                           Vector3{wallX - 2.84f, my - 0.8f + barH * 0.35f,
-                                                   mz + static_cast<float>(b) * (mw * 0.15f)},
-                                           Vector3{0.12f, barH, mw * 0.09f}, monCols[m],
-                                           0.0f, 1.0f, 0.0f, 0.14f);
+                                           Vector3{tc.x - 0.34f, tc.y - 0.08f, monZs[m] + static_cast<float>(tk) * 2.15f},
+                                           Vector3{0.08f, 0.34f, 1.45f},
+                                           (m == 2 && tk == 2) ? scrRed : tCol,
+                                           0.0f, 1.0f, 0.0f, 0.28f);
                             }
                         }
 
-                        // Continuous Sloped Bottom Control Panel Desk along the East wall!
-                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.0f, fy + 1.65f, crMidZ},
-                                   Vector3{7.2f, 3.3f, crW - 8.5f}, consoleBody);
-                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.5f, fy + 3.55f, crMidZ},
-                                   Vector3{6.4f, 0.55f, crW - 9.0f}, consoleTop,
-                                   0.0f, 1.0f, 0.0f, -0.46f);
-                        appendBBox(SurfaceKind::Default, Vector3{wallX - 7.7f, fy + 2.35f, crMidZ},
-                                   Vector3{0.20f, 0.26f, crW - 10.0f}, keyCyan);
-                        for (int k = 0; k < 9; ++k) {
-                            const float kz = crMinZ + 10.0f + static_cast<float>(k) * 7.5f;
-                            const Color kc = (k == 4) ? keyCyan : ((k % 3 == 0) ? keyAmber : keyGreen);
-                            appendBBox(SurfaceKind::Default, Vector3{wallX - 4.85f, fy + 3.72f, kz},
-                                       Vector3{2.4f, 0.16f, 4.6f}, kc,
-                                       0.0f, 1.0f, 0.0f, -0.46f);
+                        // --- EAST MONITOR 0 (LEFT / SOUTH-EAST): MECH CHASSIS DIAGNOSTIC SCHEMATIC (Teal) ---
+                        {
+                            const Vector3 c{wallX - 2.25f, fy + 10.55f, monZs[0]};
+                            const float mw = monWs[0], mh = 7.6f;
+                            buildEastBezel(c, mw, mh, scrBgTeal, scrTeal);
+                            // Vertical center pane divider
+                            emitEastScr(c, 0.4f, 0.0f, 0.54f, Vector3{0.08f, mh - 1.9f, 0.12f},
+                                        SurfaceKind::Default, scrTeal);
+                            // Left pane: stylized bipedal mech schematic (head, torso, reactor core, arms, legs)
+                            const float mechU = -4.2f;
+                            emitEastScr(c, mechU, 2.05f, 0.56f, Vector3{0.08f, 0.72f, 1.05f}, SurfaceKind::Default, scrCyan);
+                            emitEastScr(c, mechU, 0.75f, 0.56f, Vector3{0.08f, 1.65f, 2.15f}, SurfaceKind::Default, scrTeal);
+                            emitEastScr(c, mechU, 0.85f, 0.60f, Vector3{0.08f, 0.55f, 0.65f}, SurfaceKind::Default, keyCyan);
+                            // Left & right arms (one amber-damaged diagnostic highlight!)
+                            emitEastScr(c, mechU - 1.75f, 0.65f, 0.56f, Vector3{0.08f, 1.85f, 0.68f}, SurfaceKind::Default, scrTeal);
+                            emitEastScr(c, mechU + 1.75f, 0.65f, 0.56f, Vector3{0.08f, 1.85f, 0.68f}, SurfaceKind::Default, scrAmber);
+                            // Pelvis & dual armored legs
+                            emitEastScr(c, mechU, -0.35f, 0.56f, Vector3{0.08f, 0.42f, 1.65f}, SurfaceKind::Default, scrTeal);
+                            emitEastScr(c, mechU - 0.78f, -1.55f, 0.56f, Vector3{0.08f, 1.85f, 0.68f}, SurfaceKind::Default, scrTeal);
+                            emitEastScr(c, mechU + 0.78f, -1.55f, 0.56f, Vector3{0.08f, 1.85f, 0.68f}, SurfaceKind::Default, scrTeal);
+                            // Framing corner ticks around mech schematic
+                            emitEastScr(c, mechU, -2.65f, 0.56f, Vector3{0.08f, 0.14f, 5.2f}, SurfaceKind::Default, scrCyan);
+                            // Right pane: 6 staggered diagnostic telemetry text/gauge bars + 4 memory cells (1 corrupted red!)
+                            for (int row = 0; row < 6; ++row) {
+                                const float vy = 2.05f - static_cast<float>(row) * 0.62f;
+                                const float len = 3.2f + static_cast<float>((row * 7 + 2) % 4) * 0.85f;
+                                emitEastScr(c, 1.3f + len * 0.5f, vy, 0.56f,
+                                            Vector3{0.08f, 0.24f, len}, SurfaceKind::Default,
+                                            (row == 2) ? scrAmber : scrTeal);
+                            }
+                            for (int mc = 0; mc < 4; ++mc) {
+                                emitEastScr(c, 2.2f + static_cast<float>(mc) * 1.45f, -2.05f, 0.56f,
+                                            Vector3{0.08f, 0.72f, 1.05f}, SurfaceKind::Default,
+                                            (mc == 2) ? scrRed : ((mc == 3) ? scrAmber : keyGreen));
+                            }
                         }
-                        // Highlighted center Journal Console hood at commandConsolePos (z = 18)
-                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 5.2f, fy + 4.35f, crMidZ},
-                                   Vector3{2.2f, 1.1f, 8.2f}, bezelDark);
-                        appendBBox(SurfaceKind::Default, Vector3{wallX - 6.32f, fy + 4.42f, crMidZ},
-                                   Vector3{0.16f, 0.68f, 6.8f}, keyCyan);
+
+                        // --- EAST MONITOR 1 (CENTER PRIMARY): CITY TACTICAL RADAR & SECTOR MAP (Cyan) ---
+                        {
+                            const Vector3 c{wallX - 2.25f, fy + 10.65f, monZs[1]};
+                            const float mw = monWs[1], mh = 8.8f;
+                            buildEastBezel(c, mw, mh, scrBgCyan, scrCyan);
+                            // Twin vertical sidebar dividers (left telemetry | center radar | right diagnostics)
+                            emitEastScr(c, -5.6f, 0.0f, 0.54f, Vector3{0.08f, mh - 2.0f, 0.12f}, SurfaceKind::Default, scrCyan);
+                            emitEastScr(c,  5.6f, 0.0f, 0.54f, Vector3{0.08f, mh - 2.0f, 0.12f}, SurfaceKind::Default, scrCyan);
+                            // Center tactical radar: fine crosshair axes + concentric rectangular/octagonal rings
+                            emitEastScr(c, 0.0f, 0.0f, 0.54f, Vector3{0.08f, 0.10f, 9.8f}, SurfaceKind::Default, scrTeal);
+                            emitEastScr(c, 0.0f, 0.0f, 0.54f, Vector3{0.08f, 5.8f, 0.10f}, SurfaceKind::Default, scrTeal);
+                            for (const float rad : {1.75f, 3.35f}) {
+                                const float wSpan = rad * 2.2f;
+                                const float hSpan = rad * 1.48f;
+                                emitEastScr(c, 0.0f,  hSpan * 0.5f, 0.55f, Vector3{0.08f, 0.10f, wSpan}, SurfaceKind::Default, scrCyan);
+                                emitEastScr(c, 0.0f, -hSpan * 0.5f, 0.55f, Vector3{0.08f, 0.10f, wSpan}, SurfaceKind::Default, scrCyan);
+                                emitEastScr(c,  wSpan * 0.5f, 0.0f, 0.55f, Vector3{0.08f, hSpan, 0.10f}, SurfaceKind::Default, scrCyan);
+                                emitEastScr(c, -wSpan * 0.5f, 0.0f, 0.55f, Vector3{0.08f, hSpan, 0.10f}, SurfaceKind::Default, scrCyan);
+                            }
+                            // Central base core blip + 6 scattered hostile/patrol radar contacts
+                            emitEastScr(c, 0.0f, 0.0f, 0.58f, Vector3{0.08f, 0.48f, 0.48f}, SurfaceKind::Default, keyCyan);
+                            const float blips[6][3] = {
+                                {-3.4f,  1.65f, 1.0f}, {-2.1f, -1.85f, 1.0f}, {2.9f,  1.95f, 1.0f},
+                                { 3.8f, -1.25f, 0.0f}, {-1.2f,  2.25f, 0.0f}, {1.6f, -2.10f, 0.0f}};
+                            for (int bi = 0; bi < 6; ++bi) {
+                                emitEastScr(c, blips[bi][0], blips[bi][1], 0.58f,
+                                            Vector3{0.08f, 0.36f, 0.36f}, SurfaceKind::Default,
+                                            blips[bi][2] > 0.5f ? scrRed : scrAmber);
+                            }
+                            // Left telemetry sidebar: 6 fine signal bars + stepped header badges
+                            for (int lv = 0; lv < 6; ++lv) {
+                                const float vy = 2.45f - static_cast<float>(lv) * 0.92f;
+                                const float len = 1.6f + static_cast<float>((lv * 5 + 1) % 4) * 0.58f;
+                                emitEastScr(c, -9.6f + len * 0.5f, vy, 0.56f,
+                                            Vector3{0.08f, 0.34f, len}, SurfaceKind::Default,
+                                            lv == 1 ? scrAmber : scrCyan);
+                            }
+                            // Right diagnostics sidebar: 3x4 subsystem status matrix + power gauge bar
+                            for (int ry = 0; ry < 4; ++ry) {
+                                for (int rx = 0; rx < 3; ++rx) {
+                                    const Color mc = (ry == 1 && rx == 2) ? scrRed
+                                                   : ((ry + rx) % 3 == 0 ? scrAmber : keyGreen);
+                                    emitEastScr(c, 6.65f + static_cast<float>(rx) * 1.15f,
+                                                2.2f - static_cast<float>(ry) * 0.95f, 0.56f,
+                                                Vector3{0.08f, 0.52f, 0.78f}, SurfaceKind::Default, mc);
+                                }
+                            }
+                            emitEastScr(c, 7.8f, -2.25f, 0.56f, Vector3{0.08f, 0.42f, 3.3f}, SurfaceKind::Default, scrCyan);
+                        }
+
+                        // --- EAST MONITOR 2 (RIGHT / NORTH-EAST): POWER GRID & TELEMETRY MATRIX (Amber) ---
+                        {
+                            const Vector3 c{wallX - 2.25f, fy + 10.55f, monZs[2]};
+                            const float mw = monWs[2], mh = 7.6f;
+                            buildEastBezel(c, mw, mh, scrBgAmber, scrAmber);
+                            // Top half: 10-column crisp spectrum / reactor load equalizer with peak ticks
+                            static constexpr float kEqH[10] = {1.1f, 2.2f, 1.7f, 2.6f, 2.1f, 2.9f, 1.5f, 2.4f, 1.9f, 1.3f};
+                            for (int e = 0; e < 10; ++e) {
+                                const float eu = -6.75f + static_cast<float>(e) * 1.5f;
+                                const float eh = kEqH[e];
+                                emitEastScr(c, eu, 0.15f + eh * 0.5f, 0.56f,
+                                            Vector3{0.08f, eh, 0.88f}, SurfaceKind::Default,
+                                            e == 5 ? scrRed : scrAmber);
+                                emitEastScr(c, eu, 0.35f + eh, 0.57f,
+                                            Vector3{0.08f, 0.16f, 0.88f}, SurfaceKind::Default, keyCyan);
+                            }
+                            // Horizontal mid divider
+                            emitEastScr(c, 0.0f, -0.15f, 0.54f, Vector3{0.08f, 0.10f, mw - 2.0f},
+                                        SurfaceKind::Default, scrAmber);
+                            // Bottom-left: 3x4 relay node status matrix
+                            for (int ry = 0; ry < 3; ++ry) {
+                                for (int rx = 0; rx < 4; ++rx) {
+                                    const Color nc = (ry == 0 && rx == 3) ? scrRed
+                                                   : ((ry + rx) % 2 == 0 ? scrAmber : keyGreen);
+                                    emitEastScr(c, -6.5f + static_cast<float>(rx) * 1.45f,
+                                                -0.85f - static_cast<float>(ry) * 0.78f, 0.56f,
+                                                Vector3{0.08f, 0.44f, 1.02f}, SurfaceKind::Default, nc);
+                                }
+                            }
+                            // Bottom-right: 3 horizontal thermal/load progress bars
+                            for (int pb = 0; pb < 3; ++pb) {
+                                const float py = -0.85f - static_cast<float>(pb) * 0.78f;
+                                const float pLen = 5.4f - static_cast<float>(pb) * 1.05f;
+                                emitEastScr(c, 1.2f + pLen * 0.5f, py, 0.56f,
+                                            Vector3{0.08f, 0.34f, pLen}, SurfaceKind::Default,
+                                            pb == 0 ? scrAmber : scrCyan);
+                            }
+                        }
+
+                        // --- CONTINUOUS DETAILED SLOPED BOTTOM CONTROL PANEL DESK (EAST WALL) ---
+                        // Recessed lower desk carcass + heavy vertical bulkhead knee-well dividers + vents + foot-rail
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 3.65f, fy + 1.55f, crMidZ},
+                                   Vector3{6.5f, 3.1f, crW - 8.6f}, consoleBody);
+                        for (int bh = 0; bh < 7; ++bh) {
+                            const float bhz = crMinZ + 6.0f + static_cast<float>(bh) * 11.3f;
+                            appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 4.25f, fy + 1.55f, bhz},
+                                       Vector3{7.4f, 3.18f, 0.72f}, armorTrim);
+                        }
+                        // Dark recessed ventilation louver strips + brushed steel foot kick-rail along desk front
+                        for (int vn = 0; vn < 6; ++vn) {
+                            const float vnz = crMinZ + 11.65f + static_cast<float>(vn) * 11.3f;
+                            appendBBox(SurfaceKind::Metal, Vector3{wallX - 6.96f, fy + 1.25f, vnz},
+                                       Vector3{0.18f, 1.35f, 8.4f}, bezelDark);
+                        }
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 7.45f, fy + 0.42f, crMidZ},
+                                   Vector3{0.26f, 0.26f, crW - 9.4f}, pipeSteel);
+                        // Front armored wrist-bolster rail + segmented under-lip armored cyan light bar
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 7.62f, fy + 2.48f, crMidZ},
+                                   Vector3{0.62f, 0.48f, crW - 8.8f}, slopeSteel);
+                        addArmoredStrip(Vector3{wallX - 7.12f, fy + 2.05f, crMidZ},
+                                        Vector3{0.18f, 0.24f, crW - 11.0f}, keyCyan, /*axis=*/2, 10);
+
+                        // Sloped Top Control Surface (FIXED angle +deskAngle so it faces UP & WEST toward operator!)
+                        const Vector3 eastDeckC{wallX - 4.75f, fy + 3.70f, crMidZ};
+                        appendBBox(SurfaceKind::Metal, eastDeckC,
+                                   Vector3{6.0f, 0.42f, crW - 9.0f}, consoleTop,
+                                   0.0f, 1.0f, 0.0f, deskAngle);
+
+                        // 4 flanking detailed operator workstation bays (2 South + 2 North of center Journal Station)
+                        buildEastConsoleBay(eastDeckC, -25.5f, keyGreen, keyCyan, 0);
+                        buildEastConsoleBay(eastDeckC, -13.5f, keyCyan, keyAmber, 1);
+                        buildEastConsoleBay(eastDeckC,  13.5f, keyCyan, keyGreen, 2);
+                        buildEastConsoleBay(eastDeckC,  25.5f, keyAmber, keyCyan, 3);
+
+                        // HEROIC CENTER JOURNAL COMMAND STATION (at commandConsolePos, z = crMidZ)
+                        // Recessed centerpiece console deck + illuminated command keyboard + biometric data jack
+                        emitEastDeck(eastDeckC, 0.0f, 0.0f, 0.26f, Vector3{5.0f, 0.16f, 11.4f},
+                                     SurfaceKind::Metal, bezelDark);
+                        for (int kr = 0; kr < 3; ++kr) {
+                            const float rv = -1.65f + static_cast<float>(kr) * 0.56f;
+                            for (int ks = -2; ks <= 2; ++ks) {
+                                emitEastDeck(eastDeckC, static_cast<float>(ks) * 0.92f, rv, 0.38f,
+                                             Vector3{0.32f, 0.12f, 0.72f}, SurfaceKind::Default,
+                                             (kr == 2 && ks == 0) ? keyAmber : keyCyan);
+                            }
+                        }
+                        // Twin master override throttle levers flanking the Journal keyboard + glowing neural data port
+                        for (const float lu : {-3.6f, 3.6f}) {
+                            emitEastDeck(eastDeckC, lu, -0.45f, 0.34f, Vector3{2.4f, 0.10f, 0.30f},
+                                         SurfaceKind::Metal, grateDark);
+                            emitEastDeck(eastDeckC, lu, 0.25f, 0.48f, Vector3{0.42f, 0.34f, 0.72f},
+                                         SurfaceKind::Metal, chromeKnob);
+                        }
+                        emitEastDeck(eastDeckC, 4.65f, -1.25f, 0.38f, Vector3{0.82f, 0.18f, 0.82f},
+                                     SurfaceKind::Default, keyCyan);
+                        // Raised Triple-Screen Journal Command Hood (center main terminal + 2 inward-angled wings)
+                        appendBBox(SurfaceKind::Metal, Vector3{wallX - 4.35f, fy + 4.95f, crMidZ},
+                                   Vector3{1.8f, 2.0f, 7.6f}, bezelDark);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{wallX - 4.55f, fy + 6.08f, crMidZ},
+                                   Vector3{2.35f, 0.26f, 8.2f}, slopeSteel);
+                        appendBBox(SurfaceKind::Default, Vector3{wallX - 5.28f, fy + 5.05f, crMidZ},
+                                   Vector3{0.10f, 1.48f, 6.6f}, scrBgCyan);
+                        appendBBox(SurfaceKind::Default, Vector3{wallX - 5.36f, fy + 5.56f, crMidZ},
+                                   Vector3{0.08f, 0.18f, 5.9f}, keyCyan);
+                        for (int jl = 0; jl < 3; ++jl) {
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{wallX - 5.36f, fy + 5.10f - static_cast<float>(jl) * 0.30f,
+                                               crMidZ - 0.55f},
+                                       Vector3{0.08f, 0.12f, 4.4f - static_cast<float>(jl) * 0.85f},
+                                       jl == 0 ? keyCyan : scrTeal);
+                        }
+                        // Angled left & right auxiliary Journal wing displays
+                        for (const float ws : {-1.0f, 1.0f}) {
+                            const float wyaw = ws * 0.38f;
+                            const Vector3 wc{wallX - 4.95f, fy + 4.88f, crMidZ + ws * 5.05f};
+                            appendBBox(SurfaceKind::Metal, wc, Vector3{0.85f, 1.72f, 3.2f}, bezelDark, wyaw);
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{wc.x - 0.44f * std::cos(wyaw), wc.y, wc.z + 0.44f * std::sin(wyaw)},
+                                       Vector3{0.08f, 1.24f, 2.55f},
+                                       ws < 0.0f ? scrBgTeal : scrBgAmber, wyaw);
+                            appendBBox(SurfaceKind::Default,
+                                       Vector3{wc.x - 0.50f * std::cos(wyaw), wc.y + 0.32f, wc.z + 0.50f * std::sin(wyaw)},
+                                       Vector3{0.08f, 0.16f, 2.1f},
+                                       ws < 0.0f ? scrTeal : scrAmber, wyaw);
+                        }
                     }
 
-                    // --- NORTH (z = crMaxZ) & SOUTH (z = crMinZ) SLOPED RECESSED MONITOR WALLS ---
+                    // --- 6. NORTH (z = crMaxZ) & SOUTH (z = crMinZ) SLOPED RECESSED MONITOR WALLS ---
                     for (const float side : {-1.0f, 1.0f}) {
                         const float wz = (side > 0.0f) ? crMaxZ : crMinZ;
                         const float inward = -side;  // +1 from South wall, -1 from North wall
                         const float spanX = crD - 14.0f;
                         const float midX = xMax + 7.0f + spanX * 0.5f;
 
-                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 10.0f, wz + inward * 0.6f},
-                                   Vector3{spanX, 11.2f, 1.0f}, alcoveDark);
+                        // Recessed alcove backing plate + horizontal coolant/data busbars
+                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 10.6f, wz + inward * 0.6f},
+                                   Vector3{spanX, 12.2f, 1.0f}, alcoveDark);
+                        for (const float py : {fy + 6.4f, fy + 14.8f}) {
+                            appendBBox(SurfaceKind::Metal, Vector3{midX, py, wz + inward * 1.25f},
+                                       Vector3{spanX - 2.0f, 0.34f, 0.34f}, pipeSteel);
+                        }
+                        // Sloped upper overhanging fascia + coffered structural strake ribs
                         appendBBox(SurfaceKind::FacadeTrim, Vector3{midX, fy + 18.6f, wz + inward * 3.6f},
                                    Vector3{spanX + 4.0f, 9.6f, 2.4f}, slopeSteel,
                                    0.0f, 1.0f, inward * 0.48f, 0.0f);
+                        for (int r = -2; r <= 2; ++r) {
+                            appendBBox(SurfaceKind::Metal,
+                                       Vector3{midX + static_cast<float>(r) * 11.4f, fy + 18.1f, wz + inward * 4.55f},
+                                       Vector3{0.85f, 9.4f, 0.85f}, darkSteel,
+                                       0.0f, 1.0f, inward * 0.48f, 0.0f);
+                        }
+                        // Sloped lower wall soffit
                         appendBBox(SurfaceKind::FacadeTrim, Vector3{midX, fy + 4.9f, wz + inward * 3.4f},
                                    Vector3{spanX + 2.0f, 3.4f, 2.0f}, slopeSteel,
                                    0.0f, 1.0f, -inward * 0.52f, 0.0f);
+                        // 3 heavy vertical divider ribs with flange caps & armored EmissivePanel lights
                         for (const float rxRib : {xMax + 8.5f, midX, crMaxX - 9.5f}) {
                             appendBBox(SurfaceKind::Metal, Vector3{rxRib, fy + 11.6f, wz + inward * 3.2f},
-                                       Vector3{2.2f, 22.8f, 6.4f}, slopeSteel);
-                            appendBBox(SurfaceKind::Default, Vector3{rxRib, fy + 11.6f, wz + inward * 6.45f},
-                                       Vector3{0.35f, 12.0f, 0.18f}, scrTeal);
+                                       Vector3{2.3f, 22.8f, 6.4f}, slopeSteel);
+                            appendBBox(SurfaceKind::FacadeTrim, Vector3{rxRib, fy + 11.6f, wz + inward * 5.9f},
+                                       Vector3{1.55f, 22.4f, 1.15f}, darkSteel);
+                            addArmoredStrip(Vector3{rxRib, fy + 11.6f, wz + inward * 6.54f},
+                                            Vector3{0.40f, 11.6f, 0.20f}, scrTeal, /*axis=*/1, 5);
                         }
 
-                        // 2 Wide Recessed Tactical Monitors per side wall
+                        // 2 Distinct High-Detail Tactical Monitors per side wall (4 unique displays total!)
                         for (int m = 0; m < 2; ++m) {
                             const float mx = (m == 0) ? (xMax + 20.5f) : (xMax + 43.0f);
-                            const float mw = 17.5f;
-                            const float mh = 7.2f;
-                            const float my = fy + 10.6f;
-                            const Color mc = ((m + (side > 0.0f ? 1 : 0)) % 2 == 0) ? scrCyan : scrTeal;
-                            appendBBox(SurfaceKind::Metal, Vector3{mx, my, wz + inward * 2.2f},
-                                       Vector3{mw, mh, 0.9f}, bezelDark,
-                                       0.0f, 1.0f, inward * 0.14f, 0.0f);
-                            appendBBox(SurfaceKind::Default, Vector3{mx, my, wz + inward * 2.68f},
-                                       Vector3{mw - 1.4f, mh - 1.1f, 0.16f},
-                                       Color{static_cast<unsigned char>(mc.r / 4),
-                                             static_cast<unsigned char>(mc.g / 4),
-                                             static_cast<unsigned char>(mc.b / 4), 0},
-                                       0.0f, 1.0f, inward * 0.14f, 0.0f);
-                            appendBBox(SurfaceKind::Default, Vector3{mx, my + mh * 0.34f, wz + inward * 2.82f},
-                                       Vector3{mw - 2.4f, 0.28f, 0.12f}, mc,
-                                       0.0f, 1.0f, inward * 0.14f, 0.0f);
-                            for (int l = -1; l <= 1; ++l) {
-                                appendBBox(SurfaceKind::Default,
-                                           Vector3{mx + static_cast<float>(l) * 4.5f, my - 0.5f,
-                                                   wz + inward * 2.84f},
-                                           Vector3{3.2f, 2.2f + static_cast<float>(l + 1) * 0.7f, 0.12f},
-                                           mc, 0.0f, 1.0f, inward * 0.14f, 0.0f);
+                            const float mw = 17.6f;
+                            const float mh = 7.4f;
+                            const Vector3 sc{mx, fy + 10.55f, wz + inward * 2.25f};
+                            const int screenKind = (side < 0.0f ? 0 : 2) + m;
+
+                            if (screenKind == 0) {
+                                // SOUTH-WEST: 2x2 Quad Surveillance Camera Feeds
+                                buildSideBezel(sc, inward, mw, mh, scrBgTeal, scrTeal);
+                                emitSideScr(sc, inward, 0.0f, 0.0f, 0.55f, Vector3{0.14f, mh - 1.9f, 0.08f},
+                                            SurfaceKind::Default, scrTeal);
+                                emitSideScr(sc, inward, 0.0f, 0.0f, 0.55f, Vector3{mw - 2.0f, 0.14f, 0.08f},
+                                            SurfaceKind::Default, scrTeal);
+                                for (const float qx : {-4.0f, 4.0f}) {
+                                    for (const float qy : {-1.45f, 1.35f}) {
+                                        // Stylized corridor/building horizon line + red REC dot per camera feed
+                                        emitSideScr(sc, inward, qx, qy - 0.35f, 0.56f, Vector3{6.4f, 0.10f, 0.08f},
+                                                    SurfaceKind::Default, scrCyan);
+                                        emitSideScr(sc, inward, qx - 1.1f, qy + 0.15f, 0.56f, Vector3{1.8f, 0.95f, 0.08f},
+                                                    SurfaceKind::Default, scrTeal);
+                                        emitSideScr(sc, inward, qx + 1.3f, qy + 0.05f, 0.56f, Vector3{1.4f, 0.72f, 0.08f},
+                                                    SurfaceKind::Default, scrTeal);
+                                        emitSideScr(sc, inward, qx + 2.85f, qy + 0.85f, 0.57f, Vector3{0.28f, 0.28f, 0.08f},
+                                                    SurfaceKind::Default, scrRed);
+                                    }
+                                }
+                            } else if (screenKind == 1) {
+                                // SOUTH-EAST: Network Bus & Node Topology Diagram
+                                buildSideBezel(sc, inward, mw, mh, scrBgCyan, scrCyan);
+                                // Horizontal backbone bus + 6 connected server node blocks
+                                emitSideScr(sc, inward, -1.2f, 0.0f, 0.55f, Vector3{11.5f, 0.14f, 0.08f},
+                                            SurfaceKind::Default, scrCyan);
+                                for (int n = -2; n <= 2; ++n) {
+                                    const float nx = -1.2f + static_cast<float>(n) * 2.55f;
+                                    const float ny = (n % 2 == 0) ? 1.45f : -1.45f;
+                                    emitSideScr(sc, inward, nx, ny * 0.5f, 0.55f, Vector3{0.12f, std::fabs(ny), 0.08f},
+                                                SurfaceKind::Default, scrTeal);
+                                    emitSideScr(sc, inward, nx, ny, 0.57f, Vector3{1.55f, 1.05f, 0.08f},
+                                                SurfaceKind::Default, (n == 1) ? scrAmber : scrCyan);
+                                }
+                                // Right side packet log lines
+                                for (int ln = 0; ln < 5; ++ln) {
+                                    emitSideScr(sc, inward, 6.25f, 1.85f - static_cast<float>(ln) * 0.88f, 0.56f,
+                                                Vector3{2.4f - static_cast<float>(ln % 2) * 0.65f, 0.24f, 0.08f},
+                                                SurfaceKind::Default, ln == 2 ? scrAmber : keyGreen);
+                                }
+                            } else if (screenKind == 2) {
+                                // NORTH-WEST: Oscilloscope Waveform & Signal Analyzer
+                                buildSideBezel(sc, inward, mw, mh, scrBgCyan, scrCyan);
+                                // Zero-axis & grid reference lines
+                                emitSideScr(sc, inward, -1.6f, 0.0f, 0.54f, Vector3{11.8f, 0.10f, 0.08f},
+                                            SurfaceKind::Default, scrTeal);
+                                static constexpr float kWaveY[10] = {0.2f, 1.5f, 2.2f, 0.6f, -1.4f, -2.1f, -0.5f, 1.7f, 1.2f, -0.8f};
+                                for (int w = 0; w < 10; ++w) {
+                                    const float wx = -6.8f + static_cast<float>(w) * 1.15f;
+                                    emitSideScr(sc, inward, wx, kWaveY[w] * 0.5f, 0.56f,
+                                                Vector3{0.22f, std::fabs(kWaveY[w]) + 0.15f, 0.08f},
+                                                SurfaceKind::Default, scrCyan);
+                                    emitSideScr(sc, inward, wx, kWaveY[w], 0.58f,
+                                                Vector3{0.58f, 0.24f, 0.08f}, SurfaceKind::Default, keyCyan);
+                                }
+                                // Dual right-hand vertical VU/dB meters
+                                emitSideScr(sc, inward, 5.6f, -0.35f, 0.56f, Vector3{0.75f, 3.8f, 0.08f},
+                                            SurfaceKind::Default, keyGreen);
+                                emitSideScr(sc, inward, 6.8f, -0.65f, 0.56f, Vector3{0.75f, 3.1f, 0.08f},
+                                            SurfaceKind::Default, scrAmber);
+                            } else {
+                                // NORTH-EAST: Reactor Core & Perimeter Defense Status
+                                buildSideBezel(sc, inward, mw, mh, scrBgTeal, scrTeal);
+                                const float cxOff = -3.4f;
+                                for (const float rr : {1.25f, 2.45f}) {
+                                    emitSideScr(sc, inward, cxOff,  rr, 0.56f, Vector3{rr * 2.1f, 0.16f, 0.08f}, SurfaceKind::Default, scrTeal);
+                                    emitSideScr(sc, inward, cxOff, -rr, 0.56f, Vector3{rr * 2.1f, 0.16f, 0.08f}, SurfaceKind::Default, scrTeal);
+                                    emitSideScr(sc, inward, cxOff + rr * 1.05f, 0.0f, 0.56f, Vector3{0.16f, rr * 2.0f, 0.08f}, SurfaceKind::Default, scrTeal);
+                                    emitSideScr(sc, inward, cxOff - rr * 1.05f, 0.0f, 0.56f, Vector3{0.16f, rr * 2.0f, 0.08f}, SurfaceKind::Default, scrTeal);
+                                }
+                                emitSideScr(sc, inward, cxOff, 0.0f, 0.58f, Vector3{1.15f, 1.15f, 0.08f}, SurfaceKind::Default, keyCyan);
+                                // Right thermal columns & alert badges
+                                for (int tc = 0; tc < 4; ++tc) {
+                                    const float th = 1.6f + static_cast<float>((tc * 3 + 1) % 4) * 0.72f;
+                                    emitSideScr(sc, inward, 2.2f + static_cast<float>(tc) * 1.45f, -2.1f + th * 0.5f, 0.56f,
+                                                Vector3{0.82f, th, 0.08f}, SurfaceKind::Default,
+                                                tc == 2 ? scrAmber : scrCyan);
+                                }
+                                emitSideScr(sc, inward, 4.4f, 1.95f, 0.56f, Vector3{5.4f, 0.42f, 0.08f},
+                                            SurfaceKind::Default, keyGreen);
                             }
                         }
 
-                        // Continuous Sloped Bottom Control Panel Desk along North & South walls
-                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 1.65f, wz + inward * 4.0f},
-                                   Vector3{spanX, 3.3f, 7.2f}, consoleBody);
-                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 3.55f, wz + inward * 4.5f},
-                                   Vector3{spanX - 0.6f, 0.55f, 6.4f}, consoleTop,
-                                   0.0f, 1.0f, -inward * 0.46f, 0.0f);
-                        appendBBox(SurfaceKind::Default, Vector3{midX, fy + 2.35f, wz + inward * 7.7f},
-                                   Vector3{spanX - 2.0f, 0.24f, 0.20f}, keyGreen);
-                        for (int k = 0; k < 5; ++k) {
-                            const float kx = xMax + 12.0f + static_cast<float>(k) * 9.6f;
-                            const Color kc = (k % 2 == 0) ? keyCyan : keyAmber;
-                            appendBBox(SurfaceKind::Default,
-                                       Vector3{kx, fy + 3.72f, wz + inward * 4.85f},
-                                       Vector3{5.0f, 0.16f, 2.4f}, kc,
-                                       0.0f, 1.0f, -inward * 0.46f, 0.0f);
+                        // --- CONTINUOUS DETAILED SLOPED BOTTOM CONTROL PANEL DESK (NORTH & SOUTH WALLS) ---
+                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 1.55f, wz + inward * 3.65f},
+                                   Vector3{spanX, 3.1f, 6.5f}, consoleBody);
+                        for (int bh = 0; bh < 5; ++bh) {
+                            const float bhx = xMax + 8.5f + static_cast<float>(bh) * 11.6f;
+                            appendBBox(SurfaceKind::FacadeTrim, Vector3{bhx, fy + 1.55f, wz + inward * 4.25f},
+                                       Vector3{0.72f, 3.18f, 7.4f}, armorTrim);
+                        }
+                        for (int vn = 0; vn < 4; ++vn) {
+                            const float vnx = xMax + 14.3f + static_cast<float>(vn) * 11.6f;
+                            appendBBox(SurfaceKind::Metal, Vector3{vnx, fy + 1.25f, wz + inward * 6.96f},
+                                       Vector3{8.6f, 1.35f, 0.18f}, bezelDark);
+                        }
+                        appendBBox(SurfaceKind::Metal, Vector3{midX, fy + 0.42f, wz + inward * 7.45f},
+                                   Vector3{spanX - 1.2f, 0.26f, 0.26f}, pipeSteel);
+                        appendBBox(SurfaceKind::FacadeTrim, Vector3{midX, fy + 2.48f, wz + inward * 7.62f},
+                                   Vector3{spanX - 0.8f, 0.48f, 0.62f}, slopeSteel);
+                        addArmoredStrip(Vector3{midX, fy + 2.05f, wz + inward * 7.12f},
+                                        Vector3{spanX - 2.4f, 0.24f, 0.18f}, keyGreen, /*axis=*/0, 8);
+
+                        // Sloped Top Control Surface (FIXED angle +inward*deskAngle so it faces UP & INWARD!)
+                        const Vector3 sideDeckC{midX, fy + 3.70f, wz + inward * 4.75f};
+                        appendBBox(SurfaceKind::Metal, sideDeckC,
+                                   Vector3{spanX - 0.6f, 0.42f, 6.0f}, consoleTop,
+                                   0.0f, 1.0f, inward * deskAngle, 0.0f);
+                        for (int k = 0; k < 4; ++k) {
+                            const float kx = -17.4f + static_cast<float>(k) * 11.6f;
+                            buildSideConsoleBay(sideDeckC, inward, kx,
+                                                (k % 2 == 0) ? keyCyan : keyGreen,
+                                                (k % 2 == 0) ? keyAmber : keyCyan,
+                                                k + (side > 0.0f ? 2 : 0));
                         }
                     }
                 }

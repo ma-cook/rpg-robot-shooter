@@ -1833,8 +1833,9 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
     const float floorH = spec.floorHeight > 0.1f ? spec.floorHeight : kFloorHeight;
     const float foundH = spec.isLandmark ? kFoundationHeight * 1.6f : kFoundationHeight;
     const float pillarW = spec.isLandmark ? kPillarSize * 2.2f : kPillarSize;
+    const bool isLeaning = std::fabs(spec.leanRoll) > 0.01f;
     building.floorHeight = floorH;
-    if (spec.isLandmark) {
+    if (spec.isLandmark || isLeaning) {
         building.allowSilhouette = false;
         building.silhouetteValid = false;
     }
@@ -2177,6 +2178,40 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
                                      pillarW * 0.85f},
                              spec.yaw, ColorHex(kColPillar),
                              buildingSeed ^ 0x2A0u);
+                }
+            }
+        }
+    } else if (isLeaning && floors > 0) {
+        // Segmented pillars for catastrophically leaning towers: upright base
+        // columns up to the fracture hinge + per-floor columns above so every
+        // upper structural segment rotates cleanly across the highway!
+        const int hingeFloor = std::clamp(spec.leanHingeFloor, 1, std::max(1, floors - 2));
+        const float pivotY = foundH + static_cast<float>(hingeFloor) * floorH;
+        const float lowerH = std::max(0.5f, pivotY - foundH);
+        const Color pCol = hasFuturisticPieces ? ColorHex(kColFutDark) : ColorHex(kColPillar);
+        for (int v = 0; v < vertexCount; ++v) {
+            const uint32_t cornerSeed =
+                buildingSeed ^ (0x200u + static_cast<uint32_t>(v) * 37u);
+            BuildingPiece* baseP = addPiece(
+                building, damageSystem, PieceType::Pillar, -1,
+                localWorldPoint(spec.position, spec.yaw, poly[v].x, poly[v].y,
+                                foundH + lowerH * 0.5f),
+                Vector3{pillarW, lowerH, pillarW}, spec.yaw, pCol, cornerSeed);
+            if (baseP != nullptr && hasFuturisticPieces) {
+                baseP->surfaceOverride = SurfaceKind::Metal;
+            }
+            for (int f = hingeFloor; f < floors; ++f) {
+                const float extraTop =
+                    (f == floors - 1) ? randFromSeed(cornerSeed ^ 0x71u, 0.5f, 2.2f) : 0.0f;
+                const float segH = floorH + extraTop;
+                const float segY = foundH + static_cast<float>(f) * floorH + segH * 0.5f;
+                BuildingPiece* upP = addPiece(
+                    building, damageSystem, PieceType::Pillar, f,
+                    localWorldPoint(spec.position, spec.yaw, poly[v].x, poly[v].y, segY),
+                    Vector3{pillarW, segH, pillarW}, spec.yaw, pCol,
+                    cornerSeed ^ static_cast<uint32_t>(f * 131u));
+                if (upP != nullptr && hasFuturisticPieces) {
+                    upP->surfaceOverride = SurfaceKind::Metal;
                 }
             }
         }
@@ -3737,18 +3772,113 @@ Building createBuilding(const BuildingSpec& spec, DamageSystem& damageSystem) {
             hash32(buildingSeed ^ (0x9100u + static_cast<uint32_t>(i) * 131u));
     }
 
+    // Catastrophic fractured lean transformation: pivot every storey at or above
+    // `leanHingeFloor` around the highway-facing edge so the half-destroyed tall
+    // tower arches diagonally across the 4-lane highway and rests flush against
+    // the opposing skyscraper!
+    if (isLeaning && floors > 2) {
+        const int hingeFloor = std::clamp(spec.leanHingeFloor, 1, std::max(1, floors - 2));
+        const float leanDirSign = (spec.leanRoll < 0.0f) ? 1.0f : -1.0f;
+        const float pivotX = spec.position.x + leanDirSign * bboxHalfX;
+        const float pivotY = foundH + static_cast<float>(hingeFloor) * floorH;
+        const float cosR = std::cos(spec.leanRoll);
+        const float sinR = std::sin(spec.leanRoll);
+
+        // Give the upper tilted shaft authentic war-torn battle damage (remove a
+        // scatter of upper facade walls & windows + scorch near the fracture & crown).
+        std::vector<char> pieceTilted(building.pieces.size(), 0);
+        for (size_t pi = 0; pi < building.pieces.size(); ++pi) {
+            BuildingPiece* piece = building.pieces[pi].get();
+            if (!piece) continue;
+            const bool aboveHinge =
+                (piece->floorIndex >= hingeFloor) ||
+                (piece->floorIndex < 0 && piece->center.y >= pivotY - 0.12f);
+            if (!aboveHinge) continue;
+
+            // Shear extra facade gaps in the top third of the leaning shaft so it
+            // reads unmistakably as a heavily damaged half-destroyed skyscraper!
+            if (piece->floorIndex >= floors - 5 &&
+                (piece->type == PieceType::WallPanel ||
+                 piece->type == PieceType::WindowGlass ||
+                 piece->type == PieceType::WindowFrame ||
+                 piece->type == PieceType::Cladding)) {
+                const uint32_t dHash = hash32(buildingSeed ^ static_cast<uint32_t>(pi * 2654435761u));
+                const float dropProb = (piece->floorIndex >= floors - 2) ? 0.58f : 0.28f;
+                if (rand01FromSeed(dHash) < dropProb) {
+                    piece->health = 0.0f;
+                    piece->scorch = 0.45f;
+                    continue;
+                }
+            }
+
+            const float dx = piece->center.x - pivotX;
+            const float dy = piece->center.y - pivotY;
+            piece->center.x = pivotX + dx * cosR - dy * sinR;
+            piece->center.y = pivotY + dx * sinR + dy * cosR;
+            piece->fallRoll  += spec.leanRoll * std::cos(piece->yaw);
+            piece->fallPitch -= spec.leanRoll * std::sin(piece->yaw);
+            pieceTilted[pi] = 1;
+
+            // Subtle blast scorching near the hinge fracture and upper impact crown.
+            if (piece->floorIndex == hingeFloor || piece->floorIndex >= floors - 3) {
+                piece->scorch = std::min(piece->scorch, 0.72f);
+                piece->baseScorch = piece->scorch;
+            }
+        }
+
+        // Remove dead sheared pieces cleanly before rotating anchored visual decors.
+        for (VisualDecor& d : building.visualDecors) {
+            const bool parentMoved =
+                d.parentPieceIndex >= 0 &&
+                static_cast<size_t>(d.parentPieceIndex) < pieceTilted.size() &&
+                pieceTilted[static_cast<size_t>(d.parentPieceIndex)] != 0;
+            if (!parentMoved && d.center.y < pivotY - 0.12f) continue;
+            if (d.parentPieceIndex >= 0 &&
+                static_cast<size_t>(d.parentPieceIndex) < building.pieces.size() &&
+                building.pieces[static_cast<size_t>(d.parentPieceIndex)]->health <= 0.0f) {
+                d.size = Vector3{0.0f, 0.0f, 0.0f};
+                continue;
+            }
+            const float dx = d.center.x - pivotX;
+            const float dy = d.center.y - pivotY;
+            d.center.x = pivotX + dx * cosR - dy * sinR;
+            d.center.y = pivotY + dx * sinR + dy * cosR;
+            d.roll  += spec.leanRoll * std::cos(d.yaw);
+            d.pitch -= spec.leanRoll * std::sin(d.yaw);
+        }
+
+        // Add jagged concrete fracture rubble & bent steel beams at the hinge collar
+        // (tension crack on the outer side of the bend at y ~ pivotY) and crushed
+        // impact debris right where the crown leans into the opposite skyscraper!
+        const float outerBendX = spec.position.x - leanDirSign * (bboxHalfX * 0.45f);
+        addRubbleMound(building, damageSystem, buildingSeed ^ 0x7A10u,
+                       Vector3{outerBendX, pivotY - 0.6f, spec.position.z},
+                       pivotY - 0.9f, 5.2f, bboxHalfZ * 0.85f, 3.6f, 10, hingeFloor);
+        const float shaftH = static_cast<float>(floors - hingeFloor) * floorH;
+        const float impactX = pivotX - shaftH * sinR;
+        const float impactY = pivotY + shaftH * cosR;
+        addRubbleMound(building, damageSystem, buildingSeed ^ 0x7A20u,
+                       Vector3{impactX, impactY - 1.2f, spec.position.z},
+                       impactY - 2.0f, 3.4f, bboxHalfZ * 0.82f, 3.8f, 9, floors - 1);
+    }
+
     // World-space AABB (padded) used for LOS / cover broadphase rejects.
     float bMinX = 1e30f, bMaxX = -1e30f, bMinY = 0.0f, bMaxY = 0.0f;
     float bMinZ = 1e30f, bMaxZ = -1e30f;
     for (const auto& piece : building.pieces) {
-        if (!piece) continue;
+        if (!piece || piece->health <= 0.0f) continue;
         const float c = std::fabs(std::cos(piece->yaw));
         const float s = std::fabs(std::sin(piece->yaw));
-        const float hx = c * piece->half.x + s * piece->half.z;
-        const float hz = s * piece->half.x + c * piece->half.z;
         const float cp = std::fabs(std::cos(piece->fallPitch));
         const float sp = std::fabs(std::sin(piece->fallPitch));
-        const float hy = cp * piece->half.y + sp * piece->half.z;
+        const float cr = std::fabs(std::cos(piece->fallRoll));
+        const float sr = std::fabs(std::sin(piece->fallRoll));
+        const float rHx = cr * piece->half.x + sr * piece->half.y;
+        const float rHy = sr * piece->half.x + cr * (cp * piece->half.y + sp * piece->half.z);
+        const float rHz = sp * piece->half.y + cp * piece->half.z;
+        const float hx = c * rHx + s * rHz;
+        const float hz = s * rHx + c * rHz;
+        const float hy = rHy;
         bMinX = std::min(bMinX, piece->center.x - hx);
         bMaxX = std::max(bMaxX, piece->center.x + hx);
         bMinY = std::min(bMinY, piece->center.y - hy);
@@ -4061,6 +4191,203 @@ Building makePropsBuilding(const std::vector<PropSpec>& props,
     }
     building.boundsMin = Vector3{bMinX - 0.5f, std::max(0.0f, bMinY - 0.5f), bMinZ - 0.5f};
     building.boundsMax = Vector3{bMaxX + 0.5f, bMaxY + 0.5f, bMaxZ + 0.5f};
+    building.origin = Vector3Scale(Vector3Add(building.boundsMin, building.boundsMax), 0.5f);
+    return building;
+}
+
+Building makeSkyBridgesBuilding(const std::vector<SkyBridgeSpec>& bridges,
+                                DamageSystem& damageSystem) {
+    Building building;
+    building.allowSilhouette = false;
+    building.silhouetteValid = false;
+    building.floors = 0;
+    building.plannedFloors = 0;
+    building.decay = BuildingDecay::None;
+    building.style = BuildingStyle::Futuristic;
+    if (bridges.empty()) return building;
+
+    building.pieces.reserve(bridges.size() * 44u);
+    building.visualDecors.reserve(bridges.size() * 40u);
+
+    const Color girderSteel = ColorHex(0x3a4452);
+    const Color deckConc    = ColorHex(0x7c848e);
+    const Color trimCol     = ColorHex(0x505c6c);
+    const Color roofCol     = ColorHex(0x424d5c);
+    const Color glassTint   = ColorHex(0x5a8ca6, 108);
+    static constexpr unsigned int kBridgeAccents[4] = {
+        0x38e4ffu, 0xffa838u, 0x3ef2a8u, 0x5ca4ffu};
+
+    for (size_t bi = 0; bi < bridges.size(); ++bi) {
+        const SkyBridgeSpec& br = bridges[bi];
+        const float dx = br.end.x - br.start.x;
+        const float dz = br.end.z - br.start.z;
+        const float span = std::hypot(dx, dz);
+        if (span < 4.0f) continue;
+
+        const float yaw = std::atan2(dz, dx);  // local +X runs along span start->end
+        const float cosY = std::cos(yaw);
+        const float sinY = std::sin(yaw);
+        const Vector3 mid{(br.start.x + br.end.x) * 0.5f,
+                          (br.start.y + br.end.y) * 0.5f,
+                          (br.start.z + br.end.z) * 0.5f};
+        const float w = br.width;
+        const float h = br.height;
+        const uint32_t bSeed = br.seed ? br.seed : (0x5B00u + static_cast<uint32_t>(bi) * 977u);
+        const Color accentCol = ColorHex(kBridgeAccents[bi % 4u]);
+
+        // Transform local bridge offset (lx along span, ly above deck bottom, lz across width)
+        const auto toWorld = [&](float lx, float ly, float lz) {
+            return Vector3{
+                mid.x + lx * cosY - lz * sinY,
+                mid.y + ly,
+                mid.z + lx * sinY + lz * cosY};
+        };
+
+        // 1. Segmented structural deck slabs (FloorPanels -> shootable & walkable if jump-jetted onto!)
+        const int bays = std::clamp(static_cast<int>(std::round(span / 6.2f)), 4, 8);
+        const float bayLen = span / static_cast<float>(bays);
+        int deckAnchorIdx = -1;
+        for (int s = 0; s < bays; ++s) {
+            const float lx = -span * 0.5f + (static_cast<float>(s) + 0.5f) * bayLen;
+            // Heavy underside steel box-girder + concrete walking deck
+            BuildingPiece* deck = addBuildingPiece(
+                building, damageSystem, PieceType::FloorPanel, -1,
+                toWorld(lx, 0.45f, 0.0f), Vector3{bayLen - 0.08f, 0.90f, w},
+                -yaw, deckConc);
+            if (deck != nullptr) {
+                deck->surfaceOverride = SurfaceKind::Metal;
+                deck->maxHealth = 120.0f;
+                deck->health = 120.0f;
+                if (br.damaged && s == bays / 2) {
+                    deck->scorch = 0.62f;
+                    deck->baseScorch = 0.62f;
+                }
+                if (deckAnchorIdx < 0) {
+                    deckAnchorIdx = static_cast<int>(building.pieces.size()) - 1;
+                }
+            }
+            // Armored roof canopy slab above each bay
+            const bool roofMissing = br.damaged && (s == bays / 2);
+            if (!roofMissing) {
+                BuildingPiece* roof = addBuildingPiece(
+                    building, damageSystem, PieceType::FloorPanel, -1,
+                    toWorld(lx, h + 0.35f, 0.0f), Vector3{bayLen - 0.06f, 0.68f, w + 0.55f},
+                    -yaw, roofCol);
+                if (roof != nullptr) {
+                    roof->surfaceOverride = SurfaceKind::FacadeTrim;
+                    roof->maxHealth = 95.0f;
+                    roof->health = 95.0f;
+                }
+            }
+
+            // 2. Side lower armored spandrel wall, upper fascia beam, vertical mullions & glazing
+            for (const float side : {-1.0f, 1.0f}) {
+                const float sideZ = side * (w * 0.5f - 0.20f);
+                // Lower armored knee-wall spandrel
+                BuildingPiece* spandrel = addBuildingPiece(
+                    building, damageSystem, PieceType::WallPanel, -1,
+                    toWorld(lx, 1.35f, sideZ), Vector3{bayLen - 0.10f, 0.95f, 0.40f},
+                    -yaw, girderSteel);
+                if (spandrel != nullptr) {
+                    spandrel->surfaceOverride = SurfaceKind::Metal;
+                    spandrel->maxHealth = 90.0f;
+                    spandrel->health = 90.0f;
+                }
+                // Panoramic observation window glass (skip center bay on battle-damaged bridges!)
+                const bool glassBroken =
+                    br.damaged && (s == bays / 2 || (s == bays / 2 - 1 && side > 0.0f));
+                if (!glassBroken) {
+                    BuildingPiece* glass = addBuildingPiece(
+                        building, damageSystem, PieceType::WindowGlass, -1,
+                        toWorld(lx, 2.75f, sideZ), Vector3{bayLen - 0.55f, 1.85f, 0.14f},
+                        -yaw, glassTint);
+                    if (glass != nullptr) {
+                        glass->maxHealth = 22.0f;
+                        glass->health = 22.0f;
+                    }
+                }
+            }
+        }
+
+        // 3. Structural rib portal frames every bay + underslung diagonal steel V-trusses
+        //    + tapered concrete/steel wall anchor corbels at both skyscraper junctions!
+        const int anchorIdx = std::max(0, deckAnchorIdx);
+        for (int r = 0; r <= bays; ++r) {
+            const float lx = -span * 0.5f + static_cast<float>(r) * bayLen;
+            for (const float side : {-1.0f, 1.0f}) {
+                const float sideZ = side * (w * 0.5f - 0.14f);
+                // Vertical structural steel mullion rib
+                building.visualDecors.push_back(VisualDecor{
+                    anchorIdx, toWorld(lx, h * 0.52f, sideZ),
+                    Vector3{0.46f, h + 0.55f, 0.54f}, -yaw, 0.0f, 0.0f,
+                    trimCol, SurfaceKind::FacadeTrim, false, LightingSystem::kFaceAll});
+            }
+            // Overhead exterior portal arch rib across the roof
+            if (!br.damaged || r != bays / 2) {
+                building.visualDecors.push_back(VisualDecor{
+                    anchorIdx, toWorld(lx, h + 0.80f, 0.0f),
+                    Vector3{0.52f, 0.44f, w + 0.85f}, -yaw, 0.0f, 0.0f,
+                    girderSteel, SurfaceKind::Metal, false, LightingSystem::kFaceAll});
+            }
+            // Underslung diagonal steel V-truss cross-braces beneath each bay
+            if (r < bays) {
+                const float midBayX = lx + bayLen * 0.5f;
+                for (const float side : {-1.0f, 1.0f}) {
+                    const float trussZ = side * (w * 0.38f);
+                    building.visualDecors.push_back(VisualDecor{
+                        anchorIdx, toWorld(midBayX - bayLen * 0.24f, -0.75f, trussZ),
+                        Vector3{0.34f, 2.35f, 0.34f}, -yaw, 0.0f, 0.62f,
+                        girderSteel, SurfaceKind::Metal, false, LightingSystem::kFaceAll});
+                    building.visualDecors.push_back(VisualDecor{
+                        anchorIdx, toWorld(midBayX + bayLen * 0.24f, -0.75f, trussZ),
+                        Vector3{0.34f, 2.35f, 0.34f}, -yaw, 0.0f, -0.62f,
+                        girderSteel, SurfaceKind::Metal, false, LightingSystem::kFaceAll});
+                }
+            }
+        }
+        // Underslung twin longitudinal lower chord girders + recessed EmissivePanel accent light bars
+        for (const float side : {-1.0f, 1.0f}) {
+            building.visualDecors.push_back(VisualDecor{
+                anchorIdx, toWorld(0.0f, -1.62f, side * (w * 0.38f)),
+                Vector3{span - 1.2f, 0.44f, 0.46f}, -yaw, 0.0f, 0.0f,
+                girderSteel, SurfaceKind::Metal, false, LightingSystem::kFaceAll});
+            // Subtle segmented armored architectural lighting trim along the lower side fascia
+            if (!br.damaged) {
+                building.visualDecors.push_back(VisualDecor{
+                    anchorIdx, toWorld(0.0f, 0.52f, side * (w * 0.5f + 0.08f)),
+                    Vector3{span - 3.6f, 0.24f, 0.14f}, -yaw, 0.0f, 0.0f,
+                    Color{accentCol.r, accentCol.g, accentCol.b, 0},
+                    SurfaceKind::EmissivePanel, true, LightingSystem::kFaceAll});
+            }
+        }
+        // Heavy tapered structural anchor corbel brackets bolting each end into the skyscrapers
+        for (const float endSign : {-1.0f, 1.0f}) {
+            const float endX = endSign * (span * 0.5f - 1.6f);
+            building.visualDecors.push_back(VisualDecor{
+                anchorIdx, toWorld(endX, -1.85f, 0.0f),
+                Vector3{3.6f, 3.6f, w + 0.4f}, -yaw, 0.0f, endSign * 0.45f,
+                trimCol, SurfaceKind::Concrete, false, LightingSystem::kFaceAll});
+        }
+        (void)bSeed;
+    }
+
+    float bMinX = 1e30f, bMaxX = -1e30f, bMinY = 1e30f, bMaxY = -1e30f;
+    float bMinZ = 1e30f, bMaxZ = -1e30f;
+    for (const auto& piece : building.pieces) {
+        if (!piece) continue;
+        const float c = std::fabs(std::cos(piece->yaw));
+        const float sn = std::fabs(std::sin(piece->yaw));
+        const float hx = c * piece->half.x + sn * piece->half.z;
+        const float hz = sn * piece->half.x + c * piece->half.z;
+        bMinX = std::min(bMinX, piece->center.x - hx);
+        bMaxX = std::max(bMaxX, piece->center.x + hx);
+        bMinY = std::min(bMinY, piece->center.y - piece->half.y);
+        bMaxY = std::max(bMaxY, piece->center.y + piece->half.y);
+        bMinZ = std::min(bMinZ, piece->center.z - hz);
+        bMaxZ = std::max(bMaxZ, piece->center.z + hz);
+    }
+    building.boundsMin = Vector3{bMinX - 1.0f, std::max(0.0f, bMinY - 2.5f), bMinZ - 1.0f};
+    building.boundsMax = Vector3{bMaxX + 1.0f, bMaxY + 1.5f, bMaxZ + 1.0f};
     building.origin = Vector3Scale(Vector3Add(building.boundsMin, building.boundsMax), 0.5f);
     return building;
 }

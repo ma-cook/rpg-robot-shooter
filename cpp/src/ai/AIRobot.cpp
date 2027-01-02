@@ -951,7 +951,7 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     // 1. Dash ignition: governed by the robot's Dash Part (SR1 = Vector Dash,
     //    SR2/Medium/Large = SR2 Dash Drive, Titan = disabled). Robots whose
     //    legs are destroyed can still dash at half speed.
-    if (intent.dash && !dashing_ && canDash() &&
+    if (intent.dash && !dashing_ && !isStumbling() && canDash() &&
         dashFuel_ + 1e-4f >= dashPart_.energyCost && moveLength > 1e-5f) {
         dashing_ = true;
         dashDistTraveled_ = 0.0f;
@@ -960,7 +960,7 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     }
 
     // 2. Jump edge while grounded; jetting sustains (and ignites) airborne.
-    if (intent.jump && !dashing_ && grounded_) {
+    if (intent.jump && !dashing_ && !isStumbling() && grounded_) {
         tryJump();
     }
     if (intent.jetting && !dashing_ && !grounded_) {
@@ -971,6 +971,8 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     }
 
     // 3. Horizontal movement & realistic leg turning:
+    //    - Active stumble (from a dash impact) pushes the robot in the impact
+    //      direction while pitching/rolling the torso off-balance.
     //    - Active dash overrides walking and snaps pelvis quickly into dashDir.
     //    - Walking backwards relative to torso facing uses half forward speed
     //      with legs facing forward (reverse stride).
@@ -981,7 +983,35 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     const float prevZ = position.z;
     float intendedSpeed = 0.0f;
     float pelvisTurnStep = 0.0f;
-    if (dashing_ && canDash()) {
+    const bool stumblingNow = stumbleTimer_ > 0.0f;
+    if (stumblingNow) {
+        stumbleTimer_ = std::max(0.0f, stumbleTimer_ - dt);
+        dashing_ = false;
+        turningAround_ = false;
+        position.x += stumbleVel_.x * dt;
+        position.z += stumbleVel_.z * dt;
+        const float damp = std::exp(-4.0f * dt);
+        stumbleVel_.x *= damp;
+        stumbleVel_.z *= damp;
+        intendedSpeed = std::hypot(stumbleVel_.x, stumbleVel_.z);
+        const float u = 1.0f - (stumbleTimer_ / std::max(0.05f, stumbleDuration_));
+        const float env = std::sin(PI * std::pow(std::clamp(u, 0.0f, 1.0f), 0.65f));
+        rig.stumblePitch = stumbleLocalPitch_ * env;
+        rig.stumbleRoll = stumbleLocalRoll_ * env;
+        if (stumbleTimer_ <= 0.0f) {
+            stumbleVel_ = Vector3{};
+            rig.stumblePitch = 0.0f;
+            rig.stumbleRoll = 0.0f;
+        }
+    } else if (std::fabs(rig.stumblePitch) > 1e-4f || std::fabs(rig.stumbleRoll) > 1e-4f) {
+        const float decay = std::exp(-14.0f * dt);
+        rig.stumblePitch *= decay;
+        rig.stumbleRoll *= decay;
+    }
+
+    if (stumblingNow) {
+        // Voluntary locomotion suppressed while staggering from a dash impact.
+    } else if (dashing_ && canDash()) {
         const float effDashSpeed = dashPart_.speedUnitsPerSec * dashSpeedScale();
         const float effMaxDist = dashPart_.maxDistanceUnits * dashSpeedScale();
         const float stepDist = std::min(effDashSpeed * dt,
@@ -1022,7 +1052,7 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
 
     // 4. Ground-height gate: ramp sides and deck rails wall off moves that
     //    would need to climb more than kMaxStepUp (same as the player).
-    if ((dashing_ || Vector3LengthSqr(move) > 1e-6f) &&
+    if ((stumblingNow || dashing_ || Vector3LengthSqr(move) > 1e-6f) &&
         (highway_ != nullptr || arena_ != nullptr)) {
         const auto walled = [&](float x, float z) {
             bool blocked = false;
@@ -1091,7 +1121,7 @@ void AIRobot::applyIntent(const AiIntent& intent, float dt) {
     updateJumpjetFuel(dt);
     updateDashFuel(dt);
     const bool stationaryDormant =
-        lod_ == AiLod::Dormant && grounded_ && !dashing_ && intendedSpeed <= 0.0f;
+        lod_ == AiLod::Dormant && grounded_ && !dashing_ && !stumblingNow && intendedSpeed <= 0.0f;
     if (!stationaryDormant) {
         updateVerticalMotion(dt);
         if (arena_) {
@@ -2021,6 +2051,33 @@ float AIRobot::speedScale() const {
 float AIRobot::dashSpeedScale() const {
     const float walkScale = speedScale();
     return (walkScale > 0.0f) ? walkScale : robotMove::kNoLegDashSpeedScale;
+}
+
+void AIRobot::cancelDash() {
+    if (!dashing_) return;
+    dashing_ = false;
+    dashDistTraveled_ = 0.0f;
+    const float maxDash = std::max(0.01f, build().maxDashFuel);
+    dashRegenTimer_ = ((maxDash - dashFuel_) / maxDash) * robotMove::kDashCooldown;
+}
+
+void AIRobot::applyDashStumble(const Vector3& worldDir, float speed, float duration,
+                               float localPitchRad, float localRollRad) {
+    cancelDash();
+    lod_ = AiLod::Active;
+    activeTimer_ = std::max(activeTimer_, kLodCombatMemory);
+    const float len = std::hypot(worldDir.x, worldDir.z);
+    if (len > 1e-4f) {
+        stumbleVel_ = Vector3{(worldDir.x / len) * speed, 0.0f, (worldDir.z / len) * speed};
+    } else {
+        stumbleVel_ = Vector3{};
+    }
+    stumbleDuration_ = std::max(0.15f, duration);
+    stumbleTimer_ = stumbleDuration_;
+    stumbleLocalPitch_ = localPitchRad;
+    stumbleLocalRoll_ = localRollRad;
+    rig.stumblePitch = localPitchRad * 0.65f;
+    rig.stumbleRoll = localRollRad * 0.65f;
 }
 
 float AIRobot::totalPartsHealth() const {

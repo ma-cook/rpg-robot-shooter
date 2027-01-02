@@ -227,6 +227,13 @@ public:
     [[nodiscard]] const DashPartSpec& dashPart() const { return dashPart_; }
     /** Ignition direction while dashing, zero otherwise (effects hooks). */
     [[nodiscard]] Vector3 dashDirection() const { return dashing_ ? dashDir_ : Vector3{}; }
+    /** Immediately stop an active dash (e.g. on slamming into another robot). */
+    void cancelDash();
+    /** Apply directional stagger/stumble impulse & upper-body lurch from a dash impact. */
+    void applyDashStumble(const Vector3& worldDir, float speed, float duration,
+                          float localPitchRad, float localRollRad);
+    [[nodiscard]] bool isStumbling() const { return stumbleTimer_ > 0.0f; }
+    [[nodiscard]] Vector3 stumbleVelocity() const { return stumbleVel_; }
     [[nodiscard]] bool jumpjetActive() const { return jumpjetActive_; }
     [[nodiscard]] float dashFuel() const { return canDash() ? dashFuel_ : 0.0f; }
     [[nodiscard]] float jumpjetFuel() const { return jumpjetFuel_; }
@@ -445,6 +452,13 @@ private:
     Vector3 dashDir_{};
     float dashFuel_ = robotMove::kDashFuelMax;
     float dashRegenTimer_ = 0.0f;
+
+    // Dash-ram stumble state (push impulse + directional upper-body stagger lean).
+    Vector3 stumbleVel_{};
+    float stumbleTimer_ = 0.0f;
+    float stumbleDuration_ = 0.55f;
+    float stumbleLocalPitch_ = 0.0f;
+    float stumbleLocalRoll_ = 0.0f;
 
     /** Held crouch stance this frame (suppressed while dashing/airborne). */
     bool crouching_ = false;
