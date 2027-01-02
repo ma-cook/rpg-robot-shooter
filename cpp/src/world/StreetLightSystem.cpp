@@ -398,6 +398,10 @@ void StreetLightSystem::ensurePoleCache() const {
             std::memcpy(m.colors, a.col.data(), a.col.size());
             std::memcpy(m.indices, a.idx.data(), a.idx.size() * sizeof(unsigned short));
             UploadMesh(&m, false);
+            RL_FREE(m.vertices);  m.vertices = nullptr;
+            RL_FREE(m.normals);   m.normals = nullptr;
+            RL_FREE(m.texcoords); m.texcoords = nullptr;
+            RL_FREE(m.colors);    m.colors = nullptr;
             cache->meshes[s] = m;
         }
         pc.cache = std::move(cache);

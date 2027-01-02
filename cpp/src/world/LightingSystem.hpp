@@ -90,23 +90,39 @@ public:
         geom::Frustum frustum{};
     };
 
+    struct DirtyBounds {
+        Vector3 min{};
+        Vector3 max{};
+    };
+
     /**
      * Begin the hardware depth-only spotlight shadow atlas pass before main 3D
      * rendering. Assigns persistent 3x3 atlas slots to up to kMaxSpotShadows
      * visible robot cone lights, marks only moved/dirty slots for refresh
      * (player/close lights at 60 Hz; AI lights staggered up to 2 per frame),
      * and binds the depth FBO ONLY when at least one slot needs re-rendering.
-     * @param worldRevision monotonic counter (e.g. building destruction/gate motion)
-     *                      that invalidates cached shadow tiles when occluders move.
+     * Targeted `dirtyBounds` only dirty overlapping shadow tiles (keeping valid
+     * cached tiles reusable until their staggered refresh slot arrives!).
      */
     int beginShadowAtlasPass(const Camera3D& camera,
                              const geom::Frustum* camFrustum = nullptr,
                              bool skipOutdoorLights = false,
-                             uint64_t worldRevision = 0u) const;
+                             uint64_t worldRevision = 0u,
+                             const DirtyBounds* dirtyBounds = nullptr,
+                             int dirtyBoundsCount = 0,
+                             bool forceAllDirty = false) const;
 
     /** Read back the frustum/origin/radius for an active shadow slot (0..count-1). */
     [[nodiscard]] const SpotShadowSlotInfo& shadowSlotInfo(int slotIndex) const {
         return spotShadowSlots_[slotIndex];
+    }
+
+    /** True while submitting occluders into a depth-only spotlight shadow tile. */
+    [[nodiscard]] bool isShadowPass() const { return shadowPassActive_; }
+
+    /** Active cull distance for the current pass (spotlight radius during shadows, kFogEnd otherwise). */
+    [[nodiscard]] float activeCullRange(float pad = 16.0f) const {
+        return shadowPassActive_ ? (activeShadowSlotRadius_ + 4.0f) : (kFogEnd + pad);
     }
 
     /** True if shadow slot `slotIndex` must be re-rendered this frame. */
@@ -208,6 +224,10 @@ public:
 
     /** Dynamically adjust a registered point/spot light's intensity (e.g. alarm strobes). */
     bool setPointLightIntensity(int lightId, float intensity);
+
+    /** Update an existing point light in place (avoids unregister+register hash thrash). */
+    bool updatePointLight(int lightId, const Vector3& position, const Vector3& color,
+                          float intensity, float radius);
 
     /**
      * Deterministic "occasional failure" brightness multiplier: 1.0 for long
@@ -313,9 +333,14 @@ public:
     /** Flush all queued static meshes grouped by SurfaceKind (in queue order per surface). */
     void flushStaticCubeMeshes() const;
 
+    /** Bracket multiple drawInstancedMesh calls to share 1 shader/view/proj bind. */
+    void beginInstancedBatch() const;
+    void endInstancedBatch() const;
+
     /**
      * Draw `count` GPU-instanced copies of `mesh` using the shared tiled PBR
-     * lighting shader (lighting_instanced.vs + lighting.fs + LightBlock/TileBlock).
+     * lighting shader (lighting_instanced.vs + lighting.fs + LightBlock/TileBlock)
+     * via a persistent streaming instance VBO (zero per-call glGenBuffers/free).
      * When `useMaterialColor` is true, tints all instances by `tint` instead of
      * vertex color (used by DebrisSystem rubble chunks).
      */
@@ -516,6 +541,11 @@ private:
     int depthMatProjLoc_ = -1;
     Shader instancedShader_{};
     bool instancedReady_ = false;
+    unsigned int instancedVbo_ = 0;
+    int instTransformLoc_ = -1;
+    int instMatViewLoc_ = -1;
+    int instMatProjLoc_ = -1;
+    int instColDiffuseLoc_ = -1;
     int instViewPosLoc_ = -1;
     int instNumLightsLoc_ = -1;
     int instUseVertexColorLoc_ = -1;
@@ -531,6 +561,9 @@ private:
     int instSpotShadowMapLoc_ = -1;
     int instUseSpotShadowsLoc_ = -1;
     int instSpotShadowTexelLoc_ = -1;
+    mutable bool instancedBatchActive_ = false;
+    mutable int instancedLastSurface_ = -1;
+    mutable std::vector<float> instUploadScratch_;
     mutable Material instancedMaterials_[kSurfaceKindCount]{};
     mutable bool instancedMaterialsReady_ = false;
     void ensureInstancedMaterials() const;
@@ -594,6 +627,7 @@ private:
     bool spotShadowReady_ = false;
     static constexpr unsigned int kSpotShadowBlockBinding = 2;
     mutable bool shadowPassActive_ = false;
+    mutable float activeShadowSlotRadius_ = kFogEnd;
     mutable int activeSpotShadowCount_ = 0;
     mutable int lastRenderedShadowSlots_ = 0;
     mutable uint64_t shadowFrameCounter_ = 0u;
@@ -605,6 +639,7 @@ private:
         float radius = 0.0f;
         uint64_t lastRenderFrame = 0u;
         bool valid = false;
+        bool dirty = false;
     };
     mutable CachedShadowTile cachedShadowTiles_[kMaxSpotShadows]{};
     mutable bool spotShadowNeedsRender_[kMaxSpotShadows]{};

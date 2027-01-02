@@ -244,19 +244,34 @@ Color partHealthColor(const PartVitals& pv) {
     if (pct < 0.5f) return Color{245, 178, 76, 255};
     return Color{102, 232, 160, 255};
 }
+
+// Process-wide cache for the 4 match-invariant mech loadout portrait PNGs.
+struct LoadoutPortraitCache {
+    bool attempted = false;
+    Texture2D sr1{};
+    Texture2D sr2{};
+    Texture2D sr1Rifle{};
+    Texture2D sr2Rifle{};
+};
+LoadoutPortraitCache gLoadoutPortraits;
 }  // namespace
+
+void MechLoadout::releaseProcessCache() {
+    if (IsWindowReady()) {
+        if (gLoadoutPortraits.sr1.id != 0) UnloadTexture(gLoadoutPortraits.sr1);
+        if (gLoadoutPortraits.sr2.id != 0) UnloadTexture(gLoadoutPortraits.sr2);
+        if (gLoadoutPortraits.sr1Rifle.id != 0) UnloadTexture(gLoadoutPortraits.sr1Rifle);
+        if (gLoadoutPortraits.sr2Rifle.id != 0) UnloadTexture(gLoadoutPortraits.sr2Rifle);
+    }
+    gLoadoutPortraits = LoadoutPortraitCache{};
+}
 
 MechLoadout::~MechLoadout() {
     unloadPortraits();
 }
 
 void MechLoadout::unloadPortraits() {
-    if (IsWindowReady()) {
-        if (sr1Portrait_.id != 0) UnloadTexture(sr1Portrait_);
-        if (sr2Portrait_.id != 0) UnloadTexture(sr2Portrait_);
-        if (sr1RiflePortrait_.id != 0) UnloadTexture(sr1RiflePortrait_);
-        if (sr2RiflePortrait_.id != 0) UnloadTexture(sr2RiflePortrait_);
-    }
+    // Portraits stay resident in gLoadoutPortraits across match restarts.
     sr1Portrait_ = Texture2D{};
     sr2Portrait_ = Texture2D{};
     sr1RiflePortrait_ = Texture2D{};
@@ -267,10 +282,17 @@ void MechLoadout::unloadPortraits() {
 void MechLoadout::ensurePortraitTextures() const {
     if (portraitsAttempted_ || !IsWindowReady()) return;
     portraitsAttempted_ = true;
-    sr1Portrait_ = loadLoadoutPortrait("mech_sr1.png");
-    sr2Portrait_ = loadLoadoutPortrait("mech_sr2.png");
-    sr1RiflePortrait_ = loadLoadoutPortrait("mech_sr1_rifle.png");
-    sr2RiflePortrait_ = loadLoadoutPortrait("mech_sr2_rifle.png");
+    if (!gLoadoutPortraits.attempted) {
+        gLoadoutPortraits.attempted = true;
+        gLoadoutPortraits.sr1 = loadLoadoutPortrait("mech_sr1.png");
+        gLoadoutPortraits.sr2 = loadLoadoutPortrait("mech_sr2.png");
+        gLoadoutPortraits.sr1Rifle = loadLoadoutPortrait("mech_sr1_rifle.png");
+        gLoadoutPortraits.sr2Rifle = loadLoadoutPortrait("mech_sr2_rifle.png");
+    }
+    sr1Portrait_ = gLoadoutPortraits.sr1;
+    sr2Portrait_ = gLoadoutPortraits.sr2;
+    sr1RiflePortrait_ = gLoadoutPortraits.sr1Rifle;
+    sr2RiflePortrait_ = gLoadoutPortraits.sr2Rifle;
 }
 
 void MechLoadout::resetToStock(RobotClass chassis) {

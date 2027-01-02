@@ -123,6 +123,9 @@ public:
     void setPowerCharge(const HudPowerCharge& chargeState) { powerCharge_ = chargeState; }
     [[nodiscard]] const HudPowerCharge& powerCharge() const { return powerCharge_; }
 
+    /** Pre-render the offscreen minimap FBO before binding main 3D/2D backbuffer. */
+    void prepareMinimapTarget();
+
     /** Post-breach XR3 cyberpunk portrait & neural-link dialogue overlay. */
     void setCommsDialogue(const HudCommsDialogue& dlg) { commsDialogue_ = dlg; }
     [[nodiscard]] const HudCommsDialogue& commsDialogue() const { return commsDialogue_; }
@@ -218,6 +221,9 @@ public:
     [[nodiscard]] bool resourcesReady() const {
         return minimapResourcesLoaded_ && hitGlowLoaded_ && xr3PortraitAttempted_;
     }
+
+    /** Release process-wide cached HUD shaders and portrait texture once before CloseWindow(). */
+    static void releaseProcessCache();
 
     [[nodiscard]] HudGameOverAction consumeGameOverAction() {
         const HudGameOverAction action = gameOverAction_;

@@ -69,12 +69,45 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     beginBuildingCacheFrame();
     beginFrameMeshBakeBudget();
     BeginDrawing();
+    // Targeted shadow-atlas invalidation: only mark tiles overlapping destroyed
+    // geometry or moving basement blast gates (keeping valid cached tiles usable
+    // so AI spotlights refresh smoothly within the 2-tile/frame budget!).
+    static std::vector<DamageSystem::NavDirtyBox> shadowNavBoxes;
+    static std::vector<LightingSystem::DirtyBounds> shadowDirtyBounds;
+    static int sLastCentralGateStep = -1;
+    static int sLastSouthGateStep = -1;
+    shadowNavBoxes.clear();
+    shadowDirtyBounds.clear();
+    bool shadowForceAll = false;
+    game.damageSystem.consumeShadowDirtyBoxes(shadowNavBoxes, shadowForceAll);
+    for (const auto& nb : shadowNavBoxes) {
+        shadowDirtyBounds.push_back(LightingSystem::DirtyBounds{nb.min, nb.max});
+    }
+    const int centralGateStep = static_cast<int>(std::lround(game.arena.basementGateOpenFrac() * 20.0f));
+    if (bm.enabled && centralGateStep != sLastCentralGateStep) {
+        sLastCentralGateStep = centralGateStep;
+        shadowDirtyBounds.push_back(LightingSystem::DirtyBounds{
+            Vector3{bm.rampX - bm.rampHalfWidth - 4.0f, bm.floorY, bm.rampBottomZ - 6.0f},
+            Vector3{bm.rampX + bm.rampHalfWidth + 4.0f, bm.ceilingY + 2.0f, bm.rampBottomZ + 6.0f}});
+    }
+    const int southGateStep =
+        static_cast<int>(std::lround(game.southMilitaryBase.basementDoorOpenFrac() * 20.0f));
+    if (game.southMilitaryBase.hasBasement() && southGateStep != sLastSouthGateStep) {
+        sLastSouthGateStep = southGateStep;
+        const auto& sb = game.southMilitaryBase.basement();
+        const auto& sd = game.southMilitaryBase.basementDoor();
+        shadowDirtyBounds.push_back(LightingSystem::DirtyBounds{
+            Vector3{sd.center.x - sd.openingHalfW - 4.0f, sb.floorY, sd.center.z - 6.0f},
+            Vector3{sd.center.x + sd.openingHalfW + 4.0f, sb.ceilingY + 2.0f, sd.center.z + 6.0f}});
+    }
     const uint64_t shadowWorldRev =
         (static_cast<uint64_t>(game.damageSystem.navigationRevision()) << 8) ^
-        static_cast<uint64_t>(std::lround(game.arena.basementGateOpenFrac() * 20.0f)) ^
-        (static_cast<uint64_t>(std::lround(game.southMilitaryBase.basementDoorOpenFrac() * 20.0f)) << 5);
-    const int shadowSlots =
-        game.lighting.beginShadowAtlasPass(game.camera, &frustum, deepUnderground, shadowWorldRev);
+        static_cast<uint64_t>(centralGateStep) ^
+        (static_cast<uint64_t>(southGateStep) << 5);
+    const int shadowSlots = game.lighting.beginShadowAtlasPass(
+        game.camera, &frustum, deepUnderground, shadowWorldRev,
+        shadowDirtyBounds.empty() ? nullptr : shadowDirtyBounds.data(),
+        static_cast<int>(shadowDirtyBounds.size()), shadowForceAll);
     for (int s = 0; s < shadowSlots; ++s) {
         if (!game.lighting.shadowSlotNeedsRender(s)) continue;
         const LightingSystem::SpotShadowSlotInfo& slot = game.lighting.shadowSlotInfo(s);
@@ -115,6 +148,10 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         game.lighting.endShadowAtlasPass(screenW, screenH);
     }
 
+    // Update the offscreen minimap FBO BEFORE binding the main 3D/backbuffer
+    // pass so HUD::drawMinimap() never breaks the 2D HUD batch mid-frame!
+    game.hud.prepareMinimapTarget();
+
     if (scaledTarget != nullptr) {
         BeginTextureMode(*scaledTarget);
     }
@@ -149,6 +186,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     game.repairBays.draw(game.lighting, &frustum, game.lighting.time(), &camPos);
     bool allyFactoryVisible = false;
+    bool basementStorageVisible = false;
     if (!hideBasementRooms) {
         allyFactoryVisible =
             frustum.intersectsSphere(game.allyFactory.factoryPos(), 28.0f);
@@ -159,7 +197,9 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
             (bm.storageRoomMinX + (bm.center.x - bm.halfX)) * 0.5f,
             bm.floorY + 6.0f,
             (bm.storageRoomMinZ + bm.storageRoomMaxZ) * 0.5f};
-        if (!bm.hasStorageSideRoom || frustum.intersectsSphere(storageCenter, 46.0f)) {
+        basementStorageVisible =
+            !bm.hasStorageSideRoom || frustum.intersectsSphere(storageCenter, 46.0f);
+        if (basementStorageVisible) {
             game.basementStorage.drawWorld(game.lighting, game.lighting.time());
         }
     }
@@ -179,7 +219,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     game.drawPlayerJumpjet();
     game.drawDashTrails();
-    game.drawVisorGlows();
+    game.drawVisorGlows(&frustum);
 
     // Single-pass AI visibility + crowd-adaptive LOD classification:
     // collect visible rigs, sort front-to-back (aids Early-Z and caps Full-LOD
@@ -261,6 +301,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
     // 2. Dynamic articulated robot rigs, salvage, debris, lasers, and rockets.
     game.lighting.bindRobotMetalMaterial(kRobotSurfaceMetallic, kRobotSurfaceRoughness,
                                          1.0f, 0.56f);
+    RobotRig::beginFastBatch(game.lighting.getShader());
     game.player.draw();
     for (const Game::VisibleRobotRef& vr : game.visibleRobotsScratch_) {
         vr.robot->draw(vr.lod);
@@ -272,6 +313,7 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
         frustum.intersectsSphere(game.southMilitaryBase.basementInactiveSr1Pos(), 16.0f)) {
         game.southMilitaryBase.drawBasementRobot();
     }
+    RobotRig::endFastBatch();
     game.salvageSystem.draw(&frustum, &camPos);
 
     game.lighting.clearNormalMap();
@@ -293,15 +335,15 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
 
     // 3. Unlit additive world effects (lasers, explosions, beacons, base coils, torch cones).
     game.laserSystem.draw(camPos);
-    game.salvageSystem.drawEffects(game.player.position, game.lighting.time());
+    game.salvageSystem.drawEffects(camPos, game.lighting.time(), &frustum);
     if (!deepUnderground) {
         game.shippingContainers.drawEffects(camPos, game.lighting.time());
     }
     game.repairBays.drawEffects(game.lighting.time(), &camPos);
     if (!hideBasementRooms) {
-        game.allyFactory.drawEffects(game.lighting.time());
+        if (allyFactoryVisible) game.allyFactory.drawEffects(game.lighting.time());
         game.basementJournal.drawEffects(game.lighting.time());
-        game.basementStorage.drawEffects(game.lighting.time());
+        if (basementStorageVisible) game.basementStorage.drawEffects(game.lighting.time());
     }
     if (!deepUnderground) {
         if (game.militaryBase.enabled() &&
@@ -316,9 +358,11 @@ void drawFrame(Game& game, const PauseMenu* overlayMenu) {
             game.northFrontier.drawEffects(camPos, game.lighting.time());
         }
     }
-    game.drawThrusterEffects();
+    game.drawThrusterEffects(&frustum);
     game.drawOpeningDoorExplosionFx();
-    game.drawBasementWarningLights();
+    if (!hideBasementRooms) {
+        game.drawBasementWarningLights();
+    }
     game.drawVolumetricHeadlightCones(frustum);
 
     EndMode3D();

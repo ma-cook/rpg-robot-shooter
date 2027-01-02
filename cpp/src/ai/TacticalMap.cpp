@@ -121,29 +121,22 @@ bool TacticalMap::lineOfSight(const Vector3& from, const Vector3& to) const {
     const Vector3 dir = Vector3Scale(delta, 1.0f / distance);
     constexpr float kEps = 1e-3f;
 
-    if (arena_) {
-        for (const BoundingBox& box : arena_->obstacles()) {
-            const float t = geom::rayAabb(from, dir, box, distance);
-            if (t >= 0.0f && t < distance - kEps) return false;
-        }
-        float basementT = 0.0f;
-        if (arena_->rayHitBasement(Ray{from, dir}, distance - kEps, basementT) &&
-            basementT < distance - kEps) {
-            return false;
-        }
-    }
-
     if (arena_ == nullptr) return true;
-    const auto pieceBlocks = [&](const BuildingPiece* piece) {
-        if (piece == nullptr || piece->health <= 0.0f) return false;
-        // Hollow window/door frames only block on their border bars, matching
-        // what the player sees and shoots through.
-        const float t = piece->rayHit(Ray{from, dir}, distance, nullptr);
-        return t >= 0.0f && t < distance - kEps;
-    };
-
+    for (const BoundingBox& box : arena_->obstacles()) {
+        const float t = geom::rayAabb(from, dir, box, distance);
+        if (t >= 0.0f && t < distance - kEps) return false;
+    }
+    // Check city buildings first via fast 2D DDA so nearby walls early-return
+    // before testing terrain/basement/facility systems!
     for (BuildingPiece* piece : arena_->rayCandidates(from, dir, distance)) {
-        if (pieceBlocks(piece)) return false;
+        if (piece == nullptr || piece->health <= 0.0f) continue;
+        const float t = piece->rayHit(Ray{from, dir}, distance, nullptr);
+        if (t >= 0.0f && t < distance - kEps) return false;
+    }
+    float basementT = 0.0f;
+    if (arena_->rayHitBasement(Ray{from, dir}, distance - kEps, basementT) &&
+        basementT < distance - kEps) {
+        return false;
     }
     return true;
 }
@@ -451,17 +444,26 @@ void TacticalMap::refreshIfNeeded(uint64_t navigationRevision,
 
     // Fast O(local) dirty-region update when individual building pieces break
     // during combat: updates ONLY the ~10x10 cells around each destroyed piece
-    // immediately (< 0.05 ms) instead of sweeping all 640,000 map cells!
+    // immediately (< 0.05 ms) instead of sweeping all 200k+ map cells!
     if (navigationRevision != navigationRevision_ && damageSystem != nullptr) {
-        std::vector<DamageSystem::NavDirtyBox> dirtyBoxes;
+        static std::vector<DamageSystem::NavDirtyBox> dirtyBoxes;
+        dirtyBoxes.clear();
         bool fullRebuild = false;
         damageSystem->consumeNavDirtyBoxes(dirtyBoxes, fullRebuild);
         if (!fullRebuild && !dirtyBoxes.empty() && dirtyBoxes.size() <= 32 &&
             rebuildPhase_ != RebuildPhase::GridRows) {
             const float pad = kAgentRadius + cellSize_ * 1.5f;
             bool anyElevated = false;
+            Vector3 elevMin{1e30f, 0.0f, 1e30f};
+            Vector3 elevMax{-1e30f, 0.0f, -1e30f};
             for (const DamageSystem::NavDirtyBox& box : dirtyBoxes) {
-                if (box.affectsElevated) anyElevated = true;
+                if (box.affectsElevated) {
+                    anyElevated = true;
+                    elevMin.x = std::min(elevMin.x, box.min.x - pad);
+                    elevMin.z = std::min(elevMin.z, box.min.z - pad);
+                    elevMax.x = std::max(elevMax.x, box.max.x + pad);
+                    elevMax.z = std::max(elevMax.z, box.max.z + pad);
+                }
                 const int x0 = std::clamp(
                     static_cast<int>(std::floor((box.min.x - pad - navMinX_) / cellSize_)),
                     0, cellsX_ - 1);
@@ -483,13 +485,53 @@ void TacticalMap::refreshIfNeeded(uint64_t navigationRevision,
                 }
             }
             if (anyElevated && highway_ != nullptr) {
-                rebuildElevatedLayer();
+                rebuildElevatedLayer(&elevMin, &elevMax);
             }
-            // Refresh cover points incrementally without touching the grid.
-            rebuildPhase_ = RebuildPhase::Cover;
-            rebuildBuilding_ = 0;
-            coverStaging_.clear();
-            stepRebuild(navigationRevision);
+            // Refresh cover points ONLY for buildings overlapping dirty boxes
+            // instead of restarting a full 450-building cover rescan!
+            if (rebuildPhase_ == RebuildPhase::Idle) {
+                const float coverPad = 6.0f;
+                dirtyBuildingScratch_.clear();
+                const auto& blds = *buildings_;
+                for (size_t b = 0; b < blds.size(); ++b) {
+                    const Building& bld = blds[b];
+                    bool overlaps = false;
+                    for (const DamageSystem::NavDirtyBox& box : dirtyBoxes) {
+                        if (bld.boundsMax.x + coverPad >= box.min.x &&
+                            bld.boundsMin.x - coverPad <= box.max.x &&
+                            bld.boundsMax.z + coverPad >= box.min.z &&
+                            bld.boundsMin.z - coverPad <= box.max.z) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (overlaps) dirtyBuildingScratch_.push_back(static_cast<int>(b));
+                }
+                if (!dirtyBuildingScratch_.empty()) {
+                    coverPoints_.erase(
+                        std::remove_if(coverPoints_.begin(), coverPoints_.end(),
+                                       [&](const CoverPoint& cp) {
+                                           for (const int bi : dirtyBuildingScratch_) {
+                                               const Building& bld = blds[static_cast<size_t>(bi)];
+                                               if (cp.position.x >= bld.boundsMin.x - coverPad &&
+                                                   cp.position.x <= bld.boundsMax.x + coverPad &&
+                                                   cp.position.z >= bld.boundsMin.z - coverPad &&
+                                                   cp.position.z <= bld.boundsMax.z + coverPad) {
+                                                   return true;
+                                               }
+                                           }
+                                           return false;
+                                       }),
+                        coverPoints_.end());
+                    for (const int bi : dirtyBuildingScratch_) {
+                        appendCoverPoints(blds[static_cast<size_t>(bi)], coverPoints_);
+                    }
+                    rebuildCoverIndex();
+                }
+                navigationRevision_ = navigationRevision;
+            } else {
+                stepRebuild(navigationRevision);
+            }
             return;
         }
     }
@@ -560,28 +602,39 @@ void TacticalMap::rebuildGrid() {
     rebuildElevatedLayer();
 }
 
-void TacticalMap::rebuildElevatedLayer() {
-    deckWalkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
-    cellHeight_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0.0f);
-    elevatedCells_.clear();
-    hasElevated_ = false;
-    if (highway_ == nullptr) return;
-
-    // --- Elevated layer: rasterize live highway surfaces directly -----------
-    // Sampling groundHeight() per cell would be O(cells x pieces); instead
-    // each Standing deck slab spreads its top over the cells its OBB covers,
-    // and each ramp segment fills cells near its analytic wedge. Rails are
-    // excluded: they sit 0.8 above the deck (> kNavMaxStep), so rail cells
-    // would be unreachable nav islands blocking deckPointNear with targets
-    // no path can reach.
-    constexpr float kSurfaceMargin = 0.25f;
-    constexpr float kMinElevatedSurface = 0.15f;
+void TacticalMap::rebuildElevatedLayer(const Vector3* dirtyMin,
+                                       const Vector3* dirtyMax) {
+    const bool partial = (dirtyMin != nullptr && dirtyMax != nullptr);
     const auto cellOfX = [&](float v) {
         return static_cast<int>(std::floor((v - navMinX_) / cellSize_));
     };
     const auto cellOfZ = [&](float v) {
         return static_cast<int>(std::floor((v - navMinZ_) / cellSize_));
     };
+    const int rx0 = partial ? std::clamp(cellOfX(dirtyMin->x), 0, cellsX_ - 1) : 0;
+    const int rx1 = partial ? std::clamp(cellOfX(dirtyMax->x), 0, cellsX_ - 1) : (cellsX_ - 1);
+    const int rz0 = partial ? std::clamp(cellOfZ(dirtyMin->z), 0, cellsZ_ - 1) : 0;
+    const int rz1 = partial ? std::clamp(cellOfZ(dirtyMax->z), 0, cellsZ_ - 1) : (cellsZ_ - 1);
+
+    if (!partial) {
+        deckWalkable_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0);
+        cellHeight_.assign(static_cast<size_t>(cellsX_ * cellsZ_), 0.0f);
+        elevatedCells_.clear();
+        hasElevated_ = false;
+    } else {
+        for (int cz = rz0; cz <= rz1; ++cz) {
+            for (int cx = rx0; cx <= rx1; ++cx) {
+                const size_t idx = static_cast<size_t>(index(cx, cz));
+                deckWalkable_[idx] = 0;
+                cellHeight_[idx] = 0.0f;
+            }
+        }
+    }
+    if (highway_ == nullptr) return;
+
+    // --- Elevated layer: rasterize live highway surfaces directly -----------
+    constexpr float kSurfaceMargin = 0.25f;
+    constexpr float kMinElevatedSurface = 0.15f;
 
     for (const auto& piece : highway_->building.pieces) {
         if (!piece || piece->health <= 0.0f) continue;
@@ -594,10 +647,11 @@ void TacticalMap::rebuildElevatedLayer() {
         const float ez =
             std::fabs(sinYaw) * piece->half.x + std::fabs(cosYaw) * piece->half.z;
         const float top = piece->center.y + piece->half.y;
-        const int x0 = std::max(cellOfX(piece->center.x - ex - kSurfaceMargin), 0);
-        const int x1 = std::min(cellOfX(piece->center.x + ex + kSurfaceMargin), cellsX_ - 1);
-        const int z0 = std::max(cellOfZ(piece->center.z - ez - kSurfaceMargin), 0);
-        const int z1 = std::min(cellOfZ(piece->center.z + ez + kSurfaceMargin), cellsZ_ - 1);
+        const int x0 = std::max(cellOfX(piece->center.x - ex - kSurfaceMargin), rx0);
+        const int x1 = std::min(cellOfX(piece->center.x + ex + kSurfaceMargin), rx1);
+        const int z0 = std::max(cellOfZ(piece->center.z - ez - kSurfaceMargin), rz0);
+        const int z1 = std::min(cellOfZ(piece->center.z + ez + kSurfaceMargin), rz1);
+        if (x0 > x1 || z0 > z1) continue;
         for (int cz = z0; cz <= z1; ++cz) {
             for (int cx = x0; cx <= x1; ++cx) {
                 const Vector3 center = cellCenter(cx, cz);
@@ -624,23 +678,15 @@ void TacticalMap::rebuildElevatedLayer() {
         const float dz = ramp.p1.z - ramp.p0.z;
         const float len2 = dx * dx + dz * dz;
         if (len2 < 1.0e-6f) continue;
-        // Keep elevated ramp nav cells strictly inside the physical ramp width
-        // (never extending past the side edges where Highway::groundHeight
-        // returns 0 and side-blocks the robot!). Only extend backward along
-        // the ramp's ground-entry mouth (h0 < 0.01) by kAgentRadius + margin so
-        // ground cells in front of the entrance connect orthogonally onto the
-        // center of the ramp mouth!
         const float len = std::sqrt(len2);
         const float deckLateral = std::max(0.75f, ramp.halfWidth - 0.25f);
-        // Extend 3.2u ahead of the ground mouth (> 0.93u navOnly overhang +
-        // 1.5*sqrt(2) diagonal cell) strictly within the ramp's real width so
-        // layer-0 road cells always connect orthogonally into the ramp center.
         const float mouthBack = (ramp.h0 < 0.01f) ? 3.2f : 0.0f;
         const float pad = deckLateral + mouthBack;
-        const int x0 = std::max(cellOfX(std::min(ramp.p0.x, ramp.p1.x) - pad), 0);
-        const int x1 = std::min(cellOfX(std::max(ramp.p0.x, ramp.p1.x) + pad), cellsX_ - 1);
-        const int z0 = std::max(cellOfZ(std::min(ramp.p0.z, ramp.p1.z) - pad), 0);
-        const int z1 = std::min(cellOfZ(std::max(ramp.p0.z, ramp.p1.z) + pad), cellsZ_ - 1);
+        const int x0 = std::max(cellOfX(std::min(ramp.p0.x, ramp.p1.x) - pad), rx0);
+        const int x1 = std::min(cellOfX(std::max(ramp.p0.x, ramp.p1.x) + pad), rx1);
+        const int z0 = std::max(cellOfZ(std::min(ramp.p0.z, ramp.p1.z) - pad), rz0);
+        const int z1 = std::min(cellOfZ(std::max(ramp.p0.z, ramp.p1.z) + pad), rz1);
+        if (x0 > x1 || z0 > z1) continue;
         const float uMin = -mouthBack / len;
         for (int cz = z0; cz <= z1; ++cz) {
             for (int cx = x0; cx <= x1; ++cx) {
@@ -664,8 +710,18 @@ void TacticalMap::rebuildElevatedLayer() {
     }
 
     // Filter: keep only cells with a standable surface nothing walls off.
-    for (int cz = 0; cz < cellsZ_; ++cz) {
-        for (int cx = 0; cx < cellsX_; ++cx) {
+    if (partial) {
+        elevatedCells_.erase(
+            std::remove_if(elevatedCells_.begin(), elevatedCells_.end(),
+                           [&](int cellIdx) {
+                               const int cx = cellIdx % cellsX_;
+                               const int cz = cellIdx / cellsX_;
+                               return cx >= rx0 && cx <= rx1 && cz >= rz0 && cz <= rz1;
+                           }),
+            elevatedCells_.end());
+    }
+    for (int cz = rz0; cz <= rz1; ++cz) {
+        for (int cx = rx0; cx <= rx1; ++cx) {
             const size_t idx = static_cast<size_t>(index(cx, cz));
             const float surface = cellHeight_[idx];
             if (surface < kMinElevatedSurface) {
@@ -680,6 +736,9 @@ void TacticalMap::rebuildElevatedLayer() {
             elevatedCells_.push_back(static_cast<int>(idx));
             hasElevated_ = true;
         }
+    }
+    if (partial) {
+        hasElevated_ = !elevatedCells_.empty();
     }
 }
 

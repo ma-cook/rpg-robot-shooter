@@ -185,6 +185,35 @@ void SalvageSystem::recountActiveReactors() {
         }
     }
     activeReactorCount_ = n;
+    activeReactorsDirty_ = true;
+}
+
+void SalvageSystem::refreshActiveReactorCache() const {
+    if (!activeReactorsDirty_ && !hasUnsettledPieces_) return;
+    activeReactorsCache_.clear();
+    if (activeReactorCount_ > 0) {
+        for (size_t i = 0; i < pieces_.size(); ++i) {
+            const SalvagePiece& p = pieces_[i];
+            const bool isBodyReactor = (p.kind == PieceKind::FallenBody);
+            const bool isEjectedReactor = (p.kind == PieceKind::EjectedReactor);
+            if ((!isBodyReactor && !isEjectedReactor) || p.wreckIndex >= wrecks_.size()) continue;
+            const SalvageWreck& w = wrecks_[p.wreckIndex];
+            if (w.reactorType == ReactorChargeType::None || w.reactorConsumed) continue;
+            if (isBodyReactor && std::fabs(p.fallPitch) < 0.75f) continue;
+            if (isEjectedReactor && !p.settled && std::fabs(p.velocity.y) > 3.5f) continue;
+            const float torsoW = (w.owner != nullptr) ? w.owner->build().torsoTopWidth : 1.2f;
+            CachedActiveReactor cr{};
+            cr.wreckIndex = p.wreckIndex;
+            cr.pieceIndex = i;
+            cr.worldPos = reactorWorldPos(p);
+            cr.groundY = isEjectedReactor ? (p.position.y - p.restRadius) : p.position.y;
+            cr.type = w.reactorType;
+            cr.baseRadius = isEjectedReactor ? 1.85f : (torsoW * 1.45f);
+            cr.isEjected = isEjectedReactor;
+            activeReactorsCache_.push_back(cr);
+        }
+    }
+    activeReactorsDirty_ = false;
 }
 
 void SalvageSystem::ensureScrapMesh() const {
@@ -880,29 +909,18 @@ Vector3 SalvageSystem::reactorWorldPos(const SalvagePiece& piece) const {
 std::optional<SalvageSystem::ReactorSpot> SalvageSystem::findReactorUnderRobot(
     const Vector3& robotPos, float robotRadius) const {
     if (activeReactorCount_ <= 0) return std::nullopt;
+    refreshActiveReactorCache();
     std::optional<ReactorSpot> best;
     float bestDistSq = 1e30f;
-    for (size_t i = 0; i < pieces_.size(); ++i) {
-        const SalvagePiece& p = pieces_[i];
-        const bool isBodyReactor = (p.kind == PieceKind::FallenBody);
-        const bool isEjectedReactor = (p.kind == PieceKind::EjectedReactor);
-        if ((!isBodyReactor && !isEjectedReactor) || p.wreckIndex >= wrecks_.size()) continue;
-        const SalvageWreck& w = wrecks_[p.wreckIndex];
-        if (w.reactorType == ReactorChargeType::None || w.reactorConsumed) continue;
-        if (isBodyReactor && std::fabs(p.fallPitch) < 0.75f) continue;  // wait until torso cracks open
-        if (isEjectedReactor && !p.settled && std::fabs(p.velocity.y) > 3.5f) continue;
-        const float torsoW = (w.owner != nullptr) ? w.owner->build().torsoTopWidth : 1.2f;
-        const float chargeR = isEjectedReactor
-                                  ? std::max(4.4f, 1.85f + robotRadius)
-                                  : std::max(4.4f, torsoW * 1.45f + robotRadius);
-        const Vector3 rPos = reactorWorldPos(p);
-        if (std::fabs(robotPos.y - (isEjectedReactor ? (p.position.y - p.restRadius) : p.position.y)) > 3.2f) continue;
-        const float dx = robotPos.x - rPos.x;
-        const float dz = robotPos.z - rPos.z;
+    for (const CachedActiveReactor& cr : activeReactorsCache_) {
+        if (std::fabs(robotPos.y - cr.groundY) > 3.2f) continue;
+        const float chargeR = std::max(4.4f, cr.baseRadius + robotRadius);
+        const float dx = robotPos.x - cr.worldPos.x;
+        const float dz = robotPos.z - cr.worldPos.z;
         const float dSq = dx * dx + dz * dz;
         if (dSq <= chargeR * chargeR && dSq < bestDistSq) {
             bestDistSq = dSq;
-            best = ReactorSpot{p.wreckIndex, i, rPos, w.reactorType, chargeR};
+            best = ReactorSpot{cr.wreckIndex, cr.pieceIndex, cr.worldPos, cr.type, chargeR};
         }
     }
     return best;
@@ -912,29 +930,21 @@ std::optional<SalvageSystem::ReactorSpot> SalvageSystem::findNearestActiveReacto
     const Vector3& robotPos, float maxDist,
     bool wantLaser, bool wantRocket, bool wantMissile) const {
     if (activeReactorCount_ <= 0) return std::nullopt;
+    refreshActiveReactorCache();
     std::optional<ReactorSpot> best;
     float bestDistSq = maxDist * maxDist;
-    for (size_t i = 0; i < pieces_.size(); ++i) {
-        const SalvagePiece& p = pieces_[i];
-        const bool isBodyReactor = (p.kind == PieceKind::FallenBody);
-        const bool isEjectedReactor = (p.kind == PieceKind::EjectedReactor);
-        if ((!isBodyReactor && !isEjectedReactor) || p.wreckIndex >= wrecks_.size()) continue;
-        const SalvageWreck& w = wrecks_[p.wreckIndex];
-        if (w.reactorType == ReactorChargeType::None || w.reactorConsumed) continue;
-        if (isBodyReactor && std::fabs(p.fallPitch) < 0.75f) continue;
-        if (isEjectedReactor && !p.settled && std::fabs(p.velocity.y) > 3.5f) continue;
-        if (w.reactorType == ReactorChargeType::Laser && !wantLaser) continue;
-        if (w.reactorType == ReactorChargeType::Rocket && !wantRocket) continue;
-        if (w.reactorType == ReactorChargeType::Missile && !wantMissile) continue;
-        const Vector3 rPos = reactorWorldPos(p);
-        if (std::fabs(robotPos.y - (isEjectedReactor ? (p.position.y - p.restRadius) : p.position.y)) > 5.0f) continue;
-        const float dx = robotPos.x - rPos.x;
-        const float dz = robotPos.z - rPos.z;
+    for (const CachedActiveReactor& cr : activeReactorsCache_) {
+        if (cr.type == ReactorChargeType::Laser && !wantLaser) continue;
+        if (cr.type == ReactorChargeType::Rocket && !wantRocket) continue;
+        if (cr.type == ReactorChargeType::Missile && !wantMissile) continue;
+        if (std::fabs(robotPos.y - cr.groundY) > 5.0f) continue;
+        const float dx = robotPos.x - cr.worldPos.x;
+        const float dz = robotPos.z - cr.worldPos.z;
         const float dSq = dx * dx + dz * dz;
         if (dSq < bestDistSq) {
             bestDistSq = dSq;
-            const float torsoW = (w.owner != nullptr) ? w.owner->build().torsoTopWidth : 1.2f;
-            best = ReactorSpot{p.wreckIndex, i, rPos, w.reactorType, std::max(4.4f, torsoW * 1.45f)};
+            best = ReactorSpot{cr.wreckIndex, cr.pieceIndex, cr.worldPos, cr.type,
+                               std::max(4.4f, cr.baseRadius)};
         }
     }
     return best;
@@ -1292,7 +1302,8 @@ void SalvageSystem::restoreState(std::vector<SalvageWreck> wrecks,
     recountActiveReactors();
 }
 
-void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
+void SalvageSystem::drawEffects(const Vector3& cameraPos, float timeSec,
+                                const geom::Frustum* frustum) const {
     if (flashes_.empty() && pieces_.empty()) return;
 
     BeginBlendMode(BLEND_ADDITIVE);
@@ -1300,6 +1311,9 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
 
     // 1. Torso explosion expanding fireballs.
     for (const ExplosionFlash& flash : flashes_) {
+        if (frustum != nullptr && !frustum->intersectsSphere(flash.position, flash.maxRadius + 1.0f)) {
+            continue;
+        }
         const float t = std::clamp(flash.age / flash.duration, 0.0f, 1.0f);
         const float r = flash.maxRadius * (0.25f + 0.75f * std::sqrt(t));
         const unsigned char alpha =
@@ -1321,8 +1335,10 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
         if (wreck.reactorType == ReactorChargeType::None || wreck.reactorConsumed) continue;
         if (isBodyReactor && std::fabs(piece.fallPitch) < 0.45f) continue;
 
+        if (Vector3DistanceSqr(cameraPos, piece.position) > 118.0f * 118.0f) continue;
         const Vector3 rPos = reactorWorldPos(piece);
-        if (Vector3DistanceSqr(playerPos, rPos) > 110.0f * 110.0f) continue;
+        if (Vector3DistanceSqr(cameraPos, rPos) > 110.0f * 110.0f) continue;
+        if (frustum != nullptr && !frustum->intersectsSphere(rPos, 3.0f)) continue;
 
         const float scale =
             (piece.glowScale > 0.1f)
@@ -1368,8 +1384,10 @@ void SalvageSystem::drawEffects(const Vector3& playerPos, float timeSec) const {
         const bool hasScrap = !wreck.collected && wreck.scrapRemaining > 1e-4f;
         if (!hasPart && !hasScrap) continue;
 
+        if (Vector3DistanceSqr(cameraPos, piece.position) > 44.0f * 44.0f) continue;
         const Vector3 pos = pieceInteractPos(piece);
-        if (Vector3DistanceSqr(playerPos, pos) > 36.0f * 36.0f) continue;
+        if (Vector3DistanceSqr(cameraPos, pos) > 36.0f * 36.0f) continue;
+        if (frustum != nullptr && !frustum->intersectsSphere(pos, 2.0f)) continue;
 
         const Vector3 beaconPos{pos.x, pos.y + 0.72f + 0.14f * pulse, pos.z};
         const unsigned char a = static_cast<unsigned char>(155.0f * pulse);

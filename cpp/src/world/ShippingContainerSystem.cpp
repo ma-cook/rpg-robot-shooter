@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 
 #include "math/Geom.hpp"
+#include "world/BuildingFactory.hpp"
 
 namespace {
 constexpr Color kContainerPalette[6] = {
@@ -171,7 +173,8 @@ void ShippingContainerSystem::shutdown(LightingSystem* lighting) {
         }
     }
     containers_.clear();
-    openStaticCache_.reset();
+    staticTiles_.clear();
+    queryCells_.clear();
     openCacheBuilt_ = false;
     openCityCount_ = 0;
     openFactoryYardCount_ = 0;
@@ -434,7 +437,51 @@ void ShippingContainerSystem::configure(const CityLayout& layout,
         ++openCityCount_;
     }
 
+    buildSpatialQueryGrid();
     openCacheBuilt_ = false;
+}
+
+void ShippingContainerSystem::buildSpatialQueryGrid() {
+    queryCells_.clear();
+    queryVisitStamp_.assign(containers_.size(), 0u);
+    queryStamp_ = 0u;
+    if (containers_.empty()) {
+        gridCols_ = 0;
+        gridRows_ = 0;
+        return;
+    }
+    float minX = 1e30f, minZ = 1e30f, maxX = -1e30f, maxZ = -1e30f;
+    for (Container& c : containers_) {
+        c.cosYaw = std::cos(c.yaw);
+        c.sinYaw = std::sin(c.yaw);
+        const float ex = std::fabs(c.cosYaw) * (kHalfWidth + 0.35f) +
+                         std::fabs(c.sinYaw) * (kHalfLength + 0.35f);
+        const float ez = std::fabs(c.sinYaw) * (kHalfWidth + 0.35f) +
+                         std::fabs(c.cosYaw) * (kHalfLength + 0.35f);
+        c.worldBox.min = Vector3{c.position.x - ex, c.position.y - 0.1f, c.position.z - ez};
+        c.worldBox.max = Vector3{c.position.x + ex, c.position.y + kHeight + 0.3f, c.position.z + ez};
+        minX = std::min(minX, c.worldBox.min.x);
+        minZ = std::min(minZ, c.worldBox.min.z);
+        maxX = std::max(maxX, c.worldBox.max.x);
+        maxZ = std::max(maxZ, c.worldBox.max.z);
+    }
+    gridMinX_ = std::floor(minX / kQueryCellSize) * kQueryCellSize;
+    gridMinZ_ = std::floor(minZ / kQueryCellSize) * kQueryCellSize;
+    gridCols_ = std::max(1, static_cast<int>(std::ceil((maxX - gridMinX_) / kQueryCellSize)) + 1);
+    gridRows_ = std::max(1, static_cast<int>(std::ceil((maxZ - gridMinZ_) / kQueryCellSize)) + 1);
+    queryCells_.resize(static_cast<size_t>(gridCols_ * gridRows_));
+    for (size_t i = 0; i < containers_.size(); ++i) {
+        const Container& c = containers_[i];
+        const int x0 = std::clamp(static_cast<int>(std::floor((c.worldBox.min.x - gridMinX_) / kQueryCellSize)), 0, gridCols_ - 1);
+        const int x1 = std::clamp(static_cast<int>(std::floor((c.worldBox.max.x - gridMinX_) / kQueryCellSize)), 0, gridCols_ - 1);
+        const int z0 = std::clamp(static_cast<int>(std::floor((c.worldBox.min.z - gridMinZ_) / kQueryCellSize)), 0, gridRows_ - 1);
+        const int z1 = std::clamp(static_cast<int>(std::floor((c.worldBox.max.z - gridMinZ_) / kQueryCellSize)), 0, gridRows_ - 1);
+        for (int cz = z0; cz <= z1; ++cz) {
+            for (int cx = x0; cx <= x1; ++cx) {
+                queryCells_[static_cast<size_t>(cz * gridCols_ + cx)].push_back(static_cast<uint16_t>(i));
+            }
+        }
+    }
 }
 
 void ShippingContainerSystem::update(float dt) {
@@ -451,49 +498,81 @@ void ShippingContainerSystem::update(float dt) {
 }
 
 void ShippingContainerSystem::collide(Vector3& pos, float radius, float bodyTop) const {
+    if (queryCells_.empty()) return;
     const float broadR = kHalfLength + kHalfWidth + radius + 1.5f;
     const float broadRSq = broadR * broadR;
+    const int x0 = std::clamp(static_cast<int>(std::floor((pos.x - radius - gridMinX_) / kQueryCellSize)), 0, gridCols_ - 1);
+    const int x1 = std::clamp(static_cast<int>(std::floor((pos.x + radius - gridMinX_) / kQueryCellSize)), 0, gridCols_ - 1);
+    const int z0 = std::clamp(static_cast<int>(std::floor((pos.z - radius - gridMinZ_) / kQueryCellSize)), 0, gridRows_ - 1);
+    const int z1 = std::clamp(static_cast<int>(std::floor((pos.z + radius - gridMinZ_) / kQueryCellSize)), 0, gridRows_ - 1);
+    if (++queryStamp_ == 0u) {
+        std::fill(queryVisitStamp_.begin(), queryVisitStamp_.end(), 0u);
+        queryStamp_ = 1u;
+    }
 
-    for (const Container& c : containers_) {
-        if (pos.y >= c.position.y + kHeight - 0.1f) continue;
-        if (pos.y + bodyTop <= c.position.y + 0.1f) continue;
-        const float dx = pos.x - c.position.x;
-        const float dz = pos.z - c.position.z;
-        if (dx * dx + dz * dz > broadRSq) continue;
+    for (int cz = z0; cz <= z1; ++cz) {
+        for (int cx = x0; cx <= x1; ++cx) {
+            for (const uint16_t idx : queryCells_[static_cast<size_t>(cz * gridCols_ + cx)]) {
+                if (queryVisitStamp_[idx] == queryStamp_) continue;
+                queryVisitStamp_[idx] = queryStamp_;
+                const Container& c = containers_[idx];
+                if (pos.y >= c.position.y + kHeight - 0.1f) continue;
+                if (pos.y + bodyTop <= c.position.y + 0.1f) continue;
+                const float dx = pos.x - c.position.x;
+                const float dz = pos.z - c.position.z;
+                if (dx * dx + dz * dz > broadRSq) continue;
 
-        if (!c.opened) {
-            // Sealed container: solid exterior OBB.
-            geom::pushOutCircleObbXz(pos, radius, c.position,
-                                     Vector3{kHalfWidth, 0.0f, kHalfLength}, c.yaw);
-        } else {
-            // Open container: hollow walk-in interior bounded by left, right, and rear walls.
-            const float wt = kWallThick * 0.5f;
-            const Vector3 leftCenter = localToWorld(c, -(kHalfWidth - wt), 0.0f, 0.0f);
-            const Vector3 rightCenter = localToWorld(c, +(kHalfWidth - wt), 0.0f, 0.0f);
-            const Vector3 backCenter = localToWorld(c, 0.0f, 0.0f, -(kHalfLength - wt));
-            geom::pushOutCircleObbXz(pos, radius, leftCenter,
-                                     Vector3{wt, 0.0f, kHalfLength}, c.yaw);
-            geom::pushOutCircleObbXz(pos, radius, rightCenter,
-                                     Vector3{wt, 0.0f, kHalfLength}, c.yaw);
-            geom::pushOutCircleObbXz(pos, radius, backCenter,
-                                     Vector3{kHalfWidth, 0.0f, wt}, c.yaw);
+                if (!c.opened) {
+                    // Sealed container: solid exterior OBB.
+                    geom::pushOutCircleObbXz(pos, radius, c.position,
+                                             Vector3{kHalfWidth, 0.0f, kHalfLength}, c.yaw);
+                } else {
+                    // Open container: hollow walk-in interior bounded by left, right, and rear walls.
+                    const float wt = kWallThick * 0.5f;
+                    const Vector3 leftCenter = localToWorld(c, -(kHalfWidth - wt), 0.0f, 0.0f);
+                    const Vector3 rightCenter = localToWorld(c, +(kHalfWidth - wt), 0.0f, 0.0f);
+                    const Vector3 backCenter = localToWorld(c, 0.0f, 0.0f, -(kHalfLength - wt));
+                    geom::pushOutCircleObbXz(pos, radius, leftCenter,
+                                             Vector3{wt, 0.0f, kHalfLength}, c.yaw);
+                    geom::pushOutCircleObbXz(pos, radius, rightCenter,
+                                             Vector3{wt, 0.0f, kHalfLength}, c.yaw);
+                    geom::pushOutCircleObbXz(pos, radius, backCenter,
+                                             Vector3{kHalfWidth, 0.0f, wt}, c.yaw);
+                }
+            }
         }
     }
 }
 
 bool ShippingContainerSystem::isBlockedXZ(const Vector3& pos, float radius,
                                           float levelY, float bodyTop) const {
+    if (queryCells_.empty()) return false;
     const float broadR = kHalfLength + kHalfWidth + radius + 1.5f;
     const float broadRSq = broadR * broadR;
-    for (const Container& c : containers_) {
-        if (levelY >= c.position.y + kHeight - 0.1f) continue;
-        if (levelY + bodyTop <= c.position.y + 0.1f) continue;
-        const float dx = pos.x - c.position.x;
-        const float dz = pos.z - c.position.z;
-        if (dx * dx + dz * dz > broadRSq) continue;
-        if (geom::pointNearObbXz(pos, radius, c.position,
-                                 Vector3{kHalfWidth, 0.0f, kHalfLength}, c.yaw)) {
-            return true;
+    const int x0 = std::clamp(static_cast<int>(std::floor((pos.x - radius - gridMinX_) / kQueryCellSize)), 0, gridCols_ - 1);
+    const int x1 = std::clamp(static_cast<int>(std::floor((pos.x + radius - gridMinX_) / kQueryCellSize)), 0, gridCols_ - 1);
+    const int z0 = std::clamp(static_cast<int>(std::floor((pos.z - radius - gridMinZ_) / kQueryCellSize)), 0, gridRows_ - 1);
+    const int z1 = std::clamp(static_cast<int>(std::floor((pos.z + radius - gridMinZ_) / kQueryCellSize)), 0, gridRows_ - 1);
+    if (++queryStamp_ == 0u) {
+        std::fill(queryVisitStamp_.begin(), queryVisitStamp_.end(), 0u);
+        queryStamp_ = 1u;
+    }
+    for (int cz = z0; cz <= z1; ++cz) {
+        for (int cx = x0; cx <= x1; ++cx) {
+            for (const uint16_t idx : queryCells_[static_cast<size_t>(cz * gridCols_ + cx)]) {
+                if (queryVisitStamp_[idx] == queryStamp_) continue;
+                queryVisitStamp_[idx] = queryStamp_;
+                const Container& c = containers_[idx];
+                if (levelY >= c.position.y + kHeight - 0.1f) continue;
+                if (levelY + bodyTop <= c.position.y + 0.1f) continue;
+                const float dx = pos.x - c.position.x;
+                const float dz = pos.z - c.position.z;
+                if (dx * dx + dz * dz > broadRSq) continue;
+                if (geom::pointNearObbXz(pos, radius, c.position,
+                                         Vector3{kHalfWidth, 0.0f, kHalfLength}, c.yaw)) {
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -501,64 +580,93 @@ bool ShippingContainerSystem::isBlockedXZ(const Vector3& pos, float radius,
 
 bool ShippingContainerSystem::rayHit(const Ray& ray, float maxDistance,
                                      float& hitDistOut, Vector3* normalOut) const {
+    if (queryCells_.empty() || maxDistance <= 0.0f) return false;
     float bestT = maxDistance;
     bool hit = false;
     Vector3 bestN{0.0f, 1.0f, 0.0f};
 
-    for (const Container& c : containers_) {
-        const float sy = std::sin(c.yaw);
-        const float cy = std::cos(c.yaw);
-        // Transform ray into container-local space (x right, y up, z toward doors).
-        const Vector3 rel = Vector3Subtract(ray.position, c.position);
-        const Vector3 lOrig{rel.x * cy - rel.z * sy, rel.y, rel.x * sy + rel.z * cy};
-        const Vector3 lDir{ray.direction.x * cy - ray.direction.z * sy,
-                           ray.direction.y,
-                           ray.direction.x * sy + ray.direction.z * cy};
+    // Ray segment XZ AABB clipped to the 64u container spatial grid (0 trig per container!).
+    const Vector3 endPt = Vector3Add(ray.position, Vector3Scale(ray.direction, maxDistance));
+    const float rMinX = std::min(ray.position.x, endPt.x);
+    const float rMaxX = std::max(ray.position.x, endPt.x);
+    const float rMinZ = std::min(ray.position.z, endPt.z);
+    const float rMaxZ = std::max(ray.position.z, endPt.z);
+    const int x0 = static_cast<int>(std::floor((rMinX - gridMinX_) / kQueryCellSize));
+    const int x1 = static_cast<int>(std::floor((rMaxX - gridMinX_) / kQueryCellSize));
+    const int z0 = static_cast<int>(std::floor((rMinZ - gridMinZ_) / kQueryCellSize));
+    const int z1 = static_cast<int>(std::floor((rMaxZ - gridMinZ_) / kQueryCellSize));
+    if (x1 < 0 || x0 >= gridCols_ || z1 < 0 || z0 >= gridRows_) return false;
+    const int cx0 = std::max(0, x0), cx1 = std::min(gridCols_ - 1, x1);
+    const int cz0 = std::max(0, z0), cz1 = std::min(gridRows_ - 1, z1);
 
-        // Broadphase against outer container shell.
-        const BoundingBox outer{
-            Vector3{-kHalfWidth - 0.2f, 0.0f, -kHalfLength - 0.2f},
-            Vector3{ kHalfWidth + 0.2f, kHeight + 0.2f, kHalfLength + 0.2f},
-        };
-        const float tOuter = geom::rayAabb(lOrig, lDir, outer, bestT);
-        if (tOuter < 0.0f) continue;
+    if (++queryStamp_ == 0u) {
+        std::fill(queryVisitStamp_.begin(), queryVisitStamp_.end(), 0u);
+        queryStamp_ = 1u;
+    }
 
-        auto testLocalBox = [&](const BoundingBox& box) {
-            const float t = geom::rayAabb(lOrig, lDir, box, bestT);
-            if (t >= 0.0f && t < bestT) {
-                bestT = t;
-                hit = true;
-                if (normalOut != nullptr) {
-                    const Vector3 p = Vector3Add(lOrig, Vector3Scale(lDir, t));
-                    float d = std::fabs(p.x - box.min.x);
-                    Vector3 ln{-1.0f, 0.0f, 0.0f};
-                    if (std::fabs(p.x - box.max.x) < d) { d = std::fabs(p.x - box.max.x); ln = Vector3{1, 0, 0}; }
-                    if (std::fabs(p.y - box.min.y) < d) { d = std::fabs(p.y - box.min.y); ln = Vector3{0, -1, 0}; }
-                    if (std::fabs(p.y - box.max.y) < d) { d = std::fabs(p.y - box.max.y); ln = Vector3{0, 1, 0}; }
-                    if (std::fabs(p.z - box.min.z) < d) { d = std::fabs(p.z - box.min.z); ln = Vector3{0, 0, -1}; }
-                    if (std::fabs(p.z - box.max.z) < d) { ln = Vector3{0, 0, 1}; }
-                    bestN = Vector3{ln.x * cy + ln.z * sy, ln.y, -ln.x * sy + ln.z * cy};
+    for (int cz = cz0; cz <= cz1; ++cz) {
+        for (int cx = cx0; cx <= cx1; ++cx) {
+            for (const uint16_t idx : queryCells_[static_cast<size_t>(cz * gridCols_ + cx)]) {
+                if (queryVisitStamp_[idx] == queryStamp_) continue;
+                queryVisitStamp_[idx] = queryStamp_;
+                const Container& c = containers_[idx];
+                if (geom::rayAabb(ray.position, ray.direction, c.worldBox, bestT) < 0.0f) continue;
+
+                const float sy = c.sinYaw;
+                const float cy = c.cosYaw;
+                // Transform ray into container-local space (x right, y up, z toward doors).
+                const Vector3 rel = Vector3Subtract(ray.position, c.position);
+                const Vector3 lOrig{rel.x * cy - rel.z * sy, rel.y, rel.x * sy + rel.z * cy};
+                const Vector3 lDir{ray.direction.x * cy - ray.direction.z * sy,
+                                   ray.direction.y,
+                                   ray.direction.x * sy + ray.direction.z * cy};
+
+                // Broadphase against outer container shell.
+                const BoundingBox outer{
+                    Vector3{-kHalfWidth - 0.2f, 0.0f, -kHalfLength - 0.2f},
+                    Vector3{ kHalfWidth + 0.2f, kHeight + 0.2f, kHalfLength + 0.2f},
+                };
+                const float tOuter = geom::rayAabb(lOrig, lDir, outer, bestT);
+                if (tOuter < 0.0f) continue;
+
+                auto testLocalBox = [&](const BoundingBox& box) {
+                    const float t = geom::rayAabb(lOrig, lDir, box, bestT);
+                    if (t >= 0.0f && t < bestT) {
+                        bestT = t;
+                        hit = true;
+                        if (normalOut != nullptr) {
+                            const Vector3 p = Vector3Add(lOrig, Vector3Scale(lDir, t));
+                            float d = std::fabs(p.x - box.min.x);
+                            Vector3 ln{-1.0f, 0.0f, 0.0f};
+                            if (std::fabs(p.x - box.max.x) < d) { d = std::fabs(p.x - box.max.x); ln = Vector3{1, 0, 0}; }
+                            if (std::fabs(p.y - box.min.y) < d) { d = std::fabs(p.y - box.min.y); ln = Vector3{0, -1, 0}; }
+                            if (std::fabs(p.y - box.max.y) < d) { d = std::fabs(p.y - box.max.y); ln = Vector3{0, 1, 0}; }
+                            if (std::fabs(p.z - box.min.z) < d) { d = std::fabs(p.z - box.min.z); ln = Vector3{0, 0, -1}; }
+                            if (std::fabs(p.z - box.max.z) < d) { ln = Vector3{0, 0, 1}; }
+                            bestN = Vector3{ln.x * cy + ln.z * sy, ln.y, -ln.x * sy + ln.z * cy};
+                        }
+                    }
+                };
+
+                if (!c.opened) {
+                    testLocalBox(BoundingBox{
+                        Vector3{-kHalfWidth, 0.0f, -kHalfLength},
+                        Vector3{ kHalfWidth, kHeight, kHalfLength},
+                    });
+                } else {
+                    // Left wall, right wall, rear wall, roof, and floor slab.
+                    testLocalBox(BoundingBox{Vector3{-kHalfWidth, 0.0f, -kHalfLength},
+                                             Vector3{-kHalfWidth + kWallThick, kHeight, kHalfLength}});
+                    testLocalBox(BoundingBox{Vector3{ kHalfWidth - kWallThick, 0.0f, -kHalfLength},
+                                             Vector3{ kHalfWidth, kHeight, kHalfLength}});
+                    testLocalBox(BoundingBox{Vector3{-kHalfWidth, 0.0f, -kHalfLength},
+                                             Vector3{ kHalfWidth, kHeight, -kHalfLength + kWallThick}});
+                    testLocalBox(BoundingBox{Vector3{-kHalfWidth, kHeight - kWallThick, -kHalfLength},
+                                             Vector3{ kHalfWidth, kHeight, kHalfLength}});
+                    testLocalBox(BoundingBox{Vector3{-kHalfWidth, 0.0f, -kHalfLength},
+                                             Vector3{ kHalfWidth, kWallThick, kHalfLength}});
                 }
             }
-        };
-
-        if (!c.opened) {
-            testLocalBox(BoundingBox{
-                Vector3{-kHalfWidth, 0.0f, -kHalfLength},
-                Vector3{ kHalfWidth, kHeight, kHalfLength},
-            });
-        } else {
-            // Left wall, right wall, rear wall, roof, and floor slab.
-            testLocalBox(BoundingBox{Vector3{-kHalfWidth, 0.0f, -kHalfLength},
-                                     Vector3{-kHalfWidth + kWallThick, kHeight, kHalfLength}});
-            testLocalBox(BoundingBox{Vector3{ kHalfWidth - kWallThick, 0.0f, -kHalfLength},
-                                     Vector3{ kHalfWidth, kHeight, kHalfLength}});
-            testLocalBox(BoundingBox{Vector3{-kHalfWidth, 0.0f, -kHalfLength},
-                                     Vector3{ kHalfWidth, kHeight, -kHalfLength + kWallThick}});
-            testLocalBox(BoundingBox{Vector3{-kHalfWidth, kHeight - kWallThick, -kHalfLength},
-                                     Vector3{ kHalfWidth, kHeight, kHalfLength}});
-            testLocalBox(BoundingBox{Vector3{-kHalfWidth, 0.0f, -kHalfLength},
-                                     Vector3{ kHalfWidth, kWallThick, kHalfLength}});
         }
     }
 
@@ -715,60 +823,46 @@ bool ShippingContainerSystem::tryInteract(const Vector3& playerPos,
 void ShippingContainerSystem::ensureStaticCache(const LightingSystem& /*lighting*/) const {
     if (openCacheBuilt_) return;
     openCacheBuilt_ = true;
-    openStaticCache_ = std::make_unique<StaticCubeMeshCache>();
+    staticTiles_.clear();
 
-    struct SurfaceBuf {
-        std::vector<float> pos;
-        std::vector<float> nrm;
-        std::vector<float> uv;
-        std::vector<unsigned char> col;
+    // Partition ALL static container shells (40 open containers + static hulls of
+    // all 12 lootable containers!) into indexed 300u spatial tiles so distant
+    // containers are cleanly frustum/range-culled in main, Z-prepass, AND shadow passes!
+    struct TileAccum {
+        BakedSurfaceBuffers buf;
+        Vector3 bMin{1e30f, 1e30f, 1e30f};
+        Vector3 bMax{-1e30f, -1e30f, -1e30f};
+        bool any = false;
     };
-    SurfaceBuf bufs[kSurfaceKindCount];
-
-    auto appendBox = [&](SurfaceKind surf, const Vector3& center, const Vector3& size,
-                         Color color, float yaw) {
-        Vector3 vPos[LightingSystem::kCubeVertexCount];
-        Vector3 vNrm[LightingSystem::kCubeVertexCount];
-        Vector2 vUv[LightingSystem::kCubeVertexCount];
-        LightingSystem::writeCubeVertices(
-            center, size, yaw, 0.0f, 0.0f, LightingSystem::tileSizeFor(surf),
-            1.0f, vPos, vNrm, vUv);
-        SurfaceBuf& b = bufs[static_cast<int>(surf)];
-        // 6 faces * 2 triangles * 3 vertices = 36 non-indexed vertices per cube.
-        static constexpr int kQuadTri[6] = {0, 1, 2, 0, 2, 3};
-        for (int face = 0; face < 6; ++face) {
-            const int base = face * 4;
-            for (int k = 0; k < 6; ++k) {
-                const int vi = base + kQuadTri[k];
-                b.pos.push_back(vPos[vi].x);
-                b.pos.push_back(vPos[vi].y);
-                b.pos.push_back(vPos[vi].z);
-                b.nrm.push_back(vNrm[vi].x);
-                b.nrm.push_back(vNrm[vi].y);
-                b.nrm.push_back(vNrm[vi].z);
-                b.uv.push_back(vUv[vi].x);
-                b.uv.push_back(vUv[vi].y);
-                b.col.push_back(color.r);
-                b.col.push_back(color.g);
-                b.col.push_back(color.b);
-                b.col.push_back(color.a);
-            }
-        }
+    std::unordered_map<uint64_t, TileAccum> tiles;
+    const auto tileKey = [](int tx, int tz) -> uint64_t {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(tz));
     };
 
     for (const Container& c : containers_) {
-        if (c.isLootable) continue;  // lootable crates render dynamically so doors animate
+        const int tx = static_cast<int>(std::floor(c.position.x / kRenderTileSize));
+        const int tz = static_cast<int>(std::floor(c.position.z / kRenderTileSize));
+        TileAccum& ta = tiles[tileKey(tx, tz)];
+        ta.bMin.x = std::min(ta.bMin.x, c.worldBox.min.x - 1.5f);
+        ta.bMin.y = std::min(ta.bMin.y, c.worldBox.min.y);
+        ta.bMin.z = std::min(ta.bMin.z, c.worldBox.min.z - 1.5f);
+        ta.bMax.x = std::max(ta.bMax.x, c.worldBox.max.x + 1.5f);
+        ta.bMax.y = std::max(ta.bMax.y, c.worldBox.max.y + 0.5f);
+        ta.bMax.z = std::max(ta.bMax.z, c.worldBox.max.z + 1.5f);
+        ta.any = true;
+
         const Color body = c.bodyColor;
         const Color ribCol = darkenColor(body, 0.80f);
-        const Color interiorCol = darkenColor(body, 0.52f);
+        const Color interiorCol = darkenColor(body, c.isLootable ? 0.55f : 0.52f);
         const float wt = kWallThick;
 
         auto addLocalBox = [&](float lx, float ly, float lz,
                                float sx, float sy, float sz,
                                Color col, SurfaceKind surf = SurfaceKind::Metal,
                                float localYaw = 0.0f) {
-            appendBox(surf, localToWorld(c, lx, ly, lz), Vector3{sx, sy, sz},
-                      col, c.yaw + localYaw);
+            ta.buf.appendBox(surf, localToWorld(c, lx, ly, lz), Vector3{sx, sy, sz},
+                             c.yaw + localYaw, 0.0f, 0.0f, col);
         };
 
         // Floor slab & corrugated roof slab.
@@ -784,61 +878,71 @@ void ShippingContainerSystem::ensureStaticCache(const LightingSystem& /*lighting
         addLocalBox(0.0f, kHeight * 0.5f, -(kHalfLength - wt * 0.5f),
                     kHalfWidth * 2.0f - wt * 2.0f, kHeight - wt * 2.0f, wt, interiorCol, SurfaceKind::Metal);
 
-        // Corrugated vertical steel side ribs + roof ribs.
-        for (float rz = -kHalfLength + 1.0f; rz <= kHalfLength - 1.0f; rz += 1.35f) {
-            addLocalBox(-kHalfWidth - 0.07f, kHeight * 0.5f, rz,
-                        0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
-            addLocalBox(+kHalfWidth + 0.07f, kHeight * 0.5f, rz,
-                        0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
-            addLocalBox(0.0f, kHeight + 0.06f, rz,
-                        kHalfWidth * 2.0f - 0.7f, 0.12f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
-        }
-
-        // Heavy structural perimeter rails & 8 ISO steel corner castings.
-        for (const float sx : {-kHalfWidth + 0.18f, kHalfWidth - 0.18f}) {
-            addLocalBox(sx, 0.24f, 0.0f, 0.44f, 0.48f, kHalfLength * 2.0f + 0.12f, kFrameDark);
-            addLocalBox(sx, kHeight - 0.24f, 0.0f, 0.44f, 0.48f, kHalfLength * 2.0f + 0.12f, kFrameDark);
-            for (const float sz : {-kHalfLength + 0.18f, kHalfLength - 0.18f}) {
-                addLocalBox(sx, kHeight * 0.5f, sz, 0.46f, kHeight, 0.46f, kCornerSteel);
+        if (!c.isLootable) {
+            // Corrugated vertical steel side ribs + roof ribs.
+            for (float rz = -kHalfLength + 1.0f; rz <= kHalfLength - 1.0f; rz += 1.35f) {
+                addLocalBox(-kHalfWidth - 0.07f, kHeight * 0.5f, rz,
+                            0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
+                addLocalBox(+kHalfWidth + 0.07f, kHeight * 0.5f, rz,
+                            0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
+                addLocalBox(0.0f, kHeight + 0.06f, rz,
+                            kHalfWidth * 2.0f - 0.7f, 0.12f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
             }
-        }
-        addLocalBox(0.0f, kHeight - 0.24f, kHalfLength - 0.18f,
-                    kHalfWidth * 2.0f, 0.48f, 0.44f, kCornerSteel);
-        addLocalBox(0.0f, 0.20f, kHalfLength - 0.18f,
-                    kHalfWidth * 2.0f, 0.40f, 0.44f, kCornerSteel);
-
-        // Wide-open front cargo doors swung outward (~118 deg).
-        const float doorW = kHalfWidth - wt;
-        const float doorH = kHeight - wt * 2.0f;
-        constexpr float kOpenAng = 2.06f;
-        for (const float side : {-1.0f, 1.0f}) {
-            const float hingeX = side * (kHalfWidth - wt * 0.5f);
-            const float hingeZ = kHalfLength - wt * 0.5f;
-            const float ang = side * (-kOpenAng);
-            const float inwardX = -side * (doorW * 0.5f);
-            const float ox = inwardX * std::cos(ang);
-            const float oz = -inwardX * std::sin(ang);
-            addLocalBox(hingeX + ox, kHeight * 0.5f, hingeZ + oz,
-                        doorW, doorH, 0.22f, ribCol, SurfaceKind::Metal, ang);
+            // Heavy structural perimeter rails & 8 ISO steel corner castings.
+            for (const float sx : {-kHalfWidth + 0.18f, kHalfWidth - 0.18f}) {
+                addLocalBox(sx, 0.24f, 0.0f, 0.44f, 0.48f, kHalfLength * 2.0f + 0.12f, kFrameDark);
+                addLocalBox(sx, kHeight - 0.24f, 0.0f, 0.44f, 0.48f, kHalfLength * 2.0f + 0.12f, kFrameDark);
+                for (const float sz : {-kHalfLength + 0.18f, kHalfLength - 0.18f}) {
+                    addLocalBox(sx, kHeight * 0.5f, sz, 0.46f, kHeight, 0.46f, kCornerSteel);
+                }
+            }
+            addLocalBox(0.0f, kHeight - 0.24f, kHalfLength - 0.18f,
+                        kHalfWidth * 2.0f, 0.48f, 0.44f, kCornerSteel);
+            addLocalBox(0.0f, 0.20f, kHalfLength - 0.18f,
+                        kHalfWidth * 2.0f, 0.40f, 0.44f, kCornerSteel);
+            // Wide-open front cargo doors swung outward (~118 deg).
+            const float doorW = kHalfWidth - wt;
+            const float doorH = kHeight - wt * 2.0f;
+            constexpr float kOpenAng = 2.06f;
+            for (const float side : {-1.0f, 1.0f}) {
+                const float hingeX = side * (kHalfWidth - wt * 0.5f);
+                const float hingeZ = kHalfLength - wt * 0.5f;
+                const float ang = side * (-kOpenAng);
+                const float inwardX = -side * (doorW * 0.5f);
+                const float ox = inwardX * std::cos(ang);
+                const float oz = -inwardX * std::sin(ang);
+                addLocalBox(hingeX + ox, kHeight * 0.5f, hingeZ + oz,
+                            doorW, doorH, 0.22f, ribCol, SurfaceKind::Metal, ang);
+            }
+        } else {
+            // Static side ribs + supply stripe + header for lootable containers
+            // (only animated cargo doors & remaining loot pallets emit dynamically!).
+            for (float rz = -kHalfLength + 1.1f; rz <= kHalfLength - 1.1f; rz += 1.5f) {
+                addLocalBox(-kHalfWidth - 0.07f, kHeight * 0.5f, rz,
+                            0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
+                addLocalBox(+kHalfWidth + 0.07f, kHeight * 0.5f, rz,
+                            0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
+            }
+            addLocalBox(-kHalfWidth - 0.12f, kHeight - 0.72f, 0.0f, 0.10f, 0.36f, kHalfLength * 1.82f,
+                        c.accentColor, SurfaceKind::Default);
+            addLocalBox(+kHalfWidth + 0.12f, kHeight - 0.72f, 0.0f, 0.10f, 0.36f, kHalfLength * 1.82f,
+                        c.accentColor, SurfaceKind::Default);
+            addLocalBox(0.0f, kHeight - 0.24f, kHalfLength - 0.18f, kHalfWidth * 2.0f, 0.48f, 0.44f, kCornerSteel);
         }
     }
 
-    for (int s = 0; s < kSurfaceKindCount; ++s) {
-        const SurfaceBuf& b = bufs[s];
-        if (b.pos.empty()) continue;
-        Mesh mesh{};
-        mesh.vertexCount = static_cast<int>(b.pos.size() / 3);
-        mesh.triangleCount = mesh.vertexCount / 3;
-        mesh.vertices = static_cast<float*>(RL_MALLOC(b.pos.size() * sizeof(float)));
-        mesh.normals = static_cast<float*>(RL_MALLOC(b.nrm.size() * sizeof(float)));
-        mesh.texcoords = static_cast<float*>(RL_MALLOC(b.uv.size() * sizeof(float)));
-        mesh.colors = static_cast<unsigned char*>(RL_MALLOC(b.col.size() * sizeof(unsigned char)));
-        std::memcpy(mesh.vertices, b.pos.data(), b.pos.size() * sizeof(float));
-        std::memcpy(mesh.normals, b.nrm.data(), b.nrm.size() * sizeof(float));
-        std::memcpy(mesh.texcoords, b.uv.data(), b.uv.size() * sizeof(float));
-        std::memcpy(mesh.colors, b.col.data(), b.col.size() * sizeof(unsigned char));
-        UploadMesh(&mesh, false);
-        openStaticCache_->meshes[s] = mesh;
+    staticTiles_.reserve(tiles.size());
+    for (auto& kv : tiles) {
+        TileAccum& ta = kv.second;
+        if (!ta.any) continue;
+        SpatialTile tile;
+        tile.boundsMin = ta.bMin;
+        tile.boundsMax = ta.bMax;
+        tile.boundsCenter = Vector3Scale(Vector3Add(ta.bMin, ta.bMax), 0.5f);
+        tile.boundsRadius = Vector3Length(Vector3Scale(Vector3Subtract(ta.bMax, ta.bMin), 0.5f));
+        tile.cache = std::make_unique<StaticCubeMeshCache>();
+        uploadBakedSurfaceBuffers(ta.buf, *tile.cache);
+        staticTiles_.push_back(std::move(tile));
     }
 }
 
@@ -848,20 +952,35 @@ void ShippingContainerSystem::draw(const LightingSystem& lighting,
                                    float /*timeSec*/) const {
     if (containers_.empty()) return;
 
-    // 1. All static open containers in one batched surface flush!
+    const float cullRange = lighting.activeCullRange(24.0f);
+    const float cullRangeSq = cullRange * cullRange;
+
+    // 1. Frustum- and range-culled indexed spatial tiles for all container shells!
     ensureStaticCache(lighting);
-    if (openStaticCache_) {
+    for (const SpatialTile& tile : staticTiles_) {
+        if (!tile.cache) continue;
+        const Vector3 clamped{
+            std::clamp(cameraPos.x, tile.boundsMin.x, tile.boundsMax.x),
+            std::clamp(cameraPos.y, tile.boundsMin.y, tile.boundsMax.y),
+            std::clamp(cameraPos.z, tile.boundsMin.z, tile.boundsMax.z)};
+        if (Vector3DistanceSqr(cameraPos, clamped) > cullRangeSq) continue;
+        if (frustum != nullptr &&
+            !frustum->intersectsSphere(tile.boundsCenter, tile.boundsRadius)) {
+            continue;
+        }
         for (int s = 0; s < kSurfaceKindCount; ++s) {
-            if (openStaticCache_->meshes[s].vertexCount > 0) {
-                lighting.queueStaticCubeMesh(openStaticCache_->meshes[s],
+            if (tile.cache->meshes[s].vertexCount > 0) {
+                lighting.queueStaticCubeMesh(tile.cache->meshes[s],
                                              static_cast<SurfaceKind>(s));
             }
         }
     }
 
-    // 2. Dynamic rendering for the 3 lootable factory containers (animated cargo doors
-    //    + glowing supply racks inside!).
-    const float maxDistSq = (LightingSystem::kFogEnd + 40.0f) * (LightingSystem::kFogEnd + 40.0f);
+    // 2. Dynamic rendering ONLY for animated cargo doors & remaining loot pallets
+    //    on the 12 lootable containers (static shells already baked into spatial tiles!).
+    const float maxDist = lighting.activeCullRange(40.0f);
+    const float maxDistSq = maxDist * maxDist;
+    const bool shadowPass = lighting.isShadowPass();
     for (const Container& c : containers_) {
         if (!c.isLootable) continue;
         const float dx = c.position.x - cameraPos.x;
@@ -884,28 +1003,6 @@ void ShippingContainerSystem::draw(const LightingSystem& lighting,
                               c.yaw + localYaw, false, 1.0f, 0.0f, 0.0f, surf);
         };
 
-        // Main shell (floor, roof, side walls, back wall, ribs, frame).
-        qBox(0.0f, wt * 0.5f, 0.0f, kHalfWidth * 2.0f, wt, kHalfLength * 2.0f, kInteriorFloor);
-        qBox(0.0f, kHeight - wt * 0.5f, 0.0f, kHalfWidth * 2.0f, wt, kHalfLength * 2.0f, body);
-        qBox(-(kHalfWidth - wt * 0.5f), kHeight * 0.5f, 0.0f,
-             wt, kHeight - wt * 2.0f, kHalfLength * 2.0f, body);
-        qBox(+(kHalfWidth - wt * 0.5f), kHeight * 0.5f, 0.0f,
-             wt, kHeight - wt * 2.0f, kHalfLength * 2.0f, body);
-        qBox(0.0f, kHeight * 0.5f, -(kHalfLength - wt * 0.5f),
-             kHalfWidth * 2.0f - wt * 2.0f, kHeight - wt * 2.0f, wt, darkenColor(body, 0.55f));
-        for (float rz = -kHalfLength + 1.1f; rz <= kHalfLength - 1.1f; rz += 1.5f) {
-            qBox(-kHalfWidth - 0.07f, kHeight * 0.5f, rz,
-                 0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
-            qBox(+kHalfWidth + 0.07f, kHeight * 0.5f, rz,
-                 0.14f, kHeight - 0.85f, 0.42f, ribCol, SurfaceKind::FacadeTrim);
-        }
-        // Accent supply stripe along both sides & header.
-        qBox(-kHalfWidth - 0.12f, kHeight - 0.72f, 0.0f, 0.10f, 0.36f, kHalfLength * 1.82f,
-             c.accentColor, SurfaceKind::Default);
-        qBox(+kHalfWidth + 0.12f, kHeight - 0.72f, 0.0f, 0.10f, 0.36f, kHalfLength * 1.82f,
-             c.accentColor, SurfaceKind::Default);
-        qBox(0.0f, kHeight - 0.24f, kHalfLength - 0.18f, kHalfWidth * 2.0f, 0.48f, 0.44f, kCornerSteel);
-
         // Twin animated front cargo doors (0 = sealed shut, 1 = swung 118 deg open).
         const float doorW = kHalfWidth - wt;
         const float doorH = kHeight - wt * 2.0f;
@@ -919,27 +1016,31 @@ void ShippingContainerSystem::draw(const LightingSystem& lighting,
             const float oz = -inwardX * std::sin(ang);
             qBox(hingeX + ox, kHeight * 0.5f, hingeZ + oz,
                  doorW, doorH, 0.24f, ribCol, SurfaceKind::Metal, ang);
-            // Vertical steel locking rod on each cargo door.
-            const float rodInX = -side * (doorW * 0.72f);
-            const float rx = rodInX * std::cos(ang);
-            const float rz = -rodInX * std::sin(ang);
-            qBox(hingeX + rx, kHeight * 0.5f, hingeZ + rz + 0.14f * std::cos(ang),
-                 0.16f, doorH * 0.88f, 0.16f, kDoorLatchGold, SurfaceKind::Metal, ang);
+            if (!shadowPass) {
+                // Vertical steel locking rod on each cargo door.
+                const float rodInX = -side * (doorW * 0.72f);
+                const float rx = rodInX * std::cos(ang);
+                const float rz = -rodInX * std::sin(ang);
+                qBox(hingeX + rx, kHeight * 0.5f, hingeZ + rz + 0.14f * std::cos(ang),
+                     0.16f, doorH * 0.88f, 0.16f, kDoorLatchGold, SurfaceKind::Metal, ang);
+            }
         }
 
-        // Visible interior loot pallets (steel alloy ingots + weapon case + Tier-2 mech part crates)!
-        if (c.steelRemainingTons > 1e-3f) {
-            qBox(-0.95f, 1.05f, 1.8f, 1.6f, 1.3f, 2.8f, Color{168, 206, 238, 255}, SurfaceKind::Metal);
-        }
-        if (!c.weaponTaken && c.weaponItem != ItemId::None) {
-            qBox(+0.95f, 0.95f, 1.8f, 1.5f, 1.1f, 3.2f, c.accentColor, SurfaceKind::Metal);
-        }
-        int partSlot = 0;
-        for (const LootEntry& entry : c.extraLoot) {
-            if (entry.taken || entry.id == ItemId::None) continue;
-            const float px = (partSlot == 0) ? -0.95f : +0.95f;
-            qBox(px, 1.25f, -2.1f, 1.7f, 1.7f, 2.4f, Color{246, 198, 72, 255}, SurfaceKind::Metal);
-            ++partSlot;
+        // Visible interior loot pallets (skipped in shadow pass).
+        if (!shadowPass) {
+            if (c.steelRemainingTons > 1e-3f) {
+                qBox(-0.95f, 1.05f, 1.8f, 1.6f, 1.3f, 2.8f, Color{168, 206, 238, 255}, SurfaceKind::Metal);
+            }
+            if (!c.weaponTaken && c.weaponItem != ItemId::None) {
+                qBox(+0.95f, 0.95f, 1.8f, 1.5f, 1.1f, 3.2f, c.accentColor, SurfaceKind::Metal);
+            }
+            int partSlot = 0;
+            for (const LootEntry& entry : c.extraLoot) {
+                if (entry.taken || entry.id == ItemId::None) continue;
+                const float px = (partSlot == 0) ? -0.95f : +0.95f;
+                qBox(px, 1.25f, -2.1f, 1.7f, 1.7f, 2.4f, Color{246, 198, 72, 255}, SurfaceKind::Metal);
+                ++partSlot;
+            }
         }
     }
 }

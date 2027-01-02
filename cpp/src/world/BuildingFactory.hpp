@@ -73,6 +73,16 @@ struct BakedSurfaceBuffers {
     std::vector<unsigned char> col[kSurfaceKindCount];
     int faces[kSurfaceKindCount]{};
 
+    void clear() {
+        for (int s = 0; s < kSurfaceKindCount; ++s) {
+            pos[s].clear();
+            nrm[s].clear();
+            uv[s].clear();
+            col[s].clear();
+            faces[s] = 0;
+        }
+    }
+
     void appendBox(SurfaceKind surface, const Vector3& center, const Vector3& size,
                    float yaw, float pitch, float roll, Color color,
                    uint8_t faceMask = LightingSystem::kFaceAll, float taper = 1.0f);
@@ -241,6 +251,8 @@ struct BuildingPiece : Damageable {
     bool hasHitRobot = false;
     /** Index inside Arena::rayPieces_ / rayBounds_ (-1 if not yet registered). */
     int32_t rayGridIndex = -1;
+    /** Owning Building index in CollapseSystem (-2 = unassigned, -1 = highway, >= 0 = city building). */
+    int32_t ownerBuildingIndex = -2;
     /** Non-owning pointer to the owning Building's heap-stable cache-dirty flag. */
     bool* ownerCacheDirty = nullptr;
 
@@ -393,6 +405,8 @@ struct Building {
                            const Vector3& sectorOrigin = Vector3{}) const;
     /** Append 3-4 box textured/normal-mapped Mid-LOD shell into `out`. */
     void appendMidLodGeometry(BakedSurfaceBuffers& out) const;
+    /** Defer per-building VAO bake cooldown (prevents double-bake on CityChunkRenderer detach). */
+    void deferCacheBakeUntil(double now) const { lastCacheDirtyTime_ = now; }
     /** Merge the intact Standing pieces into renderCache (budgeted caller). */
     void bakeRenderCache() const;
     /** Build the lightweight textured Mid-LOD shell into midLodCache. */

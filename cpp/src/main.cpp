@@ -8,6 +8,19 @@
 #include "ui/MechSelectMenu.hpp"
 #include "ui/StartupLoadingScreen.hpp"
 
+namespace {
+void releaseAllProcessCaches() {
+    SoundSystem::releaseProcessCache();
+    Game::releaseProcessCache();
+    CityChunkRenderer::releaseProcessCache();
+    BillboardSystem::releaseProcessCache();
+    HUD::releaseProcessCache();
+    MechLoadout::releaseProcessCache();
+    RobotRig::releaseProcessCache();
+    LightingSystem::releaseProcessCache();
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     std::optional<MatchConfig> smokeConfig;
     bool aiDebugArg = false;
@@ -91,8 +104,7 @@ int main(int argc, char** argv) {
 
     if (panicSmokeArg) {
         const bool passed = runAiPanicSmokeTests();
-        SoundSystem::releaseProcessCache();
-        LightingSystem::releaseProcessCache();
+        releaseAllProcessCaches();
         CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
@@ -100,8 +112,7 @@ int main(int argc, char** argv) {
 
     if (combatSmokeArg) {
         const bool passed = runCombatSmokeTests() && runAiPanicSmokeTests();
-        SoundSystem::releaseProcessCache();
-        LightingSystem::releaseProcessCache();
+        releaseAllProcessCaches();
         CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
@@ -138,9 +149,10 @@ int main(int argc, char** argv) {
                      "LOAD_PROFILE[%s] total=%.1fms preDraw=%.1fms layout=%.1fms draw1=%.1fms draw2=%.1fms",
                      label, msTotal, msPreDraw, msLayout, msFirstDraw, msSecondDraw);
             TraceLog(LOG_INFO,
-                     "LOAD_STAGES[%s] st0=%.1f st1=%.1f st2=%.1f st3=%.1f st4=%.1f st5=%.1f st6=%.1f st7=%.1f st8=%.1f st9=%.1f",
+                     "LOAD_STAGES[%s] st0=%.1f st1=%.1f st2=%.1f st3=%.1f st4=%.1f st5=%.1f st6=%.1f st7=%.1f st8=%.1f st9=%.1f st10=%.1f st11=%.1f",
                      label, stageMs[0], stageMs[1], stageMs[2], stageMs[3], stageMs[4],
-                     stageMs[5], stageMs[6], stageMs[7], stageMs[8], stageMs[9]);
+                     stageMs[5], stageMs[6], stageMs[7], stageMs[8], stageMs[9],
+                     stageMs[10], stageMs[11]);
         };
         runOneProfile("cold");
         runOneProfile("warm");
@@ -154,8 +166,7 @@ int main(int argc, char** argv) {
             TraceLog(LOG_INFO, "LOAD_PROFILE[sync-warm] total=%.1fms preDraw=%.1fms draw1=%.1fms",
                      msTotal, msPre, msTotal - msPre);
         }
-        SoundSystem::releaseProcessCache();
-        LightingSystem::releaseProcessCache();
+        releaseAllProcessCaches();
         CloseAudioDevice();
         CloseWindow();
         return 0;
@@ -456,8 +467,7 @@ int main(int argc, char** argv) {
             UnloadRenderTexture(rt);
         }
 
-        SoundSystem::releaseProcessCache();
-        LightingSystem::releaseProcessCache();
+        releaseAllProcessCaches();
         CloseAudioDevice();
         CloseWindow();
         return 0;
@@ -559,8 +569,7 @@ int main(int argc, char** argv) {
                         SoundSystem::isBackgroundPrewarmReady();
         TraceLog(LOG_INFO, "startup-spinner-smoke: frames=%d progress=%.2f shot=%d ok=%d",
                  frames, startupLoading.progress(), shotTaken ? 1 : 0, ok ? 1 : 0);
-        SoundSystem::releaseProcessCache();
-        LightingSystem::releaseProcessCache();
+        releaseAllProcessCaches();
         CloseAudioDevice();
         CloseWindow();
         return ok ? 0 : 1;
@@ -1265,8 +1274,7 @@ int main(int argc, char** argv) {
                      aimCrouchMaxAbduct, aimIdleMaxSway);
         }
         game.reset();  // release GPU & audio resources while contexts are still live
-        SoundSystem::releaseProcessCache();
-        LightingSystem::releaseProcessCache();
+        releaseAllProcessCaches();
         CloseAudioDevice();
         CloseWindow();
         return passed ? 0 : 1;
@@ -1276,8 +1284,7 @@ int main(int argc, char** argv) {
         pendingLayoutFuture.wait();
     }
     game.reset();
-    SoundSystem::releaseProcessCache();
-    LightingSystem::releaseProcessCache();
+    releaseAllProcessCaches();
     CloseAudioDevice();
     CloseWindow();
     return 0;

@@ -233,32 +233,35 @@ float Arena::basementRampY(float z) const {
 float Arena::basementGroundHeight(const Vector3& pos, float bodyY, float stepUp,
                                   bool* blockedOut) const {
     if (blockedOut != nullptr) *blockedOut = false;
-    // Also check HQ & Weapons Factory interior ramp side-walls.
-    if (militaryBase_ != nullptr && militaryBase_->enabled() && bodyY >= -0.45f) {
-        bool baseBlocked = false;
-        (void)militaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
-        if (baseBlocked && blockedOut != nullptr) *blockedOut = true;
+    // Check South Military Base basement first (returns underground elevation even when blockedOut == nullptr).
+    if (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled() &&
+        southMilitaryBase_->hasBasement() &&
+        southMilitaryBase_->inBasementHorizontalBounds(pos.x, pos.z, 6.0f)) {
+        return southMilitaryBase_->basementGroundHeight(pos, bodyY, stepUp, blockedOut);
     }
-    if (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled()) {
-        if (southMilitaryBase_->hasBasement() &&
-            southMilitaryBase_->inBasementHorizontalBounds(pos.x, pos.z, 6.0f)) {
-            return southMilitaryBase_->basementGroundHeight(pos, bodyY, stepUp, blockedOut);
+    // Surface facility ramp side-wall checks ONLY affect `blockedOut` (return value discarded):
+    // skip all 4 facility groundHeight() calls completely when blockedOut == nullptr!
+    if (blockedOut != nullptr && bodyY >= -0.45f) {
+        if (militaryBase_ != nullptr && militaryBase_->enabled()) {
+            bool baseBlocked = false;
+            (void)militaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
+            if (baseBlocked) *blockedOut = true;
         }
-        if (bodyY >= -0.45f) {
+        if (southMilitaryBase_ != nullptr && southMilitaryBase_->enabled()) {
             bool baseBlocked = false;
             (void)southMilitaryBase_->groundHeight(pos, bodyY, stepUp, &baseBlocked);
-            if (baseBlocked && blockedOut != nullptr) *blockedOut = true;
+            if (baseBlocked) *blockedOut = true;
         }
-    }
-    if (centralTower_ != nullptr && centralTower_->enabled() && bodyY >= -0.45f) {
-        bool towerBlocked = false;
-        (void)centralTower_->groundHeight(pos, bodyY, stepUp, &towerBlocked);
-        if (towerBlocked && blockedOut != nullptr) *blockedOut = true;
-    }
-    if (weaponsFactory_ != nullptr && weaponsFactory_->enabled() && bodyY >= -0.45f) {
-        bool factoryBlocked = false;
-        (void)weaponsFactory_->groundHeight(pos, bodyY, stepUp, &factoryBlocked);
-        if (factoryBlocked && blockedOut != nullptr) *blockedOut = true;
+        if (centralTower_ != nullptr && centralTower_->enabled()) {
+            bool towerBlocked = false;
+            (void)centralTower_->groundHeight(pos, bodyY, stepUp, &towerBlocked);
+            if (towerBlocked) *blockedOut = true;
+        }
+        if (weaponsFactory_ != nullptr && weaponsFactory_->enabled()) {
+            bool factoryBlocked = false;
+            (void)weaponsFactory_->groundHeight(pos, bodyY, stepUp, &factoryBlocked);
+            if (factoryBlocked) *blockedOut = true;
+        }
     }
     if (northFrontier_ != nullptr && northFrontier_->enabled() &&
         pos.z > northFrontier_->spec().southRimZ &&
@@ -749,10 +752,11 @@ float Arena::hillGroundHeight(const Vector3& pos) const {
 
 void Arena::rebuildCraterSpatialGrid() {
     craterGrid_.clear();
+    terrainCellMaxY_.clear();
     craterGridCols_ = 0;
     craterGridRows_ = 0;
     hasCityInteriorCraters_ = false;
-    if (craters_.empty()) return;
+    if (craters_.empty() && hills_.empty()) return;
 
     const float half = arenaSize_ * 0.5f;
     craterOriginX_ = minX() - 64.0f;
@@ -761,12 +765,16 @@ void Arena::rebuildCraterSpatialGrid() {
     const float spanZ = (maxZ() + 64.0f) - craterOriginZ_;
     craterGridCols_ = std::max(1, static_cast<int>(std::ceil(spanX / kCraterCellSize)));
     craterGridRows_ = std::max(1, static_cast<int>(std::ceil(spanZ / kCraterCellSize)));
-    craterGrid_.resize(static_cast<size_t>(craterGridCols_) * static_cast<size_t>(craterGridRows_));
+    const size_t totalCells =
+        static_cast<size_t>(craterGridCols_) * static_cast<size_t>(craterGridRows_);
+    craterGrid_.resize(totalCells);
+    terrainCellMaxY_.assign(totalCells, -1.0e30f);
 
     const float invCell = 1.0f / kCraterCellSize;
     for (size_t i = 0; i < craters_.size() && i < 65535u; ++i) {
         const CraterSpec& c = craters_[i];
         const float rOuter = c.radius * 1.28f;
+        const float topY = std::max(0.25f, c.rimHeight + 0.35f);
         if (c.position.x + rOuter > -half && c.position.x - rOuter < half &&
             c.position.z + rOuter > -half && c.position.z - rOuter < half) {
             hasCityInteriorCraters_ = true;
@@ -786,7 +794,31 @@ void Arena::rebuildCraterSpatialGrid() {
         for (int rz = r0; rz <= r1; ++rz) {
             const size_t rowBase = static_cast<size_t>(rz) * static_cast<size_t>(craterGridCols_);
             for (int cx = c0; cx <= c1; ++cx) {
-                craterGrid_[rowBase + static_cast<size_t>(cx)].push_back(static_cast<uint16_t>(i));
+                const size_t cellIdx = rowBase + static_cast<size_t>(cx);
+                craterGrid_[cellIdx].push_back(static_cast<uint16_t>(i));
+                terrainCellMaxY_[cellIdx] = std::max(terrainCellMaxY_[cellIdx], topY);
+            }
+        }
+    }
+    for (const HillSpec& h : hills_) {
+        const float topY = h.height + 0.35f;
+        const int c0 = std::clamp(
+            static_cast<int>(std::floor((h.position.x - h.radius - craterOriginX_) * invCell)),
+            0, craterGridCols_ - 1);
+        const int c1 = std::clamp(
+            static_cast<int>(std::floor((h.position.x + h.radius - craterOriginX_) * invCell)),
+            0, craterGridCols_ - 1);
+        const int r0 = std::clamp(
+            static_cast<int>(std::floor((h.position.z - h.radius - craterOriginZ_) * invCell)),
+            0, craterGridRows_ - 1);
+        const int r1 = std::clamp(
+            static_cast<int>(std::floor((h.position.z + h.radius - craterOriginZ_) * invCell)),
+            0, craterGridRows_ - 1);
+        for (int rz = r0; rz <= r1; ++rz) {
+            const size_t rowBase = static_cast<size_t>(rz) * static_cast<size_t>(craterGridCols_);
+            for (int cx = c0; cx <= c1; ++cx) {
+                const size_t cellIdx = rowBase + static_cast<size_t>(cx);
+                terrainCellMaxY_[cellIdx] = std::max(terrainCellMaxY_[cellIdx], topY);
             }
         }
     }
@@ -835,103 +867,135 @@ float Arena::terrainGroundHeight(const Vector3& pos) const {
 
 bool Arena::rayHitTerrain(const Ray& ray, float maxDistance, float& hitDistOut,
                           Vector3* normalOut) const {
-    if (craters_.empty() || maxDistance <= 0.0f) return false;
-    const float half = arenaSize_ * 0.5f;
+    if (craters_.empty() || maxDistance <= 0.0f || craterGridCols_ <= 0 || craterGridRows_ <= 0) {
+        return false;
+    }
 
-    // Test all cratered terrain regions:
-    //  0: East Cratered Wasteland  [minX, -half] x [-half, +half]
-    //  1: South Base Crater Flanks [minX, maxX]  x [minZ, -half]
-    //  2: West Cratered Wasteland  [+half, maxX] x [-half, +half]
-    //  3: Main City Interior Craters (north of South Base & south of North Base)
-    const BoundingBox regionBoxes[4] = {
-        BoundingBox{Vector3{minX() - 2.0f, -26.0f, -half - 2.0f},
-                    Vector3{-half + 2.0f, 5.0f, half + 2.0f}},
-        BoundingBox{Vector3{minX() - 2.0f, -26.0f, minZ() - 2.0f},
-                    Vector3{maxX() + 2.0f, 5.0f, -half + 2.0f}},
-        BoundingBox{Vector3{half - 2.0f, -26.0f, -half - 2.0f},
-                    Vector3{maxX() + 2.0f, 5.0f, half + 2.0f}},
-        BoundingBox{Vector3{-half - 2.0f, -26.0f, -half - 2.0f},
-                    Vector3{half + 2.0f, 5.0f, half + 2.0f}},
+    // 2D DDA over the 64u crater/hill spatial grid:
+    //  - Flat empty cells (90%+ of city streets) skip in 2 floats when y > 0!
+    //  - Relief cells skip immediately when min(y0, y1) > cellMaxY!
+    //  - Only cells actually intersected below cellMaxY march [cellT0, cellT1].
+    const float gridMaxX = craterOriginX_ + static_cast<float>(craterGridCols_) * kCraterCellSize;
+    const float gridMaxZ = craterOriginZ_ + static_cast<float>(craterGridRows_) * kCraterCellSize;
+    float t0 = 0.0f;
+    float t1 = maxDistance;
+    auto clipAxis = [&](float o, float d, float bMin, float bMax) {
+        if (std::fabs(d) < 1e-7f) return o >= bMin && o <= bMax;
+        const float invD = 1.0f / d;
+        float a = (bMin - o) * invD;
+        float b = (bMax - o) * invD;
+        if (a > b) std::swap(a, b);
+        t0 = std::max(t0, a);
+        t1 = std::min(t1, b);
+        return t0 <= t1;
     };
+    if (!clipAxis(ray.position.x, ray.direction.x, craterOriginX_, gridMaxX) ||
+        !clipAxis(ray.position.y, ray.direction.y, -28.0f, 18.0f) ||
+        !clipAxis(ray.position.z, ray.direction.z, craterOriginZ_, gridMaxZ)) {
+        return false;
+    }
 
-    bool anyHit = false;
-    float bestT = maxDistance;
-    Vector3 bestNormal{0.0f, 1.0f, 0.0f};
+    const float invCell = 1.0f / kCraterCellSize;
+    const Vector3 startP = Vector3Add(ray.position, Vector3Scale(ray.direction, t0));
+    int cx = std::clamp(static_cast<int>(std::floor((startP.x - craterOriginX_) * invCell)),
+                        0, craterGridCols_ - 1);
+    int cz = std::clamp(static_cast<int>(std::floor((startP.z - craterOriginZ_) * invCell)),
+                        0, craterGridRows_ - 1);
 
-    for (int ri = 0; ri < 4; ++ri) {
-        if (ri == 0 && eastExtension_ <= 1.0f) continue;
-        if (ri == 1 && southExtension_ <= 1.0f) continue;
-        if (ri == 2 && westExtension_ <= 1.0f) continue;
-        if (ri == 3 && !hasCityInteriorCraters_) continue;
-        const BoundingBox& box = regionBoxes[ri];
+    const int stepX = (ray.direction.x > 1e-7f) ? 1 : (ray.direction.x < -1e-7f ? -1 : 0);
+    const int stepZ = (ray.direction.z > 1e-7f) ? 1 : (ray.direction.z < -1e-7f ? -1 : 0);
+    const float tDeltaX = (stepX != 0) ? (kCraterCellSize / std::fabs(ray.direction.x)) : 1e30f;
+    const float tDeltaZ = (stepZ != 0) ? (kCraterCellSize / std::fabs(ray.direction.z)) : 1e30f;
+    float tMaxX = 1e30f;
+    if (stepX > 0) {
+        tMaxX = t0 + ((craterOriginX_ + static_cast<float>(cx + 1) * kCraterCellSize) - startP.x) / ray.direction.x;
+    } else if (stepX < 0) {
+        tMaxX = t0 + ((craterOriginX_ + static_cast<float>(cx) * kCraterCellSize) - startP.x) / ray.direction.x;
+    }
+    float tMaxZ = 1e30f;
+    if (stepZ > 0) {
+        tMaxZ = t0 + ((craterOriginZ_ + static_cast<float>(cz + 1) * kCraterCellSize) - startP.z) / ray.direction.z;
+    } else if (stepZ < 0) {
+        tMaxZ = t0 + ((craterOriginZ_ + static_cast<float>(cz) * kCraterCellSize) - startP.z) / ray.direction.z;
+    }
 
-        float t0 = 0.0f;
-        float t1 = bestT;
-        auto clipAxis = [&](float o, float d, float bMin, float bMax) {
-            if (std::fabs(d) < 1e-7f) return o >= bMin && o <= bMax;
-            const float invD = 1.0f / d;
-            float a = (bMin - o) * invD;
-            float b = (bMax - o) * invD;
-            if (a > b) std::swap(a, b);
-            t0 = std::max(t0, a);
-            t1 = std::min(t1, b);
-            return t0 <= t1;
-        };
-        if (!clipAxis(ray.position.x, ray.direction.x, box.min.x, box.max.x) ||
-            !clipAxis(ray.position.y, ray.direction.y, box.min.y, box.max.y) ||
-            !clipAxis(ray.position.z, ray.direction.z, box.min.z, box.max.z)) {
-            continue;
-        }
+    float curT = t0;
+    const int maxCells = craterGridCols_ + craterGridRows_ + 4;
+    for (int iter = 0; iter < maxCells && curT <= t1; ++iter) {
+        const float nextT = std::min(t1, std::min(tMaxX, tMaxZ));
+        const size_t cellIdx =
+            static_cast<size_t>(cz) * static_cast<size_t>(craterGridCols_) + static_cast<size_t>(cx);
+        const float cellMaxY = terrainCellMaxY_[cellIdx];
+        const float yA = ray.position.y + ray.direction.y * curT;
+        const float yB = ray.position.y + ray.direction.y * nextT;
 
-        constexpr float kStep = 3.0f;
-        float prevT = t0;
-        Vector3 prevP = Vector3Add(ray.position, Vector3Scale(ray.direction, prevT));
-        float prevDiff = prevP.y - terrainGroundHeight(prevP);
-        if (prevDiff <= 0.0f && t0 > 0.0f) {
-            if (t0 < bestT) {
-                bestT = t0;
-                bestNormal = Vector3{0.0f, 1.0f, 0.0f};
-                anyHit = true;
-            }
-            continue;
-        }
-        for (float t = t0 + kStep; t <= t1 + kStep; t += kStep) {
-            const float ct = std::min(t, t1);
-            const Vector3 p = Vector3Add(ray.position, Vector3Scale(ray.direction, ct));
-            const float diff = p.y - terrainGroundHeight(p);
-            if (diff <= 0.0f && prevDiff > 0.0f) {
-                float lo = prevT;
-                float hi = ct;
-                for (int it = 0; it < 6; ++it) {
-                    const float mid = 0.5f * (lo + hi);
-                    const Vector3 mp = Vector3Add(ray.position, Vector3Scale(ray.direction, mid));
-                    if (mp.y - terrainGroundHeight(mp) > 0.0f) lo = mid;
-                    else hi = mid;
+        if (cellMaxY < -1.0e20f) {
+            // Completely flat y = 0 cell (no craters, no hills): O(1) exact check!
+            if (yA > 0.0f && yB <= 0.0f && ray.direction.y < -1e-7f) {
+                const float flatT = -ray.position.y / ray.direction.y;
+                if (flatT >= curT && flatT <= nextT && flatT <= maxDistance) {
+                    const Vector3 fp = Vector3Add(ray.position, Vector3Scale(ray.direction, flatT));
+                    if (!inBasementRampOpening(fp.x, fp.z, 0.5f)) {
+                        hitDistOut = flatT;
+                        if (normalOut != nullptr) *normalOut = Vector3{0.0f, 1.0f, 0.0f};
+                        return true;
+                    }
                 }
-                const float hitT = 0.5f * (lo + hi);
-                if (hitT < bestT) {
-                    bestT = hitT;
-                    anyHit = true;
+            }
+        } else if (std::min(yA, yB) <= cellMaxY) {
+            // Cell has craters/hills and the ray passes below its max relief height:
+            // march ONLY this single 64u cell segment [curT, nextT]!
+            constexpr float kStep = 3.0f;
+            float prevT = curT;
+            Vector3 prevP = Vector3Add(ray.position, Vector3Scale(ray.direction, prevT));
+            float prevDiff = prevP.y - terrainGroundHeight(prevP);
+            if (prevDiff <= 0.0f && prevT > 0.0f) {
+                hitDistOut = prevT;
+                if (normalOut != nullptr) *normalOut = Vector3{0.0f, 1.0f, 0.0f};
+                return true;
+            }
+            for (float t = curT + kStep; t <= nextT + kStep; t += kStep) {
+                const float ct = std::min(t, nextT);
+                const Vector3 p = Vector3Add(ray.position, Vector3Scale(ray.direction, ct));
+                const float diff = p.y - terrainGroundHeight(p);
+                if (diff <= 0.0f && prevDiff > 0.0f) {
+                    float lo = prevT;
+                    float hi = ct;
+                    for (int bi = 0; bi < 6; ++bi) {
+                        const float mid = 0.5f * (lo + hi);
+                        const Vector3 mp = Vector3Add(ray.position, Vector3Scale(ray.direction, mid));
+                        if (mp.y - terrainGroundHeight(mp) > 0.0f) lo = mid;
+                        else hi = mid;
+                    }
+                    const float hitT = 0.5f * (lo + hi);
+                    hitDistOut = hitT;
                     if (normalOut != nullptr) {
                         const Vector3 hp = Vector3Add(ray.position, Vector3Scale(ray.direction, hitT));
                         const float hx = terrainGroundHeight(Vector3{hp.x + 0.5f, 0.0f, hp.z}) -
                                          terrainGroundHeight(Vector3{hp.x - 0.5f, 0.0f, hp.z});
                         const float hz = terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z + 0.5f}) -
                                          terrainGroundHeight(Vector3{hp.x, 0.0f, hp.z - 0.5f});
-                        bestNormal = Vector3Normalize(Vector3{-hx, 1.0f, -hz});
+                        *normalOut = Vector3Normalize(Vector3{-hx, 1.0f, -hz});
                     }
+                    return true;
                 }
-                break;
+                prevT = ct;
+                prevDiff = diff;
+                if (ct >= nextT) break;
             }
-            prevT = ct;
-            prevDiff = diff;
-            if (ct >= t1) break;
         }
-    }
-    if (anyHit) {
-        hitDistOut = bestT;
-        if (normalOut != nullptr) *normalOut = bestNormal;
-        return true;
+
+        curT = nextT;
+        if (curT >= t1) break;
+        if (tMaxX < tMaxZ) {
+            tMaxX += tDeltaX;
+            cx += stepX;
+            if (cx < 0 || cx >= craterGridCols_) break;
+        } else {
+            tMaxZ += tDeltaZ;
+            cz += stepZ;
+            if (cz < 0 || cz >= craterGridRows_) break;
+        }
     }
     return false;
 }
@@ -1112,6 +1176,10 @@ void Arena::addRayOnlyPieces(
 void Arena::addBuildingPieces(const std::vector<std::unique_ptr<BuildingPiece>>& pieces) {
     for (const auto& piece : pieces) {
         if (!piece) continue;
+        if (piece->fragileWalkThrough) {
+            fragilePieces_.push_back(piece.get());
+            fragileMinY_ = std::min(fragileMinY_, piece->center.y - piece->half.y);
+        }
         if (!piece->raySpatiallyIndexed) {
             piece->raySpatiallyIndexed = true;
             const size_t rayIndex = rayPieces_.size();
@@ -1225,10 +1293,9 @@ void Arena::addBuildingPieces(
     // registration skip every piece — lasers, aim rays and rockets would
     // pass straight through all world geometry.
     addBuildingPieces(pieces);
-    // The single-arg pass flagged the pieces; refresh the DamageSystem's
-    // raycast-entity cache so they drop out of it immediately.
-    if (!pieces.empty() && pieces.front()) {
-        damageSystem.markRaySpatiallyIndexed(*pieces.front());
+    // Remove every newly indexed piece from DamageSystem's O(1) dynamic ray lists.
+    for (const auto& piece : pieces) {
+        if (piece) damageSystem.markRaySpatiallyIndexed(*piece);
     }
 }
 
@@ -1834,11 +1901,14 @@ BuildingPiece* Arena::collide(Vector3& position, float radius, float bodyTop) co
 
 void Arena::shatterFragileAt(const Vector3& position, float radius, float bodyTop,
                              DamageSystem& damageSystem) const {
-    const float queryR = radius + 4.0f;
-    std::vector<BuildingPiece*> toBreak;
-    for (BuildingPiece* piece : piecesInRadius(position, queryR)) {
-        if (piece == nullptr || !piece->fragileWalkThrough ||
-            piece->health <= 0.0f || piece->state != PieceState::Standing) {
+    // 99.9% early-out: only ~30 elevated highway sign pieces are fragileWalkThrough!
+    if (fragilePieces_.empty() || position.y + bodyTop + 0.12f <= fragileMinY_) {
+        return;
+    }
+    const float reach = radius + 4.5f;
+    const float reachSq = reach * reach;
+    for (BuildingPiece* piece : fragilePieces_) {
+        if (piece == nullptr || piece->health <= 0.0f || piece->state != PieceState::Standing) {
             continue;
         }
         const float pBot = piece->center.y - piece->half.y;
@@ -1846,13 +1916,11 @@ void Arena::shatterFragileAt(const Vector3& position, float radius, float bodyTo
         if (pTop <= position.y + 0.05f || pBot >= position.y + bodyTop + 0.12f) {
             continue;
         }
+        const float dx = position.x - piece->center.x;
+        const float dz = position.z - piece->center.z;
+        if (dx * dx + dz * dz > reachSq) continue;
         if (geom::pointNearObbXz(position, radius + 0.35f, piece->center, piece->half,
                                  piece->yaw)) {
-            toBreak.push_back(piece);
-        }
-    }
-    for (BuildingPiece* piece : toBreak) {
-        if (piece->health > 0.0f) {
             damageSystem.applyDamage(*piece, 1.0e6f, position);
         }
     }
@@ -5222,6 +5290,10 @@ void Arena::ensureDrawCaches(const LightingSystem* lighting) const {
                     std::memcpy(mesh.indices, a.idx.data(),
                                 static_cast<size_t>(triangles) * 3 * sizeof(unsigned short));
                     UploadMesh(&mesh, false);
+                    RL_FREE(mesh.vertices);  mesh.vertices = nullptr;
+                    RL_FREE(mesh.normals);   mesh.normals = nullptr;
+                    RL_FREE(mesh.texcoords); mesh.texcoords = nullptr;
+                    RL_FREE(mesh.colors);    mesh.colors = nullptr;
                     cache->meshes[si] = mesh;
                 }
                 return cache;
@@ -5261,8 +5333,9 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
         }
 
         if (!groundTiles_.empty() || basementCache_ != nullptr) {
-            const float fogMax = LightingSystem::kFogEnd + 16.0f;
-            const float fogMaxSq = fogMax * fogMax;
+            const bool shadowPass = lighting->isShadowPass();
+            const float cullMax = lighting->activeCullRange(16.0f);
+            const float fogMaxSq = cullMax * cullMax;
             // Only skip distant outdoor ground tiles when actually inside the
             // sealed Central Basement — NEVER when standing inside a deep
             // surface crater (y < -0.5f) where the crater terrain IS a ground tile!
@@ -5275,10 +5348,15 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                 cameraPos != nullptr && cameraPos->y < -0.5f &&
                 inBasementHorizontalBounds(cameraPos->x, cameraPos->z, 14.0f);
 
-            // Queue only frustum- and fog-visible surface ground tiles (skip
-            // distant outdoor ground when deep underground in the basement).
+            // Queue only frustum- and range-visible surface ground tiles. During
+            // shadow passes, skip purely flat y=0 road/sand tiles (flat ground
+            // cannot cast shadows upward onto walls or robots!) — keep tiles with
+            // hills/craters/walls (`boundsMax.y > 0.35f || boundsMin.y < -0.5f`).
             for (const GroundTile& gt : groundTiles_) {
                 if (!gt.cache) continue;
+                if (shadowPass && gt.boundsMax.y <= 0.35f && gt.boundsMin.y >= -0.5f) {
+                    continue;
+                }
                 if (cameraPos != nullptr) {
                     if (inCentralBasement &&
                         (gt.boundsMax.x < basement_.rampX - 40.0f ||
@@ -5313,7 +5391,7 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                     const float rampMidZ = (basement_.rampTopZ + basement_.rampBottomZ) * 0.5f;
                     const float dx = cameraPos->x - basement_.rampX;
                     const float dz = cameraPos->z - rampMidZ;
-                    const float rampRange = LightingSystem::kFogEnd + 55.0f;
+                    const float rampRange = shadowPass ? (cullMax + 35.0f) : (LightingSystem::kFogEnd + 55.0f);
                     drawBasement = (dx * dx + dz * dz <= rampRange * rampRange);
                 }
                 if (drawBasement) {
@@ -5455,10 +5533,12 @@ void Arena::draw(const LightingSystem* lighting, const Vector3* cameraPos,
                                            ? Vector3{0.48f, 0.36f, 0.48f}
                                            : (isRampWall ? Vector3{0.22f, 0.24f, 1.8f}
                                                          : Vector3{3.6f, 0.22f, 0.75f});
-                    lighting->drawCube(lp, sz, c, /*emissive=*/true);
-                    lighting->queueLightOrb(
-                        lp, isEntrance ? 0.36f : (isRampWall ? 0.28f : 0.56f),
-                        !isEntrance);
+                    if (!shadowPass) {
+                        lighting->drawCube(lp, sz, c, 0.0f, /*emissive=*/true);
+                        lighting->queueLightOrb(
+                            lp, isEntrance ? 0.36f : (isRampWall ? 0.28f : 0.56f),
+                            !isEntrance);
+                    }
                 }
             }
             return;

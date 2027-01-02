@@ -922,6 +922,10 @@ void NorthFrontierSystem::ensureStaticCache() const {
             std::memcpy(mesh.indices, a.idx.data(),
                         static_cast<size_t>(triangles) * 3 * sizeof(unsigned short));
             UploadMesh(&mesh, false);
+            RL_FREE(mesh.vertices);  mesh.vertices = nullptr;
+            RL_FREE(mesh.normals);   mesh.normals = nullptr;
+            RL_FREE(mesh.texcoords); mesh.texcoords = nullptr;
+            RL_FREE(mesh.colors);    mesh.colors = nullptr;
             cache->meshes[si] = mesh;
         }
         sec.cache = std::move(cache);
@@ -1023,11 +1027,11 @@ void NorthFrontierSystem::draw(const LightingSystem& lighting,
                                const Vector3& cameraPos,
                                float /*timeSec*/) const {
     if (!spec_.enabled) return;
-    // Fast global Z-band fog reject: skips the entire northern frontier when in the city.
-    const float maxFog = LightingSystem::kFogEnd + 24.0f;
+    // Fast global Z-band range reject: skips the entire northern frontier when in the city.
+    const float maxFog = lighting.activeCullRange(24.0f);
     if (cameraPos.z < spec_.southRimZ - maxFog) return;
 
-    ensureStaticCache();
+    if (!lighting.isShadowPass()) ensureStaticCache();
     const float fogSq = maxFog * maxFog;
     for (const StaticSection& sec : sections_) {
         if (!sec.cache) continue;

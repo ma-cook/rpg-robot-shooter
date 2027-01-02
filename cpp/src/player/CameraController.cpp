@@ -88,9 +88,11 @@ void CameraController::syncTransformAndAim() {
         const float cosPitch = std::cos(pitch);
         const Vector3 forward{std::sin(yaw) * cosPitch, std::sin(pitch),
                               std::cos(yaw) * cosPitch};
-        camera_.position =
-            Vector3Add(eyePosition, Vector3Scale(forward, -kThirdPersonDistance));
-        camera_.position.y += kThirdPersonHeight;
+        const float rigScale =
+            std::max(1.0f, focusRig.build().topHeight / 6.84f);
+        camera_.position = Vector3Add(
+            eyePosition, Vector3Scale(forward, -kThirdPersonDistance * rigScale));
+        camera_.position.y += kThirdPersonHeight * rigScale;
         const float floorY = arena_.basementGroundHeight(
             camera_.position, focusRig.position.y, 2.0f, nullptr);
         camera_.position.y = std::max(camera_.position.y, floorY + 0.35f);
@@ -158,14 +160,6 @@ void CameraController::updateAim() {
             hitRobot_ = nullptr;
         }
     }
-    {
-        float basementT = 0.0f;
-        if (arena_.rayHitBasement(ray, bestT < 0.0f ? kMaxAimDist : bestT, basementT) &&
-            (bestT < 0.0f || basementT < bestT)) {
-            bestT = basementT;
-            hitRobot_ = nullptr;
-        }
-    }
     for (BuildingPiece* piece :
          arena_.rayCandidates(ray.position, ray.direction, bestT < 0.0f ? kMaxAimDist : bestT)) {
         if (piece == nullptr || piece->health <= 0.0f) continue;
@@ -173,6 +167,14 @@ void CameraController::updateAim() {
         const float t = piece->rayHit(ray, bestT < 0.0f ? kMaxAimDist : bestT, nullptr);
         if (t >= 0.0f && (bestT < 0.0f || t < bestT)) {
             bestT = t;
+            hitRobot_ = nullptr;
+        }
+    }
+    {
+        float basementT = 0.0f;
+        if (arena_.rayHitBasement(ray, bestT < 0.0f ? kMaxAimDist : bestT, basementT) &&
+            (bestT < 0.0f || basementT < bestT)) {
+            bestT = basementT;
             hitRobot_ = nullptr;
         }
     }

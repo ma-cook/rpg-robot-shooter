@@ -7,54 +7,57 @@
 
 #include <algorithm>
 
-namespace {
-/** How often the active-piece list is re-synced with the full piece set. */
-constexpr float kActiveRescanInterval = 0.5f;
-}  // namespace
-
 CollapseSystem::CollapseSystem(std::vector<Building>* buildings, DamageSystem& damageSystem)
     : buildings_(buildings), damageSystem_(damageSystem) {
+    indexBuildingOwners();
     damageSystem_.addDeathListener([this](Damageable& entity) { onPieceDeath(entity); });
 }
 
 void CollapseSystem::setHighway(Highway* highway) {
     highway_ = highway;
-    ownerMapDirty_ = true;
+    if (highway_ != nullptr) {
+        for (const auto& piece : highway_->building.pieces) {
+            if (piece) piece->ownerBuildingIndex = -1;
+        }
+    }
 }
 
-void CollapseSystem::rebuildOwnerMap() {
-    ownerOfPiece_.clear();
+void CollapseSystem::indexBuildingOwners() {
     if (buildings_ != nullptr) {
         for (size_t b = 0; b < buildings_->size(); ++b) {
+            const int32_t idx = static_cast<int32_t>(b);
             for (const auto& piece : (*buildings_)[b].pieces) {
-                if (piece) ownerOfPiece_.emplace(piece.get(), static_cast<int>(b));
+                if (piece) piece->ownerBuildingIndex = idx;
             }
         }
     }
     if (highway_ != nullptr) {
         for (const auto& piece : highway_->building.pieces) {
-            if (piece) ownerOfPiece_.emplace(piece.get(), -1);
+            if (piece) piece->ownerBuildingIndex = -1;
         }
     }
 }
 
-Building* CollapseSystem::findOwner(const BuildingPiece* piece) {
-    if (ownerMapDirty_) {
-        rebuildOwnerMap();
-        ownerMapDirty_ = false;
+Building* CollapseSystem::findOwner(BuildingPiece* piece) {
+    if (piece == nullptr) return nullptr;
+    const int32_t idx = piece->ownerBuildingIndex;
+    if (idx == -1) {
+        return highway_ != nullptr ? &highway_->building : nullptr;
     }
-    const auto it = ownerOfPiece_.find(piece);
-    if (it != ownerOfPiece_.end()) {
-        if (it->second < 0) return highway_ != nullptr ? &highway_->building : nullptr;
-        return &(*buildings_)[static_cast<size_t>(it->second)];
+    if (idx >= 0 && buildings_ != nullptr &&
+        static_cast<size_t>(idx) < buildings_->size()) {
+        return &(*buildings_)[static_cast<size_t>(idx)];
     }
-    // Fallback for pieces created after the map was built (e.g. test
-    // fixtures that append buildings later): scan, then cache the hit.
+    // Fallback for pieces created after construction (e.g. deferred load / tests):
+    // stamp ownerBuildingIndex on the whole owning building once so future lookups are O(1).
     if (buildings_ != nullptr) {
         for (size_t b = 0; b < buildings_->size(); ++b) {
             for (const auto& candidate : (*buildings_)[b].pieces) {
                 if (candidate.get() == piece) {
-                    ownerOfPiece_.emplace(piece, static_cast<int>(b));
+                    const int32_t bIdx = static_cast<int32_t>(b);
+                    for (const auto& p : (*buildings_)[b].pieces) {
+                        if (p) p->ownerBuildingIndex = bIdx;
+                    }
                     return &(*buildings_)[b];
                 }
             }
@@ -63,7 +66,9 @@ Building* CollapseSystem::findOwner(const BuildingPiece* piece) {
     if (highway_ != nullptr) {
         for (const auto& candidate : highway_->building.pieces) {
             if (candidate.get() == piece) {
-                ownerOfPiece_.emplace(piece, -1);
+                for (const auto& p : highway_->building.pieces) {
+                    if (p) p->ownerBuildingIndex = -1;
+                }
                 return &highway_->building;
             }
         }
@@ -75,7 +80,9 @@ void CollapseSystem::onPieceDeath(Damageable& entity) {
     auto* piece = dynamic_cast<BuildingPiece*>(&entity);
     if (piece == nullptr) return;
     if (arena_ != nullptr) arena_->markRayPieceDead(*piece);
-    if (piece->affectsNavigation) damageSystem_.notifyNavigationChanged();
+    // Note: DamageSystem::applyDamage() already incremented navigationRevision_
+    // and recorded an exact local NavDirtyBox for this piece — never call global
+    // notifyNavigationChanged() here or TacticalMap's O(local) path is bypassed!
 
     Building* owner = findOwner(piece);
     if (owner == nullptr) return;
@@ -121,19 +128,18 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
     if (building.collapsedFloors[index] != 0) return;
     if (building.structuralRatio(floor) <= kCollapseRatio) return;
     building.collapsedFloors[index] = 1;
-    damageSystem_.notifyNavigationChanged();
+    const bool isHighway = (highway_ != nullptr && &building == &highway_->building);
+    damageSystem_.notifyNavigationDirtyBox(building.boundsMin, building.boundsMax, isHighway);
     building.triggerCollapse(floor);
     if (onFloorCollapsed_) onFloorCollapsed_(building, floor);
-    if (highway_ == nullptr || &building != &highway_->building) {
+    if (!isHighway) {
         building.schedulePillarCollapse(floor, kPillarCollapseDelay);
     }
-    activeDirty_ = true;  // newly falling pieces & delayed pillars must join the work list
+    enqueueActivePiecesFrom(building);
 
     // Ground-floor collapse (or collapse of a low-rise building) destroys the
     // building and flings out its 1 ton of salvageable scrap metal once.
-    if (!building.scrapSpawned &&
-        (highway_ == nullptr || &building != &highway_->building) &&
-        (floor == 0 || building.floors <= 2)) {
+    if (!building.scrapSpawned && !isHighway && (floor == 0 || building.floors <= 2)) {
         building.scrapSpawned = true;
         if (onBuildingDestroyed_) onBuildingDestroyed_(building);
     }
@@ -141,7 +147,7 @@ void CollapseSystem::evaluateFloor(Building& building, int floor) {
 
 bool CollapseSystem::collapseBuildingForPiece(const BuildingPiece* piece) {
     if (piece == nullptr) return false;
-    Building* owner = findOwner(piece);
+    Building* owner = findOwner(const_cast<BuildingPiece*>(piece));
     if (owner == nullptr) return false;
     if (highway_ != nullptr && owner == &highway_->building) return false;
     if (owner->floors <= 0 || owner->collapsedFloors.empty()) return false;
@@ -149,7 +155,7 @@ bool CollapseSystem::collapseBuildingForPiece(const BuildingPiece* piece) {
     const bool newlyCollapsed = (owner->collapsedFloors[0] == 0);
     if (newlyCollapsed) {
         for (auto& flag : owner->collapsedFloors) flag = 1;
-        damageSystem_.notifyNavigationChanged();
+        damageSystem_.notifyNavigationDirtyBox(owner->boundsMin, owner->boundsMax, false);
         owner->triggerCollapse(0);
         if (onFloorCollapsed_) onFloorCollapsed_(*owner, 0);
         // Single-story structures have no floorIndex > 0 above ground: drop
@@ -168,7 +174,7 @@ bool CollapseSystem::collapseBuildingForPiece(const BuildingPiece* piece) {
             }
         }
         owner->schedulePillarCollapse(0, kPillarCollapseDelay);
-        activeDirty_ = true;
+        enqueueActivePiecesFrom(*owner);
 
         if (!owner->scrapSpawned) {
             owner->scrapSpawned = true;
@@ -236,6 +242,17 @@ void CollapseSystem::crumbleIfSteppedOn(BuildingPiece& piece,
     }
 }
 
+void CollapseSystem::enqueueActivePiecesFrom(Building& building) {
+    for (auto& piece : building.pieces) {
+        if (!piece || piece->health <= 0.0f) continue;
+        if (piece->state == PieceState::Standing && !piece->pillarCollapsePending) continue;
+        if (std::find(activePieces_.begin(), activePieces_.end(), piece.get()) ==
+            activePieces_.end()) {
+            activePieces_.push_back(piece.get());
+        }
+    }
+}
+
 void CollapseSystem::rebuildActivePieces() {
     activePieces_.clear();
     const auto collect = [this](Building& building) {
@@ -255,14 +272,12 @@ void CollapseSystem::rebuildActivePieces() {
 void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
     if (dt <= 0.0f) return;
 
-    // The active list never scans the full ~100k-piece world per frame: it is
-    // rebuilt when a collapse is triggered internally, plus a slow periodic
-    // rescan that catches pieces collapsed from outside the system (tests).
-    rescanTimer_ -= dt;
-    if (activeDirty_ || rescanTimer_ <= 0.0f) {
+    // Initial one-time sync (catches pre-collapsed test fixtures); thereafter
+    // evaluateFloor() & collapseBuildingForPiece() enqueue only pieces from the
+    // single affected building — zero periodic ~100k-piece world rescans!
+    if (activeDirty_) {
         rebuildActivePieces();
         activeDirty_ = false;
-        rescanTimer_ = kActiveRescanInterval;
     }
 
     for (size_t i = 0; i < activePieces_.size();) {
@@ -331,7 +346,16 @@ void CollapseSystem::update(float dt, const std::vector<RobotTarget>& robots) {
                     } else {
                         keep = false;
                     }
-                    damageSystem_.notifyNavigationChanged();
+                    Vector3 bMin{}, bMax{};
+                    if (piece.rayBounds(bMin, bMax)) {
+                        damageSystem_.notifyNavigationDirtyBox(
+                            bMin, bMax, piece.affectsElevatedNavigation);
+                    } else {
+                        damageSystem_.notifyNavigationDirtyBox(
+                            Vector3Subtract(piece.center, piece.half),
+                            Vector3Add(piece.center, piece.half),
+                            piece.affectsElevatedNavigation);
+                    }
                 }
             }
         } else if (piece.state == PieceState::Fallen) {

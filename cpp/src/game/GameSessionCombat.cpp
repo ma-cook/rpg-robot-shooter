@@ -452,7 +452,7 @@ void Game::updateHeadlights() {
     }
 }
 
-void Game::drawVisorGlows() const {
+void Game::drawVisorGlows(const geom::Frustum* frustum) const {
     const float time = lighting.time();
     const float breathe = 0.85f + 0.15f * std::sin(time * 2.2f);
     const float visorRangeSq = kVisorGlowRange * kVisorGlowRange;
@@ -530,6 +530,14 @@ void Game::drawVisorGlows() const {
         if (!damageSystem.isAlive(*robot)) continue;
         const float distSq = Vector3DistanceSqr(camera.position, robot->position);
         if (distSq > visorRangeSq) continue;
+        if (frustum != nullptr) {
+            const float topH = robot->build().topHeight;
+            if (!frustum->intersectsSphere(
+                    Vector3{robot->position.x, robot->position.y + topH * 0.5f, robot->position.z},
+                    topH + 1.0f)) {
+                continue;
+            }
+        }
         const bool friendly = robot->teamId == kPlayerTeam;
         Color color = friendly ? kAllyVisorColor : kEnemyVisorColor;
         if (robot->isPanicking()) {
@@ -552,16 +560,17 @@ float Game::raycastConeLength(const Vector3& origin, const Vector3& dir,
         const float t = geom::rayAabb(origin, dir, box, bestT);
         if (t >= 0.0f && t < bestT) bestT = t;
     }
+    // City buildings first via 2D DDA so nearby walls immediately shrink bestT!
+    for (BuildingPiece* piece : arena.rayCandidates(origin, dir, bestT)) {
+        if (piece == nullptr || piece->health <= 0.0f) continue;
+        const float t = piece->rayHit(ray, bestT, nullptr);
+        if (t >= 0.0f && t < bestT) bestT = t;
+    }
     {
         float basementT = 0.0f;
         if (arena.rayHitBasement(ray, bestT, basementT) && basementT < bestT) {
             bestT = basementT;
         }
-    }
-    for (BuildingPiece* piece : arena.rayCandidates(origin, dir, bestT)) {
-        if (piece == nullptr || piece->health <= 0.0f) continue;
-        const float t = piece->rayHit(ray, bestT, nullptr);
-        if (t >= 0.0f && t < bestT) bestT = t;
     }
     if (origin.y > 0.05f && dir.y < -0.005f) {
         const float groundT = -origin.y / dir.y;
@@ -580,11 +589,20 @@ void Game::drawVolumetricHeadlightCones(const geom::Frustum& frustum) const {
         std::sqrt(std::max(0.0f, 1.0f - kHeadlightCosOuter * kHeadlightCosOuter)) /
         kHeadlightCosOuter;
 
+    struct CachedCone {
+        Vector3 origin{};
+        Vector3 dir{};
+        float len = 0.0f;
+        uint64_t navRev = 0u;
+    };
+    static std::unordered_map<const void*, CachedCone> sConeCache;
+    const uint64_t curNavRev = damageSystem.navigationRevision();
+
     BeginBlendMode(BLEND_ADDITIVE);
     rlDisableDepthMask();
 
-    const auto emitCone = [&](const Vector3& headPos, const Vector3& lookDir,
-                              Color color) {
+    const auto emitCone = [&](const void* cacheKey, const Vector3& headPos,
+                              const Vector3& lookDir, Color color) {
         const Vector3 dir = torchBeamDirection(lookDir);
         const Vector3 origin = Vector3Add(headPos, Vector3Scale(lookDir, kHeadlightOffset));
         const float dist = Vector3Distance(camera.position, origin);
@@ -596,7 +614,16 @@ void Game::drawVolumetricHeadlightCones(const geom::Frustum& frustum) const {
             Vector3Add(origin, Vector3Scale(dir, kVolumetricConeLength * 0.5f));
         if (!frustum.intersectsSphere(roughMid, maxBoundR)) return;
 
-        const float coneLen = raycastConeLength(origin, dir, kVolumetricConeLength);
+        float coneLen = 0.0f;
+        auto it = sConeCache.find(cacheKey);
+        if (it != sConeCache.end() && it->second.navRev == curNavRev &&
+            Vector3DistanceSqr(origin, it->second.origin) < 0.15f * 0.15f &&
+            Vector3DotProduct(dir, it->second.dir) > 0.9994f) {
+            coneLen = it->second.len;
+        } else {
+            coneLen = raycastConeLength(origin, dir, kVolumetricConeLength);
+            sConeCache[cacheKey] = CachedCone{origin, dir, coneLen, curNavRev};
+        }
         if (coneLen <= 0.35f) return;
         const float endRadius = coneLen * outerTan * 0.85f;
         const float fogFade =
@@ -612,7 +639,7 @@ void Game::drawVolumetricHeadlightCones(const geom::Frustum& frustum) const {
         const Vector3 lookDir = Vector3LengthSqr(aim) > 1e-6f
                                     ? Vector3Normalize(aim)
                                     : Vector3{std::sin(player.yaw), 0.0f, std::cos(player.yaw)};
-        emitCone(player.rig.headCenterWorld(), lookDir, Color{255, 200, 120, 255});
+        emitCone(&player, player.rig.headCenterWorld(), lookDir, Color{255, 200, 120, 255});
     }
     // Cap volumetric cones to the nearest 8 visible robots (already sorted
     // front-to-back in visibleRobotsScratch_) plus allied headlights.
@@ -627,7 +654,7 @@ void Game::drawVolumetricHeadlightCones(const geom::Frustum& frustum) const {
         const Color color = friendly
                                 ? Color{80, 165, 255, 255}
                                 : Color{255, 65, 50, 255};
-        emitCone(robot->rig.headCenterWorld(), aiLookDirection(*robot), color);
+        emitCone(robot, robot->rig.headCenterWorld(), aiLookDirection(*robot), color);
     }
 
     rlEnableDepthMask();
@@ -693,10 +720,12 @@ AiTargetSnapshot Game::playerSnapshot() const {
     snapshot.legHeight = b.legHeight;
     snapshot.shoulderX = b.shoulderX;
     snapshot.legOffsetX = b.legOffsetX;
-    snapshot.hasPartCenters = true;
-    for (int p = 0; p < kRobotPartCount; ++p) {
-        snapshot.partDestroyed[p] = player.parts[p].destroyed;
-        snapshot.partCenters[p] = player.rig.partAimWorld(static_cast<RobotPart>(p));
+    snapshot.hasPartCenters = !snapshot.dead;
+    if (!snapshot.dead) {
+        for (int p = 0; p < kRobotPartCount; ++p) {
+            snapshot.partDestroyed[p] = player.parts[p].destroyed;
+            snapshot.partCenters[p] = player.rig.partAimWorld(static_cast<RobotPart>(p));
+        }
     }
     return snapshot;
 }
@@ -719,10 +748,12 @@ AiTargetSnapshot Game::robotSnapshot(const AIRobot& robot) const {
     snapshot.legHeight = b.legHeight;
     snapshot.shoulderX = b.shoulderX;
     snapshot.legOffsetX = b.legOffsetX;
-    snapshot.hasPartCenters = true;
-    for (int p = 0; p < kRobotPartCount; ++p) {
-        snapshot.partDestroyed[p] = robot.parts[p].destroyed;
-        snapshot.partCenters[p] = robot.rig.partAimWorld(static_cast<RobotPart>(p));
+    snapshot.hasPartCenters = !snapshot.dead;
+    if (!snapshot.dead) {
+        for (int p = 0; p < kRobotPartCount; ++p) {
+            snapshot.partDestroyed[p] = robot.parts[p].destroyed;
+            snapshot.partCenters[p] = robot.rig.partAimWorld(static_cast<RobotPart>(p));
+        }
     }
     return snapshot;
 }
@@ -1607,12 +1638,16 @@ void Game::updateThrusterVfx(float dt) {
         const float intensity = (pDash ? 4.8f : 4.0f) * flick;
         const float radius = pDash ? 18.0f : 15.0f;
         if (playerThrusterLightId_ >= 0) {
-            lighting.unregisterPointLight(playerThrusterLightId_);
-            playerThrusterLightId_ = -1;
+            if (!lighting.updatePointLight(playerThrusterLightId_, backCenter, col,
+                                           intensity, radius)) {
+                playerThrusterLightId_ = -1;
+            }
         }
-        playerThrusterLightId_ = lighting.registerPointLight(
-            backCenter, col, intensity, radius, /*flicker=*/false, 0,
-            /*managed=*/true, /*reserved=*/false);
+        if (playerThrusterLightId_ < 0) {
+            playerThrusterLightId_ = lighting.registerPointLight(
+                backCenter, col, intensity, radius, /*flicker=*/false, 0,
+                /*managed=*/true, /*lifetime=*/0.0f, /*reserved=*/false);
+        }
     } else if (playerThrusterLightId_ >= 0) {
         lighting.unregisterPointLight(playerThrusterLightId_);
         playerThrusterLightId_ = -1;
@@ -1741,8 +1776,11 @@ void Game::updateThrusterVfx(float dt) {
     }
 }
 
-void Game::drawThrusterEffects() const {
+void Game::drawThrusterEffects(const geom::Frustum* frustum) const {
     const float time = lighting.time();
+    const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    const Vector3 camRight = Vector3Normalize(Vector3CrossProduct(camFwd, camera.up));
+    const Vector3 camUp = Vector3CrossProduct(camRight, camFwd);
 
     // Helper: draw one multi-layered aerodynamic rocket-plume (nozzle throat ->
     // expansion bulge -> razor-sharp tapered plasma cone + Mach shock diamonds).
@@ -1761,14 +1799,14 @@ void Game::drawThrusterEffects() const {
         const Vector3 tipCore = Vector3Add(origin, Vector3Scale(dirUnit, effLen * 0.46f));
 
         // 1. Sleek nozzle expansion bell -> sharp tapered outer heat envelope.
-        DrawCylinderEx(origin, bulgePt, baseRadius * 0.58f, baseRadius * 1.02f, 14, outerCol);
-        DrawCylinderEx(bulgePt, tipOuter, baseRadius * 1.02f, baseRadius * 0.04f, 14, outerCol);
+        DrawCylinderEx(origin, bulgePt, baseRadius * 0.58f, baseRadius * 1.02f, 12, outerCol);
+        DrawCylinderEx(bulgePt, tipOuter, baseRadius * 1.02f, baseRadius * 0.04f, 12, outerCol);
         // 2. Luminous mid plasma cone.
-        DrawCylinderEx(origin, bulgePt, baseRadius * 0.42f, baseRadius * 0.66f, 12, midCol);
-        DrawCylinderEx(bulgePt, tipMid, baseRadius * 0.66f, baseRadius * 0.02f, 12, midCol);
+        DrawCylinderEx(origin, bulgePt, baseRadius * 0.42f, baseRadius * 0.66f, 10, midCol);
+        DrawCylinderEx(bulgePt, tipMid, baseRadius * 0.66f, baseRadius * 0.02f, 10, midCol);
         // 3. Superheated white-cyan inner throat lance + nozzle core flare.
-        DrawCylinderEx(origin, tipCore, baseRadius * 0.34f, baseRadius * 0.01f, 10, coreCol);
-        DrawSphereEx(origin, baseRadius * 0.48f, 8, 8, coreCol);
+        DrawCylinderEx(origin, tipCore, baseRadius * 0.34f, baseRadius * 0.01f, 8, coreCol);
+        DrawSphereEx(origin, baseRadius * 0.48f, 6, 6, coreCol);
 
         // 4. Supersonic Mach shock diamonds pulsing down the exhaust jet.
         const float pulseShift = 0.03f * std::sin(time * 65.0f + phaseSeed);
@@ -1776,11 +1814,12 @@ void Game::drawThrusterEffects() const {
             const float t = 0.22f + static_cast<float>(d) * 0.22f + pulseShift;
             const float scaleD = 1.0f - static_cast<float>(d) * 0.24f;
             const Vector3 dPos = Vector3Add(origin, Vector3Scale(dirUnit, effLen * t));
-            DrawSphereEx(dPos, baseRadius * 0.34f * scaleD, 8, 8, coreCol);
+            DrawSphereEx(dPos, baseRadius * 0.34f * scaleD, 6, 6, coreCol);
         }
     };
 
-    // Helper: draw a glowing hollow kinetic shockwave ring perpendicular to `axisUnit`.
+    // Helper: draw a glowing hollow kinetic shockwave ring as ONE batched RL_QUADS
+    // ribbon (eliminates 24 individual DrawCylinderEx calls per ring!).
     const auto drawShockRing = [&](const Vector3& center, const Vector3& axisUnit,
                                    float radius, float tubeThickness, Color col) {
         const Vector3 upRef = (std::fabs(axisUnit.y) < 0.92f)
@@ -1789,33 +1828,68 @@ void Game::drawThrusterEffects() const {
         const Vector3 u = Vector3Normalize(Vector3CrossProduct(axisUnit, upRef));
         const Vector3 v = Vector3Normalize(Vector3CrossProduct(axisUnit, u));
         constexpr int kSegs = 24;
+        const float rIn = std::max(0.05f, radius - tubeThickness * 1.1f);
+        const float rOut = radius + tubeThickness * 1.1f;
+        const Vector3 halfAx = Vector3Scale(axisUnit, tubeThickness * 0.85f);
+        rlCheckRenderBatchLimit(kSegs * 8);
+        rlBegin(RL_QUADS);
+        rlColor4ub(col.r, col.g, col.b, col.a);
         for (int i = 0; i < kSegs; ++i) {
             const float a0 = (2.0f * PI * static_cast<float>(i)) / static_cast<float>(kSegs);
             const float a1 = (2.0f * PI * static_cast<float>(i + 1)) / static_cast<float>(kSegs);
-            const Vector3 p0 = Vector3Add(
-                center, Vector3Add(Vector3Scale(u, std::cos(a0) * radius),
-                                   Vector3Scale(v, std::sin(a0) * radius)));
-            const Vector3 p1 = Vector3Add(
-                center, Vector3Add(Vector3Scale(u, std::cos(a1) * radius),
-                                   Vector3Scale(v, std::sin(a1) * radius)));
-            DrawCylinderEx(p0, p1, tubeThickness, tubeThickness, 5, col);
+            const Vector3 d0 = Vector3Add(Vector3Scale(u, std::cos(a0)), Vector3Scale(v, std::sin(a0)));
+            const Vector3 d1 = Vector3Add(Vector3Scale(u, std::cos(a1)), Vector3Scale(v, std::sin(a1)));
+            // Flat annulus quad + perpendicular cylindrical rim quad for 360-degree thickness.
+            const Vector3 in0 = Vector3Add(center, Vector3Scale(d0, rIn));
+            const Vector3 out0 = Vector3Add(center, Vector3Scale(d0, rOut));
+            const Vector3 out1 = Vector3Add(center, Vector3Scale(d1, rOut));
+            const Vector3 in1 = Vector3Add(center, Vector3Scale(d1, rIn));
+            rlVertex3f(in0.x, in0.y, in0.z);
+            rlVertex3f(out0.x, out0.y, out0.z);
+            rlVertex3f(out1.x, out1.y, out1.z);
+            rlVertex3f(in1.x, in1.y, in1.z);
+
+            const Vector3 m0 = Vector3Add(center, Vector3Scale(d0, radius));
+            const Vector3 m1 = Vector3Add(center, Vector3Scale(d1, radius));
+            const Vector3 a0p = Vector3Add(m0, halfAx);
+            const Vector3 a0n = Vector3Subtract(m0, halfAx);
+            const Vector3 a1n = Vector3Subtract(m1, halfAx);
+            const Vector3 a1p = Vector3Add(m1, halfAx);
+            rlVertex3f(a0p.x, a0p.y, a0p.z);
+            rlVertex3f(a0n.x, a0n.y, a0n.z);
+            rlVertex3f(a1n.x, a1n.y, a1n.z);
+            rlVertex3f(a1p.x, a1p.y, a1p.z);
         }
+        rlEnd();
     };
 
-    // Pass A: Translucent exhaust smoke & ground downwash dust puffs (BLEND_ALPHA).
+    // Pass A: Batched camera-facing translucent exhaust smoke & downwash dust puffs
+    // (1 single RL_QUADS draw call instead of up to ~150 immediate DrawSphereEx calls!).
     BeginBlendMode(BLEND_ALPHA);
     rlDisableDepthMask();
+    rlBegin(RL_QUADS);
     for (const ThrusterParticle& p : thrusterParticles_) {
         if (p.additive || p.life <= 0.0f || p.age >= p.life) continue;
         const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
         const float rad = p.startRadius + (p.endRadius - p.startRadius) * t;
+        if (frustum != nullptr && !frustum->intersectsSphere(p.pos, rad + 0.5f)) continue;
         const float alpha = (1.0f - t) * (1.0f - t);
-        Color col = p.color;
-        col.a = static_cast<unsigned char>(std::clamp(col.a * alpha, 0.0f, 255.0f));
-        if (col.a > 2) {
-            DrawSphereEx(p.pos, rad, 6, 6, col);
-        }
+        const unsigned char a = static_cast<unsigned char>(std::clamp(p.color.a * alpha, 0.0f, 255.0f));
+        if (a <= 2) continue;
+        rlCheckRenderBatchLimit(4);
+        rlColor4ub(p.color.r, p.color.g, p.color.b, a);
+        const Vector3 rx = Vector3Scale(camRight, rad);
+        const Vector3 ry = Vector3Scale(camUp, rad);
+        const Vector3 v0 = Vector3Subtract(Vector3Subtract(p.pos, rx), ry);
+        const Vector3 v1 = Vector3Subtract(Vector3Add(p.pos, rx), ry);
+        const Vector3 v2 = Vector3Add(Vector3Add(p.pos, rx), ry);
+        const Vector3 v3 = Vector3Add(Vector3Subtract(p.pos, rx), ry);
+        rlVertex3f(v0.x, v0.y, v0.z);
+        rlVertex3f(v1.x, v1.y, v1.z);
+        rlVertex3f(v2.x, v2.y, v2.z);
+        rlVertex3f(v3.x, v3.y, v3.z);
     }
+    rlEnd();
     rlEnableDepthMask();
     EndBlendMode();
 
@@ -1956,19 +2030,34 @@ void Game::drawThrusterEffects() const {
         }
     }
 
-    // Additive glowing sparks & plasma embers from the thruster particle pool.
+    // Batched velocity-aligned additive sparks & plasma embers (1 RL_QUADS draw call!).
+    rlBegin(RL_QUADS);
     for (const ThrusterParticle& p : thrusterParticles_) {
         if (!p.additive || p.life <= 0.0f || p.age >= p.life) continue;
         const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
         const float rad = p.startRadius + (p.endRadius - p.startRadius) * t;
+        if (frustum != nullptr && !frustum->intersectsSphere(p.pos, rad + 1.0f)) continue;
         const float alpha = 1.0f - t;
-        Color col = p.color;
-        col.a = static_cast<unsigned char>(std::clamp(col.a * alpha, 0.0f, 255.0f));
-        if (col.a <= 2) continue;
-        // Elongated velocity-aligned spark streak!
+        const unsigned char a = static_cast<unsigned char>(std::clamp(p.color.a * alpha, 0.0f, 255.0f));
+        if (a <= 2) continue;
         const Vector3 tail = Vector3Subtract(p.pos, Vector3Scale(p.vel, 0.022f));
-        DrawCylinderEx(p.pos, tail, rad, rad * 0.25f, 5, col);
+        Vector3 seg = Vector3Subtract(p.pos, tail);
+        Vector3 side = Vector3CrossProduct(seg, camFwd);
+        const float sLen = Vector3Length(side);
+        side = (sLen > 1e-4f) ? Vector3Scale(side, rad / sLen) : Vector3Scale(camRight, rad);
+        const Vector3 tailSide = Vector3Scale(side, 0.30f);
+        rlCheckRenderBatchLimit(4);
+        rlColor4ub(p.color.r, p.color.g, p.color.b, a);
+        const Vector3 h0 = Vector3Subtract(p.pos, side);
+        const Vector3 h1 = Vector3Add(p.pos, side);
+        const Vector3 t1 = Vector3Add(tail, tailSide);
+        const Vector3 t0 = Vector3Subtract(tail, tailSide);
+        rlVertex3f(h0.x, h0.y, h0.z);
+        rlVertex3f(h1.x, h1.y, h1.z);
+        rlVertex3f(t1.x, t1.y, t1.z);
+        rlVertex3f(t0.x, t0.y, t0.z);
     }
+    rlEnd();
 
     rlEnableDepthMask();
     EndBlendMode();
@@ -2523,7 +2612,10 @@ void Game::updateOpeningBreachSequence(float dt) {
         openingDoorsExploded_ = true;
         const BasementSpec& b = arena.basement();
         arena.explodeBasementDoors();
-        damageSystem.notifyNavigationChanged();
+        damageSystem.notifyNavigationDirtyBox(
+            Vector3{b.rampX - b.rampHalfWidth - 4.0f, b.floorY, b.rampBottomZ - 6.0f},
+            Vector3{b.rampX + b.rampHalfWidth + 4.0f, b.ceilingY + 2.0f, b.rampBottomZ + 6.0f},
+            false);
         setBasementWarningLights(true);
 
         const Vector3 blastCenter{b.rampX, b.floorY + 7.5f, b.rampBottomZ + 1.0f};
@@ -3027,7 +3119,8 @@ void Game::resolveRobotCollisionsAndDashRams(float dt) {
         return 1.0f;
     };
 
-    std::vector<RobotBody> bodies;
+    static std::vector<RobotBody> bodies;
+    bodies.clear();
     bodies.reserve(aiRobots.size() + 1);
     if (playerAlive()) {
         const RobotBuild& pb = player.rig.build();

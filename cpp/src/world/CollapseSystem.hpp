@@ -109,34 +109,35 @@ public:
      */
     void update(float dt, const std::vector<RobotTarget>& robots);
 
+    /** Stamp ownerBuildingIndex on all pieces (O(1) lookup, zero hash-map hitch). */
+    void indexBuildingOwners();
+
+    /** Mark active collapse list dirty (for external test fixtures mutating state). */
+    void markActiveDirty() { activeDirty_ = true; }
+
 private:
     void evaluateFloor(Building& building, int floor);
     /** Collect every alive non-Standing piece into activePieces_. */
     void rebuildActivePieces();
+    /** Append newly falling / pillar-pending pieces from a single building (O(building)). */
+    void enqueueActivePiecesFrom(Building& building);
     void damageRobotsUnder(BuildingPiece& piece, const std::vector<RobotTarget>& robots);
     void crumbleIfSteppedOn(BuildingPiece& piece, const std::vector<RobotTarget>& robots);
     [[nodiscard]] float fallDamage(const BuildingPiece& piece) const;
     /**
-     * Building that owns `piece` (O(1) via the piece→index map, linear
-     * fallback for pieces created after the map was built), or nullptr.
-     * Index -1 in the map means the highway building.
+     * Building that owns `piece` (O(1) via piece->ownerBuildingIndex, linear
+     * fallback caching into ownerBuildingIndex for late-created test fixtures).
      */
-    [[nodiscard]] Building* findOwner(const BuildingPiece* piece);
-    void rebuildOwnerMap();
+    [[nodiscard]] Building* findOwner(BuildingPiece* piece);
 
     std::vector<Building>* buildings_ = nullptr;
     Highway* highway_ = nullptr;
     Arena* arena_ = nullptr;
     DamageSystem& damageSystem_;
 
-    /** Piece → building index in *buildings_ (or -1 for the highway). */
-    std::unordered_map<const BuildingPiece*, int> ownerOfPiece_;
-    bool ownerMapDirty_ = true;
-
     /** Alive pieces in the Falling/Fallen states (the per-frame work list). */
     std::vector<BuildingPiece*> activePieces_;
     bool activeDirty_ = true;
-    float rescanTimer_ = 0.0f;
     std::function<void(const Building&)> onBuildingDestroyed_;
     std::function<void(const Building&, int)> onFloorCollapsed_;
 };

@@ -95,13 +95,44 @@ RenderTexture2D* Game::ensureSceneTarget(int targetW, int targetH) {
     return nullptr;
 }
 
+namespace {
+struct FxaaProcessCache {
+    bool attempted = false;
+    Shader shader{};
+    int resLoc = -1;
+};
+FxaaProcessCache gFxaaCache;
+}  // namespace
+
+void Game::releaseProcessCache() {
+    if (gFxaaCache.shader.id != 0 && IsWindowReady()) {
+        UnloadShader(gFxaaCache.shader);
+    }
+    gFxaaCache = FxaaProcessCache{};
+}
+
 Shader* Game::ensureFxaaShader() {
     if (!fxaaLoadAttempted_) {
         fxaaLoadAttempted_ = true;
-        fxaaShader_ = LoadShader(nullptr, "src/shaders/fxaa.fs");
-        if (fxaaShader_.id != 0) {
-            fxaaResLoc_ = GetShaderLocation(fxaaShader_, "resolution");
+        if (!gFxaaCache.attempted) {
+            gFxaaCache.attempted = true;
+            static constexpr const char* kFxaaPaths[4] = {
+                "src/shaders/fxaa.fs",
+                "shaders/fxaa.fs",
+                "../src/shaders/fxaa.fs",
+                "cpp/src/shaders/fxaa.fs",
+            };
+            for (const char* path : kFxaaPaths) {
+                if (!FileExists(path)) continue;
+                gFxaaCache.shader = LoadShader(nullptr, path);
+                if (gFxaaCache.shader.id != 0) {
+                    gFxaaCache.resLoc = GetShaderLocation(gFxaaCache.shader, "resolution");
+                    break;
+                }
+            }
         }
+        fxaaShader_ = gFxaaCache.shader;
+        fxaaResLoc_ = gFxaaCache.resLoc;
     }
     return fxaaShader_.id != 0 ? &fxaaShader_ : nullptr;
 }
@@ -128,10 +159,10 @@ Game::~Game() {
     billboards.shutdown();
     instancedProps.shutdown();
     unloadSceneTarget();
-    if (fxaaShader_.id != 0) {
-        UnloadShader(fxaaShader_);
-        fxaaShader_ = Shader{};
-    }
+    // FXAA shader remains cached process-wide across match restarts.
+    fxaaShader_ = Shader{};
+    fxaaResLoc_ = -1;
+    fxaaLoadAttempted_ = false;
     // Drain all deferred static-mesh VAO unloads cleanly on match teardown
     // rather than leaving stale handles queued between matches.
     flushAllDeferredMeshUnloads();
@@ -553,11 +584,14 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                 robot->setThinkPhase(static_cast<float>(i) /
                                      static_cast<float>(std::max<size_t>(1, aiRobots.capacity())));
                 robot->setPanicEnabled(config.isSurvival());
+                robot->rig.prewarmMeshes();
                 aiRobots.push_back(std::move(robot));
                 aiTargets.push_back(aiRobots.back().get());
                 ++loadCursor_;
                 if ((loadCursor_ & 3u) == 0u && !withinBudget()) return false;
             }
+            player.rig.prewarmMeshes();
+            collapseSystem.indexBuildingOwners();
             loadSpawnsScratch_.clear();
             loadSpawnsScratch_.shrink_to_fit();
             loadStage_ = 9;
@@ -765,6 +799,7 @@ bool Game::stepDeferredLoad(double maxStepSec) {
                     hud.prewarmResources();
                     worldMap.prewarmResources();
                     mechLoadout.prewarmResources();
+                    (void)ensureFxaaShader();
                 } else {
                     const size_t propIdx = loadCursor_ - 12u;
                     if (propIdx >= propsBuildings.size()) break;

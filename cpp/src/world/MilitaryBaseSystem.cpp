@@ -2832,7 +2832,14 @@ bool MilitaryBaseSystem::toggleBasementDoor() {
                               pieceAlive(basementDoor_.rightPieceIndex);
     if (!anyLeafAlive) return false;
     basementDoor_.targetOpen = !basementDoor_.targetOpen;
-    if (damageSystem_ != nullptr) damageSystem_->notifyNavigationChanged();
+    if (damageSystem_ != nullptr) {
+        damageSystem_->notifyNavigationDirtyBox(
+            Vector3{basementDoor_.center.x - basementDoor_.openingHalfW - 3.0f,
+                    basement_.floorY, basementDoor_.center.z - 4.0f},
+            Vector3{basementDoor_.center.x + basementDoor_.openingHalfW + 3.0f,
+                    basement_.ceilingY + 2.0f, basementDoor_.center.z + 4.0f},
+            false);
+    }
     return true;
 }
 
@@ -2857,7 +2864,14 @@ void MilitaryBaseSystem::updateBasementDoor(float dt, DebrisSystem* debrisSystem
             lighting->registerPointLight(
                 pos, Vector3{1.0f, 0.65f, 0.25f}, 4.5f, 22.0f, false, 0, false, 0.25f);
         }
-        if (damageSystem_ != nullptr) damageSystem_->notifyNavigationChanged();
+        if (damageSystem_ != nullptr) {
+            damageSystem_->notifyNavigationDirtyBox(
+                Vector3{basementDoor_.center.x - basementDoor_.openingHalfW - 3.0f,
+                        basement_.floorY, basementDoor_.center.z - 4.0f},
+                Vector3{basementDoor_.center.x + basementDoor_.openingHalfW + 3.0f,
+                        basement_.ceilingY + 2.0f, basementDoor_.center.z + 4.0f},
+                false);
+        }
     };
     checkBreach(basementDoor_.leftPieceIndex, basementDoor_.leftBreachedFx, -1.0f);
     checkBreach(basementDoor_.rightPieceIndex, basementDoor_.rightBreachedFx, +1.0f);
@@ -3018,16 +3032,16 @@ std::vector<MilitaryBaseSystem::CompletedOrder> MilitaryBaseSystem::update(
     const float timeNow = lighting != nullptr ? lighting->time() : 0.0f;
 
     const auto hasClearSight = [&](const Vector3& from, const Vector3& to, float dist) {
-        if (tacticalMap != nullptr && !tacticalMap->lineOfSight(from, to)) {
-            return false;
+        // tacticalMap->lineOfSight() already tests arena.rayCandidates AND
+        // arena.rayHitBasement (which tests militaryBase_->rayHit) — avoid
+        // running the exact same raycasts a second time!
+        if (tacticalMap != nullptr) {
+            return tacticalMap->lineOfSight(from, to);
         }
         if (dist > 1.0f) {
             const Vector3 delta = Vector3Subtract(to, from);
             float baseT = dist;
             const Ray r{from, Vector3Scale(delta, 1.0f / dist)};
-            if (rayHit(r, dist - 2.0f, baseT) && baseT < dist - 2.0f) {
-                return false;
-            }
             const auto& cands = arena.rayCandidates(r.position, r.direction, dist - 2.0f);
             for (const BuildingPiece* bp : cands) {
                 if (bp == nullptr || bp->health <= 0.0f) continue;
@@ -3036,11 +3050,15 @@ std::vector<MilitaryBaseSystem::CompletedOrder> MilitaryBaseSystem::update(
                     return false;
                 }
             }
+            if (rayHit(r, dist - 2.0f, baseT) && baseT < dist - 2.0f) {
+                return false;
+            }
         }
         return true;
     };
 
-    for (auto& tPtr : turrets_) {
+    for (size_t tIdx = 0; tIdx < turrets_.size(); ++tIdx) {
+        auto& tPtr = turrets_[tIdx];
         TurretEntity& t = *tPtr;
         if (t.flashTimer > 0.0f) t.flashTimer = std::max(0.0f, t.flashTimer - dt);
 
@@ -3055,6 +3073,7 @@ std::vector<MilitaryBaseSystem::CompletedOrder> MilitaryBaseSystem::update(
             if (!t.destroyed) {
                 t.destroyed = true;
                 t.targetLocked = false;
+                t.cachedCanEngage = false;
                 if (debrisSystem != nullptr) {
                     debrisSystem->spawnBurst(t.pivot, 0.65f, 12, PieceType::Count);
                 }
@@ -3069,28 +3088,40 @@ std::vector<MilitaryBaseSystem::CompletedOrder> MilitaryBaseSystem::update(
         t.fireCooldown = std::max(0.0f, t.fireCooldown - dt);
         t.targetLocked = false;
 
-        bool canEngage = false;
-        Vector3 aimTarget{};
-        if (combatTargets != nullptr) {
-            float bestDistSq = rangeSq;
-            for (const TurretTarget& cand : *combatTargets) {
-                if (spec_.teamId >= 0 && cand.teamId == spec_.teamId) continue;
-                const Vector3 pt = Vector3Add(cand.position, Vector3{0.0f, cand.aimHeight, 0.0f});
+        // Stagger full LOS target acquisition at ~10 Hz per turret while keeping
+        // smooth 60 Hz turret tracking & firing!
+        t.losScanTimer -= dt;
+        bool canEngage = t.cachedCanEngage;
+        Vector3 aimTarget = t.cachedAimTarget;
+        if (t.losScanTimer <= 0.0f) {
+            t.losScanTimer = 0.10f + 0.008f * static_cast<float>(tIdx & 7u);
+            canEngage = false;
+            if (combatTargets != nullptr) {
+                float bestDistSq = rangeSq;
+                for (const TurretTarget& cand : *combatTargets) {
+                    if (spec_.teamId >= 0 && cand.teamId == spec_.teamId) continue;
+                    const Vector3 pt = Vector3Add(cand.position, Vector3{0.0f, cand.aimHeight, 0.0f});
+                    const float dSq = Vector3DistanceSqr(t.pivot, pt);
+                    if (dSq > bestDistSq) continue;
+                    const float dist = std::sqrt(dSq);
+                    if (!hasClearSight(t.pivot, pt, dist)) continue;
+                    bestDistSq = dSq;
+                    aimTarget = pt;
+                    canEngage = true;
+                }
+            } else if (playerAlive && spec_.teamId != kPlayerTeam) {
+                const Vector3 pt = Vector3Add(playerPos, Vector3{0.0f, 3.6f, 0.0f});
                 const float dSq = Vector3DistanceSqr(t.pivot, pt);
-                if (dSq > bestDistSq) continue;
-                const float dist = std::sqrt(dSq);
-                if (!hasClearSight(t.pivot, pt, dist)) continue;
-                bestDistSq = dSq;
-                aimTarget = pt;
-                canEngage = true;
+                if (dSq <= rangeSq && hasClearSight(t.pivot, pt, std::sqrt(dSq))) {
+                    aimTarget = pt;
+                    canEngage = true;
+                }
             }
-        } else if (playerAlive && spec_.teamId != kPlayerTeam) {
-            const Vector3 pt = Vector3Add(playerPos, Vector3{0.0f, 3.6f, 0.0f});
-            const float dSq = Vector3DistanceSqr(t.pivot, pt);
-            if (dSq <= rangeSq && hasClearSight(t.pivot, pt, std::sqrt(dSq))) {
-                aimTarget = pt;
-                canEngage = true;
-            }
+            t.cachedCanEngage = canEngage;
+            t.cachedAimTarget = aimTarget;
+        } else if (canEngage && combatTargets == nullptr && !playerAlive) {
+            canEngage = false;
+            t.cachedCanEngage = false;
         }
 
         if (canEngage) {
@@ -3633,6 +3664,10 @@ void MilitaryBaseSystem::bakeZoneCache(int zoneIdx) const {
         std::memcpy(m.colors, a.col.data(), a.col.size());
         std::memcpy(m.indices, a.idx.data(), a.idx.size() * sizeof(unsigned short));
         UploadMesh(&m, false);
+        RL_FREE(m.vertices);  m.vertices = nullptr;
+        RL_FREE(m.normals);   m.normals = nullptr;
+        RL_FREE(m.texcoords); m.texcoords = nullptr;
+        RL_FREE(m.colors);    m.colors = nullptr;
         cache->meshes[s] = m;
     }
 
@@ -3944,8 +3979,11 @@ void MilitaryBaseSystem::draw(const LightingSystem& lighting,
                               const Vector3& cameraPos, float /*timeSec*/) const {
     if (!spec_.enabled) return;
 
+    const bool shadowPass = lighting.isShadowPass();
+    const float cullMax = lighting.activeCullRange(20.0f);
+    const float cullMaxSq = cullMax * cullMax;
     const float baseRadius = std::hypot(spec_.halfX, spec_.halfZ) + 25.0f;
-    if (Vector3Distance(cameraPos, spec_.center) > LightingSystem::kFogEnd + baseRadius) {
+    if (Vector3Distance(cameraPos, spec_.center) > cullMax + baseRadius) {
         return;
     }
     if (frustum != nullptr && !frustum->intersectsSphere(spec_.center, baseRadius)) {
@@ -3953,32 +3991,40 @@ void MilitaryBaseSystem::draw(const LightingSystem& lighting,
     }
 
     // 1. Queue per-zone baked military base meshes, dynamically re-baking any
-    //    zone whose destructible walls/buildings took damage or collapsed!
+    //    zone whose destructible walls/buildings took damage or collapsed
+    //    (skip lazy zone baking during shadow passes so shadows never steal budget).
     const double now = GetTime();
     for (int z = 0; z < static_cast<int>(zoneCaches_.size()); ++z) {
         ZoneCache& zc = zoneCaches_[static_cast<size_t>(z)];
-        if (!zc.built) {
-            bakeZoneCache(z);
-        } else if (zc.dirtyFlag && *zc.dirtyFlag) {
-            int aliveNow = 0;
-            for (const auto& dp : destructiblePieces_) {
-                if (dp && dp->health > 0.0f && dp->state == PieceState::Standing &&
-                    dp->ownerCacheDirty == zc.dirtyFlag.get()) {
-                    ++aliveNow;
-                }
-            }
-            const bool structuralChange = (aliveNow != zc.lastAliveCount);
-            // Zone 6 (South Base basement & ramp debris) re-bakes immediately on destruction
-            // so blasted ramp debris chunks vanish on the exact next frame.
-            const double cooldown =
-                structuralChange ? ((z == 6) ? 0.0 : 0.085) : 0.65;
-            if ((now - zc.lastBakeTime) >= cooldown &&
-                (z == 6 && structuralChange ||
-                 tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange))) {
+        if (!shadowPass) {
+            if (!zc.built) {
                 bakeZoneCache(z);
+            } else if (zc.dirtyFlag && *zc.dirtyFlag) {
+                int aliveNow = 0;
+                for (const auto& dp : destructiblePieces_) {
+                    if (dp && dp->health > 0.0f && dp->state == PieceState::Standing &&
+                        dp->ownerCacheDirty == zc.dirtyFlag.get()) {
+                        ++aliveNow;
+                    }
+                }
+                const bool structuralChange = (aliveNow != zc.lastAliveCount);
+                // Zone 6 (South Base basement & ramp debris) re-bakes immediately on destruction
+                // so blasted ramp debris chunks vanish on the exact next frame.
+                const double cooldown =
+                    structuralChange ? ((z == 6) ? 0.0 : 0.085) : 0.65;
+                if ((now - zc.lastBakeTime) >= cooldown &&
+                    ((z == 6 && structuralChange) ||
+                     tryConsumeFrameMeshBakeBudget(/*criticalDestruction=*/structuralChange))) {
+                    bakeZoneCache(z);
+                }
             }
         }
         if (!zc.cache || zc.boundsRadius <= 0.0f) continue;
+        const Vector3 clamped{
+            std::clamp(cameraPos.x, zc.boundsMin.x, zc.boundsMax.x),
+            std::clamp(cameraPos.y, zc.boundsMin.y, zc.boundsMax.y),
+            std::clamp(cameraPos.z, zc.boundsMin.z, zc.boundsMax.z)};
+        if (Vector3DistanceSqr(cameraPos, clamped) > cullMaxSq) continue;
         if (frustum != nullptr && !frustum->intersectsSphere(zc.boundsCenter, zc.boundsRadius + 4.0f)) {
             continue;
         }
@@ -4090,8 +4136,8 @@ void MilitaryBaseSystem::updateStructuralCollapse(
     SoundSystem* soundSystem) {
     if (!spec_.enabled || dt <= 0.0f || destructiblePieces_.empty()) return;
 
-    // Fast path: only scan the support graph when a zone cache was dirtied or a
-    // piece died since the last check (zero per-frame cost during calm play).
+    // Fast path: O(1) check against zone dirty flags or DamageSystem revision
+    // instead of scanning all destructiblePieces_ every frame!
     bool needsSupportCheck = false;
     for (int z = 0; z < static_cast<int>(zoneCaches_.size()) && z < 6; ++z) {
         if (zoneCaches_[static_cast<size_t>(z)].dirtyFlag &&
@@ -4100,12 +4146,13 @@ void MilitaryBaseSystem::updateStructuralCollapse(
             break;
         }
     }
-    int standingCount = 0;
-    for (const auto& p : destructiblePieces_) {
-        if (p && p->health > 0.0f && p->state == PieceState::Standing) ++standingCount;
-    }
-    if (standingCount != lastCheckedAlivePieces_) {
+    const uint64_t curNavRev =
+        damageSystem_ != nullptr ? damageSystem_->navigationRevision() : 0u;
+    if (!needsSupportCheck && curNavRev != lastCollapseNavRev_) {
         needsSupportCheck = true;
+    }
+    if (needsSupportCheck) {
+        lastCollapseNavRev_ = curNavRev;
     }
 
     if (needsSupportCheck) {
@@ -4133,7 +4180,11 @@ void MilitaryBaseSystem::updateStructuralCollapse(
                     p.spin = Vector3{signX * 0.72f, 0.12f, signZ * 0.54f};
                     if (p.ownerCacheDirty != nullptr) *p.ownerCacheDirty = true;
                     fallingPieceIndices_.push_back(static_cast<int>(i));
-                    if (damageSystem_ != nullptr) damageSystem_->notifyNavigationChanged();
+                    if (damageSystem_ != nullptr) {
+                        damageSystem_->notifyNavigationDirtyBox(
+                            Vector3Subtract(p.center, p.half),
+                            Vector3Add(p.center, p.half), false);
+                    }
                     if (newlyCollapsedCount == 0) collapseSoundPos = p.center;
                     ++newlyCollapsedCount;
                     triggeredAny = true;
@@ -4144,7 +4195,7 @@ void MilitaryBaseSystem::updateStructuralCollapse(
             soundSystem->playWeapon(WeaponSound::BuildingDestroyed, collapseSoundPos,
                                     /*isPlayer=*/false);
         }
-        standingCount = 0;
+        int standingCount = 0;
         for (const auto& p : destructiblePieces_) {
             if (p && p->health > 0.0f && p->state == PieceState::Standing) ++standingCount;
         }

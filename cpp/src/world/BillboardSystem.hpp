@@ -44,8 +44,11 @@ public:
     void drawFaces(const LightingSystem& lighting, const geom::Frustum* frustum,
                    const Vector3& cameraPos, float timeSec) const;
 
-    /** Free GPU texture & frame mesh cleanly before CloseWindow(). */
+    /** Free per-match frame meshes cleanly (keeps process-wide atlas cached). */
     void shutdown();
+
+    /** Release process-wide cached procedural billboard atlas once before CloseWindow(). */
+    static void releaseProcessCache();
 
     [[nodiscard]] int totalBillboards() const { return static_cast<int>(boards_.size()); }
     [[nodiscard]] int buildingBillboards() const { return buildingCount_; }

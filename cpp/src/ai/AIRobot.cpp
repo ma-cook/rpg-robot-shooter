@@ -339,8 +339,11 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
     const float thinkInterval =
         thinkIntervalFor(lod_) * (lod_ == AiLod::Active ? crowdThinkScale_ : 1.0f);
     thinkAccumulator_ += dt;
-    if ((!phaseScheduled_ && !hasThinkIntent_) ||
-        thinkAccumulator_ >= thinkInterval) {
+    // Skip tactics_.update() for living companions — the companion AI block below
+    // owns 100% of their intent and previously threw away cachedIntent_!
+    if (!(isCompanion_ && health > 0.0f) &&
+        ((!phaseScheduled_ && !hasThinkIntent_) ||
+         thinkAccumulator_ >= thinkInterval)) {
         const float thinkDt = hasThinkIntent_ ? thinkAccumulator_ : dt;
         // Carry the remainder instead of zeroing: the spawn-time think phase
         // stays staggered even when the tier changes the think interval.
@@ -369,6 +372,7 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         activeTimer_ = std::max(activeTimer_, 2.0f);
         companionFireCooldown_ = std::max(0.0f, companionFireCooldown_ - dt);
         companionRepathTimer_ = std::max(0.0f, companionRepathTimer_ - dt);
+        companionTargetScanTimer_ -= dt;
 
         const Vector3 eyePos = rig.eyeWorld();
         const float engageRange = build().shoulderArtillery
@@ -388,26 +392,59 @@ void AIRobot::update(float dt, const std::vector<AiTargetSnapshot>& targets) {
         };
 
         const AiTargetSnapshot* chosenTarget = nullptr;
-        float bestDist = 1e30f;
         if (companionMode_ == AllyCommandMode::Follow ||
             companionMode_ == AllyCommandMode::Sentry) {
-            for (const AiTargetSnapshot& cand : targets) {
-                if (cand.entity == nullptr || cand.dead || cand.teamId == teamId) continue;
-                const Vector3 chest = pickTargetAim(cand);
-                const float dist = Vector3Distance(eyePos, chest);
-                if (dist > engageRange) continue;
-                const bool clearLos =
-                    (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(eyePos, chest));
-                if (!clearLos) continue;
-                if (cand.entity == companionPriorityTarget_) {
-                    chosenTarget = &cand;
-                    break;
-                }
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    chosenTarget = &cand;
+            // Re-scan LOS at 10 Hz (or immediately if cached target died/out-of-range);
+            // check priority target & distance BEFORE calling expensive 3D lineOfSight!
+            if (companionTargetScanTimer_ > 0.0f && companionCachedTarget_ != nullptr) {
+                for (const AiTargetSnapshot& cand : targets) {
+                    if (cand.entity == companionCachedTarget_ && !cand.dead &&
+                        cand.teamId != teamId) {
+                        const Vector3 chest = pickTargetAim(cand);
+                        if (Vector3Distance(eyePos, chest) <= engageRange) {
+                            chosenTarget = &cand;
+                        }
+                        break;
+                    }
                 }
             }
+            if (chosenTarget == nullptr || companionTargetScanTimer_ <= 0.0f) {
+                companionTargetScanTimer_ = 0.10f;
+                chosenTarget = nullptr;
+                float bestDist = engageRange + 1.0f;
+                // Test player's priority target first.
+                if (companionPriorityTarget_ != nullptr) {
+                    for (const AiTargetSnapshot& cand : targets) {
+                        if (cand.entity == companionPriorityTarget_ && !cand.dead &&
+                            cand.teamId != teamId) {
+                            const Vector3 chest = pickTargetAim(cand);
+                            if (Vector3Distance(eyePos, chest) <= engageRange &&
+                                (tacticalMap_ == nullptr ||
+                                 tacticalMap_->lineOfSight(eyePos, chest))) {
+                                chosenTarget = &cand;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (chosenTarget == nullptr) {
+                    for (const AiTargetSnapshot& cand : targets) {
+                        if (cand.entity == nullptr || cand.dead || cand.teamId == teamId) continue;
+                        const Vector3 chest = pickTargetAim(cand);
+                        const float dist = Vector3Distance(eyePos, chest);
+                        if (dist > engageRange || dist >= bestDist) continue;
+                        if (tacticalMap_ != nullptr &&
+                            !tacticalMap_->lineOfSight(eyePos, chest)) {
+                            continue;
+                        }
+                        bestDist = dist;
+                        chosenTarget = &cand;
+                    }
+                }
+                companionCachedTarget_ = chosenTarget != nullptr ? chosenTarget->entity : nullptr;
+            }
+        } else {
+            companionCachedTarget_ = nullptr;
         }
 
         const auto steerTowardPoint = [&](const Vector3& dest, bool useNav) -> Vector3 {
@@ -1688,6 +1725,11 @@ void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapsho
     }
 
     // Track which enemy robot the AI's reticle/aim line is holding on (within 500u & LOS).
+    // Throttle full 3D LOS checks to 10 Hz (missile lock takes 0.5-1.0s).
+    missileLosTimer_ -= dt;
+    const bool runLosCheck = (missileLosTimer_ <= 0.0f);
+    if (runLosCheck) missileLosTimer_ = 0.10f;
+
     const Damageable* reticleEnemy = nullptr;
     float bestDot = 0.945f;  // ~19 deg reticle cone for AI tracking
     const AiTargetSnapshot* lockedSnap = nullptr;
@@ -1713,11 +1755,19 @@ void AIRobot::updateShoulderMissiles(float dt, const std::vector<AiTargetSnapsho
         const Vector3 toCand = Vector3Scale(Vector3Subtract(chest, eyePos), 1.0f / dist);
         const float dot = Vector3DotProduct(aimDir, toCand);
         if (dot > bestDot) {
-            if (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(eyePos, chest)) {
+            if (!runLosCheck) {
+                if (cand.entity == missileCachedReticleTarget_) {
+                    bestDot = dot;
+                    reticleEnemy = cand.entity;
+                }
+            } else if (tacticalMap_ == nullptr || tacticalMap_->lineOfSight(eyePos, chest)) {
                 bestDot = dot;
                 reticleEnemy = cand.entity;
             }
         }
+    }
+    if (runLosCheck) {
+        missileCachedReticleTarget_ = reticleEnemy;
     }
 
     missileLock_.update(dt, reticleEnemy, trackedValid);

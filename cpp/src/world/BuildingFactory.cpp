@@ -422,6 +422,12 @@ void uploadSurfaceBuffers(const BakedSurfaceBuffers& buf, StaticCubeMeshCache& c
             mesh.indices[f * 6 + 5] = static_cast<unsigned short>(base + 3);
         }
         UploadMesh(&mesh, false);
+        // Free CPU-side static attribute mirrors (~85% RAM savings); keep mesh.indices
+        // non-null so direct-VAO renderers dispatch rlDrawVertexArrayElements.
+        RL_FREE(mesh.vertices);  mesh.vertices = nullptr;
+        RL_FREE(mesh.normals);   mesh.normals = nullptr;
+        RL_FREE(mesh.texcoords); mesh.texcoords = nullptr;
+        RL_FREE(mesh.colors);    mesh.colors = nullptr;
         cache.meshes[si] = mesh;
     }
 }
@@ -998,9 +1004,10 @@ void uploadBakedSurfaceBuffers(const BakedSurfaceBuffers& buf, StaticCubeMeshCac
 
 void Building::bakeRenderCache() const {
     auto cache = std::make_unique<StaticCubeMeshCache>();
-    BakedSurfaceBuffers buf;
-    const int alive = appendNearGeometry(buf);
-    uploadSurfaceBuffers(buf, *cache);
+    static BakedSurfaceBuffers sBuf;
+    sBuf.clear();
+    const int alive = appendNearGeometry(sBuf);
+    uploadSurfaceBuffers(sBuf, *cache);
     renderCacheAliveCount_ = alive;
     renderCachePieceCount_ = alive;
     renderCache = std::move(cache);
@@ -1010,9 +1017,10 @@ void Building::bakeRenderCache() const {
 
 void Building::bakeMidLodCache() const {
     auto cache = std::make_unique<StaticCubeMeshCache>();
-    BakedSurfaceBuffers buf;
-    appendMidLodGeometry(buf);
-    uploadSurfaceBuffers(buf, *cache);
+    static BakedSurfaceBuffers sBuf;
+    sBuf.clear();
+    appendMidLodGeometry(sBuf);
+    uploadSurfaceBuffers(sBuf, *cache);
     midLodCache = std::move(cache);
 }
 
@@ -1021,6 +1029,7 @@ int Building::drawFixtureGlows(const LightingSystem* lighting,
                                const Vector3* cameraPos,
                                bool mountsBaked) const {
     if (lighting == nullptr || lightFixtures.empty()) return 0;
+    if (lighting->isShadowPass()) return 0;
     int count = 0;
     for (const BuildingPiece* piece : lightFixtures) {
         if (!piece || piece->health <= 0.0f) continue;
@@ -1037,9 +1046,11 @@ int Building::drawFixtureGlows(const LightingSystem* lighting,
         const float dist = cameraPos != nullptr
                                ? Vector3Distance(*cameraPos, piece->center)
                                : 0.0f;
-        const Vector3 orbNormal = rotatePieceOffset(piece->orbNormal, 0.0f,
-                                                    piece->fallPitch,
-                                                    piece->fallRoll);
+        const Vector3 orbNormal =
+            (piece->fallPitch == 0.0f && piece->fallRoll == 0.0f)
+                ? piece->orbNormal
+                : rotatePieceOffset(piece->orbNormal, 0.0f,
+                                    piece->fallPitch, piece->fallRoll);
         if (!mountsBaked && dist < kLodMidDistance) {
             drawFixtureMount(*piece, lighting, orbNormal);
         }
@@ -1231,10 +1242,12 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
     // through: the emissive shader path fades 4x slower than lit geometry, so
     // the surviving orbs draw (and read as points of light) far beyond the
     // fog line.
+    const bool shadowPass = (lighting != nullptr && lighting->isShadowPass());
+    const float cullRange = (lighting != nullptr) ? lighting->activeCullRange(0.0f)
+                                                  : LightingSystem::kFogEnd;
     if (cameraPos != nullptr &&
-        Vector3Distance(*cameraPos, boundsCenter) - Vector3Length(boundsHalf) >
-            LightingSystem::kFogEnd) {
-        return emitFixtureGlows();
+        Vector3Distance(*cameraPos, boundsCenter) - Vector3Length(boundsHalf) > cullRange) {
+        return shadowPass ? 0 : emitFixtureGlows();
     }
     // Measure horizontal distance to the nearest point on the building's XZ
     // footprint (ignoring vertical Y boom shifts when looking up/down a tall
@@ -1254,7 +1267,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
       // Two-tier textured Mid-LOD shell for intact buildings in the 155-305u
       // mid-far ring (when GPU lighting is active), with 15u hysteresis so
       // camera pitch / slight movement never flips detail back and forth.
-      if (lighting != nullptr && cameraPos != nullptr && allowStaticCache &&
+      if (!shadowPass && lighting != nullptr && cameraPos != nullptr && allowStaticCache &&
           canUseMidLod()) {
           if (!midLodActive_ && surfaceDist >= kBuildingMidLodDistance + 5.0f) {
               midLodActive_ = true;
@@ -1272,7 +1285,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                   return 4 + emitFixtureGlows(/*mountsBaked=*/true);
               }
           }
-      } else {
+      } else if (!shadowPass) {
           midLodActive_ = false;
       }
 
@@ -1330,7 +1343,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
               cacheDistance = Vector3Distance(*cameraPos, clamped);
           }
           const double now = GetTime();
-          if (renderCache != nullptr && renderCacheStale()) {
+          if (!shadowPass && renderCache != nullptr && renderCacheStale()) {
               int aliveNow = 0;
               for (const auto& piece : pieces) {
                   if (piece && piece->health > 0.0f) ++aliveNow;
@@ -1352,7 +1365,7 @@ int Building::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                   ++g_cacheBakesThisFrame;
               }
           }
-          if (renderCache == nullptr && cacheDistance < kCacheBakeDistance &&
+          if (!shadowPass && renderCache == nullptr && cacheDistance < kCacheBakeDistance &&
               g_cacheBakesThisFrame < kMaxCacheBakesPerFrame &&
               (now - lastCacheDirtyTime_ >= kCacheRebakeCooldown) &&
               renderCacheBakeable() &&
@@ -1591,6 +1604,10 @@ BuildingPiece* addBuildingPiece(Building& building, DamageSystem& damageSystem,
     piece->maxHealth = piece->health;
     piece->baseColor = baseColor;
     piece->scorch = 1.0f;
+    piece->affectsElevatedNavigation =
+        (type == PieceType::HighwayDeck ||
+         type == PieceType::HighwayRamp ||
+         type == PieceType::HighwayRail);
     piece->ownerCacheDirty = building.cacheDirtyFlag_.get();
     if (!gDeferDamageRegister) {
         damageSystem.registerEntity(*piece);

@@ -147,6 +147,7 @@ Highway createHighway(const Vector3& center, float halfLength, DamageSystem& dam
             highway.surfacePieces_.push_back(p.get());
         }
     }
+    highway.buildSurfaceGrid();
     return highway;
 }
 
@@ -1672,7 +1673,81 @@ Highway createHighway(const HighwaySpec& spec, DamageSystem& damageSystem,
             highway.surfacePieces_.push_back(p.get());
         }
     }
+    highway.buildSurfaceGrid();
     return highway;
+}
+
+void Highway::buildSurfaceGrid() {
+    surfaceEntries_.clear();
+    surfaceGrid_.clear();
+    rampGrid_.clear();
+    surfGridCols_ = 0;
+    surfGridRows_ = 0;
+    if (surfacePieces_.empty() && ramps_.empty()) return;
+
+    float minX = building.boundsMin.x - 16.0f;
+    float minZ = building.boundsMin.z - 16.0f;
+    float maxX = building.boundsMax.x + 16.0f;
+    float maxZ = building.boundsMax.z + 16.0f;
+    for (const RampSurface& r : ramps_) {
+        const float pad = r.halfWidth + kSurfaceMargin + 2.0f;
+        minX = std::min(minX, std::min(r.p0.x, r.p1.x) - pad);
+        minZ = std::min(minZ, std::min(r.p0.z, r.p1.z) - pad);
+        maxX = std::max(maxX, std::max(r.p0.x, r.p1.x) + pad);
+        maxZ = std::max(maxZ, std::max(r.p0.z, r.p1.z) + pad);
+    }
+    surfGridMinX_ = std::floor(minX / kSurfaceCellSize) * kSurfaceCellSize;
+    surfGridMinZ_ = std::floor(minZ / kSurfaceCellSize) * kSurfaceCellSize;
+    surfGridCols_ = std::max(1, static_cast<int>(std::ceil((maxX - surfGridMinX_) / kSurfaceCellSize)) + 1);
+    surfGridRows_ = std::max(1, static_cast<int>(std::ceil((maxZ - surfGridMinZ_) / kSurfaceCellSize)) + 1);
+    const size_t nCells = static_cast<size_t>(surfGridCols_ * surfGridRows_);
+    surfaceGrid_.resize(nCells);
+    rampGrid_.resize(nCells);
+
+    const float invCell = 1.0f / kSurfaceCellSize;
+    surfaceEntries_.reserve(surfacePieces_.size());
+    for (const BuildingPiece* piece : surfacePieces_) {
+        if (!piece) continue;
+        SurfaceEntry e{};
+        e.piece = piece;
+        e.cx = piece->center.x;
+        e.cz = piece->center.z;
+        e.hx = piece->half.x + kSurfaceMargin;
+        e.hz = piece->half.z + kSurfaceMargin;
+        e.cosYaw = std::cos(piece->yaw);
+        e.sinYaw = std::sin(piece->yaw);
+        e.top = piece->center.y + piece->half.y;
+        e.bottom = piece->center.y - piece->half.y;
+        e.isDeck = (piece->type == PieceType::HighwayDeck);
+        const uint16_t idx = static_cast<uint16_t>(surfaceEntries_.size());
+        surfaceEntries_.push_back(e);
+
+        const float ex = std::fabs(e.cosYaw) * e.hx + std::fabs(e.sinYaw) * e.hz;
+        const float ez = std::fabs(e.sinYaw) * e.hx + std::fabs(e.cosYaw) * e.hz;
+        const int x0 = std::clamp(static_cast<int>(std::floor((e.cx - ex - surfGridMinX_) * invCell)), 0, surfGridCols_ - 1);
+        const int x1 = std::clamp(static_cast<int>(std::floor((e.cx + ex - surfGridMinX_) * invCell)), 0, surfGridCols_ - 1);
+        const int z0 = std::clamp(static_cast<int>(std::floor((e.cz - ez - surfGridMinZ_) * invCell)), 0, surfGridRows_ - 1);
+        const int z1 = std::clamp(static_cast<int>(std::floor((e.cz + ez - surfGridMinZ_) * invCell)), 0, surfGridRows_ - 1);
+        for (int cz = z0; cz <= z1; ++cz) {
+            for (int cx = x0; cx <= x1; ++cx) {
+                surfaceGrid_[static_cast<size_t>(cz * surfGridCols_ + cx)].push_back(idx);
+            }
+        }
+    }
+
+    for (size_t ri = 0; ri < ramps_.size() && ri < 65535u; ++ri) {
+        const RampSurface& r = ramps_[ri];
+        const float pad = r.halfWidth + kSurfaceMargin + 1.0f;
+        const int x0 = std::clamp(static_cast<int>(std::floor((std::min(r.p0.x, r.p1.x) - pad - surfGridMinX_) * invCell)), 0, surfGridCols_ - 1);
+        const int x1 = std::clamp(static_cast<int>(std::floor((std::max(r.p0.x, r.p1.x) + pad - surfGridMinX_) * invCell)), 0, surfGridCols_ - 1);
+        const int z0 = std::clamp(static_cast<int>(std::floor((std::min(r.p0.z, r.p1.z) - pad - surfGridMinZ_) * invCell)), 0, surfGridRows_ - 1);
+        const int z1 = std::clamp(static_cast<int>(std::floor((std::max(r.p0.z, r.p1.z) + pad - surfGridMinZ_) * invCell)), 0, surfGridRows_ - 1);
+        for (int cz = z0; cz <= z1; ++cz) {
+            for (int cx = x0; cx <= x1; ++cx) {
+                rampGrid_[static_cast<size_t>(cz * surfGridCols_ + cx)].push_back(static_cast<uint16_t>(ri));
+            }
+        }
+    }
 }
 
 bool Highway::nearHighwayFootprint(const Vector3& pos) const {
@@ -1723,6 +1798,58 @@ float Highway::groundHeight(const Vector3& pos, float bodyY, float stepUp,
     bool blocked = false;
     const float reach = bodyY + stepUp;
 
+    // Fast O(1) 32u cell lookup with precomputed cos/sin (0 trig, ~2-4 pieces vs ~900)!
+    if (!surfaceGrid_.empty()) {
+        const int gx = static_cast<int>(std::floor((pos.x - surfGridMinX_) / kSurfaceCellSize));
+        const int gz = static_cast<int>(std::floor((pos.z - surfGridMinZ_) / kSurfaceCellSize));
+        if (gx >= 0 && gx < surfGridCols_ && gz >= 0 && gz < surfGridRows_) {
+            const size_t cellIdx = static_cast<size_t>(gz * surfGridCols_ + gx);
+            for (const uint16_t idx : surfaceGrid_[cellIdx]) {
+                const SurfaceEntry& e = surfaceEntries_[idx];
+                if (e.piece->health <= 0.0f || e.piece->state != PieceState::Standing) continue;
+                const float dx = pos.x - e.cx;
+                const float dz = pos.z - e.cz;
+                const float lx = dx * e.cosYaw - dz * e.sinYaw;
+                const float lz = dx * e.sinYaw + dz * e.cosYaw;
+                if (std::fabs(lx) > e.hx || std::fabs(lz) > e.hz) continue;
+                if (e.top <= reach) {
+                    ground = std::max(ground, e.top);
+                } else if (e.bottom <= reach) {
+                    blocked = true;
+                }
+            }
+            for (const uint16_t ri : rampGrid_[cellIdx]) {
+                const RampSurface& ramp = ramps_[ri];
+                if (ramp.piece != nullptr && (ramp.piece->health <= 0.0f ||
+                                              ramp.piece->state != PieceState::Standing)) {
+                    continue;
+                }
+                const float dx = ramp.p1.x - ramp.p0.x;
+                const float dz = ramp.p1.z - ramp.p0.z;
+                const float len2 = dx * dx + dz * dz;
+                if (len2 < 1.0e-6f) continue;
+                const float len = std::sqrt(len2);
+                const float uRaw = ((pos.x - ramp.p0.x) * dx + (pos.z - ramp.p0.z) * dz) / len2;
+                const float uSlack = kSurfaceMargin / len;
+                if (uRaw < -uSlack || uRaw > 1.0f + uSlack) continue;
+                const float u = std::clamp(uRaw, 0.0f, 1.0f);
+                const float cx = ramp.p0.x + dx * u;
+                const float cz = ramp.p0.z + dz * u;
+                const float distSq = (pos.x - cx) * (pos.x - cx) + (pos.z - cz) * (pos.z - cz);
+                const float lateralLimit = ramp.halfWidth + kSurfaceMargin;
+                if (distSq > lateralLimit * lateralLimit) continue;
+                const float top = ramp.h0 + (ramp.h1 - ramp.h0) * u;
+                if (top <= reach) {
+                    ground = std::max(ground, top);
+                } else {
+                    blocked = true;
+                }
+            }
+        }
+        if (blockedOut != nullptr) *blockedOut = blocked;
+        return ground;
+    }
+
     for (const BuildingPiece* piece : surfacePieces_) {
         if (piece->health <= 0.0f || piece->state != PieceState::Standing) continue;
         if (!deckSurfaceContains(*piece, pos)) continue;
@@ -1733,7 +1860,6 @@ float Highway::groundHeight(const Vector3& pos, float bodyY, float stepUp,
         } else if (bottom <= reach) {
             blocked = true;  // wall: too tall to step, low enough to hit
         }
-        // else: fully overhead — never blocks a ground-level body.
     }
 
     for (const RampSurface& ramp : ramps_) {
@@ -1771,6 +1897,23 @@ float Highway::groundHeight(const Vector3& pos, float bodyY, float stepUp,
 float Highway::ceilingAbove(const Vector3& pos, float fromY) const {
     if (!nearHighwayFootprint(pos)) return 1e30f;
     float ceiling = 1e30f;
+    if (!surfaceGrid_.empty()) {
+        const int gx = static_cast<int>(std::floor((pos.x - surfGridMinX_) / kSurfaceCellSize));
+        const int gz = static_cast<int>(std::floor((pos.z - surfGridMinZ_) / kSurfaceCellSize));
+        if (gx >= 0 && gx < surfGridCols_ && gz >= 0 && gz < surfGridRows_) {
+            for (const uint16_t idx : surfaceGrid_[static_cast<size_t>(gz * surfGridCols_ + gx)]) {
+                const SurfaceEntry& e = surfaceEntries_[idx];
+                if (!e.isDeck || e.piece->health <= 0.0f || e.piece->state != PieceState::Standing) continue;
+                const float dx = pos.x - e.cx;
+                const float dz = pos.z - e.cz;
+                const float lx = dx * e.cosYaw - dz * e.sinYaw;
+                const float lz = dx * e.sinYaw + dz * e.cosYaw;
+                if (std::fabs(lx) > e.hx || std::fabs(lz) > e.hz) continue;
+                if (e.bottom > fromY) ceiling = std::min(ceiling, e.bottom);
+            }
+        }
+        return ceiling;
+    }
     for (const BuildingPiece* piece : deckPieces_) {
         if (piece->health <= 0.0f || piece->state != PieceState::Standing) continue;
         if (!deckSurfaceContains(*piece, pos)) continue;
@@ -1792,7 +1935,8 @@ void Highway::bakeSector(int sectorIdx) const {
     if (sectorIdx < 0 || sectorIdx >= static_cast<int>(sectorCaches_.size())) return;
     SectorCache& sc = sectorCaches_[static_cast<size_t>(sectorIdx)];
 
-    BakedSurfaceBuffers buf;
+    sectorBakeScratch_.clear();
+    BakedSurfaceBuffers& buf = sectorBakeScratch_;
     const int alive =
         building.appendNearGeometry(buf, sectorIdx, kSectorCount, ringCenter_);
     Vector3 bMin{1e30f, 1e30f, 1e30f};
@@ -1854,7 +1998,12 @@ void Highway::initSectorCaches() const {
 }
 
 void Highway::prewarmDrawCaches() const {
-    if (!sectorCachesBuilt_ && !building.pieces.empty() && building.renderCacheBakeable()) {
+    if (building.pieces.empty() || !building.renderCacheBakeable()) return;
+    if (!isOval_) {
+        building.prewarmRenderCache();
+        return;
+    }
+    if (!sectorCachesBuilt_) {
         initSectorCaches();
     }
 }
@@ -1879,12 +2028,13 @@ void Highway::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
         initSectorCaches();
     }
 
+    const bool shadowPass = lighting->isShadowPass();
     const double now = GetTime();
-    const float fogMax = LightingSystem::kFogEnd + 20.0f;
+    const float fogMax = lighting->activeCullRange(20.0f);
     const float fogSq = fogMax * fogMax;
     for (int s = 0; s < static_cast<int>(sectorCaches_.size()); ++s) {
         SectorCache& sc = sectorCaches_[static_cast<size_t>(s)];
-        // Cull sectors outside fog range or frustum BEFORE considering any re-bake
+        // Cull sectors outside active range or frustum BEFORE considering any re-bake
         // so distant AI collisions never trigger GPU uploads off-screen!
         if (sc.built && sc.boundsRadius > 0.1f) {
             const Vector3 clamped{
@@ -1898,7 +2048,7 @@ void Highway::draw(const LightingSystem* lighting, const geom::Frustum* frustum,
                 continue;
             }
         }
-        const bool dirty = (sc.dirtyFlag != nullptr && *sc.dirtyFlag);
+        const bool dirty = (!shadowPass && sc.dirtyFlag != nullptr && *sc.dirtyFlag);
         if (dirty) {
             int aliveNow = 0;
             for (const auto& piece : building.pieces) {

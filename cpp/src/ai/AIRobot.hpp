@@ -476,6 +476,10 @@ private:
     size_t companionNavIdx_ = 0;
     float companionRepathTimer_ = 0.0f;
     float companionFireCooldown_ = 0.0f;
+    float companionTargetScanTimer_ = 0.0f;
+    const Damageable* companionCachedTarget_ = nullptr;
+    float missileLosTimer_ = 0.0f;
+    const Damageable* missileCachedReticleTarget_ = nullptr;
     bool jumpJetsInstalled_ = true;
 
     // Nearby glowing head-kill reactor target for AI crouch-charging.

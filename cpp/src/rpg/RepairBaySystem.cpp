@@ -1929,8 +1929,11 @@ void RepairBaySystem::prewarmDrawCaches(const LightingSystem& lighting) const {
             } else {
                 drawOperationalBay3D(bay, lighting, 0.0f, false, &buf);
             }
-            if (!bay.staticCache) bay.staticCache = std::make_unique<StaticCubeMeshCache>();
-            uploadBakedSurfaceBuffers(buf, *bay.staticCache);
+            // Replace with a fresh StaticCubeMeshCache so old VAOs route through
+            // deferUnloadMesh (fixes VRAM leak & stale surface geometry on repair).
+            auto nextCache = std::make_unique<StaticCubeMeshCache>();
+            uploadBakedSurfaceBuffers(buf, *nextCache);
+            bay.staticCache = std::move(nextCache);
             bay.cacheBuilt = true;
             bay.cacheDamaged = bay.damaged;
         }
@@ -1939,7 +1942,9 @@ void RepairBaySystem::prewarmDrawCaches(const LightingSystem& lighting) const {
 
 void RepairBaySystem::draw(const LightingSystem& lighting, const geom::Frustum* frustum,
                            float timeSec, const Vector3* cameraPos) const {
-    const float fogMaxSq = (LightingSystem::kFogEnd + 24.0f) * (LightingSystem::kFogEnd + 24.0f);
+    const bool shadowPass = lighting.isShadowPass();
+    const float cullMax = lighting.activeCullRange(24.0f);
+    const float fogMaxSq = cullMax * cullMax;
     for (size_t i = 0; i < bays_.size(); ++i) {
         const Bay& bay = bays_[i];
         const Vector3 center{bay.position.x, bay.position.y + kOuterHeight * 0.5f,
@@ -1957,22 +1962,23 @@ void RepairBaySystem::draw(const LightingSystem& lighting, const geom::Frustum* 
             (cycleState_ == CycleState::Repairing && activeBayIndex_ == static_cast<int>(i));
 
         // Lazily bake all static bay structure into a GPU StaticCubeMeshCache
-        // (automatically rebaked if a damaged bay gets repaired!).
-        if (!bay.cacheBuilt || bay.cacheDamaged != bay.damaged) {
+        // (skipped during shadow passes so shadow slots never steal bake work).
+        if (!shadowPass && (!bay.cacheBuilt || bay.cacheDamaged != bay.damaged)) {
             BakedSurfaceBuffers buf;
             if (bay.damaged) {
                 drawDamagedBay3D(bay, lighting, 0.0f, &buf);
             } else {
                 drawOperationalBay3D(bay, lighting, 0.0f, false, &buf);
             }
-            if (!bay.staticCache) bay.staticCache = std::make_unique<StaticCubeMeshCache>();
-            uploadBakedSurfaceBuffers(buf, *bay.staticCache);
+            auto nextCache = std::make_unique<StaticCubeMeshCache>();
+            uploadBakedSurfaceBuffers(buf, *nextCache);
+            bay.staticCache = std::move(nextCache);
             bay.cacheBuilt = true;
             bay.cacheDamaged = bay.damaged;
         }
         if (bay.staticCache) {
             const bool farBand =
-                (cameraPos != nullptr &&
+                (!shadowPass && cameraPos != nullptr &&
                  Vector3DistanceSqr(*cameraPos, center) > 125.0f * 125.0f);
             for (int s = 0; s < kSurfaceKindCount; ++s) {
                 if (bay.staticCache->meshes[s].vertexCount > 0) {
@@ -1983,10 +1989,13 @@ void RepairBaySystem::draw(const LightingSystem& lighting, const geom::Frustum* 
         }
 
         // Dynamic overlay: pulsing/flickering warning strips (+ 6 animated arms if operational).
-        if (bay.damaged) {
-            drawDamagedBay3D(bay, lighting, timeSec, nullptr);
-        } else {
-            drawOperationalBay3D(bay, lighting, timeSec, activeRepair, nullptr);
+        // Skip during shadow passes — static bay shell already casts the full architectural shadow.
+        if (!shadowPass) {
+            if (bay.damaged) {
+                drawDamagedBay3D(bay, lighting, timeSec, nullptr);
+            } else {
+                drawOperationalBay3D(bay, lighting, timeSec, activeRepair, nullptr);
+            }
         }
     }
 }

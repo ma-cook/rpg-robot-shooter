@@ -2,66 +2,76 @@
 
 #include <algorithm>
 
-void DamageSystem::registerEntity(Damageable& entity) {
-    if (!registered_.insert(&entity).second) {
-        return;  // already registered
+namespace {
+void swapPopSlot(std::vector<Damageable*>& vec, int32_t Damageable::* slotField,
+                 Damageable& entity) {
+    const int32_t idx = entity.*slotField;
+    if (idx < 0 || static_cast<size_t>(idx) >= vec.size()) {
+        entity.*slotField = -1;
+        return;
     }
+    Damageable* last = vec.back();
+    vec[static_cast<size_t>(idx)] = last;
+    if (last != nullptr && last != &entity) {
+        last->*slotField = idx;
+    }
+    vec.pop_back();
+    entity.*slotField = -1;
+}
+}  // namespace
+
+void DamageSystem::registerEntity(Damageable& entity) {
+    if (entity.registered) return;  // already registered (O(1))
     entity.registered = true;
     if (entity.maxHealth <= 0.0f) {
         entity.maxHealth = entity.health;
     }
+    entity.entitySlot = static_cast<int32_t>(entities_.size());
     entities_.push_back(&entity);
-    if (entity.maxShield > 0.0f) shieldedEntities_.push_back(&entity);
-    raycastEntitiesDirty_ = true;
+    if (entity.maxShield > 0.0f) {
+        entity.shieldedSlot = static_cast<int32_t>(shieldedEntities_.size());
+        shieldedEntities_.push_back(&entity);
+    } else {
+        entity.shieldedSlot = -1;
+    }
+    if (!entity.raySpatiallyIndexed) {
+        entity.raycastSlot = static_cast<int32_t>(raycastEntities_.size());
+        raycastEntities_.push_back(&entity);
+        if (!entity.isDebris) {
+            entity.raycastCombatSlot = static_cast<int32_t>(raycastCombatEntities_.size());
+            raycastCombatEntities_.push_back(&entity);
+        } else {
+            entity.raycastCombatSlot = -1;
+        }
+    } else {
+        entity.raycastSlot = -1;
+        entity.raycastCombatSlot = -1;
+    }
 }
 
 void DamageSystem::unregister(Damageable& entity) {
     if (!entity.registered) return;
     entity.registered = false;
-    registered_.erase(&entity);
-    auto swapErase = [](std::vector<Damageable*>& vec, Damageable* target) {
-        for (size_t i = vec.size(); i-- > 0;) {
-            if (vec[i] == target) {
-                vec[i] = vec.back();
-                vec.pop_back();
-                return;
-            }
-        }
-    };
-    swapErase(entities_, &entity);
-    if (entity.maxShield > 0.0f) swapErase(shieldedEntities_, &entity);
-    raycastEntitiesDirty_ = true;
+    swapPopSlot(entities_, &Damageable::entitySlot, entity);
+    if (entity.shieldedSlot >= 0) {
+        swapPopSlot(shieldedEntities_, &Damageable::shieldedSlot, entity);
+    }
+    if (entity.raycastSlot >= 0) {
+        swapPopSlot(raycastEntities_, &Damageable::raycastSlot, entity);
+    }
+    if (entity.raycastCombatSlot >= 0) {
+        swapPopSlot(raycastCombatEntities_, &Damageable::raycastCombatSlot, entity);
+    }
 }
 
 void DamageSystem::markRaySpatiallyIndexed(Damageable& entity) {
     entity.raySpatiallyIndexed = true;
-    raycastEntitiesDirty_ = true;
-}
-
-const std::vector<Damageable*>& DamageSystem::raycastEntities() const {
-    if (raycastEntitiesDirty_) {
-        raycastEntities_.clear();
-        raycastCombatEntities_.clear();
-        raycastEntities_.reserve(256);
-        raycastCombatEntities_.reserve(64);
-        for (Damageable* entity : entities_) {
-            if (entity != nullptr && !entity->raySpatiallyIndexed) {
-                raycastEntities_.push_back(entity);
-                if (!entity->isDebris) {
-                    raycastCombatEntities_.push_back(entity);
-                }
-            }
-        }
-        raycastEntitiesDirty_ = false;
+    if (entity.raycastSlot >= 0) {
+        swapPopSlot(raycastEntities_, &Damageable::raycastSlot, entity);
     }
-    return raycastEntities_;
-}
-
-const std::vector<Damageable*>& DamageSystem::raycastCombatEntities() const {
-    if (raycastEntitiesDirty_) {
-        (void)raycastEntities();
+    if (entity.raycastCombatSlot >= 0) {
+        swapPopSlot(raycastCombatEntities_, &Damageable::raycastCombatSlot, entity);
     }
-    return raycastCombatEntities_;
 }
 
 bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& hitPoint,
@@ -111,7 +121,6 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
 
     if (entity.health <= 0.0f) {
         if (healthBefore > 0.0f && entity.affectsNavigation) {
-            ++navigationRevision_;
             Vector3 bMin{};
             Vector3 bMax{};
             if (!entity.rayBounds(bMin, bMax)) {
@@ -119,7 +128,7 @@ bool DamageSystem::applyDamage(Damageable& entity, float amount, const Vector3& 
                 bMin = Vector3{c.x - 2.0f, c.y - 2.0f, c.z - 2.0f};
                 bMax = Vector3{c.x + 2.0f, c.y + 2.0f, c.z + 2.0f};
             }
-            navDirtyBoxes_.push_back(NavDirtyBox{bMin, bMax, bMax.y > 4.5f});
+            notifyNavigationDirtyBox(bMin, bMax, entity.affectsElevatedNavigation);
         }
         for (auto& listener : deathListeners_) {
             listener(entity);

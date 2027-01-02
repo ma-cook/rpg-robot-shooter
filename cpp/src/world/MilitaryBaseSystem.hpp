@@ -121,6 +121,9 @@ public:
         bool destroyed = false;
         bool targetLocked = false;
         int supportPieceIndex = -1;  // guard tower shaft piece supporting this turret
+        float losScanTimer = 0.0f;
+        bool cachedCanEngage = false;
+        Vector3 cachedAimTarget{};
 
     private:
         DamageSystem* damageSystem_ = nullptr;
@@ -486,6 +489,7 @@ private:
     std::vector<PieceCollapseMeta> pieceMeta_;
     std::vector<int> fallingPieceIndices_;
     int lastCheckedAlivePieces_ = -1;
+    uint64_t lastCollapseNavRev_ = UINT64_MAX;
     std::array<BlastGate, 2> gates_{};
     std::vector<std::unique_ptr<TurretEntity>> turrets_;
     std::vector<ProductionOrder> orders_;

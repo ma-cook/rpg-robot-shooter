@@ -60,6 +60,9 @@ public:
     struct Container {
         Vector3 position{};     // ground-center (y = floor elevation)
         float yaw = 0.0f;       // local +Z faces the front cargo doors
+        float cosYaw = 1.0f;    // cached cos(yaw) (zero trig in collide/rayHit)
+        float sinYaw = 0.0f;    // cached sin(yaw)
+        BoundingBox worldBox{}; // conservative world-space AABB for broadphase
         Color bodyColor{};
         Color accentColor{};
         bool inWeaponsFactory = false;
@@ -140,7 +143,16 @@ public:
     [[nodiscard]] int zoneLootableCount(LootZone zone) const;
 
 private:
+    struct SpatialTile {
+        Vector3 boundsMin{};
+        Vector3 boundsMax{};
+        Vector3 boundsCenter{};
+        float boundsRadius = 0.0f;
+        std::unique_ptr<StaticCubeMeshCache> cache;
+    };
+
     void ensureStaticCache(const LightingSystem& lighting) const;
+    void buildSpatialQueryGrid();
 
     std::vector<Container> containers_;
     int openCityCount_ = 0;
@@ -148,6 +160,17 @@ private:
     int lootableCount_ = 0;
     int factoryLootableCount_ = 0;
 
-    mutable std::unique_ptr<StaticCubeMeshCache> openStaticCache_;
+    // 64u XZ spatial hash for O(1) collide / isBlockedXZ / rayHit queries.
+    static constexpr float kQueryCellSize = 64.0f;
+    static constexpr float kRenderTileSize = 300.0f;
+    float gridMinX_ = 0.0f;
+    float gridMinZ_ = 0.0f;
+    int gridCols_ = 0;
+    int gridRows_ = 0;
+    std::vector<std::vector<uint16_t>> queryCells_;
+    mutable std::vector<uint32_t> queryVisitStamp_;
+    mutable uint32_t queryStamp_ = 0;
+
+    mutable std::vector<SpatialTile> staticTiles_;
     mutable bool openCacheBuilt_ = false;
 };

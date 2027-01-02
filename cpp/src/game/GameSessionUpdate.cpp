@@ -313,6 +313,8 @@ void Game::updateHud() {
         const Vector3 focusEye{focusPos.x, focusPos.y + player.rig.build().eyeHeight, focusPos.z};
         constexpr float kCompassRangeSq = HUD::kMinimapRange * HUD::kMinimapRange;
         constexpr float kSightRangeSq = kPlayerDetectionRange * kPlayerDetectionRange;
+        static std::unordered_map<const AIRobot*, std::pair<double, bool>> sCompassLosCache;
+        const double nowSec = static_cast<double>(lighting.time());
         minimapBlipsScratch_.clear();
         compassBlipsScratch_.clear();
         for (size_t i = 0; i < aiRobots.size(); ++i) {
@@ -342,11 +344,22 @@ void Game::updateHud() {
                            bot->debugInfo().hasTarget) {
                     detected = true;
                 } else if (distSq <= kSightRangeSq) {
-                    const Vector3 botChest{
-                        bot->position.x,
-                        bot->position.y + bot->build().torsoTopY,
-                        bot->position.z};
-                    detected = tacticalMap.lineOfSight(focusEye, botChest);
+                    // Stagger stationary idle-enemy compass LOS checks at ~8 Hz
+                    // (phased per robot index) to avoid 15-30 raycasts/frame.
+                    auto it = sCompassLosCache.find(bot);
+                    const double phase = static_cast<double>(i & 7u) * 0.015;
+                    if (it != sCompassLosCache.end() &&
+                        (nowSec - it->second.first) < (0.125 + phase) &&
+                        nowSec >= it->second.first) {
+                        detected = it->second.second;
+                    } else {
+                        const Vector3 botChest{
+                            bot->position.x,
+                            bot->position.y + bot->build().torsoTopY,
+                            bot->position.z};
+                        detected = tacticalMap.lineOfSight(focusEye, botChest);
+                        sCompassLosCache[bot] = {nowSec, detected};
+                    }
                 }
             }
             if (detected) {

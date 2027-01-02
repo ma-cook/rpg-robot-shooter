@@ -553,11 +553,22 @@ void InstancedPropSystem::draw(const LightingSystem& lighting,
         }
     }
 
-    for (int k = 0; k < kPropKindCount; ++k) {
-        const int count = static_cast<int>(scratch_[k].size());
-        if (count == 0 || meshes_[k].vertexCount == 0) continue;
-        lighting.drawInstancedMesh(meshes_[k], surfaces_[k], scratch_[k].data(), count);
-        lastDrawnInstances_ += count;
-        ++lastDrawCalls_;
+    // Group draws by SurfaceKind inside 1 instanced batch bracket (1 shader bind,
+    // <= 4 surface binds, 0 glGenBuffers/glDeleteBuffers!).
+    bool batchStarted = false;
+    for (int s = 0; s < kSurfaceKindCount; ++s) {
+        for (int k = 0; k < kPropKindCount; ++k) {
+            if (static_cast<int>(surfaces_[k]) != s) continue;
+            const int count = static_cast<int>(scratch_[k].size());
+            if (count == 0 || meshes_[k].vertexCount == 0) continue;
+            if (!batchStarted) {
+                lighting.beginInstancedBatch();
+                batchStarted = true;
+            }
+            lighting.drawInstancedMesh(meshes_[k], surfaces_[k], scratch_[k].data(), count);
+            lastDrawnInstances_ += count;
+            ++lastDrawCalls_;
+        }
     }
+    if (batchStarted) lighting.endInstancedBatch();
 }

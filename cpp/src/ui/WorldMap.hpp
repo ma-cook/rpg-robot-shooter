@@ -131,6 +131,8 @@ private:
     void stampCircle(float worldX, float worldZ);
     void ensureFogTexture() const;
     void uploadFogTextureIfDirty() const;
+    void ensureStaticBaseTexture(int texW, int texH, float scale) const;
+    void drawStaticLayers(const Rectangle& mapRect, float scale) const;
     void unloadResources();
 
     float arenaSize_ = CityLayout::kDefaultArenaSize;
@@ -166,6 +168,14 @@ private:
     mutable Texture2D fogTexture_{};
     mutable bool fogTextureLoaded_ = false;
     mutable std::vector<Color> fogPixelsScratch_;
+
+    // Cached static map layers (ground, craters, roads, highway, railway, buildings, bases)
+    // baked ONCE into an offscreen RenderTexture2D so WorldMap::draw costs 1 texture blit/frame!
+    mutable RenderTexture2D staticBaseTarget_{};
+    mutable bool staticBaseLoaded_ = false;
+    mutable bool staticBaseDirty_ = true;
+    mutable int staticBaseW_ = 0;
+    mutable int staticBaseH_ = 0;
 
     bool open_ = false;
 };

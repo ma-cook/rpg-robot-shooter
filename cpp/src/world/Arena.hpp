@@ -329,6 +329,8 @@ private:
     std::vector<BuildingPiece*> rayPieces_;
     std::vector<RayPieceBounds> rayBounds_;
     std::vector<std::vector<size_t>> rayGrid_;
+    std::vector<BuildingPiece*> fragilePieces_;
+    float fragileMinY_ = 1e30f;
     mutable std::vector<size_t> rayVisitStamp_;
     mutable std::vector<BuildingPiece*> rayScratch_;
     mutable uint32_t rayQueryStamp_ = 0;
@@ -376,6 +378,8 @@ private:
     float craterOriginZ_ = 0.0f;
     bool hasCityInteriorCraters_ = false;
     std::vector<std::vector<uint16_t>> craterGrid_;
+    /** Per-64u cell max terrain elevation (craters + hills); < -1e20f means flat y=0. */
+    std::vector<float> terrainCellMaxY_;
     void rebuildCraterSpatialGrid();
     /** Central underground basement with ramp, fortified gate, and side room. */
     BasementSpec basement_;

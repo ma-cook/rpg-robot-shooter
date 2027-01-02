@@ -356,6 +356,10 @@ void RaisedRailwaySystem::ensureStaticCache() const {
             std::memcpy(mesh.indices, a.idx.data(),
                         static_cast<size_t>(triangles) * 3 * sizeof(unsigned short));
             UploadMesh(&mesh, false);
+            RL_FREE(mesh.vertices);  mesh.vertices = nullptr;
+            RL_FREE(mesh.normals);   mesh.normals = nullptr;
+            RL_FREE(mesh.texcoords); mesh.texcoords = nullptr;
+            RL_FREE(mesh.colors);    mesh.colors = nullptr;
             cache->meshes[si] = mesh;
         }
         sec.cache = std::move(cache);
@@ -446,11 +450,11 @@ void RaisedRailwaySystem::draw(const LightingSystem& lighting,
                                const Vector3& cameraPos,
                                float timeSec) const {
     if (!spec_.enabled) return;
-    // Fast global Z-band fog reject: skips the entire south viaduct when far away.
-    const float maxFog = LightingSystem::kFogEnd + 20.0f;
+    // Fast global Z-band range reject: skips the entire south viaduct when far away.
+    const float maxFog = lighting.activeCullRange(20.0f);
     if (std::fabs(cameraPos.z - spec_.z) > maxFog + spec_.width * 0.5f) return;
 
-    ensureStaticCache();
+    if (!lighting.isShadowPass()) ensureStaticCache();
     const float fogSq = maxFog * maxFog;
     for (const StaticSection& sec : sections_) {
         if (!sec.cache) continue;

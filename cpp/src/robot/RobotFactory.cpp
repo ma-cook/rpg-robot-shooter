@@ -2663,19 +2663,28 @@ struct RobotRig::SharedMeshes {
     SharedMeshes(const SharedMeshes&) = delete;
     SharedMeshes& operator=(const SharedMeshes&) = delete;
 
+    static std::unordered_map<uint64_t, std::shared_ptr<SharedMeshes>>& processCache() {
+        static std::unordered_map<uint64_t, std::shared_ptr<SharedMeshes>> cache;
+        return cache;
+    }
+
     static std::shared_ptr<SharedMeshes> acquire(const RobotBuild& build) {
-        static std::unordered_map<uint64_t, std::weak_ptr<SharedMeshes>> cache;
+        auto& cache = processCache();
         const uint64_t key =
             (static_cast<uint64_t>(static_cast<int>(build.robotClass)) << 48) |
             (static_cast<uint64_t>(build.colors.body & 0xFFFFFFu) << 24) |
             static_cast<uint64_t>(build.colors.accent & 0xFFFFFFu);
         auto it = cache.find(key);
-        if (it != cache.end()) {
-            if (auto shared = it->second.lock()) return shared;
+        if (it != cache.end() && it->second) {
+            return it->second;
         }
         auto shared = std::make_shared<SharedMeshes>(build);
         cache[key] = shared;
         return shared;
+    }
+
+    static void releaseAll() {
+        processCache().clear();
     }
 };
 
@@ -3054,8 +3063,23 @@ RobotRig::RobotRig(const RobotBuild& build) : build_(build) {
     shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color = Color{0, 255, 100, 180};
     shieldMaterialLoaded_ = true;
 
-    // Acquire shared composite meshes for this robot class.
-    meshes_ = SharedMeshes::acquire(build_);
+    // Defer SharedMeshes::acquire() until prewarmMeshes() or first draw so
+    // callers that set team/AI palette colors via setColors() right after
+    // construction never build and upload throwaway default-color GPU meshes!
+}
+
+void RobotRig::ensureMeshes() const {
+    if (!meshes_) {
+        meshes_ = SharedMeshes::acquire(build_);
+    }
+}
+
+void RobotRig::prewarmMeshes() const {
+    ensureMeshes();
+}
+
+void RobotRig::releaseProcessCache() {
+    SharedMeshes::releaseAll();
 }
 
 RobotRig::~RobotRig() { unload(); }
@@ -3102,7 +3126,7 @@ void RobotRig::setColors(unsigned int body, unsigned int accent) {
     baseBody_ = ColorHex(body);
     baseAccent_ = ColorHex(accent);
     if (changed) {
-        meshes_ = SharedMeshes::acquire(build_);
+        meshes_.reset();  // lazily acquired from strong process cache on prewarm/draw
     }
     applyMaterialColors();
 }
@@ -3206,8 +3230,12 @@ void drawPart(const RobotRig& rig, const Mesh& mesh, const Material& material,
 struct FastLimbDrawer {
     unsigned int shaderId = 0;
     int matModelLoc = -1;
+    int matViewLoc = -1;
+    int matProjLoc = -1;
     int colDiffuseLoc = -1;
+    int mapDiffuseLoc = -1;
     int useVColLoc = -1;
+    int currentVColMode = -1;
     bool active = false;
     bool restoreVCol = false;
     unsigned int boundTex = 0;
@@ -3215,10 +3243,30 @@ struct FastLimbDrawer {
     bool colorBound = false;
     Color boundColor{0, 0, 0, 0};
 
+    FastLimbDrawer() = default;
+
     FastLimbDrawer(unsigned int shId, int modelLoc, int viewLoc, int projLoc,
-                   int colLoc, int mapLoc, int vcolLoc, int vcolMode)
-        : shaderId(shId), matModelLoc(modelLoc), colDiffuseLoc(colLoc),
-          useVColLoc(vcolLoc) {
+                   int colLoc, int mapLoc, int vcolLoc, int vcolMode) {
+        begin(shId, modelLoc, viewLoc, projLoc, colLoc, mapLoc, vcolLoc, vcolMode);
+    }
+
+    ~FastLimbDrawer() { end(); }
+
+    void begin(unsigned int shId, int modelLoc, int viewLoc, int projLoc,
+               int colLoc, int mapLoc, int vcolLoc, int vcolMode) {
+        if (active) end();
+        shaderId = shId;
+        matModelLoc = modelLoc;
+        matViewLoc = viewLoc;
+        matProjLoc = projLoc;
+        colDiffuseLoc = colLoc;
+        mapDiffuseLoc = mapLoc;
+        useVColLoc = vcolLoc;
+        currentVColMode = -1;
+        restoreVCol = false;
+        boundTex = 0;
+        boundVao = 0;
+        colorBound = false;
         if (shId == 0 || modelLoc == -1 || viewLoc == -1 || projLoc == -1) return;
         rlDrawRenderBatchActive();
         rlEnableShader(shId);
@@ -3230,12 +3278,38 @@ struct FastLimbDrawer {
         }
         if (vcolLoc != -1 && vcolMode >= 0) {
             rlSetUniform(vcolLoc, &vcolMode, SHADER_UNIFORM_INT, 1);
+            currentVColMode = vcolMode;
             restoreVCol = true;
         }
         active = true;
     }
 
-    ~FastLimbDrawer() {
+    void setVColMode(int mode) {
+        if (!active || useVColLoc == -1 || mode < 0 || mode == currentVColMode) return;
+        rlSetUniform(useVColLoc, &mode, SHADER_UNIFORM_INT, 1);
+        currentVColMode = mode;
+        restoreVCol = true;
+    }
+
+    void rebindAfterStateChange(int vcolMode) {
+        if (!active) return;
+        rlEnableShader(shaderId);
+        if (mapDiffuseLoc != -1) {
+            const int slot = 0;
+            rlSetUniform(mapDiffuseLoc, &slot, SHADER_UNIFORM_INT, 1);
+        }
+        boundVao = 0;
+        boundTex = 0;
+        colorBound = false;
+        currentVColMode = -1;
+        if (useVColLoc != -1 && vcolMode >= 0) {
+            rlSetUniform(useVColLoc, &vcolMode, SHADER_UNIFORM_INT, 1);
+            currentVColMode = vcolMode;
+            restoreVCol = true;
+        }
+    }
+
+    void end() {
         if (!active) return;
         if (boundVao != 0) rlDisableVertexArray();
         if (restoreVCol && useVColLoc != -1) {
@@ -3245,6 +3319,13 @@ struct FastLimbDrawer {
         rlActiveTextureSlot(0);
         rlEnableTexture(rlGetTextureIdDefault());
         rlDisableShader();
+        active = false;
+        shaderId = 0;
+        boundVao = 0;
+        boundTex = 0;
+        colorBound = false;
+        currentVColMode = -1;
+        restoreVCol = false;
     }
 
     void draw(const Mesh& mesh, const Material& mat,
@@ -3288,7 +3369,30 @@ struct FastLimbDrawer {
         }
     }
 };
+
+FastLimbDrawer gSharedRobotBatch;
+unsigned int gCachedBatchShaderId = 0;
+int gCachedBatchVColLoc = -1;
 }  // namespace
+
+void RobotRig::beginFastBatch(const Shader& shader) {
+    if (shader.id == 0 || shader.locs == nullptr) return;
+    if (gCachedBatchShaderId != shader.id) {
+        gCachedBatchShaderId = shader.id;
+        gCachedBatchVColLoc = GetShaderLocation(shader, "useVertexColor");
+    }
+    gSharedRobotBatch.begin(shader.id,
+                            shader.locs[SHADER_LOC_MATRIX_MODEL],
+                            shader.locs[SHADER_LOC_MATRIX_VIEW],
+                            shader.locs[SHADER_LOC_MATRIX_PROJECTION],
+                            shader.locs[SHADER_LOC_COLOR_DIFFUSE],
+                            shader.locs[SHADER_LOC_MAP_DIFFUSE],
+                            gCachedBatchVColLoc, 2);
+}
+
+void RobotRig::endFastBatch() {
+    gSharedRobotBatch.end();
+}
 
 void RobotRig::applyMaterialColors() const {
     // Merged per-segment meshes carry exact body/accent/detail vertex colors;
@@ -4011,6 +4115,7 @@ Vector3 RobotRig::armForwardWorld(bool left) const {
 void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
                          const Material* overrideMaterial, float scale, RigLod lod,
                          bool omitHead) const {
+    ensureMeshes();
     if (!meshes_) return;
     const SharedMeshes& m = *meshes_;
     const Material& mat = overrideMaterial != nullptr ? *overrideMaterial : bodyMaterial_;
@@ -4020,23 +4125,32 @@ void RobotRig::drawParts(const Matrix& body, const Matrix& pelvis,
     const Matrix partScale = MatrixScale(scale, scale, scale);
     const bool detail = lod == RigLod::Full;
 
-    const bool useFastBatch =
-        (overrideMaterial == nullptr && matModelLoc_ != -1 && matViewLoc_ != -1 &&
-         matProjLoc_ != -1 && bodyMaterial_.shader.id != 0);
+    const bool useSharedBatch =
+        (overrideMaterial == nullptr && gSharedRobotBatch.active &&
+         bodyMaterial_.shader.id != 0 &&
+         bodyMaterial_.shader.id == gSharedRobotBatch.shaderId);
+    const bool useLocalFastBatch =
+        (!useSharedBatch && overrideMaterial == nullptr && matModelLoc_ != -1 &&
+         matViewLoc_ != -1 && matProjLoc_ != -1 && bodyMaterial_.shader.id != 0);
     const bool switchVCol =
-        (!useFastBatch && overrideMaterial == nullptr && useVertexColorLoc_ != -1);
-    if (switchVCol) {
+        (!useSharedBatch && !useLocalFastBatch && overrideMaterial == nullptr &&
+         useVertexColorLoc_ != -1);
+    if (useSharedBatch) {
+        gSharedRobotBatch.setVColMode(2);
+    } else if (switchVCol) {
         const int mode = 2;  // VertexColor * colDiffuse (no world macro drift)
         SetShaderValue(mat.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
     }
-    FastLimbDrawer fastBatch(useFastBatch ? bodyMaterial_.shader.id : 0u,
-                             matModelLoc_, matViewLoc_, matProjLoc_,
-                             colDiffuseLoc_, mapDiffuseLoc_,
-                             useVertexColorLoc_, 2);
+    FastLimbDrawer localBatch(useLocalFastBatch ? bodyMaterial_.shader.id : 0u,
+                              matModelLoc_, matViewLoc_, matProjLoc_,
+                              colDiffuseLoc_, mapDiffuseLoc_,
+                              useVertexColorLoc_, 2);
+    FastLimbDrawer* activeBatch =
+        useSharedBatch ? &gSharedRobotBatch : (localBatch.active ? &localBatch : nullptr);
     auto emitPart = [&](const Mesh& mesh, const Material& material,
                         const Matrix& local, const Matrix& group) {
-        if (fastBatch.active) {
-            fastBatch.draw(mesh, material, local, group);
+        if (activeBatch != nullptr) {
+            activeBatch->draw(mesh, material, local, group);
         } else {
             drawPart(*this, mesh, material, local, group);
         }
@@ -4269,6 +4383,7 @@ void RobotRig::draw(RigLod lod) const {
 
 void RobotRig::drawFallenBody(const Vector3& pos, float bodyYaw, float fallPitch,
                               bool omitHead) const {
+    ensureMeshes();
     if (!meshes_) return;
     applyMaterialColors();
     const float lift = build_.torsoTopDepth * 0.56f * std::fabs(std::sin(fallPitch));
@@ -4279,14 +4394,37 @@ void RobotRig::drawFallenBody(const Vector3& pos, float bodyYaw, float fallPitch
 }
 
 void RobotRig::drawDetachedLegs(const Vector3& pos, float bodyYaw, float fallPitch) const {
+    ensureMeshes();
     if (!meshes_) return;
     applyMaterialColors();
     const SharedMeshes& m = *meshes_;
-    const bool switchVCol = (useVertexColorLoc_ != -1);
-    if (switchVCol) {
+    const bool useSharedBatch =
+        (gSharedRobotBatch.active && bodyMaterial_.shader.id != 0 &&
+         bodyMaterial_.shader.id == gSharedRobotBatch.shaderId);
+    const bool useLocalFast =
+        (!useSharedBatch && matModelLoc_ != -1 && matViewLoc_ != -1 &&
+         matProjLoc_ != -1 && bodyMaterial_.shader.id != 0);
+    const bool switchVCol = (!useSharedBatch && !useLocalFast && useVertexColorLoc_ != -1);
+    if (useSharedBatch) {
+        gSharedRobotBatch.setVColMode(2);
+    } else if (switchVCol) {
         const int mode = 2;
         SetShaderValue(bodyMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
     }
+    FastLimbDrawer localBatch(useLocalFast ? bodyMaterial_.shader.id : 0u,
+                              matModelLoc_, matViewLoc_, matProjLoc_,
+                              colDiffuseLoc_, mapDiffuseLoc_,
+                              useVertexColorLoc_, 2);
+    FastLimbDrawer* activeBatch =
+        useSharedBatch ? &gSharedRobotBatch : (localBatch.active ? &localBatch : nullptr);
+    auto emit = [&](const Mesh& mesh, const Matrix& local, const Matrix& group) {
+        if (activeBatch != nullptr) {
+            activeBatch->draw(mesh, bodyMaterial_, local, group);
+        } else {
+            drawPart(*this, mesh, bodyMaterial_, local, group);
+        }
+    };
+
     const float lift = build_.thighWidth * 0.65f * std::fabs(std::sin(fallPitch));
     Matrix pelvis = MatrixRotateX(fallPitch);
     pelvis = MatrixMultiply(pelvis, MatrixRotateY(bodyYaw));
@@ -4296,19 +4434,15 @@ void RobotRig::drawDetachedLegs(const Vector3& pos, float bodyYaw, float fallPit
         const bool left = side < 0;
         const LegPose leg = legPose(left);
         const Vector3 thighCenter = Vector3Scale(Vector3Add(leg.hip, leg.knee), 0.5f);
-        drawPart(*this, m.thigh, bodyMaterial_,
-                 partTransform(thighCenter, leg.thighPitch, leg.abduct), pelvis);
+        emit(m.thigh, partTransform(thighCenter, leg.thighPitch, leg.abduct), pelvis);
 
         const Vector3 shinCenter = Vector3Scale(Vector3Add(leg.knee, leg.ankle), 0.5f);
-        drawPart(*this, m.shin, bodyMaterial_,
-                 partTransform(shinCenter, leg.shinPitch, leg.abduct), pelvis);
+        emit(m.shin, partTransform(shinCenter, leg.shinPitch, leg.abduct), pelvis);
 
-        drawPart(*this, m.foot, bodyMaterial_,
-                 partTransform(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
+        emit(m.foot, partTransform(leg.footCenter, leg.footPitch, leg.abduct), pelvis);
     }
 
-    drawPart(*this, m.torsoBottom, bodyMaterial_,
-             MatrixTranslate(0.0f, build_.torsoBottomY, 0.0f), pelvis);
+    emit(m.torsoBottom, MatrixTranslate(0.0f, build_.torsoBottomY, 0.0f), pelvis);
 
     if (switchVCol) {
         const int off = 0;
@@ -4317,23 +4451,45 @@ void RobotRig::drawDetachedLegs(const Vector3& pos, float bodyYaw, float fallPit
 }
 
 void RobotRig::drawDetachedArm(const Vector3& pos, const Vector3& rotEuler, bool left) const {
+    ensureMeshes();
     if (!meshes_) return;
     (void)left;
     applyMaterialColors();
     const SharedMeshes& m = *meshes_;
-    const bool switchVCol = (useVertexColorLoc_ != -1);
-    if (switchVCol) {
+    const bool useSharedBatch =
+        (gSharedRobotBatch.active && bodyMaterial_.shader.id != 0 &&
+         bodyMaterial_.shader.id == gSharedRobotBatch.shaderId);
+    const bool useLocalFast =
+        (!useSharedBatch && matModelLoc_ != -1 && matViewLoc_ != -1 &&
+         matProjLoc_ != -1 && bodyMaterial_.shader.id != 0);
+    const bool switchVCol = (!useSharedBatch && !useLocalFast && useVertexColorLoc_ != -1);
+    if (useSharedBatch) {
+        gSharedRobotBatch.setVColMode(2);
+    } else if (switchVCol) {
         const int mode = 2;
         SetShaderValue(bodyMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
     }
+    FastLimbDrawer localBatch(useLocalFast ? bodyMaterial_.shader.id : 0u,
+                              matModelLoc_, matViewLoc_, matProjLoc_,
+                              colDiffuseLoc_, mapDiffuseLoc_,
+                              useVertexColorLoc_, 2);
+    FastLimbDrawer* activeBatch =
+        useSharedBatch ? &gSharedRobotBatch : (localBatch.active ? &localBatch : nullptr);
+    auto emit = [&](const Mesh& mesh, const Matrix& local, const Matrix& group) {
+        if (activeBatch != nullptr) {
+            activeBatch->draw(mesh, bodyMaterial_, local, group);
+        } else {
+            drawPart(*this, mesh, bodyMaterial_, local, group);
+        }
+    };
 
     Matrix parent = MatrixRotateXYZ(rotEuler);
     parent = MatrixMultiply(parent, MatrixTranslate(pos.x, pos.y, pos.z));
 
     const float uLen = build_.upperArmLen;
     const float lLen = build_.lowerArmLen;
-    drawPart(*this, m.upperArm, bodyMaterial_, MatrixTranslate(0.0f, 0.0f, -uLen * 0.5f), parent);
-    drawPart(*this, m.lowerArm, bodyMaterial_, MatrixTranslate(0.0f, 0.0f, lLen * 0.5f), parent);
+    emit(m.upperArm, MatrixTranslate(0.0f, 0.0f, -uLen * 0.5f), parent);
+    emit(m.lowerArm, MatrixTranslate(0.0f, 0.0f, lLen * 0.5f), parent);
 
     if (switchVCol) {
         const int off = 0;
@@ -4343,6 +4499,7 @@ void RobotRig::drawDetachedArm(const Vector3& pos, const Vector3& rotEuler, bool
 
 void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
                                  RigLod lod) const {
+    ensureMeshes();
     if (!meshes_) return;
     const SharedMeshes& m = *meshes_;
     const float intensity = std::max(
@@ -4355,10 +4512,14 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
     shieldMaterial_.maps[MATERIAL_MAP_DIFFUSE].color =
         Color{65, 248, 175, static_cast<unsigned char>(122.0f * intensity)};
 
-    const bool useFastBatch =
-        (matModelLoc_ != -1 && matViewLoc_ != -1 && matProjLoc_ != -1 &&
-         shieldMaterial_.shader.id != 0);
-    const bool switchShieldMode = (!useFastBatch && useVertexColorLoc_ != -1);
+    const bool useSharedBatch =
+        (gSharedRobotBatch.active && shieldMaterial_.shader.id != 0 &&
+         shieldMaterial_.shader.id == gSharedRobotBatch.shaderId);
+    const bool useLocalFast =
+        (!useSharedBatch && matModelLoc_ != -1 && matViewLoc_ != -1 &&
+         matProjLoc_ != -1 && shieldMaterial_.shader.id != 0);
+    const bool switchShieldMode =
+        (!useSharedBatch && !useLocalFast && useVertexColorLoc_ != -1);
     if (switchShieldMode) {
         const int mode = 3;  // Fresnel translucent energy shield shader branch
         SetShaderValue(shieldMaterial_.shader, useVertexColorLoc_, &mode, SHADER_UNIFORM_INT);
@@ -4379,13 +4540,18 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
     BeginBlendMode(BLEND_ALPHA);
     rlDisableDepthMask();
     {
-        FastLimbDrawer shieldBatch(useFastBatch ? shieldMaterial_.shader.id : 0u,
+        if (useSharedBatch) {
+            gSharedRobotBatch.rebindAfterStateChange(3);
+        }
+        FastLimbDrawer shieldBatch(useLocalFast ? shieldMaterial_.shader.id : 0u,
                                    matModelLoc_, matViewLoc_, matProjLoc_,
                                    colDiffuseLoc_, mapDiffuseLoc_,
                                    useVertexColorLoc_, 3);
+        FastLimbDrawer* activeBatch =
+            useSharedBatch ? &gSharedRobotBatch : (shieldBatch.active ? &shieldBatch : nullptr);
         auto emitShield = [&](const Mesh& mesh, const Matrix& local, const Matrix& group) {
-            if (shieldBatch.active) {
-                shieldBatch.draw(mesh, shieldMaterial_, local, group);
+            if (activeBatch != nullptr) {
+                activeBatch->draw(mesh, shieldMaterial_, local, group);
             } else {
                 drawPart(*this, mesh, shieldMaterial_, local, group);
             }
@@ -4432,7 +4598,9 @@ void RobotRig::drawShieldOverlay(const Matrix& body, const Matrix& pelvis,
     rlEnableDepthMask();
     EndBlendMode();
 
-    if (switchShieldMode) {
+    if (useSharedBatch) {
+        gSharedRobotBatch.rebindAfterStateChange(2);
+    } else if (switchShieldMode) {
         const int off = 0;
         SetShaderValue(shieldMaterial_.shader, useVertexColorLoc_, &off, SHADER_UNIFORM_INT);
     }

@@ -1602,6 +1602,10 @@ void CentralTowerSystem::bakeZoneCache(int zoneIdx) const {
         std::memcpy(m.colors, a.col.data(), a.col.size());
         std::memcpy(m.indices, a.idx.data(), a.idx.size() * sizeof(unsigned short));
         UploadMesh(&m, false);
+        RL_FREE(m.vertices);  m.vertices = nullptr;
+        RL_FREE(m.normals);   m.normals = nullptr;
+        RL_FREE(m.texcoords); m.texcoords = nullptr;
+        RL_FREE(m.colors);    m.colors = nullptr;
         cache->meshes[s] = m;
     }
 
@@ -1638,21 +1642,22 @@ void CentralTowerSystem::draw(const LightingSystem& lighting,
                               const geom::Frustum* frustum,
                               const Vector3& cameraPos) const {
     if (!spec_.enabled) return;
+    const bool shadowPass = lighting.isShadowPass();
+    const float cullMax = lighting.activeCullRange(20.0f);
     const float totalH = spec_.floorHeight * static_cast<float>(spec_.floors) + 28.0f;
     const Vector3 center{spec_.center.x, totalH * 0.5f, spec_.center.z};
     const float radius = std::sqrt(spec_.halfX * spec_.halfX +
                                    spec_.halfZ * spec_.halfZ +
                                    (totalH * 0.5f) * (totalH * 0.5f)) + 8.0f;
-    if (Vector3Distance(cameraPos, center) > LightingSystem::kFogEnd + radius) return;
+    if (Vector3Distance(cameraPos, center) > cullMax + radius) return;
     if (frustum != nullptr && !frustum->intersectsSphere(center, radius)) return;
 
     const double now = GetTime();
-    const float fogMax = LightingSystem::kFogEnd + 20.0f;
-    const float fogSq = fogMax * fogMax;
+    const float fogSq = cullMax * cullMax;
 
     for (int z = 0; z < static_cast<int>(zoneCaches_.size()); ++z) {
         ZoneCache& zc = zoneCaches_[static_cast<size_t>(z)];
-        if (!zc.built) {
+        if (!shadowPass && !zc.built) {
             bakeZoneCache(z);
         }
         if (zc.boundsRadius > 0.1f) {
@@ -1667,7 +1672,7 @@ void CentralTowerSystem::draw(const LightingSystem& lighting,
                 continue;
             }
         }
-        const bool dirty = (zc.dirtyFlag != nullptr && *zc.dirtyFlag);
+        const bool dirty = (!shadowPass && zc.dirtyFlag != nullptr && *zc.dirtyFlag);
         if (dirty) {
             int aliveNow = 0;
             for (const auto& dp : destructiblePieces_) {

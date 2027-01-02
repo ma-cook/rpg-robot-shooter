@@ -76,6 +76,13 @@ void WorldMap::unloadResources() {
         fogTexture_ = Texture2D{};
         fogTextureLoaded_ = false;
     }
+    if (staticBaseLoaded_) {
+        UnloadRenderTexture(staticBaseTarget_);
+        staticBaseTarget_ = RenderTexture2D{};
+        staticBaseLoaded_ = false;
+        staticBaseW_ = 0;
+        staticBaseH_ = 0;
+    }
 }
 
 void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& buildings) {
@@ -115,6 +122,7 @@ void WorldMap::configure(const CityLayout& layout, const std::vector<Building>& 
     exploredMask_.assign(static_cast<size_t>(kFogGridSize) * static_cast<size_t>(kFogGridSize), 0);
     exploredCellCount_ = 0;
     fogDirty_ = true;
+    staticBaseDirty_ = true;
     open_ = false;
 }
 
@@ -216,6 +224,7 @@ void WorldMap::setMilitaryBase(const MilitaryBaseSystem* base) {
         militaryBase_ = base->spec();
         baseFacilities_ = base->facilityFootprints();
     }
+    staticBaseDirty_ = true;
 }
 
 void WorldMap::setSouthMilitaryBase(const MilitaryBaseSystem* base) {
@@ -224,6 +233,7 @@ void WorldMap::setSouthMilitaryBase(const MilitaryBaseSystem* base) {
         southMilitaryBase_ = base->spec();
         southBaseFacilities_ = base->facilityFootprints();
     }
+    staticBaseDirty_ = true;
 }
 
 void WorldMap::setWeaponsFactory(const WeaponsFactorySystem* factory) {
@@ -232,6 +242,7 @@ void WorldMap::setWeaponsFactory(const WeaponsFactorySystem* factory) {
         weaponsFactory_ = factory->spec();
         factoryFacilities_ = factory->facilityFootprints();
     }
+    staticBaseDirty_ = true;
 }
 
 void WorldMap::restoreRevealPoints(const std::vector<Vector2>& points) {
@@ -374,9 +385,200 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
                             py + kHeaderH + kPad + (mapSide - mapH) * 0.5f,
                             mapW, mapH};
 
+    // Bake static map layers (1..5c) ONCE into an offscreen RenderTexture2D
+    // before entering scissor mode — eliminates ~1,200 2D draw calls every frame!
+    const int baseTexW = std::max(64, static_cast<int>(std::lround(mapW)));
+    const int baseTexH = std::max(64, static_cast<int>(std::lround(mapH)));
+    ensureStaticBaseTexture(baseTexW, baseTexH, scale);
+
     BeginScissorMode(static_cast<int>(mapRect.x), static_cast<int>(mapRect.y),
                      static_cast<int>(mapRect.width), static_cast<int>(mapRect.height));
 
+    if (staticBaseLoaded_ && staticBaseTarget_.id != 0) {
+        DrawTexturePro(
+            staticBaseTarget_.texture,
+            Rectangle{0.0f, 0.0f, static_cast<float>(staticBaseW_),
+                      -static_cast<float>(staticBaseH_)},
+            mapRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+    } else {
+        drawStaticLayers(mapRect, scale);
+    }
+
+    // 6. Fog-of-War overlay texture: hides every unexplored region outside
+    //    the 200-unit radius of where the player has been!
+    DrawTexturePro(
+        fogTexture_,
+        Rectangle{0.0f, 0.0f, static_cast<float>(kFogGridSize),
+                  static_cast<float>(kFogGridSize)},
+        mapRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+
+    // 7. Explored Repair Bays (only shown once inside a player-visited 200u area).
+    for (const RepairBaySystem::Bay& bay : repairBays.bays()) {
+        if (!isExplored(bay.position.x, bay.position.z)) continue;
+        const Vector2 bp = worldToMapPixel(bay.position.x, bay.position.z, mapRect);
+        drawRepairBayIcon(bp, 8.5f, bay.damaged);
+        const char* tag = bay.damaged ? "BAY [DMG]" : "REPAIR BAY";
+        const int tw = MeasureText(tag, 10);
+        const float tx = std::clamp(bp.x - static_cast<float>(tw) * 0.5f,
+                                    mapRect.x + 4.0f, mapRect.x + mapRect.width - tw - 4.0f);
+        const float ty = bp.y + 11.0f;
+        DrawRectangle(static_cast<int>(tx - 3.0f), static_cast<int>(ty - 1.0f),
+                      tw + 6, 12, Color{10, 14, 20, 210});
+        DrawText(tag, static_cast<int>(tx), static_cast<int>(ty), 10,
+                 bay.damaged ? kRepairDmgAccent : kRepairOkAccent);
+    }
+
+    // 7b. Mission Waypoints (bright yellow diamond beacons drawn ABOVE fog-of-war
+    //     so the player can always locate marked objectives like the South Base Gate).
+    if (!waypoints_.empty()) {
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) * 5.2f);
+        constexpr Color kWaypointDark{28, 22, 6, 235};
+        for (const Waypoint& item : waypoints_) {
+            const Vector2 wp = worldToMapPixel(item.position.x, item.position.z, mapRect);
+            const Color wpCol = item.color;
+
+            // Animated outer targeting pulse ring
+            DrawCircleLines(static_cast<int>(wp.x), static_cast<int>(wp.y),
+                            11.0f + pulse * 5.5f,
+                            Fade(wpCol, 0.45f + 0.40f * (1.0f - pulse)));
+            // Crisp rotated diamond marker
+            const float r = 8.5f;
+            const Vector2 top{wp.x, wp.y - r};
+            const Vector2 right{wp.x + r, wp.y};
+            const Vector2 bot{wp.x, wp.y + r};
+            const Vector2 left{wp.x - r, wp.y};
+            DrawTriangle(top, left, bot, wpCol);
+            DrawTriangle(top, bot, right, wpCol);
+            DrawLineEx(top, right, 1.5f, kWaypointDark);
+            DrawLineEx(right, bot, 1.5f, kWaypointDark);
+            DrawLineEx(bot, left, 1.5f, kWaypointDark);
+            DrawLineEx(left, top, 1.5f, kWaypointDark);
+            DrawCircleV(wp, 2.6f, kWaypointDark);
+
+            const char* tag = item.label.empty() ? "WAYPOINT" : item.label.c_str();
+            const int tw = MeasureText(tag, 11);
+            const float tx = std::clamp(wp.x - static_cast<float>(tw) * 0.5f,
+                                        mapRect.x + 4.0f,
+                                        mapRect.x + mapRect.width - tw - 4.0f);
+            const float ty = std::min(mapRect.y + mapRect.height - 16.0f, wp.y + 12.0f);
+            DrawRectangle(static_cast<int>(tx - 4.0f), static_cast<int>(ty - 2.0f),
+                          tw + 8, 14, Color{20, 18, 8, 225});
+            DrawRectangleLinesEx(Rectangle{tx - 4.0f, ty - 2.0f,
+                                           static_cast<float>(tw + 8), 14.0f},
+                                 1.0f, Fade(wpCol, 0.85f));
+            DrawText(tag, static_cast<int>(tx), static_cast<int>(ty), 11, wpCol);
+        }
+    }
+
+    // 8. Live player position, 200-unit scan radius ring, and heading wedge.
+    const Vector2 pp = worldToMapPixel(playerPos.x, playerPos.z, mapRect);
+    const float revealPx = kRevealRadius * scale;
+    DrawCircleLines(static_cast<int>(pp.x), static_cast<int>(pp.y), revealPx,
+                    Fade(kPlayerRing, 0.55f));
+
+    // Player forward (sin yaw, cos yaw) -> map vector (-sin yaw, -cos yaw).
+    const Vector2 fwd{-std::sin(playerYaw), -std::cos(playerYaw)};
+    const Vector2 right{-fwd.y, fwd.x};
+    const Vector2 tip{pp.x + fwd.x * 9.5f, pp.y + fwd.y * 9.5f};
+    const Vector2 backL{pp.x - fwd.x * 6.0f - right.x * 5.5f,
+                        pp.y - fwd.y * 6.0f - right.y * 5.5f};
+    const Vector2 backR{pp.x - fwd.x * 6.0f + right.x * 5.5f,
+                        pp.y - fwd.y * 6.0f + right.y * 5.5f};
+    DrawTriangle(tip, backL, backR, kPlayerArrow);
+    DrawLineEx(tip, backL, 1.2f, kTitleColor);
+    DrawLineEx(tip, backR, 1.2f, kTitleColor);
+
+    EndScissorMode();
+
+    // Crisp outer border around the map canvas.
+    DrawRectangleLinesEx(mapRect, 1.5f, Fade(kPanelBorder, 0.85f));
+
+    // Cardinal compass badges (N / S / E / W).
+    auto drawCompassBadge = [&](const char* letter, float bx, float by) {
+        DrawCircleV(Vector2{bx, by}, 10.5f, kCompassBg);
+        DrawCircleLines(static_cast<int>(bx), static_cast<int>(by), 10.5f, kPanelBorder);
+        const int lw = MeasureText(letter, 11);
+        DrawText(letter, static_cast<int>(bx - static_cast<float>(lw) * 0.5f),
+                 static_cast<int>(by - 5.5f), 11, kCompassText);
+    };
+    drawCompassBadge("N", mapRect.x + mapRect.width * 0.5f, mapRect.y + 14.0f);
+    drawCompassBadge("S", mapRect.x + mapRect.width * 0.5f, mapRect.y + mapRect.height - 14.0f);
+    drawCompassBadge("E", mapRect.x + mapRect.width - 14.0f, mapRect.y + mapRect.height * 0.5f);
+    drawCompassBadge("W", mapRect.x + 14.0f, mapRect.y + mapRect.height * 0.5f);
+
+    // Legend strip along the bottom.
+    const float legY = mapRect.y + mapRect.height + 12.0f;
+    float lx = px + kPad + 4.0f;
+    auto drawSwatch = [&](Color fill, Color border, const char* label) {
+        DrawRectangleRec(Rectangle{lx, legY + 3.0f, 12.0f, 12.0f}, fill);
+        DrawRectangleLinesEx(Rectangle{lx, legY + 3.0f, 12.0f, 12.0f}, 1.0f, border);
+        DrawText(label, static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
+                 11, kBodyText);
+        lx += 17.0f + static_cast<float>(MeasureText(label, 11)) + 16.0f;
+    };
+
+    drawSwatch(kRoadAsphalt, kRoadStripe, "ROADS");
+    drawSwatch(kBuildingFill, kBuildingEdge, "BUILDINGS");
+
+    // Operational Repair Bay icon legend.
+    drawRepairBayIcon(Vector2{lx + 6.0f, legY + 9.0f}, 6.5f, false);
+    DrawText("REPAIR BAY", static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
+             11, kRepairOkAccent);
+    lx += 17.0f + static_cast<float>(MeasureText("REPAIR BAY", 11)) + 16.0f;
+
+    // Damaged Repair Bay icon legend.
+    drawRepairBayIcon(Vector2{lx + 6.0f, legY + 9.0f}, 6.5f, true);
+    DrawText("DAMAGED BAY", static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
+             11, kRepairDmgAccent);
+    lx += 17.0f + static_cast<float>(MeasureText("DAMAGED BAY", 11)) + 16.0f;
+
+    // Player marker legend.
+    DrawTriangle(Vector2{lx + 6.0f, legY + 3.0f}, Vector2{lx + 1.0f, legY + 14.0f},
+                 Vector2{lx + 11.0f, legY + 14.0f}, kPlayerArrow);
+    DrawText("YOU", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f), 11, kTitleColor);
+    lx += 16.0f + static_cast<float>(MeasureText("YOU", 11)) + 16.0f;
+
+    if (!waypoints_.empty()) {
+        const Color wpCol = waypoints_.front().color;
+        const float wx = lx + 6.0f;
+        const float wy = legY + 9.0f;
+        DrawTriangle(Vector2{wx, wy - 6.0f}, Vector2{wx - 6.0f, wy}, Vector2{wx, wy + 6.0f},
+                     wpCol);
+        DrawTriangle(Vector2{wx, wy - 6.0f}, Vector2{wx, wy + 6.0f}, Vector2{wx + 6.0f, wy},
+                     wpCol);
+        DrawText("WAYPOINT", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f),
+                 11, wpCol);
+    }
+}
+
+void WorldMap::ensureStaticBaseTexture(int texW, int texH, float scale) const {
+    if (!staticBaseLoaded_ || staticBaseW_ != texW || staticBaseH_ != texH) {
+        if (staticBaseLoaded_) {
+            UnloadRenderTexture(staticBaseTarget_);
+            staticBaseTarget_ = RenderTexture2D{};
+            staticBaseLoaded_ = false;
+        }
+        staticBaseTarget_ = LoadRenderTexture(texW, texH);
+        if (staticBaseTarget_.id != 0) {
+            SetTextureFilter(staticBaseTarget_.texture, TEXTURE_FILTER_BILINEAR);
+            staticBaseLoaded_ = true;
+            staticBaseW_ = texW;
+            staticBaseH_ = texH;
+            staticBaseDirty_ = true;
+        }
+    }
+    if (staticBaseLoaded_ && staticBaseDirty_) {
+        BeginTextureMode(staticBaseTarget_);
+        ClearBackground(kGroundSand);
+        drawStaticLayers(Rectangle{0.0f, 0.0f, static_cast<float>(staticBaseW_),
+                                   static_cast<float>(staticBaseH_)},
+                         scale);
+        EndTextureMode();
+        staticBaseDirty_ = false;
+    }
+}
+
+void WorldMap::drawStaticLayers(const Rectangle& mapRect, float scale) const {
     // 1. Wasteland base ground + 100-unit coordinate grid.
     DrawRectangleRec(mapRect, kGroundSand);
     const float half = arenaSize_ * 0.5f;
@@ -790,151 +992,5 @@ void WorldMap::draw(const Vector3& playerPos, float playerYaw,
             DrawRectangleRec(fr, Fade(f.tint, 0.72f));
             DrawRectangleLinesEx(fr, 1.2f, f.tint);
         }
-    }
-
-    // 6. Fog-of-War overlay texture: hides every unexplored region outside
-    //    the 200-unit radius of where the player has been!
-    DrawTexturePro(
-        fogTexture_,
-        Rectangle{0.0f, 0.0f, static_cast<float>(kFogGridSize),
-                  static_cast<float>(kFogGridSize)},
-        mapRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
-
-    // 7. Explored Repair Bays (only shown once inside a player-visited 200u area).
-    for (const RepairBaySystem::Bay& bay : repairBays.bays()) {
-        if (!isExplored(bay.position.x, bay.position.z)) continue;
-        const Vector2 bp = worldToMapPixel(bay.position.x, bay.position.z, mapRect);
-        drawRepairBayIcon(bp, 8.5f, bay.damaged);
-        const char* tag = bay.damaged ? "BAY [DMG]" : "REPAIR BAY";
-        const int tw = MeasureText(tag, 10);
-        const float tx = std::clamp(bp.x - static_cast<float>(tw) * 0.5f,
-                                    mapRect.x + 4.0f, mapRect.x + mapRect.width - tw - 4.0f);
-        const float ty = bp.y + 11.0f;
-        DrawRectangle(static_cast<int>(tx - 3.0f), static_cast<int>(ty - 1.0f),
-                      tw + 6, 12, Color{10, 14, 20, 210});
-        DrawText(tag, static_cast<int>(tx), static_cast<int>(ty), 10,
-                 bay.damaged ? kRepairDmgAccent : kRepairOkAccent);
-    }
-
-    // 7b. Mission Waypoints (bright yellow diamond beacons drawn ABOVE fog-of-war
-    //     so the player can always locate marked objectives like the South Base Gate).
-    if (!waypoints_.empty()) {
-        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(GetTime()) * 5.2f);
-        constexpr Color kWaypointDark{28, 22, 6, 235};
-        for (const Waypoint& item : waypoints_) {
-            const Vector2 wp = worldToMapPixel(item.position.x, item.position.z, mapRect);
-            const Color wpCol = item.color;
-
-            // Animated outer targeting pulse ring
-            DrawCircleLines(static_cast<int>(wp.x), static_cast<int>(wp.y),
-                            11.0f + pulse * 5.5f,
-                            Fade(wpCol, 0.45f + 0.40f * (1.0f - pulse)));
-            // Crisp rotated diamond marker
-            const float r = 8.5f;
-            const Vector2 top{wp.x, wp.y - r};
-            const Vector2 right{wp.x + r, wp.y};
-            const Vector2 bot{wp.x, wp.y + r};
-            const Vector2 left{wp.x - r, wp.y};
-            DrawTriangle(top, left, bot, wpCol);
-            DrawTriangle(top, bot, right, wpCol);
-            DrawLineEx(top, right, 1.5f, kWaypointDark);
-            DrawLineEx(right, bot, 1.5f, kWaypointDark);
-            DrawLineEx(bot, left, 1.5f, kWaypointDark);
-            DrawLineEx(left, top, 1.5f, kWaypointDark);
-            DrawCircleV(wp, 2.6f, kWaypointDark);
-
-            const char* tag = item.label.empty() ? "WAYPOINT" : item.label.c_str();
-            const int tw = MeasureText(tag, 11);
-            const float tx = std::clamp(wp.x - static_cast<float>(tw) * 0.5f,
-                                        mapRect.x + 4.0f,
-                                        mapRect.x + mapRect.width - tw - 4.0f);
-            const float ty = std::min(mapRect.y + mapRect.height - 16.0f, wp.y + 12.0f);
-            DrawRectangle(static_cast<int>(tx - 4.0f), static_cast<int>(ty - 2.0f),
-                          tw + 8, 14, Color{20, 18, 8, 225});
-            DrawRectangleLinesEx(Rectangle{tx - 4.0f, ty - 2.0f,
-                                           static_cast<float>(tw + 8), 14.0f},
-                                 1.0f, Fade(wpCol, 0.85f));
-            DrawText(tag, static_cast<int>(tx), static_cast<int>(ty), 11, wpCol);
-        }
-    }
-
-    // 8. Live player position, 200-unit scan radius ring, and heading wedge.
-    const Vector2 pp = worldToMapPixel(playerPos.x, playerPos.z, mapRect);
-    const float revealPx = kRevealRadius * scale;
-    DrawCircleLines(static_cast<int>(pp.x), static_cast<int>(pp.y), revealPx,
-                    Fade(kPlayerRing, 0.55f));
-
-    // Player forward (sin yaw, cos yaw) -> map vector (-sin yaw, -cos yaw).
-    const Vector2 fwd{-std::sin(playerYaw), -std::cos(playerYaw)};
-    const Vector2 right{-fwd.y, fwd.x};
-    const Vector2 tip{pp.x + fwd.x * 9.5f, pp.y + fwd.y * 9.5f};
-    const Vector2 backL{pp.x - fwd.x * 6.0f - right.x * 5.5f,
-                        pp.y - fwd.y * 6.0f - right.y * 5.5f};
-    const Vector2 backR{pp.x - fwd.x * 6.0f + right.x * 5.5f,
-                        pp.y - fwd.y * 6.0f + right.y * 5.5f};
-    DrawTriangle(tip, backL, backR, kPlayerArrow);
-    DrawLineEx(tip, backL, 1.2f, kTitleColor);
-    DrawLineEx(tip, backR, 1.2f, kTitleColor);
-
-    EndScissorMode();
-
-    // Crisp outer border around the map canvas.
-    DrawRectangleLinesEx(mapRect, 1.5f, Fade(kPanelBorder, 0.85f));
-
-    // Cardinal compass badges (N / S / E / W).
-    auto drawCompassBadge = [&](const char* letter, float bx, float by) {
-        DrawCircleV(Vector2{bx, by}, 10.5f, kCompassBg);
-        DrawCircleLines(static_cast<int>(bx), static_cast<int>(by), 10.5f, kPanelBorder);
-        const int lw = MeasureText(letter, 11);
-        DrawText(letter, static_cast<int>(bx - static_cast<float>(lw) * 0.5f),
-                 static_cast<int>(by - 5.5f), 11, kCompassText);
-    };
-    drawCompassBadge("N", mapRect.x + mapRect.width * 0.5f, mapRect.y + 14.0f);
-    drawCompassBadge("S", mapRect.x + mapRect.width * 0.5f, mapRect.y + mapRect.height - 14.0f);
-    drawCompassBadge("E", mapRect.x + mapRect.width - 14.0f, mapRect.y + mapRect.height * 0.5f);
-    drawCompassBadge("W", mapRect.x + 14.0f, mapRect.y + mapRect.height * 0.5f);
-
-    // Legend strip along the bottom.
-    const float legY = mapRect.y + mapRect.height + 12.0f;
-    float lx = px + kPad + 4.0f;
-    auto drawSwatch = [&](Color fill, Color border, const char* label) {
-        DrawRectangleRec(Rectangle{lx, legY + 3.0f, 12.0f, 12.0f}, fill);
-        DrawRectangleLinesEx(Rectangle{lx, legY + 3.0f, 12.0f, 12.0f}, 1.0f, border);
-        DrawText(label, static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
-                 11, kBodyText);
-        lx += 17.0f + static_cast<float>(MeasureText(label, 11)) + 16.0f;
-    };
-
-    drawSwatch(kRoadAsphalt, kRoadStripe, "ROADS");
-    drawSwatch(kBuildingFill, kBuildingEdge, "BUILDINGS");
-
-    // Operational Repair Bay icon legend.
-    drawRepairBayIcon(Vector2{lx + 6.0f, legY + 9.0f}, 6.5f, false);
-    DrawText("REPAIR BAY", static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
-             11, kRepairOkAccent);
-    lx += 17.0f + static_cast<float>(MeasureText("REPAIR BAY", 11)) + 16.0f;
-
-    // Damaged Repair Bay icon legend.
-    drawRepairBayIcon(Vector2{lx + 6.0f, legY + 9.0f}, 6.5f, true);
-    DrawText("DAMAGED BAY", static_cast<int>(lx + 17.0f), static_cast<int>(legY + 3.0f),
-             11, kRepairDmgAccent);
-    lx += 17.0f + static_cast<float>(MeasureText("DAMAGED BAY", 11)) + 16.0f;
-
-    // Player marker legend.
-    DrawTriangle(Vector2{lx + 6.0f, legY + 3.0f}, Vector2{lx + 1.0f, legY + 14.0f},
-                 Vector2{lx + 11.0f, legY + 14.0f}, kPlayerArrow);
-    DrawText("YOU", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f), 11, kTitleColor);
-    lx += 16.0f + static_cast<float>(MeasureText("YOU", 11)) + 16.0f;
-
-    if (!waypoints_.empty()) {
-        const Color wpCol = waypoints_.front().color;
-        const float wx = lx + 6.0f;
-        const float wy = legY + 9.0f;
-        DrawTriangle(Vector2{wx, wy - 6.0f}, Vector2{wx - 6.0f, wy}, Vector2{wx, wy + 6.0f},
-                     wpCol);
-        DrawTriangle(Vector2{wx, wy - 6.0f}, Vector2{wx, wy + 6.0f}, Vector2{wx + 6.0f, wy},
-                     wpCol);
-        DrawText("WAYPOINT", static_cast<int>(lx + 16.0f), static_cast<int>(legY + 3.0f),
-                 11, wpCol);
     }
 }

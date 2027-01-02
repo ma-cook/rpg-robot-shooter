@@ -409,6 +409,9 @@ struct Game {
 
     Shader* ensureFxaaShader();
 
+    /** Release process-wide cached post-process shaders once before CloseWindow(). */
+    static void releaseProcessCache();
+
     void unloadSceneTarget();
 
     ~Game();
@@ -532,7 +535,7 @@ struct Game {
      * rasterization coverage, and offsets cleanly proud of RigLod::Box stand-in
      * cubes so red visors stay steadily visible at any range or camera motion.
      */
-    void drawVisorGlows() const;
+    void drawVisorGlows(const geom::Frustum* frustum = nullptr) const;
 
     /**
      * Raycast along a robot headlight beam against solid world geometry
@@ -747,7 +750,7 @@ struct Game {
 
     /** Draw detailed additive volumetric jumpjet/dash plumes, Mach diamonds, kinetic rings,
      *  slipstream streaks, ground downwash rings, and exhaust particles (Pass 3). */
-    void drawThrusterEffects() const;
+    void drawThrusterEffects(const geom::Frustum* frustum = nullptr) const;
 
     /** Draw subtle first-person peripheral dash speed-lines & jumpjet thermal updraft streaks. */
     void drawFirstPersonMobilityOverlay() const;

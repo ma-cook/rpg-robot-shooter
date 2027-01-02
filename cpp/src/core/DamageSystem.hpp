@@ -120,6 +120,8 @@ struct Damageable {
 
     /** Set by world registration for entities whose destruction changes nav. */
     bool affectsNavigation = false;
+    /** Set for highway/bridge pieces whose loss modifies the elevated nav layer. */
+    bool affectsElevatedNavigation = false;
     /** True when Arena's static-geometry XZ grid supplies ray candidates. */
     bool raySpatiallyIndexed = false;
     /** True for transient debris chunks (skipped by AI raycasts & friendly-fire checks). */
@@ -128,6 +130,11 @@ struct Damageable {
     bool registered = false;
     /** True when the most recent applyDamage() call came from weapons fire. */
     bool lastDamageWasWeaponFire = false;
+    /** O(1) swap-and-pop slot indices inside DamageSystem vectors (-1 = not present). */
+    int32_t entitySlot = -1;
+    int32_t shieldedSlot = -1;
+    int32_t raycastSlot = -1;
+    int32_t raycastCombatSlot = -1;
 };
 
 class DamageSystem {
@@ -138,11 +145,9 @@ public:
      */
     void registerEntity(Damageable& entity);
 
-    /** Pre-reserve capacity in the registry hash set and entity vector. */
+    /** Pre-reserve capacity in the entity registry vector. */
     void reserveAdditional(size_t extraCount) {
-        const size_t target = entities_.size() + extraCount;
-        entities_.reserve(target);
-        registered_.reserve(target);
+        entities_.reserve(entities_.size() + extraCount);
     }
 
     /**
@@ -192,12 +197,14 @@ public:
 
     /** Registered entities in registration order (laser raycast targets). */
     [[nodiscard]] const std::vector<Damageable*>& entities() const { return entities_; }
-    /** Registered ray targets excluding static geometry indexed by Arena. */
-    [[nodiscard]] const std::vector<Damageable*>& raycastEntities() const;
-    /** Combat ray targets excluding both Arena geometry AND transient debris chunks. */
-    [[nodiscard]] const std::vector<Damageable*>& raycastCombatEntities() const;
+    /** Registered ray targets excluding static geometry indexed by Arena (maintained in O(1)). */
+    [[nodiscard]] const std::vector<Damageable*>& raycastEntities() const { return raycastEntities_; }
+    /** Combat ray targets excluding both Arena geometry AND transient debris chunks (O(1)). */
+    [[nodiscard]] const std::vector<Damageable*>& raycastCombatEntities() const {
+        return raycastCombatEntities_;
+    }
     void markRaySpatiallyIndexed(Damageable& entity);
-    /** World-space AABB of a destroyed navigation blocker for O(local) nav refresh. */
+    /** World-space AABB of a destroyed navigation blocker for O(local) nav/shadow refresh. */
     struct NavDirtyBox {
         Vector3 min{};
         Vector3 max{};
@@ -208,6 +215,17 @@ public:
     void notifyNavigationChanged() {
         ++navigationRevision_;
         navFullRebuildRequested_ = true;
+        shadowFullInvalidate_ = true;
+    }
+    void notifyNavigationDirtyBox(const Vector3& bMin, const Vector3& bMax,
+                                  bool affectsElevated = false) {
+        ++navigationRevision_;
+        navDirtyBoxes_.push_back(NavDirtyBox{bMin, bMax, affectsElevated});
+        if (shadowDirtyBoxes_.size() < 64u) {
+            shadowDirtyBoxes_.push_back(NavDirtyBox{bMin, bMax, affectsElevated});
+        } else {
+            shadowFullInvalidate_ = true;
+        }
     }
     void consumeNavDirtyBoxes(std::vector<NavDirtyBox>& out, bool& fullRebuildOut) {
         out.swap(navDirtyBoxes_);
@@ -215,17 +233,23 @@ public:
         fullRebuildOut = navFullRebuildRequested_;
         navFullRebuildRequested_ = false;
     }
+    void consumeShadowDirtyBoxes(std::vector<NavDirtyBox>& out, bool& fullInvalidateOut) {
+        out.swap(shadowDirtyBoxes_);
+        shadowDirtyBoxes_.clear();
+        fullInvalidateOut = shadowFullInvalidate_;
+        shadowFullInvalidate_ = false;
+    }
 
 private:
     std::vector<Damageable*> entities_;
     /** Only robots currently have shields; do not scan world pieces per frame. */
     std::vector<Damageable*> shieldedEntities_;
-    mutable std::vector<Damageable*> raycastEntities_;
-    mutable std::vector<Damageable*> raycastCombatEntities_;
-    mutable bool raycastEntitiesDirty_ = true;
-    std::unordered_set<const Damageable*> registered_;
+    std::vector<Damageable*> raycastEntities_;
+    std::vector<Damageable*> raycastCombatEntities_;
     std::vector<std::function<void(Damageable&)>> deathListeners_;
     uint64_t navigationRevision_ = 0;
     std::vector<NavDirtyBox> navDirtyBoxes_;
     bool navFullRebuildRequested_ = false;
+    std::vector<NavDirtyBox> shadowDirtyBoxes_;
+    bool shadowFullInvalidate_ = false;
 };

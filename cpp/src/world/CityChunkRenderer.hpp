@@ -15,6 +15,8 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
+#include <future>
 #include <vector>
 
 #include "common.hpp"
@@ -76,6 +78,9 @@ public:
     /** Free all GPU chunk VBOs cleanly before CloseWindow(). */
     void shutdown();
 
+    /** Release process-wide shared static quad EBO once before CloseWindow(). */
+    static void releaseProcessCache();
+
     /** Diagnostics for smoke tests & profiling. */
     [[nodiscard]] int chunkCount() const { return static_cast<int>(chunks_.size()); }
     [[nodiscard]] int lastDrawnChunks() const { return lastDrawnChunks_; }
@@ -104,6 +109,7 @@ private:
         float boundsRadius = 0.0f;
         std::vector<size_t> buildingIndices;
         bool hasAnyLightFixtures = false;
+        bool midUsesNear = false;  // true when no building in chunk has a simpler Mid-LOD shell
 
         mutable SurfaceSubMeshes nearMeshes;
         mutable SurfaceSubMeshes midLodMeshes;
@@ -115,8 +121,16 @@ private:
         mutable double lastDirtyTime = -10.0;
     };
 
-    static void uploadSplitBuffers(const BakedSurfaceBuffers& buf,
-                                   SurfaceSubMeshes& out);
+    struct PrewarmWork {
+        size_t chunkIdx = 0;
+        bool buildNear = false;
+        bool buildMid = false;
+        BakedSurfaceBuffers nearBuf;
+        BakedSurfaceBuffers midBuf;
+    };
+
+    static int uploadSplitBuffers(const BakedSurfaceBuffers& buf,
+                                  SurfaceSubMeshes& out);
     void reattachSettledInChunk(const Chunk& chunk,
                                 const std::vector<Building>& buildings,
                                 double now) const;
@@ -130,9 +144,16 @@ private:
     mutable std::vector<uint8_t> detached_;
     mutable std::vector<double> detachTime_;
     mutable std::vector<int> visibleScratch_;
+    mutable BakedSurfaceBuffers bakeScratch_;
     mutable int lastDrawnChunks_ = 0;
     mutable int lastMidLodChunks_ = 0;
     mutable int lastDetachedDrawn_ = 0;
     mutable int totalChunkBakes_ = 0;
     mutable size_t prewarmCursor_ = 0;
+    mutable size_t prewarmLaunched_ = 0;
+    mutable std::deque<std::future<PrewarmWork>> prewarmInFlight_;
+    mutable int prewarmUploadedVaos_ = 0;
+    mutable int prewarmMidSkipped_ = 0;
+    mutable double prewarmCpuWaitSec_ = 0.0;
+    mutable double prewarmGpuUploadSec_ = 0.0;
 };

@@ -53,6 +53,9 @@ public:
     void prewarmResources() const { ensurePortraitTextures(); }
     [[nodiscard]] bool portraitsReady() const { return portraitsAttempted_; }
 
+    /** Release process-wide cached loadout portrait textures once before CloseWindow(). */
+    static void releaseProcessCache();
+
     /** Toggle / query the [U] Mech Loadout overlay (field mode: weapons only). */
     void setOpen(bool open);
     [[nodiscard]] bool isOpen() const { return open_; }

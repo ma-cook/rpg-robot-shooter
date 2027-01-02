@@ -120,8 +120,9 @@ private:
     [[nodiscard]] bool walkableLine(const Vector3& a, const Vector3& b) const;
 
     void rebuildGrid();
-    /** Rasterize the highway deck/ramp surfaces into the elevated layer. */
-    void rebuildElevatedLayer();
+    /** Rasterize highway deck/ramp surfaces into the elevated layer (or only a local XZ rect). */
+    void rebuildElevatedLayer(const Vector3* dirtyMin = nullptr,
+                              const Vector3* dirtyMax = nullptr);
     void rebuildCoverPoints();
     void rebuildCoverIndex();
     /** Per-building cover sampling shared by the full and incremental paths. */
@@ -176,4 +177,5 @@ private:
     mutable uint32_t pathGeneration_ = 0;
     mutable std::vector<OpenNode> pathOpenHeap_;
     mutable std::vector<Vector3> pathRaw_;
+    std::vector<int> dirtyBuildingScratch_;
 };

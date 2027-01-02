@@ -90,6 +90,20 @@ constexpr float kJumpjetRowHeight = 24.0f;
 constexpr float kJumpjetTextOffsetY = 3.0f;
 constexpr float kJumpjetBarOffsetY = 15.0f;
 
+// Process-wide cache for match-invariant HUD shaders & XR3 portrait texture.
+struct HudProcessCache {
+    Shader minimapMask{};
+    bool minimapMaskLoaded = false;
+    Shader hitGlowShader{};
+    int hitGlowColorLoc = -1;
+    int hitGlowInvSizeLoc = -1;
+    int hitGlowTimeLoc = -1;
+    bool hitGlowLoaded = false;
+    Texture2D xr3Portrait{};
+    bool xr3PortraitAttempted = false;
+};
+HudProcessCache gHudCache;
+
 Color partFillColor(const PartVitals& vital) {
     if (vital.destroyed || vital.health <= 0.0f) return kPartDead;
     const float frac = vital.max > 0.0f ? vital.health / vital.max : 0.0f;
@@ -437,58 +451,79 @@ Vector2 HUD::mapWorldToMinimap(const Vector2& world, const Vector2& focus, float
                    kMinimapSize * 0.5f + mapY * kMinimapScale};
 }
 
+void HUD::releaseProcessCache() {
+    if (IsWindowReady()) {
+        if (gHudCache.minimapMask.id != 0) UnloadShader(gHudCache.minimapMask);
+        if (gHudCache.hitGlowShader.id != 0) UnloadShader(gHudCache.hitGlowShader);
+        if (gHudCache.xr3Portrait.id != 0) UnloadTexture(gHudCache.xr3Portrait);
+    }
+    gHudCache = HudProcessCache{};
+}
+
 void HUD::ensureMinimapResources() const {
     if (minimapResourcesLoaded_) return;
     minimapTarget_ = LoadRenderTexture(static_cast<int>(kMinimapSize),
                                        static_cast<int>(kMinimapSize));
-    minimapMask_ = LoadShaderFromMemory(nullptr, kMinimapMaskFs);
-    if (minimapMask_.id != 0) {
-        const float center[2] = {0.5f, 0.5f};
-        SetShaderValue(minimapMask_, GetShaderLocation(minimapMask_, "uCenter"),
-                       center, SHADER_UNIFORM_VEC2);
-        const float radius = (kMinimapSize * 0.5f - 2.0f) / kMinimapSize;
-        SetShaderValue(minimapMask_, GetShaderLocation(minimapMask_, "uRadius"),
-                       &radius, SHADER_UNIFORM_FLOAT);
+    if (!gHudCache.minimapMaskLoaded) {
+        gHudCache.minimapMask = LoadShaderFromMemory(nullptr, kMinimapMaskFs);
+        if (gHudCache.minimapMask.id != 0) {
+            const float center[2] = {0.5f, 0.5f};
+            SetShaderValue(gHudCache.minimapMask,
+                           GetShaderLocation(gHudCache.minimapMask, "uCenter"),
+                           center, SHADER_UNIFORM_VEC2);
+            const float radius = (kMinimapSize * 0.5f - 2.0f) / kMinimapSize;
+            SetShaderValue(gHudCache.minimapMask,
+                           GetShaderLocation(gHudCache.minimapMask, "uRadius"),
+                           &radius, SHADER_UNIFORM_FLOAT);
+        }
+        gHudCache.minimapMaskLoaded = true;
     }
+    minimapMask_ = gHudCache.minimapMask;
     minimapResourcesLoaded_ = true;
 }
 
 void HUD::unloadMinimapResources() {
     if (minimapResourcesLoaded_) {
-        UnloadRenderTexture(minimapTarget_);
-        if (minimapMask_.id != 0) UnloadShader(minimapMask_);
+        if (IsWindowReady() && minimapTarget_.id != 0) {
+            UnloadRenderTexture(minimapTarget_);
+        }
+        minimapTarget_ = RenderTexture{};
+        minimapMask_ = Shader{};
         minimapResourcesLoaded_ = false;
     }
-    if (hitGlowLoaded_) {
-        if (hitGlowShader_.id != 0) UnloadShader(hitGlowShader_);
-        hitGlowShader_ = Shader{};
-        hitGlowLoaded_ = false;
-    }
-    if (xr3PortraitTex_.id != 0) {
-        UnloadTexture(xr3PortraitTex_);
-        xr3PortraitTex_ = Texture2D{};
-    }
+    // Shared shaders & XR3 portrait remain resident in gHudCache across matches.
+    hitGlowShader_ = Shader{};
+    hitGlowColorLoc_ = -1;
+    hitGlowInvSizeLoc_ = -1;
+    hitGlowTimeLoc_ = -1;
+    hitGlowLoaded_ = false;
+    xr3PortraitTex_ = Texture2D{};
     xr3PortraitAttempted_ = false;
 }
 
 void HUD::ensureXr3PortraitLoaded() const {
     if (xr3PortraitAttempted_) return;
     xr3PortraitAttempted_ = true;
-    const char* filenames[2] = {"xr3_portrait.png", "xr3_portrait.jpg"};
-    const char* prefixes[3] = {"assets/ui/", "../assets/ui/", "cpp/assets/ui/"};
-    char path[256];
-    for (const char* file : filenames) {
-        for (const char* prefix : prefixes) {
-            std::snprintf(path, sizeof(path), "%s%s", prefix, file);
-            if (!FileExists(path)) continue;
-            Texture2D tex = LoadTexture(path);
-            if (tex.id != 0) {
-                SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
-                xr3PortraitTex_ = tex;
-                return;
+    if (!gHudCache.xr3PortraitAttempted) {
+        gHudCache.xr3PortraitAttempted = true;
+        const char* filenames[2] = {"xr3_portrait.png", "xr3_portrait.jpg"};
+        const char* prefixes[3] = {"assets/ui/", "../assets/ui/", "cpp/assets/ui/"};
+        char path[256];
+        for (const char* file : filenames) {
+            for (const char* prefix : prefixes) {
+                std::snprintf(path, sizeof(path), "%s%s", prefix, file);
+                if (!FileExists(path)) continue;
+                Texture2D tex = LoadTexture(path);
+                if (tex.id != 0) {
+                    SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+                    gHudCache.xr3Portrait = tex;
+                    break;
+                }
             }
+            if (gHudCache.xr3Portrait.id != 0) break;
         }
     }
+    xr3PortraitTex_ = gHudCache.xr3Portrait;
 }
 
 void HUD::drawCommsDialogue() const {
@@ -512,28 +547,36 @@ void HUD::drawCommsDialogue() const {
     constexpr int kTextFontSize = 14;
     constexpr int kLineStep = kTextFontSize + 6;
 
-    // Pre-wrap XR3 dialogue text so the card height expands cleanly for longer lines.
-    std::vector<std::string> wrappedLines;
-    if (commsDialogue_.robotText != nullptr && commsDialogue_.robotText[0] != '\0') {
-        const int maxLineW = static_cast<int>(kTextColW - 6.0f);
-        std::string cur;
-        const char* p = commsDialogue_.robotText;
-        while (*p != '\0') {
-            while (*p == ' ') ++p;
-            if (*p == '\0') break;
-            const char* start = p;
-            while (*p != '\0' && *p != ' ') ++p;
-            std::string word(start, static_cast<size_t>(p - start));
-            std::string cand = cur.empty() ? word : (cur + " " + word);
-            if (!cur.empty() && MeasureText(cand.c_str(), kTextFontSize) > maxLineW) {
-                wrappedLines.push_back(cur);
-                cur = std::move(word);
-            } else {
-                cur = std::move(cand);
+    // Cache wrapped XR3 dialogue lines so we don't allocate/MeasureText every frame.
+    static std::string sCachedCommsText;
+    static std::vector<std::string> sCachedWrappedLines;
+    const char* curText =
+        (commsDialogue_.robotText != nullptr) ? commsDialogue_.robotText : "";
+    if (sCachedCommsText != curText) {
+        sCachedCommsText = curText;
+        sCachedWrappedLines.clear();
+        if (curText[0] != '\0') {
+            const int maxLineW = static_cast<int>(kTextColW - 6.0f);
+            std::string cur;
+            const char* p = curText;
+            while (*p != '\0') {
+                while (*p == ' ') ++p;
+                if (*p == '\0') break;
+                const char* start = p;
+                while (*p != '\0' && *p != ' ') ++p;
+                std::string word(start, static_cast<size_t>(p - start));
+                std::string cand = cur.empty() ? word : (cur + " " + word);
+                if (!cur.empty() && MeasureText(cand.c_str(), kTextFontSize) > maxLineW) {
+                    sCachedWrappedLines.push_back(cur);
+                    cur = std::move(word);
+                } else {
+                    cur = std::move(cand);
+                }
             }
+            if (!cur.empty()) sCachedWrappedLines.push_back(std::move(cur));
         }
-        if (!cur.empty()) wrappedLines.push_back(std::move(cur));
     }
+    const auto& wrappedLines = sCachedWrappedLines;
     const float textBlockH = wrappedLines.empty()
         ? 0.0f
         : (4.0f + static_cast<float>(wrappedLines.size()) * static_cast<float>(kLineStep));
@@ -628,12 +671,22 @@ void HUD::drawCommsDialogue() const {
 
 void HUD::ensureHitGlowResources() const {
     if (hitGlowLoaded_) return;
-    hitGlowShader_ = LoadShaderFromMemory(nullptr, kHitEdgeGlowFs);
-    if (hitGlowShader_.id != 0) {
-        hitGlowColorLoc_ = GetShaderLocation(hitGlowShader_, "uGlowColor");
-        hitGlowInvSizeLoc_ = GetShaderLocation(hitGlowShader_, "uInvScreenSize");
-        hitGlowTimeLoc_ = GetShaderLocation(hitGlowShader_, "uTime");
+    if (!gHudCache.hitGlowLoaded) {
+        gHudCache.hitGlowShader = LoadShaderFromMemory(nullptr, kHitEdgeGlowFs);
+        if (gHudCache.hitGlowShader.id != 0) {
+            gHudCache.hitGlowColorLoc =
+                GetShaderLocation(gHudCache.hitGlowShader, "uGlowColor");
+            gHudCache.hitGlowInvSizeLoc =
+                GetShaderLocation(gHudCache.hitGlowShader, "uInvScreenSize");
+            gHudCache.hitGlowTimeLoc =
+                GetShaderLocation(gHudCache.hitGlowShader, "uTime");
+        }
+        gHudCache.hitGlowLoaded = true;
     }
+    hitGlowShader_ = gHudCache.hitGlowShader;
+    hitGlowColorLoc_ = gHudCache.hitGlowColorLoc;
+    hitGlowInvSizeLoc_ = gHudCache.hitGlowInvSizeLoc;
+    hitGlowTimeLoc_ = gHudCache.hitGlowTimeLoc;
     hitGlowLoaded_ = true;
 }
 
@@ -683,12 +736,13 @@ void HUD::drawHitEdgeGlow() const {
     }
 }
 
-void HUD::drawMinimap() {
+void HUD::prepareMinimapTarget() {
     ensureMinimapResources();
     const Vector2 disc{kMinimapSize * 0.5f, kMinimapSize * 0.5f};
 
     // Throttle offscreen minimap FBO re-renders to <= 14 Hz (or immediate on
-    // first draw / layout change) to eliminate mid-HUD FBO pipeline stalls.
+    // first draw / layout change), executed BEFORE main 3D/HUD rendering so
+    // HUD::drawMinimap() never causes mid-HUD FBO pipeline stalls!
     const double now = GetTime();
     const double elapsed = now - minimapLastRenderTime_;
     const float movedSq =
@@ -701,59 +755,64 @@ void HUD::drawMinimap() {
         (elapsed >= 0.072 && (movedSq > 0.12f || turned > 0.025f || blipDelta)) ||
         (!minimapBlips_.empty() && elapsed >= 0.12);
 
-    if (needsRedraw) {
-        minimapDirty_ = false;
-        minimapLastRenderTime_ = now;
-        minimapLastFocus_ = minimapFocus_;
-        minimapLastYaw_ = minimapYaw_;
-        minimapLastBlipCount_ = minimapBlips_.size();
+    if (!needsRedraw) return;
 
-        const float focusX = minimapFocus_.x;
-        const float focusZ = minimapFocus_.z;
-        const float s = std::sin(minimapYaw_);
-        const float c = std::cos(minimapYaw_);
-        const float rotDeg = minimapYaw_ * RAD2DEG;
-        const float halfDisc = kMinimapSize * 0.5f;
+    minimapDirty_ = false;
+    minimapLastRenderTime_ = now;
+    minimapLastFocus_ = minimapFocus_;
+    minimapLastYaw_ = minimapYaw_;
+    minimapLastBlipCount_ = minimapBlips_.size();
 
-        BeginTextureMode(minimapTarget_);
-        ClearBackground(BLANK);
-        DrawCircleV(disc, halfDisc - 1.0f, kMinimapBg);
+    const float focusX = minimapFocus_.x;
+    const float focusZ = minimapFocus_.z;
+    const float s = std::sin(minimapYaw_);
+    const float c = std::cos(minimapYaw_);
+    const float rotDeg = minimapYaw_ * RAD2DEG;
+    const float halfDisc = kMinimapSize * 0.5f;
 
-        // World features: squared-distance pre-cull in world space skips
-        // distant city buildings before sin/cos rotation and DrawRectanglePro.
-        for (const MinimapRect& rect : minimapWorld_) {
-            const float relX = rect.center.x - focusX;
-            const float relZ = rect.center.y - focusZ;
-            const float worldPad = HUD::kMinimapRange + std::max(rect.half.x, rect.half.y) * 1.45f;
-            if (relX * relX + relZ * relZ > worldPad * worldPad) continue;
+    BeginTextureMode(minimapTarget_);
+    ClearBackground(BLANK);
+    DrawCircleV(disc, halfDisc - 1.0f, kMinimapBg);
 
-            const float mapX = -relX * c + relZ * s;
-            const float mapY = -(relX * s + relZ * c);
-            const Vector2 p{halfDisc + mapX * kMinimapScale,
-                            halfDisc + mapY * kMinimapScale};
-            const float w = rect.half.x * 2.0f * kMinimapScale;
-            const float h = rect.half.y * 2.0f * kMinimapScale;
-            DrawRectanglePro(Rectangle{p.x, p.y, w, h}, Vector2{w * 0.5f, h * 0.5f},
-                             rotDeg, kMinimapBuilding);
-        }
+    // World features: squared-distance pre-cull in world space skips
+    // distant city buildings before sin/cos rotation and DrawRectanglePro.
+    for (const MinimapRect& rect : minimapWorld_) {
+        const float relX = rect.center.x - focusX;
+        const float relZ = rect.center.y - focusZ;
+        const float worldPad = HUD::kMinimapRange + std::max(rect.half.x, rect.half.y) * 1.45f;
+        if (relX * relX + relZ * relZ > worldPad * worldPad) continue;
 
-        // Moving-robot blips.
-        const float blipMaxDistSq = (halfDisc - 6.0f) * (halfDisc - 6.0f);
-        for (const MinimapBlip& blip : minimapBlips_) {
-            const float relX = blip.pos.x - focusX;
-            const float relZ = blip.pos.y - focusZ;
-            const float mapX = (-relX * c + relZ * s) * kMinimapScale;
-            const float mapY = (-(relX * s + relZ * c)) * kMinimapScale;
-            if (mapX * mapX + mapY * mapY > blipMaxDistSq) continue;
-            DrawCircleV(Vector2{halfDisc + mapX, halfDisc + mapY}, 4.5f,
-                        blip.ally ? kMinimapAlly : kMinimapEnemy);
-        }
-
-        // Player wedge at the center, always pointing up.
-        DrawTriangle(Vector2{disc.x, disc.y - 8.0f}, Vector2{disc.x - 5.5f, disc.y + 5.0f},
-                     Vector2{disc.x + 5.5f, disc.y + 5.0f}, kMinimapSelf);
-        EndTextureMode();
+        const float mapX = -relX * c + relZ * s;
+        const float mapY = -(relX * s + relZ * c);
+        const Vector2 p{halfDisc + mapX * kMinimapScale,
+                        halfDisc + mapY * kMinimapScale};
+        const float w = rect.half.x * 2.0f * kMinimapScale;
+        const float h = rect.half.y * 2.0f * kMinimapScale;
+        DrawRectanglePro(Rectangle{p.x, p.y, w, h}, Vector2{w * 0.5f, h * 0.5f},
+                         rotDeg, kMinimapBuilding);
     }
+
+    // Moving-robot blips.
+    const float blipMaxDistSq = (halfDisc - 6.0f) * (halfDisc - 6.0f);
+    for (const MinimapBlip& blip : minimapBlips_) {
+        const float relX = blip.pos.x - focusX;
+        const float relZ = blip.pos.y - focusZ;
+        const float mapX = (-relX * c + relZ * s) * kMinimapScale;
+        const float mapY = (-(relX * s + relZ * c)) * kMinimapScale;
+        if (mapX * mapX + mapY * mapY > blipMaxDistSq) continue;
+        DrawCircleV(Vector2{halfDisc + mapX, halfDisc + mapY}, 4.5f,
+                    blip.ally ? kMinimapAlly : kMinimapEnemy);
+    }
+
+    // Player wedge at the center, always pointing up.
+    DrawTriangle(Vector2{disc.x, disc.y - 8.0f}, Vector2{disc.x - 5.5f, disc.y + 5.0f},
+                 Vector2{disc.x + 5.5f, disc.y + 5.0f}, kMinimapSelf);
+    EndTextureMode();
+}
+
+void HUD::drawMinimap() {
+    prepareMinimapTarget();
+    const Vector2 disc{kMinimapSize * 0.5f, kMinimapSize * 0.5f};
 
     // Circular mask blit + ring border.
     const Vector2 origin{kMinimapMargin, kMinimapMargin};

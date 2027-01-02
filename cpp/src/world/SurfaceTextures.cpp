@@ -999,37 +999,26 @@ PreparedTextures prepareAllTexturesParallel() {
         {SurfaceKind::IndustrialWall,  "industrial_wall_diff.jpg",  "industrial_wall_nor.jpg"},
     };
 
-    // Fan out heavy procedural generators and JPEG decodes/resizes across 4
-    // parallel tasks to saturate all CPU cores cleanly.
+    // Fan out ALL heavy procedural generators & JPG decodes across balanced
+    // independent parallel tasks (eliminating the 3x serial straggler thread
+    // that previously ran floor + wall + emissive sequentially on 1 core!).
     auto fRobot = std::async(std::launch::async, []() {
         return buildRobotMetalCpu();
     });
-    auto fWeaponAndTrim = std::async(std::launch::async, []() {
-        std::pair<CpuTexturePair, CpuTexturePair> res;
-        res.first = buildWeaponMetalCpu();
-        Image td = loadBundledImageCpu("facade_trim_diff.jpg");
-        Image tn = loadBundledImageCpu("facade_trim_nor.jpg");
-        if (td.data == nullptr || tn.data == nullptr) {
-            if (td.data != nullptr) UnloadImage(td);
-            if (tn.data != nullptr) UnloadImage(tn);
-            res.second = buildFacadeTrimCpu();
-        } else {
-            UnloadImage(td);
-            UnloadImage(tn);
-        }
-        return res;
+    auto fWeapon = std::async(std::launch::async, []() {
+        return buildWeaponMetalCpu();
     });
-    auto fIndustrial = std::async(std::launch::async, []() {
-        struct IndOut {
-            CpuTexturePair floorPair;
-            CpuTexturePair wallPair;
-            CpuRgbaImage emissivePanel;
-        };
-        IndOut res;
-        res.floorPair = buildIndustrialFloorCpu();
-        res.wallPair = buildIndustrialWallCpu();
-        res.emissivePanel = buildEmissivePanelCpu();
-        return res;
+    auto fFacadeTrim = std::async(std::launch::async, []() {
+        return buildFacadeTrimCpu();
+    });
+    auto fIndFloor = std::async(std::launch::async, []() {
+        return buildIndustrialFloorCpu();
+    });
+    auto fIndWall = std::async(std::launch::async, []() {
+        return buildIndustrialWallCpu();
+    });
+    auto fEmissive = std::async(std::launch::async, []() {
+        return buildEmissivePanelCpu();
     });
     auto fJpgBatchA = std::async(std::launch::async, []() {
         std::array<std::pair<Image, Image>, 3> imgs{};
@@ -1066,13 +1055,11 @@ PreparedTextures prepareAllTexturesParallel() {
     }
 
     out.robotMetal = fRobot.get();
-    auto wt = fWeaponAndTrim.get();
-    out.weaponMetal = std::move(wt.first);
-    out.facadeTrim = std::move(wt.second);
-    auto ind = fIndustrial.get();
-    out.industrialFloor = std::move(ind.floorPair);
-    out.industrialWall = std::move(ind.wallPair);
-    out.emissivePanel = std::move(ind.emissivePanel);
+    out.weaponMetal = fWeapon.get();
+    out.facadeTrim = fFacadeTrim.get();
+    out.industrialFloor = fIndFloor.get();
+    out.industrialWall = fIndWall.get();
+    out.emissivePanel = fEmissive.get();
     return out;
 }
 }  // namespace

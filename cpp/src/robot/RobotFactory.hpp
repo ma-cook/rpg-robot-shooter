@@ -621,6 +621,20 @@ public:
     explicit RobotRig(const RobotBuild& build = standardBuild());
     ~RobotRig();
 
+    /** Ensure shared GPU limb/weapon meshes for the current class & palette are resident. */
+    void prewarmMeshes() const;
+
+    /** Release process-wide cached SharedMeshes once before CloseWindow(). */
+    static void releaseProcessCache();
+
+    /**
+     * Lift FastLimbDrawer state (shader, view/proj matrices, texture slot,
+     * vertex-color mode) across an entire pass of articulated robots so GL
+     * state binds ONCE per frame instead of once per robot.
+     */
+    static void beginFastBatch(const Shader& shader);
+    static void endFastBatch();
+
     /** The skeleton/stat profile this rig was built from. */
     [[nodiscard]] const RobotBuild& build() const { return build_; }
     /** Height of the shoulder pivots above the origin (aim-pitch reference). */
@@ -1153,6 +1167,8 @@ private:
      * ~1,700 duplicate VBOs in large matches and merging rigid sub-details
      * onto their parent bone meshes.
      */
+    void ensureMeshes() const;
+
     struct SharedMeshes;
-    std::shared_ptr<SharedMeshes> meshes_;
+    mutable std::shared_ptr<SharedMeshes> meshes_;
 };

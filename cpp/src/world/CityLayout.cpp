@@ -754,20 +754,78 @@ bool buildingOverlapsHighway(const BuildingSpec& spec, const HighwaySpec& highwa
     const float deckClearSq = deckClear * deckClear;
 
     const int samples = std::max(96, highway.segmentCount * 2);
-    const float step = 2.0f * PI / static_cast<float>(samples);
     const float cx = highway.center.x;
     const float cz = highway.center.z;
     const float rx = highway.radiusX;
     const float rz = highway.radiusZ;
 
-    // 1. Check elliptical overhead 4-lane deck corridor.
-    for (int i = 0; i < samples; ++i) {
-        const float theta = step * static_cast<float>(i);
-        const float hx = cx + rx * std::cos(theta);
-        const float hz = cz + rz * std::sin(theta);
-        const float dx = spec.position.x - hx;
-        const float dz = spec.position.z - hz;
-        if (dx * dx + dz * dz < deckClearSq) return true;
+    // Cache precomputed ellipse & ramp sample points per unique HighwaySpec
+    // (eliminates ~9M redundant cos/sin/sqrt evaluations during layout generation!).
+    struct HighwaySampleCache {
+        float cx = 0.0f, cz = 0.0f, rx = 0.0f, rz = 0.0f;
+        int samples = 0;
+        size_t rampCount = 0;
+        std::vector<Vector2> ellipsePts;
+        struct RampPts {
+            float halfWidth = 0.0f;
+            float minX = 0.0f, maxX = 0.0f, minZ = 0.0f, maxZ = 0.0f;
+            std::vector<Vector2> pts;
+        };
+        std::vector<RampPts> ramps;
+    };
+    static thread_local HighwaySampleCache sCache;
+    if (sCache.samples != samples || sCache.cx != cx || sCache.cz != cz ||
+        sCache.rx != rx || sCache.rz != rz ||
+        sCache.rampCount != highway.ramps.size()) {
+        sCache.cx = cx;
+        sCache.cz = cz;
+        sCache.rx = rx;
+        sCache.rz = rz;
+        sCache.samples = samples;
+        sCache.rampCount = highway.ramps.size();
+        sCache.ellipsePts.resize(static_cast<size_t>(samples));
+        const float step = 2.0f * PI / static_cast<float>(samples);
+        for (int i = 0; i < samples; ++i) {
+            const float theta = step * static_cast<float>(i);
+            sCache.ellipsePts[static_cast<size_t>(i)] =
+                Vector2{cx + rx * std::cos(theta), cz + rz * std::sin(theta)};
+        }
+        sCache.ramps.clear();
+        sCache.ramps.reserve(highway.ramps.size());
+        for (const HighwayRampSpec& ramp : highway.ramps) {
+            HighwaySampleCache::RampPts rp;
+            rp.halfWidth = ramp.width * 0.5f;
+            rp.minX = 1e30f; rp.maxX = -1e30f;
+            rp.minZ = 1e30f; rp.maxZ = -1e30f;
+            const int steps = std::max(10, ramp.segments);
+            rp.pts.reserve(static_cast<size_t>(steps + 1));
+            for (int k = 0; k <= steps; ++k) {
+                const float t = static_cast<float>(k) / static_cast<float>(steps);
+                const HighwayRampPoint pt = sampleHighwayRamp(highway, ramp, t);
+                rp.pts.push_back(Vector2{pt.x, pt.z});
+                rp.minX = std::min(rp.minX, pt.x);
+                rp.maxX = std::max(rp.maxX, pt.x);
+                rp.minZ = std::min(rp.minZ, pt.z);
+                rp.maxZ = std::max(rp.maxZ, pt.z);
+            }
+            sCache.ramps.push_back(std::move(rp));
+        }
+    }
+
+    // 1. Check elliptical overhead 4-lane deck corridor (with analytical ellipse-band fast reject!).
+    const float minAxis = std::max(1.0f, std::min(rx, rz));
+    const float normX = (spec.position.x - cx) / std::max(1.0f, rx);
+    const float normZ = (spec.position.z - cz) / std::max(1.0f, rz);
+    const float normDistSq = normX * normX + normZ * normZ;
+    const float bandPad = (deckClear + 8.0f) / minAxis;
+    const float bandLo = std::max(0.0f, 1.0f - bandPad);
+    const float bandHi = 1.0f + bandPad;
+    if (normDistSq >= bandLo * bandLo && normDistSq <= bandHi * bandHi) {
+        for (const Vector2& hp : sCache.ellipsePts) {
+            const float dx = spec.position.x - hp.x;
+            const float dz = spec.position.z - hp.y;
+            if (dx * dx + dz * dz < deckClearSq) return true;
+        }
     }
 
     // 1b. Check East-West central highway cross-branch corridor along z = cz.
@@ -801,16 +859,17 @@ bool buildingOverlapsHighway(const BuildingSpec& spec, const HighwaySpec& highwa
         if (dx * dx + dz * dz < clear * clear) return true;
     }
 
-    // 2. Check all curved on/off ramp arcs.
-    for (const HighwayRampSpec& ramp : highway.ramps) {
-        const float rampClear = ramp.width * 0.5f + bRad + margin;
+    // 2. Check all curved on/off ramp arcs using cached AABBs + sample tables.
+    for (const auto& rp : sCache.ramps) {
+        const float rampClear = rp.halfWidth + bRad + margin;
+        if (spec.position.x + rampClear < rp.minX || spec.position.x - rampClear > rp.maxX ||
+            spec.position.z + rampClear < rp.minZ || spec.position.z - rampClear > rp.maxZ) {
+            continue;
+        }
         const float rampClearSq = rampClear * rampClear;
-        const int steps = std::max(10, ramp.segments);
-        for (int k = 0; k <= steps; ++k) {
-            const float t = static_cast<float>(k) / static_cast<float>(steps);
-            const HighwayRampPoint pt = sampleHighwayRamp(highway, ramp, t);
+        for (const Vector2& pt : rp.pts) {
             const float dx = spec.position.x - pt.x;
-            const float dz = spec.position.z - pt.z;
+            const float dz = spec.position.z - pt.y;
             if (dx * dx + dz * dz < rampClearSq) return true;
         }
     }

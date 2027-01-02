@@ -67,8 +67,13 @@ constexpr unsigned int kGlTextureMinFilter = 0x2801u;
 constexpr unsigned int kGlTextureMagFilter = 0x2800u;
 constexpr unsigned int kGlTextureWrapS = 0x2802u;
 constexpr unsigned int kGlTextureWrapT = 0x2803u;
+constexpr unsigned int kGlTextureCompareMode = 0x884Cu;
+constexpr unsigned int kGlTextureCompareFunc = 0x884Du;
+constexpr int kGlCompareRefToTexture = 0x884E;
 constexpr int kGlNearest = 0x2600;
+constexpr int kGlLinear = 0x2601;
 constexpr int kGlClampToEdge = 0x812F;
+constexpr unsigned int kGlUnsignedShort = 0x1403u;
 constexpr unsigned int kGlNone = 0u;
 constexpr unsigned int kGlFramebuffer = 0x8D40u;
 constexpr unsigned int kGlDepthAttachment = 0x8D00u;
@@ -127,10 +132,19 @@ using PFN_glGenVertexArrays = void (__stdcall*)(int n, unsigned int* arrays);
 using PFN_glDeleteVertexArrays = void (__stdcall*)(int n, const unsigned int* arrays);
 using PFN_glBindVertexArray = void (__stdcall*)(unsigned int array);
 using PFN_glEnableVertexAttribArray = void (__stdcall*)(unsigned int index);
+using PFN_glDisableVertexAttribArray = void (__stdcall*)(unsigned int index);
 using PFN_glVertexAttribPointer = void (__stdcall*)(unsigned int index, int size,
                                                     unsigned int type,
                                                     unsigned char normalized,
                                                     int stride, const void* pointer);
+using PFN_glVertexAttribDivisor = void (__stdcall*)(unsigned int index,
+                                                    unsigned int divisor);
+using PFN_glDrawArraysInstanced = void (__stdcall*)(unsigned int mode, int first,
+                                                    int count, int instancecount);
+using PFN_glDrawElementsInstanced = void (__stdcall*)(unsigned int mode, int count,
+                                                      unsigned int type,
+                                                      const void* indices,
+                                                      int instancecount);
 
 PFN_glGenBuffers pglGenBuffers = nullptr;
 PFN_glDeleteBuffers pglDeleteBuffers = nullptr;
@@ -150,7 +164,11 @@ PFN_glGenVertexArrays pglGenVertexArrays = nullptr;
 PFN_glDeleteVertexArrays pglDeleteVertexArrays = nullptr;
 PFN_glBindVertexArray pglBindVertexArray = nullptr;
 PFN_glEnableVertexAttribArray pglEnableVertexAttribArray = nullptr;
+PFN_glDisableVertexAttribArray pglDisableVertexAttribArray = nullptr;
 PFN_glVertexAttribPointer pglVertexAttribPointer = nullptr;
+PFN_glVertexAttribDivisor pglVertexAttribDivisor = nullptr;
+PFN_glDrawArraysInstanced pglDrawArraysInstanced = nullptr;
+PFN_glDrawElementsInstanced pglDrawElementsInstanced = nullptr;
 
 /** Resolve the core GL 3.3 entry points once (init() runs with the context
  *  current; wglGetProcAddress pointers remain valid for the process). */
@@ -192,8 +210,16 @@ void resolveLightGlProcs() {
         wglGetProcAddress("glBindVertexArray"));
     pglEnableVertexAttribArray = reinterpret_cast<PFN_glEnableVertexAttribArray>(
         wglGetProcAddress("glEnableVertexAttribArray"));
+    pglDisableVertexAttribArray = reinterpret_cast<PFN_glDisableVertexAttribArray>(
+        wglGetProcAddress("glDisableVertexAttribArray"));
     pglVertexAttribPointer = reinterpret_cast<PFN_glVertexAttribPointer>(
         wglGetProcAddress("glVertexAttribPointer"));
+    pglVertexAttribDivisor = reinterpret_cast<PFN_glVertexAttribDivisor>(
+        wglGetProcAddress("glVertexAttribDivisor"));
+    pglDrawArraysInstanced = reinterpret_cast<PFN_glDrawArraysInstanced>(
+        wglGetProcAddress("glDrawArraysInstanced"));
+    pglDrawElementsInstanced = reinterpret_cast<PFN_glDrawElementsInstanced>(
+        wglGetProcAddress("glDrawElementsInstanced"));
 }
 
 uint32_t hash32(uint32_t x) {
@@ -277,6 +303,10 @@ LightingSystem::~LightingSystem() {
     if (shadowDynVbo_ != 0) {
         pglDeleteBuffers(1, &shadowDynVbo_);
         shadowDynVbo_ = 0;
+    }
+    if (instancedVbo_ != 0) {
+        pglDeleteBuffers(1, &instancedVbo_);
+        instancedVbo_ = 0;
     }
     if (shadowDynVao_ != 0 && pglDeleteVertexArrays != nullptr) {
         pglDeleteVertexArrays(1, &shadowDynVao_);
@@ -514,8 +544,11 @@ void LightingSystem::init() {
             glTexImage2D(kGlTexture2D, 0, static_cast<int>(kGlDepthComponent24),
                          kSpotShadowAtlasSize, kSpotShadowAtlasSize, 0,
                          kGlDepthComponent, kGlUnsignedInt, nullptr);
-            glTexParameteri(kGlTexture2D, kGlTextureMinFilter, kGlNearest);
-            glTexParameteri(kGlTexture2D, kGlTextureMagFilter, kGlNearest);
+            // Hardware 2x2 PCF comparison sampling (sampler2DShadow in lighting.fs).
+            glTexParameteri(kGlTexture2D, kGlTextureMinFilter, kGlLinear);
+            glTexParameteri(kGlTexture2D, kGlTextureMagFilter, kGlLinear);
+            glTexParameteri(kGlTexture2D, kGlTextureCompareMode, kGlCompareRefToTexture);
+            glTexParameteri(kGlTexture2D, kGlTextureCompareFunc, static_cast<int>(kGlLequal));
             glTexParameteri(kGlTexture2D, kGlTextureWrapS, kGlClampToEdge);
             glTexParameteri(kGlTexture2D, kGlTextureWrapT, kGlClampToEdge);
             glBindTexture(kGlTexture2D, 0);
@@ -601,11 +634,16 @@ void LightingSystem::init() {
             const int instTransformLoc =
                 GetShaderLocationAttrib(instancedShader_, "instanceTransform");
             if (instTransformLoc != -1) {
+                instTransformLoc_ = instTransformLoc;
                 instancedShader_.locs[SHADER_LOC_MATRIX_MODEL] = instTransformLoc;
-                instancedShader_.locs[SHADER_LOC_MATRIX_VIEW] =
-                    GetShaderLocation(instancedShader_, "matView");
-                instancedShader_.locs[SHADER_LOC_MATRIX_PROJECTION] =
-                    GetShaderLocation(instancedShader_, "matProjection");
+                instMatViewLoc_ = GetShaderLocation(instancedShader_, "matView");
+                instMatProjLoc_ = GetShaderLocation(instancedShader_, "matProjection");
+                instColDiffuseLoc_ = GetShaderLocation(instancedShader_, "colDiffuse");
+                instancedShader_.locs[SHADER_LOC_MATRIX_VIEW] = instMatViewLoc_;
+                instancedShader_.locs[SHADER_LOC_MATRIX_PROJECTION] = instMatProjLoc_;
+                if (instancedVbo_ == 0 && pglGenBuffers != nullptr) {
+                    pglGenBuffers(1, &instancedVbo_);
+                }
                 instViewPosLoc_ = GetShaderLocation(instancedShader_, "viewPos");
                 instNumLightsLoc_ = GetShaderLocation(instancedShader_, "numPointLights");
                 instUseVertexColorLoc_ = GetShaderLocation(instancedShader_, "useVertexColor");
@@ -791,10 +829,14 @@ void LightingSystem::cacheUniformLocations() {
 int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
                                          const geom::Frustum* camFrustum,
                                          bool skipOutdoorLights,
-                                         uint64_t worldRevision) const {
+                                         uint64_t worldRevision,
+                                         const DirtyBounds* dirtyBounds,
+                                         int dirtyBoundsCount,
+                                         bool forceAllDirty) const {
     activeSpotShadowCount_ = 0;
     lastRenderedShadowSlots_ = 0;
     shadowPassActive_ = false;
+    activeShadowSlotRadius_ = kFogEnd;
     for (int s = 0; s < kMaxSpotShadows; ++s) {
         spotShadowNeedsRender_[s] = false;
         spotShadowSlots_[s].lightId = -1;
@@ -802,11 +844,33 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
     if (!ready_ || !spotShadowReady_ || spotShadowFbo_ == 0 || !depthOnlyReady_) return 0;
 
     ++shadowFrameCounter_;
-    const bool worldChanged = (worldRevision != lastShadowWorldRevision_);
+    const bool revChanged = (worldRevision != lastShadowWorldRevision_);
     lastShadowWorldRevision_ = worldRevision;
-    if (worldChanged) {
+    // Mark only affected tiles dirty (KEEP valid = true so cached shadow maps
+    // stay usable while AI slots refresh smoothly within the 2-tile/frame cap
+    // instead of triggering a 9-tile synchronous frame spike!).
+    if (forceAllDirty || (revChanged && dirtyBounds == nullptr && dirtyBoundsCount == 0)) {
         for (int s = 0; s < kMaxSpotShadows; ++s) {
-            cachedShadowTiles_[s].valid = false;
+            if (cachedShadowTiles_[s].valid) cachedShadowTiles_[s].dirty = true;
+        }
+    } else if (dirtyBounds != nullptr && dirtyBoundsCount > 0) {
+        for (int s = 0; s < kMaxSpotShadows; ++s) {
+            if (!cachedShadowTiles_[s].valid) continue;
+            const CachedShadowTile& tile = cachedShadowTiles_[s];
+            const Vector3 coneC = Vector3Add(
+                tile.origin, Vector3Scale(tile.direction, tile.radius * 0.5f));
+            const float coneR = tile.radius * 0.58f + 4.0f;
+            for (int d = 0; d < dirtyBoundsCount; ++d) {
+                const DirtyBounds& db = dirtyBounds[d];
+                const Vector3 clamped{
+                    std::clamp(coneC.x, db.min.x, db.max.x),
+                    std::clamp(coneC.y, db.min.y, db.max.y),
+                    std::clamp(coneC.z, db.min.z, db.max.z)};
+                if (Vector3DistanceSqr(coneC, clamped) <= coneR * coneR) {
+                    cachedShadowTiles_[s].dirty = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -914,17 +978,19 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
         const uint64_t age =
             sameLight ? (shadowFrameCounter_ - prev.lastRenderFrame) : 999u;
 
-        // Player / very close headlights refresh at full 60 Hz whenever moved/aimed.
+        // Player / very close headlights refresh at full 60 Hz whenever moved/aimed/dirty.
         const bool isHighPriority = (sc.distToCam <= 24.0f);
         bool renderNow = false;
         if (!sameLight || radDelta > 0.25f) {
             renderNow = true;
         } else if (isHighPriority) {
-            renderNow = (posDeltaSq > 0.04f * 0.04f) || (dirDot < 0.99985f);
+            renderNow = prev.dirty || (posDeltaSq > 0.04f * 0.04f) || (dirDot < 0.99985f);
         } else {
-            const bool aiMoved = (posDeltaSq > 0.35f * 0.35f) || (dirDot < 0.9965f) || (age >= 10u);
+            const bool aiMoved =
+                prev.dirty || (posDeltaSq > 0.35f * 0.35f) || (dirDot < 0.9965f) || (age >= 10u);
             if (aiMoved) {
-                aiDirty[aiDirtyCount++] = StaggerCandidate{s, age, sc.distToCam};
+                aiDirty[aiDirtyCount++] =
+                    StaggerCandidate{s, prev.dirty ? (age + 32u) : age, sc.distToCam};
             }
         }
         spotShadowNeedsRender_[s] = renderNow;
@@ -978,7 +1044,7 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
 
         if (willRender) {
             cachedShadowTiles_[s] = CachedShadowTile{
-                light.id, usePos, useDir, useRad, shadowFrameCounter_, true};
+                light.id, usePos, useDir, useRad, shadowFrameCounter_, true, false};
             ++anyToRender;
         }
 
@@ -1020,6 +1086,7 @@ int LightingSystem::beginShadowAtlasPass(const Camera3D& camera,
 
 void LightingSystem::beginShadowSlot(int slotIndex) const {
     if (!shadowPassActive_ || slotIndex < 0 || slotIndex >= activeSpotShadowCount_) return;
+    activeShadowSlotRadius_ = spotShadowSlots_[slotIndex].radius;
     constexpr int kGrid = 3;
     const int col = slotIndex % kGrid;
     const int row = slotIndex / kGrid;
@@ -1077,11 +1144,13 @@ void LightingSystem::flushShadowSlotMeshes() const {
         }
         const int vertCount = static_cast<int>(shadowDynVertsScratch_.size() / 3u);
         if (vertCount > 0) {
+            const ptrdiff_t bytes =
+                static_cast<ptrdiff_t>(shadowDynVertsScratch_.size() * sizeof(float));
             pglBindVertexArray(shadowDynVao_);
             pglBindBuffer(kGlArrayBuffer, shadowDynVbo_);
-            pglBufferData(kGlArrayBuffer,
-                          static_cast<ptrdiff_t>(shadowDynVertsScratch_.size() * sizeof(float)),
-                          shadowDynVertsScratch_.data(), kGlStreamDraw);
+            // Buffer orphaning prevents implicit CPU-GPU sync stalls across shadow slots.
+            pglBufferData(kGlArrayBuffer, bytes, nullptr, kGlStreamDraw);
+            pglBufferSubData(kGlArrayBuffer, 0, bytes, shadowDynVertsScratch_.data());
             glDrawArrays(kGlTriangles, 0, vertCount);
             pglBindVertexArray(0);
             pglBindBuffer(kGlArrayBuffer, 0);
@@ -1169,20 +1238,31 @@ void LightingSystem::beginLighting(const Camera3D& camera,
 
     const auto addEntryToTiles = [&](int packedEntry, int tx0, int tx1, int ty0, int ty1,
                                      int tileLimit) {
+        const uint32_t depthBits = static_cast<uint32_t>(packedEntry) & 0xFFFFF000u;
         for (int ty = ty0; ty <= ty1; ++ty) {
             const int rowBase = ty * kTileCols;
             for (int tx = tx0; tx <= tx1; ++tx) {
                 const int tile = rowBase + tx;
-                const int c = tileCounts[tile];
+                const uint32_t cur = static_cast<uint32_t>(tileCounts[tile]);
+                const int c = static_cast<int>(cur & 0xFFu);
                 // Hard cap at tileLimit (never write -1 overflow fallback,
                 // because lights are already sorted highest-priority/nearest first!).
                 if (c >= tileLimit) continue;
                 tileIndices[tile * kMaxLightsPerTile + c] = packedEntry;
                 const int nextC = c + 1;
-                tileCounts[tile] = nextC;
+                // Pack 20-bit union depthMask into unused upper bits 12..31 of
+                // tileCounts so lighting.fs rejects depth-mismatched dark pixels
+                // BEFORE sampling texture0 or normalMap!
+                tileCounts[tile] = static_cast<int>(
+                    (cur & 0xFFFFF000u) | depthBits | static_cast<uint32_t>(nextC));
                 if (nextC > lastMaxLightsPerTile_) lastMaxLightsPerTile_ = nextC;
             }
         }
+    };
+
+    const auto quadraticSlice = [](float dist) -> int {
+        const float u = std::clamp(dist / kFogEnd, 0.0f, 1.0f);
+        return std::clamp(static_cast<int>(std::floor(std::sqrt(u) * 20.0f)), 0, 19);
     };
 
     const auto binOmniToTiles = [&](int lightSlot, const Vector3& sphereCenter,
@@ -1194,10 +1274,8 @@ void LightingSystem::beginLighting(const Camera3D& camera,
         const float rMin = std::max(0.0f, camDist - sphereRadius);
         const float rMax = camDist + sphereRadius;
         if (rMin >= kFogEnd) return;
-        const int s0 = std::clamp(
-            static_cast<int>(std::floor(rMin * (20.0f / kFogEnd))), 0, 19);
-        const int s1 = std::clamp(
-            static_cast<int>(std::floor(rMax * (20.0f / kFogEnd))), 0, 19);
+        const int s0 = quadraticSlice(rMin);
+        const int s1 = quadraticSlice(rMax);
         uint32_t depthMask = 0u;
         for (int s = s0; s <= s1; ++s) depthMask |= (1u << static_cast<unsigned>(s));
         const int packedEntry = static_cast<int>(
@@ -1216,6 +1294,31 @@ void LightingSystem::beginLighting(const Camera3D& camera,
             const float ndcMaxX = xMax / ((xMax > 0.0f ? zMin : zMax) * tanHalfX);
             const float ndcMinY = yMin / ((yMin < 0.0f ? zMin : zMax) * tanHalfY);
             const float ndcMaxY = yMax / ((yMax > 0.0f ? zMin : zMax) * tanHalfY);
+            if (ndcMaxX < -1.0f || ndcMinX > 1.0f || ndcMaxY < -1.0f || ndcMinY > 1.0f) {
+                return;
+            }
+            tx0 = std::clamp(static_cast<int>(std::floor((ndcMinX * 0.5f + 0.5f) * kTileCols)),
+                             0, kTileCols - 1);
+            tx1 = std::clamp(static_cast<int>(std::floor((ndcMaxX * 0.5f + 0.5f) * kTileCols)),
+                             0, kTileCols - 1);
+            ty0 = std::clamp(static_cast<int>(std::floor((ndcMinY * 0.5f + 0.5f) * kTileRows)),
+                             0, kTileRows - 1);
+            ty1 = std::clamp(static_cast<int>(std::floor((ndcMaxY * 0.5f + 0.5f) * kTileRows)),
+                             0, kTileRows - 1);
+        } else {
+            // Near-plane-crossing sphere: clip view-space AABB against z = -nearPlane
+            // so nearby/behind-camera omni lights only mark tiles they actually overlap!
+            if (depth + sphereRadius <= nearPlane) return;
+            const float x0 = vp.x - sphereRadius, x1 = vp.x + sphereRadius;
+            const float y0 = vp.y - sphereRadius, y1 = vp.y + sphereRadius;
+            const float zBack = vp.z - sphereRadius;
+            if (zBack >= -nearPlane) return;
+            const float zNearD = nearPlane;
+            const float zFarD = -zBack;
+            const float ndcMinX = x0 / ((x0 < 0.0f ? zNearD : zFarD) * tanHalfX);
+            const float ndcMaxX = x1 / ((x1 > 0.0f ? zNearD : zFarD) * tanHalfX);
+            const float ndcMinY = y0 / ((y0 < 0.0f ? zNearD : zFarD) * tanHalfY);
+            const float ndcMaxY = y1 / ((y1 > 0.0f ? zNearD : zFarD) * tanHalfY);
             if (ndcMaxX < -1.0f || ndcMinX > 1.0f || ndcMaxY < -1.0f || ndcMinY > 1.0f) {
                 return;
             }
@@ -1276,10 +1379,8 @@ void LightingSystem::beginLighting(const Camera3D& camera,
                                       viewPts[k].z * viewPts[k].z);
             if (d > rMax) rMax = d;
         }
-        const int s0 = std::clamp(
-            static_cast<int>(std::floor(rMin * (20.0f / kFogEnd))), 0, 19);
-        const int s1 = std::clamp(
-            static_cast<int>(std::floor(rMax * (20.0f / kFogEnd))), 0, 19);
+        const int s0 = quadraticSlice(rMin);
+        const int s1 = quadraticSlice(rMax);
         uint32_t depthMask = 0u;
         for (int s = s0; s <= s1; ++s) depthMask |= (1u << static_cast<unsigned>(s));
         const int packedEntry = static_cast<int>(
@@ -1927,6 +2028,20 @@ bool LightingSystem::setPointLightIntensity(int lightId, float intensity) {
     return true;
 }
 
+bool LightingSystem::updatePointLight(int lightId, const Vector3& position,
+                                      const Vector3& color, float intensity,
+                                      float radius) {
+    const auto it = lightIndexById_.find(lightId);
+    if (it == lightIndexById_.end()) return false;
+    PointLight& light = pointLights_[it->second];
+    if (!light.active) return false;
+    light.position = position;
+    light.color = color;
+    light.intensity = std::max(0.0f, intensity);
+    light.radius = std::max(0.1f, radius);
+    return true;
+}
+
 void LightingSystem::unregisterPointLight(int lightId) {
     const auto it = lightIndexById_.find(lightId);
     if (it == lightIndexById_.end()) return;
@@ -2297,6 +2412,38 @@ void LightingSystem::ensureInstancedMaterials() const {
     instancedMaterialsReady_ = true;
 }
 
+void LightingSystem::beginInstancedBatch() const {
+    if (!ready_ || !instancedReady_ || instancedBatchActive_) return;
+    ensureInstancedMaterials();
+    rlDrawRenderBatchActive();
+    rlEnableShader(instancedShader_.id);
+    const Matrix matView = rlGetMatrixModelview();
+    const Matrix matProj = rlGetMatrixProjection();
+    if (instMatViewLoc_ != -1) rlSetUniformMatrix(instMatViewLoc_, matView);
+    if (instMatProjLoc_ != -1) rlSetUniformMatrix(instMatProjLoc_, matProj);
+    if (instColDiffuseLoc_ != -1) {
+        const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        rlSetUniform(instColDiffuseLoc_, white, SHADER_UNIFORM_VEC4, 1);
+    }
+    if (instUseVertexColorLoc_ != -1) {
+        const int on = 1;
+        rlSetUniform(instUseVertexColorLoc_, &on, SHADER_UNIFORM_INT, 1);
+    }
+    instancedBatchActive_ = true;
+    instancedLastSurface_ = -1;
+}
+
+void LightingSystem::endInstancedBatch() const {
+    if (!instancedBatchActive_) return;
+    instancedBatchActive_ = false;
+    instancedLastSurface_ = -1;
+    rlDisableVertexArray();
+    rlActiveTextureSlot(1);
+    rlDisableTexture();
+    rlActiveTextureSlot(0);
+    rlSetShader(shader_.id, shader_.locs);
+}
+
 void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
                                        const Matrix* transforms, int count,
                                        Color tint, bool useMaterialColor) const {
@@ -2306,46 +2453,146 @@ void LightingSystem::drawInstancedMesh(const Mesh& mesh, SurfaceKind surface,
     }
     ensureInstancedMaterials();
 
-    float metallic = 0.0f;
-    float roughness = 0.90f;
-    float normalStrength = 0.0f;
-    switch (surface) {
-        case SurfaceKind::Concrete:   roughness = 0.90f; normalStrength = 0.85f; break;
-        case SurfaceKind::Metal:      metallic = 0.56f; roughness = 0.48f; normalStrength = 0.80f; break;
-        case SurfaceKind::Brick:      roughness = 0.92f; normalStrength = 0.95f; break;
-        case SurfaceKind::Asphalt:    roughness = 0.82f; normalStrength = 0.85f; break;
-        case SurfaceKind::Sidewalk:   roughness = 0.88f; normalStrength = 0.80f; break;
-        case SurfaceKind::Sand:       roughness = 0.96f; normalStrength = 0.45f; break;
-        case SurfaceKind::FacadeTrim:      metallic = 0.34f; roughness = 0.62f; normalStrength = 0.95f; break;
-        case SurfaceKind::IndustrialFloor: metallic = 0.22f; roughness = 0.64f; normalStrength = 0.92f; break;
-        case SurfaceKind::IndustrialWall:  metallic = 0.38f; roughness = 0.56f; normalStrength = 0.95f; break;
-        case SurfaceKind::EmissivePanel:   metallic = 0.25f; roughness = 0.35f; normalStrength = 0.0f; break;
-        default: break;
-    }
-    const float ao = 1.0f;
-    if (instMetallicLoc_ != -1) SetShaderValue(instancedShader_, instMetallicLoc_, &metallic, SHADER_UNIFORM_FLOAT);
-    if (instRoughnessLoc_ != -1) SetShaderValue(instancedShader_, instRoughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
-    if (instAoLoc_ != -1) SetShaderValue(instancedShader_, instAoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+    const bool canDirectStream =
+        (instancedVbo_ != 0 && instTransformLoc_ >= 0 && mesh.vaoId != 0 &&
+         pglBindVertexArray != nullptr && pglBindBuffer != nullptr &&
+         pglBufferData != nullptr && pglBufferSubData != nullptr &&
+         pglEnableVertexAttribArray != nullptr && pglDisableVertexAttribArray != nullptr &&
+         pglVertexAttribPointer != nullptr && pglVertexAttribDivisor != nullptr &&
+         pglDrawArraysInstanced != nullptr && pglDrawElementsInstanced != nullptr);
 
-    const bool hasNormal = normalStrength > 0.001f && surfaceTextures_.hasNormalMap(surface);
-    if (instUseNormalMapLoc_ != -1) {
-        const int flag = hasNormal ? 1 : 0;
-        SetShaderValue(instancedShader_, instUseNormalMapLoc_, &flag, SHADER_UNIFORM_INT);
-    }
-    if (instNormalStrengthLoc_ != -1) {
-        SetShaderValue(instancedShader_, instNormalStrengthLoc_, &normalStrength, SHADER_UNIFORM_FLOAT);
-    }
-    if (hasNormal) {
-        rlActiveTextureSlot(1);
-        rlEnableTexture(surfaceTextures_.normalFor(surface).id);
-        rlActiveTextureSlot(0);
-    } else {
-        rlActiveTextureSlot(1);
-        rlDisableTexture();
-        rlActiveTextureSlot(0);
+    const bool ownBatch = !instancedBatchActive_;
+    if (canDirectStream && ownBatch) {
+        beginInstancedBatch();
     }
 
-    Material& mat = instancedMaterials_[static_cast<int>(surface)];
+    const int surfIdx = static_cast<int>(surface);
+    if (!canDirectStream || instancedLastSurface_ != surfIdx) {
+        float metallic = 0.0f;
+        float roughness = 0.90f;
+        float normalStrength = 0.0f;
+        switch (surface) {
+            case SurfaceKind::Concrete:   roughness = 0.90f; normalStrength = 0.85f; break;
+            case SurfaceKind::Metal:      metallic = 0.56f; roughness = 0.48f; normalStrength = 0.80f; break;
+            case SurfaceKind::Brick:      roughness = 0.92f; normalStrength = 0.95f; break;
+            case SurfaceKind::Asphalt:    roughness = 0.82f; normalStrength = 0.85f; break;
+            case SurfaceKind::Sidewalk:   roughness = 0.88f; normalStrength = 0.80f; break;
+            case SurfaceKind::Sand:       roughness = 0.96f; normalStrength = 0.45f; break;
+            case SurfaceKind::FacadeTrim:      metallic = 0.34f; roughness = 0.62f; normalStrength = 0.95f; break;
+            case SurfaceKind::IndustrialFloor: metallic = 0.22f; roughness = 0.64f; normalStrength = 0.92f; break;
+            case SurfaceKind::IndustrialWall:  metallic = 0.38f; roughness = 0.56f; normalStrength = 0.95f; break;
+            case SurfaceKind::EmissivePanel:   metallic = 0.25f; roughness = 0.35f; normalStrength = 0.0f; break;
+            default: break;
+        }
+        const float ao = 1.0f;
+        const bool hasNormal = normalStrength > 0.001f && surfaceTextures_.hasNormalMap(surface);
+        if (canDirectStream) {
+            if (instMetallicLoc_ != -1) rlSetUniform(instMetallicLoc_, &metallic, SHADER_UNIFORM_FLOAT, 1);
+            if (instRoughnessLoc_ != -1) rlSetUniform(instRoughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT, 1);
+            if (instAoLoc_ != -1) rlSetUniform(instAoLoc_, &ao, SHADER_UNIFORM_FLOAT, 1);
+            if (instUseNormalMapLoc_ != -1) {
+                const int flag = hasNormal ? 1 : 0;
+                rlSetUniform(instUseNormalMapLoc_, &flag, SHADER_UNIFORM_INT, 1);
+            }
+            if (instNormalStrengthLoc_ != -1) {
+                rlSetUniform(instNormalStrengthLoc_, &normalStrength, SHADER_UNIFORM_FLOAT, 1);
+            }
+            rlActiveTextureSlot(0);
+            rlEnableTexture(surfaceTextures_.textureFor(surface).id);
+            instancedLastSurface_ = surfIdx;
+        } else {
+            if (instMetallicLoc_ != -1) SetShaderValue(instancedShader_, instMetallicLoc_, &metallic, SHADER_UNIFORM_FLOAT);
+            if (instRoughnessLoc_ != -1) SetShaderValue(instancedShader_, instRoughnessLoc_, &roughness, SHADER_UNIFORM_FLOAT);
+            if (instAoLoc_ != -1) SetShaderValue(instancedShader_, instAoLoc_, &ao, SHADER_UNIFORM_FLOAT);
+            if (instUseNormalMapLoc_ != -1) {
+                const int flag = hasNormal ? 1 : 0;
+                SetShaderValue(instancedShader_, instUseNormalMapLoc_, &flag, SHADER_UNIFORM_INT);
+            }
+            if (instNormalStrengthLoc_ != -1) {
+                SetShaderValue(instancedShader_, instNormalStrengthLoc_, &normalStrength, SHADER_UNIFORM_FLOAT);
+            }
+        }
+        if (hasNormal) {
+            rlActiveTextureSlot(1);
+            rlEnableTexture(surfaceTextures_.normalFor(surface).id);
+            rlActiveTextureSlot(0);
+        } else {
+            rlActiveTextureSlot(1);
+            rlDisableTexture();
+            rlActiveTextureSlot(0);
+        }
+    }
+
+    if (canDirectStream) {
+        if (useMaterialColor) {
+            if (instUseVertexColorLoc_ != -1) {
+                const int off = 0;
+                rlSetUniform(instUseVertexColorLoc_, &off, SHADER_UNIFORM_INT, 1);
+            }
+            if (instColDiffuseLoc_ != -1) {
+                const float col[4] = {
+                    static_cast<float>(tint.r) / 255.0f,
+                    static_cast<float>(tint.g) / 255.0f,
+                    static_cast<float>(tint.b) / 255.0f,
+                    static_cast<float>(tint.a) / 255.0f};
+                rlSetUniform(instColDiffuseLoc_, col, SHADER_UNIFORM_VEC4, 1);
+            }
+        }
+
+        // Pack column-major instance matrices into persistent scratch & stream via
+        // buffer orphaning — zero glGenBuffers/glDeleteBuffers or heap churn!
+        instUploadScratch_.resize(static_cast<size_t>(count) * 16u);
+        for (int i = 0; i < count; ++i) {
+            const float16 m16 = MatrixToFloatV(transforms[i]);
+            std::memcpy(instUploadScratch_.data() + static_cast<size_t>(i) * 16u,
+                        m16.v, 16u * sizeof(float));
+        }
+        const ptrdiff_t bytes =
+            static_cast<ptrdiff_t>(instUploadScratch_.size() * sizeof(float));
+        pglBindVertexArray(mesh.vaoId);
+        pglBindBuffer(kGlArrayBuffer, instancedVbo_);
+        pglBufferData(kGlArrayBuffer, bytes, nullptr, kGlStreamDraw);
+        pglBufferSubData(kGlArrayBuffer, 0, bytes, instUploadScratch_.data());
+        for (int col = 0; col < 4; ++col) {
+            const unsigned int loc = static_cast<unsigned int>(instTransformLoc_ + col);
+            pglEnableVertexAttribArray(loc);
+            pglVertexAttribPointer(loc, 4, kGlFloat, 0,
+                                   static_cast<int>(16 * sizeof(float)),
+                                   reinterpret_cast<const void*>(
+                                       static_cast<uintptr_t>(col * 4 * sizeof(float))));
+            pglVertexAttribDivisor(loc, 1);
+        }
+
+        if (mesh.indices != nullptr) {
+            pglDrawElementsInstanced(kGlTriangles, mesh.triangleCount * 3,
+                                     kGlUnsignedShort, nullptr, count);
+        } else {
+            pglDrawArraysInstanced(kGlTriangles, 0, mesh.vertexCount, count);
+        }
+
+        for (int col = 0; col < 4; ++col) {
+            const unsigned int loc = static_cast<unsigned int>(instTransformLoc_ + col);
+            pglVertexAttribDivisor(loc, 0);
+            pglDisableVertexAttribArray(loc);
+        }
+        pglBindBuffer(kGlArrayBuffer, 0);
+        pglBindVertexArray(0);
+
+        if (useMaterialColor) {
+            if (instUseVertexColorLoc_ != -1) {
+                const int on = 1;
+                rlSetUniform(instUseVertexColorLoc_, &on, SHADER_UNIFORM_INT, 1);
+            }
+            if (instColDiffuseLoc_ != -1) {
+                const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                rlSetUniform(instColDiffuseLoc_, white, SHADER_UNIFORM_VEC4, 1);
+            }
+        }
+        if (ownBatch) endInstancedBatch();
+        return;
+    }
+
+    Material& mat = instancedMaterials_[surfIdx];
     if (useMaterialColor && instUseVertexColorLoc_ != -1) {
         const int off = 0;
         SetShaderValue(instancedShader_, instUseVertexColorLoc_, &off, SHADER_UNIFORM_INT);

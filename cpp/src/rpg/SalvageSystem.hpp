@@ -149,7 +149,8 @@ public:
               const Vector3* cameraPos = nullptr) const;
 
     /** Draw torso explosion fireballs + subtle salvage beacons (additive pass). */
-    void drawEffects(const Vector3& playerPos, float timeSec) const;
+    void drawEffects(const Vector3& cameraPos, float timeSec,
+                     const geom::Frustum* frustum = nullptr) const;
 
     /** Find an active glowing cracked-torso reactor directly beneath `robotPos`. */
     [[nodiscard]] std::optional<ReactorSpot> findReactorUnderRobot(
@@ -198,14 +199,27 @@ private:
         float maxRadius = 4.2f;
     };
 
+    struct CachedActiveReactor {
+        size_t wreckIndex = 0;
+        size_t pieceIndex = 0;
+        Vector3 worldPos{};
+        float groundY = 0.0f;
+        ReactorChargeType type = ReactorChargeType::None;
+        float baseRadius = 4.4f;
+        bool isEjected = false;
+    };
+
     void ensureScrapMesh() const;
     void ensureRifleMesh() const;
     void ensureReactorMeshes() const;
     void recountActiveReactors();
+    void refreshActiveReactorCache() const;
 
     std::vector<SalvageWreck> wrecks_;
     std::vector<SalvagePiece> pieces_;
     std::vector<ExplosionFlash> flashes_;
+    mutable std::vector<CachedActiveReactor> activeReactorsCache_;
+    mutable bool activeReactorsDirty_ = true;
     bool hasUnsettledPieces_ = false;
     int activeReactorCount_ = 0;
     float partDropChance_ = kDefaultPartDropChance;

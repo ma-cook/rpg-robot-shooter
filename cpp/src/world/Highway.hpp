@@ -101,14 +101,36 @@ private:
     };
     static constexpr int kSectorCount = 8;
 
+    struct SurfaceEntry {
+        const BuildingPiece* piece = nullptr;
+        float cx = 0.0f;
+        float cz = 0.0f;
+        float hx = 0.0f;
+        float hz = 0.0f;
+        float cosYaw = 1.0f;
+        float sinYaw = 0.0f;
+        float top = 0.0f;
+        float bottom = 0.0f;
+        bool isDeck = false;
+    };
+
     [[nodiscard]] bool nearHighwayFootprint(const Vector3& pos) const;
     [[nodiscard]] int sectorIndexFor(const Vector3& pt) const;
+    void buildSurfaceGrid();
     void initSectorCaches() const;
     void bakeSector(int sectorIdx) const;
 
     std::vector<RampSurface> ramps_;
     std::vector<const BuildingPiece*> surfacePieces_;  // pre-filtered HighwayDeck + HighwayRail
     std::vector<const BuildingPiece*> deckPieces_;     // pre-filtered HighwayDeck only
+    std::vector<SurfaceEntry> surfaceEntries_;
+    static constexpr float kSurfaceCellSize = 32.0f;
+    float surfGridMinX_ = 0.0f;
+    float surfGridMinZ_ = 0.0f;
+    int surfGridCols_ = 0;
+    int surfGridRows_ = 0;
+    std::vector<std::vector<uint16_t>> surfaceGrid_;
+    std::vector<std::vector<uint16_t>> rampGrid_;
     float deckTop_ = 9.6f;
     // Fast oval-ring / AABB early-out parameters.
     bool isOval_ = false;
@@ -119,6 +141,7 @@ private:
     float ringRadiusX_ = 0.0f;
     float ringRadiusZ_ = 0.0f;
     float ringBandPad_ = 32.0f;
+    mutable BakedSurfaceBuffers sectorBakeScratch_;
     mutable std::vector<SectorCache> sectorCaches_;
     mutable bool sectorCachesBuilt_ = false;
 

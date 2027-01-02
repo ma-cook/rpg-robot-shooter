@@ -321,9 +321,14 @@ void DebrisSystem::draw(const geom::Frustum* frustum,
             instanceBuckets_[materialIndex].push_back(transform);
         }
 
+        bool batchStarted = false;
         for (int t = 0; t < kTypeCount; ++t) {
             const auto& mats = instanceBuckets_[t];
             if (mats.empty()) continue;
+            if (!batchStarted) {
+                lighting->beginInstancedBatch();
+                batchStarted = true;
+            }
             const PieceType pt = static_cast<PieceType>(t);
             const SurfaceKind surface =
                 (pt == PieceType::Pillar || pt == PieceType::CarWreck ||
@@ -334,6 +339,7 @@ void DebrisSystem::draw(const geom::Frustum* frustum,
                                         static_cast<int>(mats.size()),
                                         pieceColor(pt), /*useMaterialColor=*/true);
         }
+        if (batchStarted) lighting->endInstancedBatch();
         return;
     }
 

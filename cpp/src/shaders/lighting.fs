@@ -71,7 +71,7 @@ layout(std140) uniform SpotShadowBlock {
     mat4 spotLightVP[MAX_SPOT_SHADOWS];
     vec4 spotAtlasRect[MAX_SPOT_SHADOWS];  // xy = tile min UV, zw = tile UV size
 };
-uniform sampler2D spotShadowAtlas;
+uniform sampler2DShadow spotShadowAtlas;
 uniform int useSpotShadows;
 uniform vec2 spotShadowTexelSize;
 
@@ -163,8 +163,9 @@ float spotConeFactor(vec3 L, vec3 spotDirection, float cosInner, float cosOuter)
     return outer * (0.55 + 0.45 * core);
 }
 
-// 4-tap PCF depth shadow lookup into the 3x3 spotlight shadow atlas so robot
-// cone lights are cleanly blocked by buildings, walls, pillars, and objects.
+// Hardware 2x2 PCF depth shadow lookup into the 3x3 spotlight shadow atlas so
+// robot cone lights are cleanly blocked by buildings, walls, pillars, and objects
+// in a single hardware depth-compare fetch (4x fewer texture ops than manual PCF).
 float sampleSpotShadow(int slot, vec3 worldPos, vec3 geomN, vec3 L) {
     float slope = 1.0 - clamp(dot(geomN, L), 0.0, 1.0);
     vec3 biasedPos = worldPos + geomN * (0.06 + 0.16 * slope) + L * 0.05;
@@ -183,13 +184,7 @@ float sampleSpotShadow(int slot, vec3 worldPos, vec3 geomN, vec3 L) {
     vec2 uvMin = rect.xy + texel;
     vec2 uvMax = rect.xy + rect.zw - texel;
     float bias = 0.00045 + 0.00095 * slope;
-    vec2 off = texel * 0.75;
-    float vis = 0.0;
-    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2(-off.x, -off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
-    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2( off.x, -off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
-    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2(-off.x,  off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
-    vis += (fragDepth - bias <= texture(spotShadowAtlas, clamp(atlasUv + vec2( off.x,  off.y), uvMin, uvMax)).r) ? 1.0 : 0.0;
-    return vis * 0.25;
+    return texture(spotShadowAtlas, vec3(clamp(atlasUv, uvMin, uvMax), fragDepth - bias));
 }
 
 void main() {
@@ -226,6 +221,39 @@ void main() {
         return;
     }
 
+    // Quadratic 2.5D radial depth slice (20 slices over [0, fogEnd], finer
+    // resolution in the 0..90u combat band) packed in upper bits 12..31 of BOTH
+    // tileCounts (tile union mask) and each tileIndices entry. Checking the tile
+    // count + depth-union mask BEFORE texture0, normalMap, and sin/cos skips all
+    // anisotropic texture fetches and PBR math on dark/depth-mismatched pixels
+    // with bit-identical output!
+    float normDist = clamp(fragDist / max(fogEnd, 1.0), 0.0, 1.0);
+    uint fragSliceBit =
+        1u << uint(clamp(int(sqrt(normDist) * 20.0), 0, 19) + 12);
+
+    int loopCount = numPointLights;
+    bool useTile = false;
+    int tileBase = 0;
+    if (!isEmissive && useTiledLights != 0) {
+        int tx = clamp(int(gl_FragCoord.x * invScreenSize.x * float(LIGHT_TILE_COLS)),
+                       0, LIGHT_TILE_COLS - 1);
+        int ty = clamp(int(gl_FragCoord.y * invScreenSize.y * float(LIGHT_TILE_ROWS)),
+                       0, LIGHT_TILE_ROWS - 1);
+        int tileIdx = ty * LIGHT_TILE_COLS + tx;
+        uint uTileInfo = uint(tileCounts[tileIdx >> 2][tileIdx & 3]);
+        useTile = true;
+        loopCount = int(uTileInfo & 0xFFu);
+        tileBase = tileIdx * LIGHT_TILE_SLOTS_VEC4;
+        bool sliceLit = (loopCount > 0) && ((uTileInfo & fragSliceBit) != 0u);
+        if (!sliceLit) {
+            if (dot(ambientColor, ambientColor) <= 1e-6) {
+                gl_FragColor = vec4(fogColor * fogFactor, 1.0);
+                return;
+            }
+            loopCount = 0;
+        }
+    }
+
     vec4 texSample = texture(texture0, TexCoord);
     vec3 albedo = baseColor.rgb * texSample.rgb;
 
@@ -259,26 +287,6 @@ void main() {
         float macro = 0.92 + 0.05 * sin(FragPos.x * 0.043 + FragPos.z * 0.031)
                            + 0.04 * cos(FragPos.x * 0.017 - FragPos.z * 0.053 + FragPos.y * 0.08);
         albedo *= macro;
-    }
-
-    // Screen-space tiled light lookup BEFORE normal-map fetch & PBR setup:
-    // completely unlit dark tiles (loopCount == 0) skip normal sampling, F0,
-    // GGX constants, and the light loop with identical visual output.
-    int loopCount = numPointLights;
-    bool useTile = false;
-    int tileBase = 0;
-    if (useTiledLights != 0) {
-        int tx = clamp(int(gl_FragCoord.x * invScreenSize.x * float(LIGHT_TILE_COLS)),
-                       0, LIGHT_TILE_COLS - 1);
-        int ty = clamp(int(gl_FragCoord.y * invScreenSize.y * float(LIGHT_TILE_ROWS)),
-                       0, LIGHT_TILE_ROWS - 1);
-        int tileIdx = ty * LIGHT_TILE_COLS + tx;
-        int tileCount = tileCounts[tileIdx >> 2][tileIdx & 3];
-        if (tileCount >= 0) {
-            useTile = true;
-            loopCount = tileCount;
-            tileBase = tileIdx * LIGHT_TILE_SLOTS_VEC4;
-        }
     }
 
     // Near-black night sky fill shared identically by world geometry and robot
@@ -334,12 +342,6 @@ void main() {
         float edgeRim = pow(max(1.0 - NdotV, 0.0), 3.2);
         rimTerm = mix(F0, vec3(0.90, 0.95, 1.0), 0.45) * (edgeRim * 0.22);
     }
-
-    // 2.5D radial depth slice (20 slices over [0, fogEnd]) packed in the upper
-    // 20 bits (bits 12..31) of each tile entry so foreground fragments reject
-    // distant lights sharing the same screen tile in 1 integer bitwise AND.
-    uint fragSliceBit =
-        1u << uint(clamp(int(fragDist * (20.0 / max(fogEnd, 1.0))), 0, 19) + 12);
 
     for (int iter = 0; iter < loopCount; iter++) {
         int i = iter;

@@ -26,17 +26,27 @@ float randRange(uint32_t seed, float lo, float hi) {
     return lo + rand01(seed) * (hi - lo);
 }
 
+// Process-wide cache for the match-invariant procedural 1024x512 billboard atlas.
+Texture2D gBillboardAtlasTex{};
+bool gBillboardAtlasReady = false;
+
 }  // namespace
 
 BillboardSystem::~BillboardSystem() {
     shutdown();
 }
 
-void BillboardSystem::shutdown() {
-    if (atlasReady_ && atlasTexture_.id != 0) {
-        UnloadTexture(atlasTexture_);
-        atlasTexture_ = Texture2D{};
+void BillboardSystem::releaseProcessCache() {
+    if (gBillboardAtlasReady && gBillboardAtlasTex.id != 0) {
+        if (IsWindowReady()) UnloadTexture(gBillboardAtlasTex);
     }
+    gBillboardAtlasTex = Texture2D{};
+    gBillboardAtlasReady = false;
+}
+
+void BillboardSystem::shutdown() {
+    // Process-wide atlas remains resident across match restarts.
+    atlasTexture_ = Texture2D{};
     atlasReady_ = false;
     for (FrameCell& fc : frameCells_) {
         if (fc.mesh.vertexCount > 0) UnloadMesh(fc.mesh);
@@ -51,6 +61,11 @@ void BillboardSystem::shutdown() {
 
 void BillboardSystem::buildAtlasTexture() {
     if (atlasReady_) return;
+    if (gBillboardAtlasReady && gBillboardAtlasTex.id != 0) {
+        atlasTexture_ = gBillboardAtlasTex;
+        atlasReady_ = true;
+        return;
+    }
 
     // 1024x512 atlas: 4 columns x 2 rows = 8 distinct 256x256 retro-cyberpunk
     // backlit billboard panels rendered cleanly on CPU with bold geometric
@@ -200,6 +215,8 @@ void BillboardSystem::buildAtlasTexture() {
         GenTextureMipmaps(&atlasTexture_);
         SetTextureFilter(atlasTexture_, TEXTURE_FILTER_TRILINEAR);
         SetTextureWrap(atlasTexture_, TEXTURE_WRAP_CLAMP);
+        gBillboardAtlasTex = atlasTexture_;
+        gBillboardAtlasReady = true;
         atlasReady_ = true;
     }
 }
@@ -339,6 +356,10 @@ void BillboardSystem::bakeFrameMesh() {
         std::memcpy(fc.mesh.colors, c.col.data(), c.col.size());
         std::memcpy(fc.mesh.indices, c.idx.data(), c.idx.size() * sizeof(unsigned short));
         UploadMesh(&fc.mesh, false);
+        RL_FREE(fc.mesh.vertices);  fc.mesh.vertices = nullptr;
+        RL_FREE(fc.mesh.normals);   fc.mesh.normals = nullptr;
+        RL_FREE(fc.mesh.texcoords); fc.mesh.texcoords = nullptr;
+        RL_FREE(fc.mesh.colors);    fc.mesh.colors = nullptr;
         frameCells_.push_back(fc);
     }
 }

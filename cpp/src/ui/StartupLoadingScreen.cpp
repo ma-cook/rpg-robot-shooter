@@ -15,8 +15,8 @@ constexpr Color kBlueMid{44, 134, 230, 255};
 constexpr Color kAmberAccent{248, 178, 62, 255};
 constexpr Color kTextMuted{182, 204, 224, 195};
 
-constexpr float kMinDisplaySec = 0.85f;
-constexpr float kFadeOutSec = 0.35f;
+constexpr float kMinDisplaySec = 0.25f;
+constexpr float kFadeOutSec = 0.20f;
 
 void drawHexRing(Vector2 center, float radius, float rotationRad, float thickness, Color col) {
     Vector2 pts[7]{};
